@@ -3,8 +3,8 @@
 The window beside her on his desktop sends what he types to POST /desk. The door has a key of its own
 (api_token opens every route and must not sit on a desktop), does one thing (a typed turn from the owner on
 his own thread, marked as the desk), and fixes who, where and how itself. A desk turn takes the one loop and
-the honesty judge like his DMs. By default the desk window is a screen others may see; desk_private is his
-switch for "as private as my DMs".
+the honesty judge like his DMs. The desk window is his own space (11/28 15:42: "desk window is considered my space, so like my DMs"), and
+only the desk door can mark a turn as the desk.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from aerys_v2.config import Settings
 from aerys_v2.factory import DESK_SURFACE_OVERLAY, LENS_SURFACE_OVERLAY, TEXT_BANTER_OVERLAY, TYPED_SURFACE_STYLE
 from aerys_v2.hands_gate import OWNER_ASK, _line, asker
 from aerys_v2.rooms import UNSURE, his_private_read, on_his_face
+from aerys_v2.state import is_desk_surface
 from aerys_v2.service import _action_turn_judged, text_one_loop_eligible
 from aerys_v2.services.recall_search import unsure_who
 from aerys_v2.transports.discord_gateway import person_thread_key
@@ -44,8 +45,8 @@ class Heard:
         return self.reply
 
 
-def door(heard, *, key=KEY, owner_id=OWNER, private=False) -> TestClient:
-    return TestClient(build_app(heard, API, owner_person_id=owner_id, desk_token=key, desk_private=private))
+def door(heard, *, key=KEY, owner_id=OWNER, **more) -> TestClient:
+    return TestClient(build_app(heard, API, owner_person_id=owner_id, desk_token=key, **more))
 
 
 def desk(user_id=OWNER, **extra):
@@ -88,8 +89,12 @@ def test_unarmed_it_is_shut_never_an_anonymous_caller_or_a_shared_thread():
         assert door(heard, key=key).post("/desk", json={"text": "hi"}, headers=AUTH).status_code == 503
         blank = {"Authorization": f"Bearer {key or ''}"}
         assert door(heard, key=key).post("/desk", json={"text": "hi"}, headers=blank).status_code == 503
-    for nobody in (None, ""):
+    for nobody in (None, "", "   "):
         assert door(heard, owner_id=nobody).post("/desk", json={"text": "hi"}, headers=AUTH).status_code == 503
+    # shut is shut whatever is sent: a bad body or no key at all still learns only that the door is not armed
+    for body in ({}, {"text": ""}):
+        assert door(heard, key=None).post("/desk", json=body).status_code == 503
+    assert door(heard, key=None).post("/desk", content=b"not json").status_code == 503
     assert TestClient(build_app(heard, API, owner_person_id=OWNER)).post(
         "/desk", json={"text": "hi"}, headers=AUTH).status_code == 503
     assert heard.calls == []
@@ -104,10 +109,48 @@ def test_the_desk_key_opens_no_other_door():
                                ("get", "/kael-tickets", None), ("get", "/gaps", None), ("get", "/v1/models", None),
                                ("post", "/voice/hush-or-listen", {"device_id": "d"}),
                                ("post", "/voice/stopped", {"device_id": "d"}),
+                               ("get", "/kael-ticket/1", None), ("post", "/kael-ticket/1", {"status": "working"}),
                                ("post", "/home-notice", {"run_id": "r"})):
         r = c.get(path, headers=AUTH) if method == "get" else c.post(path, json=body, headers=AUTH)
         assert r.status_code in (401, 503), (path, r.status_code)
     assert heard.calls == []
+
+
+def test_the_home_bodys_key_and_the_desk_key_do_not_open_each_others_doors():
+    heard, told = Heard(), []
+    c = door(heard, home_notice_fn=lambda payload: told.append(payload) or "new", home_webhook_token="home-key")
+    home = {"Authorization": "Bearer home-key"}
+    assert c.post("/home-notice", json={"run_id": "r"}, headers=AUTH).status_code == 401
+    assert c.post("/desk", json={"text": "hi"}, headers=home).status_code == 401
+    assert c.get("/desk", headers=home).status_code == 401
+    assert heard.calls == [] and told == []
+
+
+def test_a_key_with_letters_outside_plain_ascii_is_refused_not_a_crash():
+    heard = Heard()
+    c = door(heard)
+    odd = {"Authorization": "Bearer caf\u00e9".encode("utf-8")}
+    assert c.post("/desk", json={"text": "hi"}, headers=odd).status_code == 401
+    assert c.get("/desk", headers=odd).status_code == 401
+    assert heard.calls == []
+
+
+def test_the_ask_door_cannot_claim_to_be_the_desk():
+    """Gemini review 11/28: /ask copied a caller's surface word. 'desk' there would hand a plain caller the one
+    loop, the desk's name on an approval, and his private space."""
+    heard = Heard()
+    c = door(heard)
+    api = {"Authorization": f"Bearer {API}"}
+    for word in ("desk", "DESK", " desk "):
+        heard.calls.clear()
+        assert c.post("/ask", json={"text": "hi", "surface": word, "thread_id": "http:default"},
+                      headers=api).status_code == 200
+        identity = heard.calls[0][1]
+        assert "surface" not in identity and not is_desk_surface(identity)
+        assert text_one_loop_eligible(identity, ALLOW, OWNER) is False
+    heard.calls.clear()
+    c.post("/ask", json={"text": "hi", "surface": "lens"}, headers=api)          # the lens word still passes
+    assert heard.calls[0][1].get("surface") == "lens"
 
 
 def test_the_probe_says_only_whether_the_key_is_good_and_starts_no_turn():
@@ -135,23 +178,17 @@ def test_empty_and_oversized_lines_are_refused():
     heard = Heard()
     c = door(heard)
     assert c.post("/desk", json={"text": ""}, headers=AUTH).status_code == 422
+    assert c.post("/desk", json={"text": "   \n "}, headers=AUTH).status_code == 422      # ask() would raise on it
     assert c.post("/desk", json={}, headers=AUTH).status_code == 422
     assert c.post("/desk", json={"text": "x" * 8001}, headers=AUTH).status_code == 422
     assert c.post("/desk", json={"text": "x" * 8000}, headers=AUTH).status_code == 200
     assert len(heard.calls) == 1
 
 
-def test_his_switch_marks_the_desk_as_private_and_only_his_switch():
-    heard = Heard()
-    door(heard, private=True).post("/desk", json={"text": "hi"}, headers=AUTH)
-    assert heard.calls == [("hi", desk(desk_private=True), person_thread_key(OWNER))]
-
-
-def test_the_setting_defaults_to_shut_and_cautious_and_a_blank_key_is_no_key(monkeypatch):
-    for name in ("DESK_TOKEN", "DESK_PRIVATE"):
-        monkeypatch.delenv(name, raising=False)
+def test_the_setting_defaults_to_shut_and_a_blank_key_is_no_key(monkeypatch):
+    monkeypatch.delenv("DESK_TOKEN", raising=False)
     s = Settings(_env_file=None, anthropic_api_key="k")
-    assert s.desk_token is None and s.desk_private is False
+    assert s.desk_token is None
     assert Settings(_env_file=None, anthropic_api_key="k", desk_token="   ").desk_token is None
     assert Settings(_env_file=None, anthropic_api_key="k", desk_token="k").desk_token.get_secret_value() == "k"
 
@@ -216,24 +253,51 @@ def test_an_approval_from_the_desk_is_an_ask_line_named_as_his_desk():
     assert _line({"user_id": OWNER, "surface": "lens"}, thread) == "the G2 lens"
 
 
-def test_by_default_the_desk_is_a_screen_others_may_see():
+def test_the_desk_window_is_his_own_space_like_his_dms():
     thread = person_thread_key(OWNER)
-    assert on_his_face(desk()) is False
-    assert his_private_read(desk(), thread, OWNER) == UNSURE
-    assert unsure_who(desk(), thread) != ""
+    assert on_his_face(desk()) is True
+    assert his_private_read(desk(), thread, OWNER) is None
+    assert unsure_who(desk(), thread) == ""
+    assert his_private_read(desk(WIFE), thread, OWNER) is not None            # his space, nobody else's
 
 
-def test_with_his_switch_the_desk_is_as_private_as_his_dms():
-    thread, mine = person_thread_key(OWNER), desk(desk_private=True)
-    assert on_his_face(mine) is True
-    assert his_private_read(mine, thread, OWNER) is None
-    assert unsure_who(mine, thread) == ""
-
-
-def test_the_private_mark_means_nothing_off_the_desk():
+def test_only_the_desk_surface_is_the_desk():
     thread = person_thread_key(OWNER)
-    stray = {"user_id": OWNER, "privacy_context": "private", "desk_private": True}        # no desk surface
-    assert on_his_face(stray) is False and his_private_read(stray, thread, OWNER) == UNSURE
-    assert unsure_who(stray, thread) != ""
-    sticky = {**stray, "surface": "sticky"}
+    plain = {"user_id": OWNER, "privacy_context": "private"}                   # a plain /ask caller: unchanged
+    assert on_his_face(plain) is False and his_private_read(plain, thread, OWNER) == UNSURE
+    assert unsure_who(plain, thread) != ""
+    stale = {**plain, "desk_private": True}                                     # a leftover word means nothing
+    assert on_his_face(stale) is False and unsure_who(stale, thread) != ""
+    sticky = {**plain, "surface": "sticky"}
     assert unsure_who(sticky, thread) == "this is a shared screen in the house"
+
+
+def test_she_is_told_it_is_his_desk_not_a_discord_dm():
+    from aerys_v2.factory import _channel_phrase, _surface_thread_for_phrase
+
+    thread = person_thread_key(OWNER)
+    assert _surface_thread_for_phrase(thread, desk()) == "desk"
+    assert "desktop" in _channel_phrase("desk")
+    assert _surface_thread_for_phrase(thread, desk(voice=True)) == "voice"
+    assert _channel_phrase(_surface_thread_for_phrase(thread, {"user_id": OWNER})) == "a direct message"
+
+
+def test_the_chat_side_and_a_judged_action_pass_also_say_where_it_is_read():
+    need()
+    from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+    from aerys_v2.factory import build_graph
+    from test_action_loop_agent import TOOLS, Rec
+
+    log = []
+    conv = Rec(label="conv", script=[AIMessage(content="ok")], log=log)
+    std = Rec(label="std", script=[AIMessage(content="ok")], log=log)
+    g = build_agent_action_graph(AgentToolModels(conv, (std, False)), "SOUL", TOOLS,
+                                 context_fn=lambda *a: "PROFILE", conversational_context_fn=lambda *a: "FULL")
+    g.invoke({"messages": [HumanMessage(content="turn the lamp on")]},
+             {"configurable": {"thread_id": "person:o", "identity": desk(), "specialist": True},
+              "recursion_limit": 10})
+    assert DESK_SURFACE_OVERLAY in log[0]["messages"][0][1]
+    from test_lens_surface import chat_system               # the switch-off path: the old chat side
+
+    assert DESK_SURFACE_OVERLAY in chat_system(desk())
+    assert DESK_SURFACE_OVERLAY not in chat_system({"user_id": OWNER, "display_name": "Chris"})

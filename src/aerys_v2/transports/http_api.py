@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from aerys_v2.state import Identity, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.state import DESK_SURFACE, SURFACE_KEY, Identity, VOICE_OWNER_ASSUMED_KEY
 
 log = logging.getLogger(__name__)
 
@@ -250,7 +250,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               gaps_fn=None, health_probe=None, kael_note_fn=None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
-              guest_clock=None, desk_token: str | None = None, desk_private: bool = False) -> FastAPI:
+              guest_clock=None, desk_token: str | None = None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -505,7 +505,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             identity["device_id"] = body.device_id
         # Same carry-only-when-sent contract as device_id: every non-lens caller's
         # identity dict stays byte-for-byte unchanged.
-        if body.surface:
+        # 'desk' belongs to the desk door alone: it would hand a caller here the one loop and his private
+        # space, so the word is dropped if it is sent (Gemini review 11/28).
+        if body.surface and body.surface.strip().lower() != DESK_SURFACE:
             identity["surface"] = body.surface
         # Voice is armed by the EXPLICIT body.voice flag OR a legacy voice thread name.
         # The HA aerys_conversation component predates the tie-in and still posts
@@ -788,11 +790,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     # His typed line at his desk (Chris 11/28: "typed lane sounds good ... go on the build, own key").
     # Its OWN token, never api_token: api_token opens every route here, and this key lives on a desktop.
     # The door does one thing: a typed turn from the owner, on his own thread, marked as the desk. It takes
-    # words and nothing else; who, where and how are fixed here. Unarmed (no key, or no owner) = 503, never
+    # words and nothing else; who, where and how are fixed here. The desk window is his own space (his ruling
+    # 11/28), so the turn is private like a DM. Unarmed (no key, or no owner) = 503, never
     # a fallback to an anonymous caller or a shared thread. No voice behaviours, no speaker, no Kael-line
     # memory. An approval she needs still goes to his button on Discord (hands_gate: an /ask caller).
     def require_desk_key(request: Request) -> None:
-        if not (desk_token or "").strip() or not owner_person_id:
+        if not (desk_token or "").strip() or not (owner_person_id or "").strip():
             raise HTTPException(status_code=503, detail="the desk door is not armed")
         auth = request.headers.get("authorization", "")
         if not hmac.compare_digest(auth.encode(), f"Bearer {desk_token}".encode()):
@@ -807,16 +810,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     # about what a well-formed request looks like.
     @app.post("/desk", response_model=DeskReply)
     def desk_route(body: DeskRequest, _: None = Depends(require_desk_key)) -> DeskReply:
-        from aerys_v2.state import DESK_PRIVATE_KEY, DESK_SURFACE, SURFACE_KEY
-
+        if not body.text.strip():
+            raise HTTPException(status_code=422, detail="text required")
         identity: Identity = {
             "user_id": owner_person_id,
             "display_name": "Chris (desk)",
             "privacy_context": "private",
             SURFACE_KEY: DESK_SURFACE,
         }
-        if desk_private:
-            identity[DESK_PRIVATE_KEY] = True
         return DeskReply(reply=ask_fn(body.text, identity, person_thread_key(owner_person_id)))
 
     @app.get("/gaps")

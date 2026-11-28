@@ -3198,6 +3198,8 @@ def _channel_phrase(thread: str, room: str = "") -> str:
     degrade to a neutral phrase."""
     if thread.startswith("voice"):
         return "a live voice conversation"
+    if thread == "desk":
+        return "the window beside you on their own desktop, private like a direct message"
     if thread.startswith("discord:dm"):
         return "a private Discord DM"
     if thread.startswith("discord:guild"):
@@ -3581,6 +3583,8 @@ def _surface_thread_for_phrase(thread: object, identity: dict) -> str:
     # voice conversation" for a person-keyed voice turn just as it did for 'voice:beta'.
     if identity.get("voice"):
         return "voice"
+    if is_desk_surface(identity):
+        return "desk"
     platform = str(identity.get("platform") or "").lower()
     kind = str(identity.get("channel_kind") or "").lower()
     cid = str(identity.get("channel_id") or "")

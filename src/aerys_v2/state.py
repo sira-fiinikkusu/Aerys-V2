@@ -109,22 +109,17 @@ def is_lens_surface(identity: Identity | dict | None) -> bool:
     return (identity or {}).get(SURFACE_KEY) == LENS_SURFACE
 
 
-#: The owner's typed line on his own desktop (the desk door, POST /desk). Only that door sets it, and it
-#: fixes the rest of the identity itself, so nothing a caller sends can claim this surface.
+#: The owner's typed line on his own desktop (the desk door, POST /desk). Only that door sets it (the /ask
+#: door drops the word if a caller sends it), and it fixes the rest of the identity itself.
+#: The desk window is HIS space, as private as his DMs (the owner 11/28: "desk window is considered my
+#: space, so like my DMs"). There is deliberately no "shared screen" mode for it: a first cut had one, and
+#: it only fenced the tools while his private history and memories still reached the prompt.
 DESK_SURFACE = "desk"
-#: Set by the desk door, from the brain's own setting, when the owner has said the desk window is as
-#: private as his DMs. Absent or False = the desk is a screen others in the room may see.
-DESK_PRIVATE_KEY = "desk_private"
 
 
 def is_desk_surface(identity: Identity | dict | None) -> bool:
     """Is this turn typed in the window beside her on his desktop? Typed, never spoken."""
     return (identity or {}).get(SURFACE_KEY) == DESK_SURFACE
-
-
-def desk_is_private(identity: Identity | dict | None) -> bool:
-    """The desk window counts as one of his own private lines only when his setting says so."""
-    return is_desk_surface(identity) and bool((identity or {}).get(DESK_PRIVATE_KEY))
 
 
 def identity_from_config(config: RunnableConfig | None) -> Identity:
