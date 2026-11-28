@@ -206,9 +206,9 @@ _audit_inflight = threading.BoundedSemaphore(_MAX_INFLIGHT_AUDIT)
 
 def _reflex_surface(identity: dict, thread_id: str) -> str:
     """The surface label Jev sees — the same enum the audit row records."""
-    # is_voice_turn first (it also knows the legacy voice:* threads); everything else as the turn record has it,
-    # so the desk reads 'desk' here too. Only 'voice' selects the metered model: the desk stays on the plan.
-    return "voice" if is_voice_turn(identity, thread_id) else surface_channel(identity, thread_id)
+    # Exactly what the turn record has (turns.surface_channel), so the two can never disagree: the desk reads
+    # 'desk' here too. Only 'voice' selects the metered model, so the desk stays on the plan.
+    return surface_channel(identity, thread_id)
 
 
 class _ReflexShadow:

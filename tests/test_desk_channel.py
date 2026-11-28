@@ -100,3 +100,54 @@ def test_a_fact_kept_at_the_desk_is_marked_as_from_the_desk():
     assert record["source_platform"] == "desk" and record["privacy_level"] == "private" and record["person_id"] == OWNER
     assert kept_from({"user_id": OWNER, "privacy_context": "private"})["source_platform"] == "unknown"
     assert kept_from({"user_id": OWNER, "privacy_context": "private", "platform": "discord"})["source_platform"] == "discord"
+
+
+# --- after the review: the fences and the model choice, exercised and not only listed ---------------------------
+
+def test_the_turn_record_and_the_router_label_never_disagree_about_voice():
+    for identity, thread in ((desk(), "voice:beta"), (desk(voice=True), THREAD), ({"user_id": OWNER}, "voice:beta")):
+        assert surface_channel(identity, thread) == _reflex_surface(identity, thread) == "voice"
+        assert build_turn_row(thread_id=thread, identity=identity, input_text="x", latency_ms=1)["channel"] == "voice"
+    assert surface_channel(desk(), THREAD) == _reflex_surface(desk(), THREAD) == "desk"
+
+
+def test_a_desk_turn_reaches_him_and_never_a_public_room_or_someone_else():
+    from aerys_v2.services.recall_search import scope_for, turn_allowed
+
+    row = {"channel": "desk", "channel_id": None, "person_id": OWNER, "input_text": "the garage code changed", "degraded": []}
+    mine = scope_for(desk(), THREAD)
+    assert mine is not None and mine.own is True and "private" in mine.levels
+    assert turn_allowed(row, mine) is True
+    room = RecallScope(person_id=OWNER, own=False, levels=("public",), room_channel="guild", room_id="42")
+    assert turn_allowed(row, room) is False                                     # his own ask from a public room
+    other = RecallScope(person_id="22222222-2222-2222-2222-222222222222", own=True, levels=("private", "public"))
+    assert turn_allowed(row, other) is False                                    # another person's private scope
+
+
+def test_the_desk_label_picks_the_plan_model_not_the_metered_voice_one():
+    from aerys_v2.factory import SurfaceSplitToolModel
+    from aerys_v2.reflex import REFLEX_SURFACE
+
+    class Named:
+        def __init__(self, name): self.name = name
+        def invoke(self, messages, **_k): return self.name
+
+    split = SurfaceSplitToolModel(Named("plan"), Named("metered"))
+    for label, want in ((_reflex_surface(desk(), THREAD), "plan"), ("discord_dm", "plan"), ("voice", "metered")):
+        token = REFLEX_SURFACE.set(label)
+        try:
+            assert split.invoke([]) == want, label
+        finally:
+            REFLEX_SURFACE.reset(token)
+
+
+def test_a_desk_turn_is_him_for_the_follow_ups_and_private_for_her_memory():
+    from aerys_v2.followups import PLAN_MINER_TURNS_SQL
+    from aerys_v2.kael_line import _OWNER_REPLIED_SQL
+    from aerys_v2.workers.extraction import V2_TURNS_SQL
+
+    for sql in (_OWNER_REPLIED_SQL, PLAN_MINER_TURNS_SQL):
+        assert "NOT IN ('kael', 'sentinel', 'http')" in sql and "desk" not in sql   # an exclusion list the desk is not on
+    # every channel but a public guild room is private, and the channel itself is the memory's source
+    assert "CASE WHEN t.channel = 'guild' THEN 'public' ELSE 'private' END AS privacy_level" in V2_TURNS_SQL
+    assert "t.channel AS source_platform" in V2_TURNS_SQL

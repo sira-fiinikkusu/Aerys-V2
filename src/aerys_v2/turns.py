@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, VOICE_OWNER_ASSUMED_MARKER, is_desk_surface
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, VOICE_OWNER_ASSUMED_MARKER, is_desk_surface, is_voice_turn
 
 log = logging.getLogger(__name__)
 
@@ -149,11 +149,12 @@ DESK_CHANNEL = "desk"
 
 
 def surface_channel(identity: dict | None, thread_id: object) -> str:
-    """The one place a turn's channel is decided: 'voice' by its explicit flag, 'desk' for the desk door's
-    surface, then the resolved platform surface, then the thread's own prefix. A voice flag wins over the
-    desk word (the desk is typed), so the desk can never be mistaken for the metered voice path."""
+    """The one place a turn's channel is decided: 'voice' for a voice turn (its explicit flag, or a legacy
+    voice:* thread: state.is_voice_turn), 'desk' for the desk door's surface, then the resolved platform
+    surface, then the thread's own prefix. Voice wins over the desk word (the desk is typed), so the turn
+    record and the router's label can never disagree about what is voice."""
     identity = identity or {}
-    if identity.get("voice"):
+    if is_voice_turn(identity, thread_id):
         return "voice"
     if is_desk_surface(identity):
         return DESK_CHANNEL
