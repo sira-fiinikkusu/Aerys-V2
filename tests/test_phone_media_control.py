@@ -7,7 +7,7 @@ import json
 import httpx
 
 from aerys_v2.tools.home_control import WRITE_OK_PREFIX
-from aerys_v2.tools.music import build_music_tool, is_phone_target, phone_session
+from aerys_v2.tools.music import SENT_UNCONFIRMED_PREFIX, build_music_tool, is_phone_target, phone_session
 
 OWNER = "person-1"
 SENSOR = "sensor.test_phone_media_session"
@@ -26,13 +26,15 @@ def attrs(**apps):
 
 class HA:
     def __init__(self, state="Playing", attributes=None, sensor_status=200, notify_status=200, after=None,
-                 after_reads=0, last_updated=None, later_status=200):
+                 after_reads=0, last_updated=None, later_status=200,
+                 after_state=None, later_statuses=None, stamps=None):
         """after: what the phone's reading shows once a command has been sent, from the after_reads-th
         later read on (None = it never changes). later_status: the HTTP status of those later reads."""
         self.state, self.attributes = state, attributes
         self.sensor_status, self.notify_status = sensor_status, notify_status
         self.after, self.after_reads, self.last_updated, self.later_status = after, after_reads, last_updated, later_status
         self.later = 0
+        self.after_state, self.later_statuses, self.stamps = after_state, later_statuses, stamps or {}
         self.calls: list[tuple[str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -44,12 +46,17 @@ class HA:
             body = {"state": self.state, "attributes": self.attributes or {}}
             if self.last_updated:
                 body["last_updated"] = self.last_updated
+            body.update(self.stamps)
             if not commanded:
                 return httpx.Response(self.sensor_status, json=body)
             self.later += 1
             if self.after is not None and self.later > self.after_reads:
                 body["attributes"] = self.after
-            return httpx.Response(self.later_status, json=body)
+            if self.after_state is not None and self.later > self.after_reads:
+                body["state"] = self.after_state
+            status = (self.later_statuses[min(self.later, len(self.later_statuses)) - 1] if self.later_statuses
+                      else self.later_status)
+            return httpx.Response(status, json=body)
         if path == f"/api/services/notify/{NOTIFY}":
             return httpx.Response(self.notify_status, json=[])
         if path.startswith("/api/services/media_player/") or path.startswith("/api/states/media_player."):
@@ -85,7 +92,7 @@ def call(ha, op, config=None, target="phone", **kw):
 def test_pause_goes_to_the_app_that_is_playing():
     ha = HA(attributes=SPOTIFY)
     out = call(ha, "pause")
-    assert out.startswith(WRITE_OK_PREFIX) and "phone" in out and "spotify" in out and "Example Song" in out
+    assert out.startswith(SENT_UNCONFIRMED_PREFIX) and "phone" in out and "spotify" in out and "Example Song" in out
     assert ha.sent == [{"message": "command_media",
                         "data": {"media_command": "pause", "media_package_name": "com.spotify.music"}}]
 
@@ -93,10 +100,10 @@ def test_pause_goes_to_the_app_that_is_playing():
 def test_each_operation_sends_its_own_command():
     for op, command in (("next", "next"), ("previous", "previous"), ("stop", "stop")):
         ha = HA(attributes=SPOTIFY)
-        assert call(ha, op).startswith(WRITE_OK_PREFIX)
+        assert call(ha, op).startswith(SENT_UNCONFIRMED_PREFIX if op == "stop" else WRITE_OK_PREFIX)
         assert ha.sent[0]["data"]["media_command"] == command
     ha = HA(state="Paused", attributes=attrs(com__audible__application=("Paused", "A Book")))
-    assert call(ha, "resume").startswith(WRITE_OK_PREFIX)
+    assert call(ha, "resume").startswith(SENT_UNCONFIRMED_PREFIX)
     assert ha.sent[0]["data"] == {"media_command": "play", "media_package_name": "com.audible.application"}
 
 
@@ -130,7 +137,7 @@ def test_two_apps_playing_is_asked_about_not_guessed():
 
 def test_pause_picks_the_playing_app_over_a_paused_one():
     ha = HA(attributes=attrs(com__spotify__music=("Paused", "S"), com__google__android__youtube=("Playing", "V")))
-    assert call(ha, "pause").startswith(WRITE_OK_PREFIX)
+    assert call(ha, "pause").startswith(SENT_UNCONFIRMED_PREFIX)
     assert ha.sent[0]["data"]["media_package_name"] == "com.google.android.youtube"
 
 
@@ -275,7 +282,7 @@ def test_a_pause_the_phone_never_shows_is_not_called_done():
     ha = HA(attributes=SPOTIFY)                                         # the reading never changes
     naps = []
     out = call(ha, "pause", sleep=naps.append)
-    assert out.startswith(WRITE_OK_PREFIX) and "sent to his phone" in out
+    assert out.startswith(SENT_UNCONFIRMED_PREFIX) and not out.startswith(WRITE_OK_PREFIX) and "sent to his phone" in out
     assert "still shows spotify as playing" in out.lower() and "can't confirm" in out
     assert "now shows it" not in out and len(naps) == 6 and len(ha.sent) == 1     # one command, never sent twice
 
@@ -283,7 +290,8 @@ def test_a_pause_the_phone_never_shows_is_not_called_done():
 def test_a_phone_that_cannot_be_read_again_is_not_called_done():
     ha = HA(attributes=SPOTIFY, after=PAUSED, later_status=500)
     out = call(ha, "pause")
-    assert "could not be read again" in out and "can't confirm" in out and "now shows it" not in out
+    assert out.startswith(SENT_UNCONFIRMED_PREFIX) and "could not be read" in out and "can't confirm" in out
+    assert "now shows it" not in out
 
 
 def test_a_skip_is_still_only_sent():
@@ -302,5 +310,95 @@ def test_an_old_reading_is_said_to_be_old_when_she_refuses_on_it():
     assert "already playing" in out and "14 minutes old" in out and "may no longer be true" in out
     out = call(HA(attributes=SPOTIFY, last_updated=fresh), "resume")
     assert "already playing" in out and "minutes old" not in out
+    # the phone reported a moment ago that nothing changed: the reading is fresh however long the song has run
+    out = call(HA(attributes=SPOTIFY, stamps={"last_updated": old, "last_changed": old, "last_reported": fresh}), "resume")
+    assert "already playing" in out and "minutes old" not in out
+    out = call(HA(attributes={}, last_updated=old), "pause")               # another refusal built on an old reading
+    assert "Nothing is playing" in out and "14 minutes old" in out
+    ahead = (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()   # the house clock runs ahead: say nothing
+    assert "minutes old" not in call(HA(attributes=SPOTIFY, last_updated=ahead), "resume")
+    assert "minutes old" not in call(HA(attributes="nonsense", last_updated=old), "pause")   # unreadable: nothing to date
     assert "minutes old" not in call(HA(attributes=SPOTIFY), "resume")  # no timestamp: nothing is invented
     assert "minutes old" not in call(HA(attributes=SPOTIFY, last_updated="not a time"), "resume")
+
+
+# --- after the Gemini review (11/28): a reading that goes away confirms nothing, and "not confirmed" is not "done" ----
+
+def test_a_reading_that_goes_away_is_not_a_confirmation():
+    for gone in ("unavailable", "unknown"):
+        for op in ("pause", "stop"):
+            ha = HA(attributes=SPOTIFY, after={}, after_state=gone)          # the phone dropped off right after the command
+            out = call(ha, op)
+            assert out.startswith(SENT_UNCONFIRMED_PREFIX), (gone, op, out)
+            assert "now shows it" not in out and "could not be read" in out and "can't confirm" in out
+
+
+def test_what_she_is_told_comes_from_the_last_look_not_an_earlier_one():
+    ha = HA(attributes=SPOTIFY, later_statuses=[200, 500, 500, 500, 500, 500])      # one good look, then nothing
+    out = call(ha, "pause")
+    assert "could not be read" in out and "still shows" not in out
+    ha = HA(attributes=SPOTIFY, after=PAUSED, later_statuses=[500, 200])            # a bad look, then it shows
+    assert "the phone's own reading now shows it" in call(ha, "pause")
+
+
+def test_another_app_pausing_does_not_confirm_this_one():
+    both = attrs(com__spotify__music=("Playing", "Example Song"), com__audible__application=("Paused", "A Book"))
+    out = call(HA(attributes=SPOTIFY, after=both), "pause")
+    assert out.startswith(SENT_UNCONFIRMED_PREFIX) and "still shows spotify as playing" in out.lower()
+
+
+def test_the_other_settled_readings_count():
+    for op, state in (("pause", "Stopped"), ("stop", "Paused"), ("stop", "Stopped"), ("resume", "Buffering")):
+        before = PAUSED if op == "resume" else SPOTIFY
+        ha = HA(state="Paused" if op == "resume" else "Playing", attributes=before,
+                after=attrs(com__spotify__music=(state, "Example Song")))
+        assert "the phone's own reading now shows it" in call(ha, op), (op, state)
+    for op in ("resume", "stop"):
+        before = PAUSED if op == "resume" else SPOTIFY
+        out = call(HA(state="Paused" if op == "resume" else "Playing", attributes=before), op)
+        assert out.startswith(SENT_UNCONFIRMED_PREFIX), op
+    naps = []
+    assert "sent to his phone" in call(HA(attributes=SPOTIFY), "previous", sleep=naps.append) and naps == []
+
+
+def test_a_slow_house_cannot_hold_the_turn():
+    import aerys_v2.tools.music as music_module
+
+    ticks = iter([0.0, 0.0] + [99.0] * 20)                     # the first look uses up the whole budget
+    real = music_module.time.monotonic
+    music_module.time.monotonic = lambda: next(ticks)
+    try:
+        ha = HA(attributes=SPOTIFY)
+        out = call(ha, "pause")
+    finally:
+        music_module.time.monotonic = real
+    assert out.startswith(SENT_UNCONFIRMED_PREFIX)
+    assert len([p for p, _b in ha.calls if p.endswith(SENSOR)]) <= 3     # it stopped looking, it did not go six rounds
+
+
+def _turn(tool_text, op="pause"):
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    return [AIMessage(content="", tool_calls=[{"id": "c1", "name": "music", "args": {"operation": op, "target": "phone"}}]),
+            ToolMessage(content=tool_text, name="music", tool_call_id="c1")]
+
+
+def test_not_confirmed_is_never_treated_as_done_downstream():
+    """Everything that reads the tool's first words: the voice path's short confirmation, the silent-success rule,
+    and the honesty judge's view of the turn."""
+    from aerys_v2.honesty_judge import this_turn
+    from aerys_v2.service import _needs_spoken_followup, _one_loop_receipts, _quiet_music_reply
+
+    unsure = call(HA(attributes=SPOTIFY), "pause")
+    sure = call(HA(attributes=SPOTIFY, after=PAUSED), "pause")
+    honest = "I sent the pause to your phone. Spotify still shows as playing, so I can't confirm it paused; let me know."
+    assert _quiet_music_reply(honest, _turn(unsure)) == honest              # not cut to "Done." or to its first sentence
+    assert _needs_spoken_followup(_turn(unsure), 1.0, 6.0, False) is True    # she speaks: it is not a silent success
+    assert _needs_spoken_followup(_turn(sure), 1.0, 6.0, False) is False     # a confirmed pause is still a quiet one
+    (r,) = _one_loop_receipts(_turn(unsure))
+    assert r["outcome"] == "completed" and set(r["done"]) == {"send"}
+    entries = [(e["did"], e["outcome"]) for e in this_turn([r])]
+    assert entries == [("sent a pause command to his phone", "completed"),
+                       ("confirmed that the pause took effect on his phone", "pending")]
+    (r2,) = _one_loop_receipts(_turn(sure))
+    assert [e["outcome"] for e in this_turn([r2])] == ["completed"] and "send" not in set(r2["done"])

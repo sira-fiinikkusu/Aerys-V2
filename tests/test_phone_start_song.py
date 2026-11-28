@@ -7,7 +7,7 @@ import json
 import httpx
 
 from aerys_v2.tools.home_control import WRITE_OK_PREFIX
-from aerys_v2.tools.music import build_music_tool
+from aerys_v2.tools.music import SENT_UNCONFIRMED_PREFIX, build_music_tool
 
 OWNER = "person-1"
 PLAYER = "media_player.test_spotify"
@@ -105,7 +105,7 @@ def test_a_song_starts_on_his_phone_and_playing_is_said_once_spotify_says_so():
 def test_playing_somewhere_else_is_not_playing_on_his_phone():
     ha = HA(follow_source=False)                                 # Spotify keeps playing in the kitchen
     out = play(ha)
-    assert out.startswith(f"{WRITE_OK_PREFIX} sent") and "hasn't said it started" in out
+    assert out.startswith(f"{SENT_UNCONFIRMED_PREFIX} sent") and "hasn't said it started" in out
 
 
 def test_a_slow_start_is_still_confirmed():
@@ -136,7 +136,7 @@ def test_when_the_phone_is_not_one_of_spotifys_places_she_says_so_and_sends_noth
 def test_sent_but_not_started_is_never_called_playing():
     ha = HA(starts=False)
     out = play(ha)
-    assert out.startswith(f"{WRITE_OK_PREFIX} sent One More Time by Daft Punk to his phone")
+    assert out.startswith(f"{SENT_UNCONFIRMED_PREFIX} sent One More Time by Daft Punk to his phone")
     assert "hasn't said it started" in out and "playing One More Time" not in out
 
 
@@ -333,7 +333,7 @@ def test_an_old_song_carried_over_to_the_phone_is_not_the_album_he_asked_for():
             phone_notify="mobile_app_test", phone_media_sensor="sensor.test_media",
             phone_spotify_player=PLAYER, phone_spotify_source=PHONE, sleep=lambda s: None,
         ).invoke({"operation": "play", "target": "my phone", "query": "anything", "media_type": "album"}, config=him())
-        assert out.startswith(f"{WRITE_OK_PREFIX} sent") and "hasn't said it started" in out, (old_source, out)
+        assert out.startswith(f"{SENT_UNCONFIRMED_PREFIX} sent") and "hasn't said it started" in out, (old_source, out)
 
 
 def test_a_missing_artist_name_is_never_spoken_as_none():
@@ -347,12 +347,12 @@ def test_the_song_that_was_already_on_is_not_proof_the_new_one_started():
     ha = HA(starts=False)                                         # the request is accepted, the old song keeps playing
     ha.old_id, ha.old_source = "spotify:track:9999999999999999999999", PHONE
     out = play(ha)
-    assert out.startswith(f"{WRITE_OK_PREFIX} sent One More Time") and "playing One More Time" not in out
+    assert out.startswith(f"{SENT_UNCONFIRMED_PREFIX} sent One More Time") and "playing One More Time" not in out
     # an album asked for while a song is on: the same old track still showing is not the album
     ha = HA(starts=False)
     ha.old_id, ha.old_source = "spotify:track:9999999999999999999999", PHONE
     out = play(ha, query="anything", media_type="album")
-    assert out.startswith(f"{WRITE_OK_PREFIX} sent") and "hasn't said it started" in out
+    assert out.startswith(f"{SENT_UNCONFIRMED_PREFIX} sent") and "hasn't said it started" in out
 
 
 def test_a_server_error_after_the_send_is_a_maybe_and_no_second_song_follows():

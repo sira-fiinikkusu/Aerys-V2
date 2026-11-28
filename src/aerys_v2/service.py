@@ -959,6 +959,10 @@ _ONE_LOOP_DONE_WORDS = {
 #: music's acts answer "Done: …" on success (WRITE_OK_PREFIX), DJ breaks their own line (dj.set_enabled); what
 #: kind they are comes from the operation.
 _ONE_LOOP_MUSIC_DONE = re.compile(r"^(?:Done:|DJ breaks are (?:back on|off)\b)")
+#: A music command that went out to his phone but whose effect the phone's own reading did not confirm
+#: (tools.music.SENT_UNCONFIRMED_PREFIX). It completed a SEND and nothing more: it backs "I sent the pause",
+#: never "I paused it" (honesty_judge.this_turn writes it as two lines).
+_ONE_LOOP_MUSIC_SENT = re.compile(r"^Sent, not confirmed:")
 #: A read's own refusal ("Couldn't read his email…", "His library is his…"): not a completed look.
 _ONE_LOOP_READ_REFUSED = re.compile(
     r"^\s*(?:couldn'?t|i couldn'?t|i could not|can'?t|cannot|not here\b|not available\b|only (?:he|the owner|chris)\b|"
@@ -2680,6 +2684,8 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
         first = next((line for line in text.splitlines() if line.strip()), "")
         return frozenset({"read"}) if first.strip() and not _ONE_LOOP_READ_REFUSED.search(first) else frozenset()
     if name == "music":
+        if _ONE_LOOP_MUSIC_SENT.search(text):
+            return frozenset({"send"})
         return frozenset(kinds) if _ONE_LOOP_MUSIC_DONE.search(text) else frozenset()
     done: set = set()
     for pattern, completes in _ONE_LOOP_DONE_WORDS.get(name, ()):

@@ -241,6 +241,11 @@ def this_turn(receipts: list[dict]) -> list[dict]:
         elif outcome == "completed" and name == "message_kael" and "send" not in done:
             entries += [_entry("kept the note for Kael as a ticket", "completed", kind),
                         _entry("delivered the note to Kael", "pending", "act")]
+        elif outcome == "completed" and name == "music" and done == {"send"}:
+            # A command that went to his phone and was not confirmed there: sent, and no more than sent.
+            op = _op(args, "operation").replace("_", " ") or "music"
+            entries += [_entry(f"sent a {op} command to his phone", "completed", kind),
+                        _entry(f"confirmed that the {op} took effect on his phone", "pending", "act")]
         elif outcome == "completed" and name == "add_to_cart_link" and args.get("send_to_his_discord"):
             entries += ([_entry(f"{did} and sent it to his Discord DM", "completed", kind)] if "send" in done
                         else [_entry(did, "completed", kind),

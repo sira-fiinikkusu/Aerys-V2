@@ -81,6 +81,12 @@ _PHONE_SETTLED = {"pause": ("Paused", "Stopped", "None"), "stop": ("Stopped", "P
                   "resume": ("Playing", "Buffering")}
 _PHONE_SEEN_TRIES = 6
 _PHONE_SEEN_STEP_S = 0.5
+_PHONE_SEEN_BUDGET_S = 5.0          # the whole wait, slow reads included; one read never takes more than 1.5 s
+#: How a command that went out but could not be confirmed begins. NOT WRITE_OK_PREFIX on purpose (Gemini review
+#: 11/28): everything downstream reads "Done:" as a finished act: the voice path cuts her reply to "Done." or stays
+#: silent, and the honesty judge backs "I paused it". With this prefix she speaks, and the judge is told the
+#: command was sent and that its effect is not confirmed (service._ONE_LOOP_MUSIC_SENT, honesty_judge.this_turn).
+SENT_UNCONFIRMED_PREFIX = "Sent, not confirmed:"
 #: A reading older than this is said to be old, in minutes, whenever she refuses on the strength of it.
 _PHONE_READING_OLD_S = 120.0
 _PHONE_CONFIRM_TRIES = 5
@@ -280,7 +286,9 @@ def _reading_age_note(state: dict, now: float | None = None) -> str:
     """' (That reading is N minutes old.)' when the phone's media reading is old, else ''."""
     from datetime import datetime, timezone
 
-    stamp = state.get("last_updated") or state.get("last_reported") or state.get("last_changed")
+    # last_reported first: Home Assistant moves it whenever the phone reports, changed or not; last_updated only
+    # moves when the reading changes, so a long song would look old while the phone is reporting every few seconds.
+    stamp = state.get("last_reported") or state.get("last_updated") or state.get("last_changed")
     try:
         at = datetime.fromisoformat(str(stamp))
     except (TypeError, ValueError):
@@ -725,7 +733,7 @@ def build_music_tool(
         except Exception as e:
             log.warning("music: starting on the phone failed (%s)", type(e).__name__)
             if sent:
-                return (f"{WRITE_OK_PREFIX} sent {sent[-1]} to his phone, but I couldn't check that it started "
+                return (f"{SENT_UNCONFIRMED_PREFIX} sent {sent[-1]} to his phone, but I couldn't check that it started "
                         f"({type(e).__name__}). Say it was sent, not that it's playing.")
             if tried:
                 return _UNSURE.format(name=tried[-1], why=type(e).__name__)
@@ -807,7 +815,7 @@ def build_music_tool(
                 if now.get("state") == "playing" and attrs.get("source") == phone_spotify_source and this:
                     return (f"{WRITE_OK_PREFIX} playing {name} on his phone. "
                             "Keep the confirmation to a few words; no explanation, offers or questions.")
-            return (f"{WRITE_OK_PREFIX} sent {name} to his phone, but Spotify hasn't said it started yet. "
+            return (f"{SENT_UNCONFIRMED_PREFIX} sent {name} to his phone, but Spotify hasn't said it started yet. "
                     "Say it was sent, not that it's playing.")
         if last_error:
             return f"Starting music on his phone FAILED — Home Assistant said: {last_error}."
@@ -845,7 +853,8 @@ def build_music_tool(
         if isinstance(found, str):
             # She is about to do nothing because of what the phone's reading says. If that reading is old,
             # say so: it may no longer be true, and she must not pass it on as what is happening now.
-            return found + _reading_age_note(state)
+            # (Not when the reading could not be understood at all: there is nothing to date.)
+            return found + (_reading_age_note(state) if isinstance(state.get("attributes"), dict) else "")
         package, title = found
         try:
             r = http.post(
@@ -863,22 +872,32 @@ def build_music_tool(
         want = _PHONE_SETTLED.get(op)
         if want is None:                    # a skip: the reading has no before and after worth trusting
             return f"{WRITE_OK_PREFIX} {op} sent to his phone{about}. It usually lands in a second or two."
-        seen = ""
+        seen = ""                           # what the LAST look showed; "" when the last look could not read it
+        give_up = time.monotonic() + _PHONE_SEEN_BUDGET_S
         for _ in range(_PHONE_SEEN_TRIES):
             sleep(_PHONE_SEEN_STEP_S)
+            left = give_up - time.monotonic()
+            if left <= 0:
+                break
+            seen = ""
             try:
-                r = http.get(f"{base}/api/states/{phone_media_sensor}", headers=headers)
+                r = http.get(f"{base}/api/states/{phone_media_sensor}", headers=headers, timeout=min(1.5, left))
                 r.raise_for_status()
-                now_attrs = (r.json() or {}).get("attributes") or {}
-            except (httpx.HTTPError, ValueError, AttributeError):
+                now = r.json()
+            except (httpx.HTTPError, ValueError):
                 continue
-            seen = str(now_attrs.get(f"{_PHONE_STATE_KEY}{package}") or "None")
+            # A reading that has gone away (the phone off the network, the app reloading) says nothing about
+            # what the phone is doing: it is not a confirmation, of a pause or a stop least of all.
+            if (not isinstance(now, dict) or now.get("state") in (None, "unavailable", "unknown")
+                    or not isinstance(now.get("attributes"), dict)):
+                continue
+            seen = str(now["attributes"].get(f"{_PHONE_STATE_KEY}{package}") or "None")
             if seen in want:
                 return (f"{WRITE_OK_PREFIX} {op} sent to his phone{about}, and the phone's own reading now "
                         f"shows it: {_app_name(package)} is {seen.lower() if seen != 'None' else 'no longer in a session'}.")
-        still = f"still shows {_app_name(package)} as {seen.lower()}" if seen else "could not be read again"
-        return (f"{WRITE_OK_PREFIX} {op} sent to his phone{about}, but {int(_PHONE_SEEN_TRIES * _PHONE_SEEN_STEP_S)} "
-                f"seconds later the phone's reading {still}. I can't confirm it took effect; say that, not that it worked.")
+        still = f"still shows {_app_name(package)} as {seen.lower()}" if seen else "could not be read"
+        return (f"{SENT_UNCONFIRMED_PREFIX} {op} sent to his phone{about}, but a few seconds later the phone's "
+                f"reading {still}. I can't confirm it took effect; say that, not that it worked.")
 
     @tool
     def music(
