@@ -791,13 +791,22 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     # words and nothing else; who, where and how are fixed here. Unarmed (no key, or no owner) = 503, never
     # a fallback to an anonymous caller or a shared thread. No voice behaviours, no speaker, no Kael-line
     # memory. An approval she needs still goes to his button on Discord (hands_gate: an /ask caller).
-    @app.post("/desk", response_model=DeskReply)
-    def desk_route(body: DeskRequest, request: Request) -> DeskReply:
+    def require_desk_key(request: Request) -> None:
         if not (desk_token or "").strip() or not owner_person_id:
             raise HTTPException(status_code=503, detail="the desk door is not armed")
         auth = request.headers.get("authorization", "")
         if not hmac.compare_digest(auth.encode(), f"Bearer {desk_token}".encode()):
             raise HTTPException(status_code=401, detail="bad token")
+
+    @app.get("/desk")
+    def desk_probe(_: None = Depends(require_desk_key)) -> dict:
+        """Is the door armed and is this the right key? Says yes and nothing else: no turn, nothing read."""
+        return {"ok": True}
+
+    # The key is checked BEFORE the body is read (a dependency runs first), so a wrong key learns nothing
+    # about what a well-formed request looks like.
+    @app.post("/desk", response_model=DeskReply)
+    def desk_route(body: DeskRequest, _: None = Depends(require_desk_key)) -> DeskReply:
         from aerys_v2.state import DESK_PRIVATE_KEY, DESK_SURFACE, SURFACE_KEY
 
         identity: Identity = {

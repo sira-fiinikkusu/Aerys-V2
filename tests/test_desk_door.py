@@ -110,6 +110,27 @@ def test_the_desk_key_opens_no_other_door():
     assert heard.calls == []
 
 
+def test_the_probe_says_only_whether_the_key_is_good_and_starts_no_turn():
+    heard = Heard()
+    c = door(heard)
+    assert c.get("/desk", headers=AUTH).json() == {"ok": True}
+    assert c.get("/desk").status_code == 401
+    assert c.get("/desk", headers={"Authorization": f"Bearer {API}"}).status_code == 401
+    assert door(heard, key=None).get("/desk", headers=AUTH).status_code == 503
+    assert door(heard, owner_id=None).get("/desk", headers=AUTH).status_code == 503
+    assert heard.calls == []
+
+
+def test_a_wrong_key_is_refused_before_the_body_is_looked_at():
+    heard = Heard()
+    c = door(heard)
+    wrong = {"Authorization": "Bearer nope"}
+    assert c.post("/desk", json={}, headers=wrong).status_code == 401          # not a 422 that describes the body
+    assert c.post("/desk", content=b"not json", headers=wrong).status_code == 401
+    assert c.post("/desk", json={"text": "x" * 9000}, headers=wrong).status_code == 401
+    assert heard.calls == []
+
+
 def test_empty_and_oversized_lines_are_refused():
     heard = Heard()
     c = door(heard)
