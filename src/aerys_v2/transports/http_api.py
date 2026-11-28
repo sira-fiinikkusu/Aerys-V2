@@ -806,10 +806,18 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         """Is the door armed and is this the right key? Says yes and nothing else: no turn, nothing read."""
         return {"ok": True}
 
-    # The key is checked BEFORE the body is read (a dependency runs first), so a wrong key learns nothing
-    # about what a well-formed request looks like.
+    # The key is checked BEFORE the body is read: the body is taken off the raw request here, after the
+    # dependency, never as a declared body parameter (FastAPI parses those first and would answer 422 to
+    # anyone, armed or not; Gemini review 11/28). A wrong key learns nothing about a well-formed request.
     @app.post("/desk", response_model=DeskReply)
-    def desk_route(body: DeskRequest, _: None = Depends(require_desk_key)) -> DeskReply:
+    async def desk_route(request: Request, _: None = Depends(require_desk_key)) -> DeskReply:
+        from pydantic import ValidationError
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            body = DeskRequest.model_validate(await request.json())
+        except (ValueError, ValidationError):
+            raise HTTPException(status_code=422, detail="send {\"text\": \"...\"}, 1 to 8000 characters") from None
         if not body.text.strip():
             raise HTTPException(status_code=422, detail="text required")
         identity: Identity = {
@@ -818,7 +826,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             "privacy_context": "private",
             SURFACE_KEY: DESK_SURFACE,
         }
-        return DeskReply(reply=ask_fn(body.text, identity, person_thread_key(owner_person_id)))
+        # Off the event loop: her turn is long, blocking work, and /health must keep answering beside it.
+        reply = await run_in_threadpool(ask_fn, body.text, identity, person_thread_key(owner_person_id))
+        return DeskReply(reply=reply)
 
     @app.get("/gaps")
     def gaps_route(_: None = Depends(require_token)) -> dict:

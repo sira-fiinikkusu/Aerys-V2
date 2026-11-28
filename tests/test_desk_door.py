@@ -27,6 +27,7 @@ from test_d79_text_one_loop import ALLOW, GUEST, OWNER, WIFE, Action, need, run
 
 API, KEY = "api-token", "desk-key"
 AUTH = {"Authorization": f"Bearer {KEY}"}
+JSON = {"Content-Type": "application/json"}
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +96,7 @@ def test_unarmed_it_is_shut_never_an_anonymous_caller_or_a_shared_thread():
     for body in ({}, {"text": ""}):
         assert door(heard, key=None).post("/desk", json=body).status_code == 503
     assert door(heard, key=None).post("/desk", content=b"not json").status_code == 503
+    assert door(heard, key=None).post("/desk", content=b"not json", headers=JSON).status_code == 503
     assert TestClient(build_app(heard, API, owner_person_id=OWNER)).post(
         "/desk", json={"text": "hi"}, headers=AUTH).status_code == 503
     assert heard.calls == []
@@ -170,6 +172,10 @@ def test_a_wrong_key_is_refused_before_the_body_is_looked_at():
     wrong = {"Authorization": "Bearer nope"}
     assert c.post("/desk", json={}, headers=wrong).status_code == 401          # not a 422 that describes the body
     assert c.post("/desk", content=b"not json", headers=wrong).status_code == 401
+    assert c.post("/desk", content=b"not json", headers={**wrong, **JSON}).status_code == 401
+    assert c.post("/desk", content=b"not json", headers=JSON).status_code == 401
+    assert c.post("/desk", content=b"not json", headers={**AUTH, **JSON}).status_code == 422       # the right key: told why
+    assert c.post("/desk", content=b"[1, 2]", headers={**AUTH, **JSON}).status_code == 422
     assert c.post("/desk", json={"text": "x" * 9000}, headers=wrong).status_code == 401
     assert heard.calls == []
 
@@ -276,8 +282,8 @@ def test_she_is_told_it_is_his_desk_not_a_discord_dm():
     from aerys_v2.factory import _channel_phrase, _surface_thread_for_phrase
 
     thread = person_thread_key(OWNER)
-    assert _surface_thread_for_phrase(thread, desk()) == "desk"
-    assert "desktop" in _channel_phrase("desk")
+    assert "desktop" in _channel_phrase(_surface_thread_for_phrase(thread, desk()))
+    assert "desktop" not in _channel_phrase("desk")            # a thread that happens to be named "desk" is not it
     assert _surface_thread_for_phrase(thread, desk(voice=True)) == "voice"
     assert _channel_phrase(_surface_thread_for_phrase(thread, {"user_id": OWNER})) == "a direct message"
 

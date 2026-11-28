@@ -3189,6 +3189,11 @@ def guest_action_graph_for(settings: Settings, soul: str, room_context_fn: RoomC
 EASTERN = ZoneInfo("America/New_York")  # Chris's timezone — the clock she reasons in
 
 
+#: What _surface_thread_for_phrase hands _channel_phrase for a desk turn. Not a shape any caller's
+#: thread_id is given the desk's wording for by accident ("desk" alone could be someone's thread name).
+DESK_PHRASE_KEY = "surface:desk"
+
+
 def _channel_phrase(thread: str, room: str = "") -> str:
     """Human phrase for WHERE the caller is, from the checkpointer thread key
     (+ the room label the transport carried). For a public Discord channel the id is
@@ -3198,7 +3203,7 @@ def _channel_phrase(thread: str, room: str = "") -> str:
     degrade to a neutral phrase."""
     if thread.startswith("voice"):
         return "a live voice conversation"
-    if thread == "desk":
+    if thread == DESK_PHRASE_KEY:
         return "the window beside you on their own desktop, private like a direct message"
     if thread.startswith("discord:dm"):
         return "a private Discord DM"
@@ -3584,7 +3589,7 @@ def _surface_thread_for_phrase(thread: object, identity: dict) -> str:
     if identity.get("voice"):
         return "voice"
     if is_desk_surface(identity):
-        return "desk"
+        return DESK_PHRASE_KEY
     platform = str(identity.get("platform") or "").lower()
     kind = str(identity.get("channel_kind") or "").lower()
     cid = str(identity.get("channel_id") or "")
