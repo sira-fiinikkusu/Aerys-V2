@@ -47,6 +47,7 @@ EASTERN = ZoneInfo("America/New_York")
 SEARCHABLE_CHANNELS = frozenset({
     "discord_dm", "guild", "telegram_dm", "telegram_group", "telegram",
     "voice", "person", "glasses", "portable",
+    "desk",          # his typed line at his desk: his own private line, searchable like his DMs
 })
 #: Markers that keep a turn out (mirrors extraction.V2_TURNS_SQL, plus the voice room's
 #: dropped-as-background captures, which were never said to her).
@@ -409,6 +410,8 @@ def room_label(row: dict, scope: RecallScope) -> str:
         return "Telegram DM"
     if channel == "voice":
         return "voice"
+    if channel == "desk":
+        return "your desk window"
     if channel in ("person", "glasses"):
         return "glasses or panel"
     if channel == "portable":

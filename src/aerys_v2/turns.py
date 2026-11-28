@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, VOICE_OWNER_ASSUMED_MARKER
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, VOICE_OWNER_ASSUMED_MARKER, is_desk_surface
 
 log = logging.getLogger(__name__)
 
@@ -140,6 +140,24 @@ def derive_channel(thread_id: str) -> str:
         return "http"
     head = tid.split(":", 1)[0].strip()
     return head or "unknown"
+
+
+#: The channel a turn typed in the window on the owner's desktop is recorded under. Before this it fell
+#: through to the thread's prefix and was written as 'person', the same as his glasses and the panel, so the
+#: turn record, the router's surface label and her look back could not tell the desk from them.
+DESK_CHANNEL = "desk"
+
+
+def surface_channel(identity: dict | None, thread_id: object) -> str:
+    """The one place a turn's channel is decided: 'voice' by its explicit flag, 'desk' for the desk door's
+    surface, then the resolved platform surface, then the thread's own prefix. A voice flag wins over the
+    desk word (the desk is typed), so the desk can never be mistaken for the metered voice path."""
+    identity = identity or {}
+    if identity.get("voice"):
+        return "voice"
+    if is_desk_surface(identity):
+        return DESK_CHANNEL
+    return channel_enum(identity.get("platform"), identity.get("channel_kind")) or derive_channel(str(thread_id or ""))
 
 
 def channel_enum(platform: object, channel_kind: object) -> str:
@@ -416,11 +434,8 @@ def build_turn_row(
     # otherwise mislabel it 'person'. Otherwise prefer the RESOLVED surface on identity
     # (person-keyed thread_id no longer encodes it); fall back to the thread_id prefix
     # for the single-user surfaces (voice:beta/cli/http) that never set platform/kind.
-    channel = (
-        "voice" if identity.get("voice")
-        else channel_enum(identity.get("platform"), identity.get("channel_kind"))
-        or derive_channel(thread_id)
-    )
+    # A turn typed at his desk is 'desk' (surface_channel), not the 'person' its thread prefix would give.
+    channel = surface_channel(identity, thread_id)
 
     return {
         "thread_id": str(thread_id or ""),

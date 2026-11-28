@@ -36,7 +36,7 @@ from langchain_core.tools import tool
 
 from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 from aerys_v2.services.secret_guard import SECRET_REFUSAL, secret_kind
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
 from aerys_v2.workers.extraction import KEY_LABEL_PATTERN, question_shaped
 
 log = logging.getLogger(__name__)
@@ -457,7 +457,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
                              their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
             "read": sorted({str(n) for n in (((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
                                             or ()) if _SOURCE_NAME.fullmatch(str(n))}),
-            "source_platform": str(identity.get("platform") or "unknown"),
+            # a fact kept from his desk window is marked as from the desk (it has no platform), not "unknown"
+            "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
             "channel": identity.get("channel_id"),
         }
         try:

@@ -1002,7 +1002,7 @@ TOLD_LINES = 30
 TOLD_CHARS = 240
 TOLD_BUDGET_S = 6.0
 #: Only where he talks to her alone: his own thread, by DM, by voice or the panel.
-TOLD_CHANNELS = ("discord_dm", "voice", "person", "telegram_dm", "telegram")
+TOLD_CHANNELS = ("discord_dm", "voice", "person", "telegram_dm", "telegram", "desk")      # the desk: typed to him, read by him
 
 TOLD_SQL = """
 SELECT created_at, input_text FROM v2_turns

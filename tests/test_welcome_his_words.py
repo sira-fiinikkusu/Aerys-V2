@@ -84,7 +84,8 @@ def test_it_reads_only_his_own_private_thread_in_the_hours_around_the_trip():
     sql, p = conn.seen[0]
     assert p["owner"] == OWNER and p["thread"] == f"person:{OWNER}"
     # the private doors, spelled out here: a shared room's channel added to the constant fails this
-    assert sorted(p["channels"]) == ["discord_dm", "person", "telegram", "telegram_dm", "voice"] == sorted(TOLD_CHANNELS)
+    # his typed line at his desk is one of his own private lines too (11/28)
+    assert sorted(p["channels"]) == ["desk", "discord_dm", "person", "telegram", "telegram_dm", "voice"] == sorted(TOLD_CHANNELS)
     assert p["start"] == utc(LEFT) - TOLD_WINDOW and p["end"] == utc(HOME) and p["n"] == TOLD_LINES
     assert TOLD_WINDOW == timedelta(hours=10)
     # the whole statement, word for word: a loosened WHERE (an OR, a dropped line) fails this

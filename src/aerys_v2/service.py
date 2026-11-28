@@ -67,7 +67,7 @@ from aerys_v2.services.content_privacy import (
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
-    build_turn_row, channel_enum, current_trace_id, derive_channel, extract_tool_calls,
+    build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
 )
 from aerys_v2.reflex import REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE, error_result
 
@@ -206,11 +206,9 @@ _audit_inflight = threading.BoundedSemaphore(_MAX_INFLIGHT_AUDIT)
 
 def _reflex_surface(identity: dict, thread_id: str) -> str:
     """The surface label Jev sees — the same enum the audit row records."""
-    return (
-        "voice" if is_voice_turn(identity, thread_id)
-        else channel_enum(identity.get("platform"), identity.get("channel_kind"))
-        or derive_channel(thread_id)
-    )
+    # is_voice_turn first (it also knows the legacy voice:* threads); everything else as the turn record has it,
+    # so the desk reads 'desk' here too. Only 'voice' selects the metered model: the desk stays on the plan.
+    return "voice" if is_voice_turn(identity, thread_id) else surface_channel(identity, thread_id)
 
 
 class _ReflexShadow:
