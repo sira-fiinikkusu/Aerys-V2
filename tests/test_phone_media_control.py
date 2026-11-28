@@ -25,9 +25,14 @@ def attrs(**apps):
 
 
 class HA:
-    def __init__(self, state="Playing", attributes=None, sensor_status=200, notify_status=200):
+    def __init__(self, state="Playing", attributes=None, sensor_status=200, notify_status=200, after=None,
+                 after_reads=0, last_updated=None, later_status=200):
+        """after: what the phone's reading shows once a command has been sent, from the after_reads-th
+        later read on (None = it never changes). later_status: the HTTP status of those later reads."""
         self.state, self.attributes = state, attributes
         self.sensor_status, self.notify_status = sensor_status, notify_status
+        self.after, self.after_reads, self.last_updated, self.later_status = after, after_reads, last_updated, later_status
+        self.later = 0
         self.calls: list[tuple[str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -35,7 +40,16 @@ class HA:
         body = json.loads(request.content) if request.content else {}
         self.calls.append((path, body))
         if path == f"/api/states/{SENSOR}":
-            return httpx.Response(self.sensor_status, json={"state": self.state, "attributes": self.attributes or {}})
+            commanded = any(p == f"/api/services/notify/{NOTIFY}" for p, _b in self.calls[:-1])
+            body = {"state": self.state, "attributes": self.attributes or {}}
+            if self.last_updated:
+                body["last_updated"] = self.last_updated
+            if not commanded:
+                return httpx.Response(self.sensor_status, json=body)
+            self.later += 1
+            if self.after is not None and self.later > self.after_reads:
+                body["attributes"] = self.after
+            return httpx.Response(self.later_status, json=body)
         if path == f"/api/services/notify/{NOTIFY}":
             return httpx.Response(self.notify_status, json=[])
         if path.startswith("/api/services/media_player/") or path.startswith("/api/states/media_player."):
@@ -51,7 +65,7 @@ def tool(ha, notify=NOTIFY, sensor=SENSOR, players=None, **more):
     return build_music_tool(
         base_url="http://ha.test", token="t", config_entry_id="entry-1",
         players=players or {"dev-office": "media_player.office_satellite"}, default_player="media_player.office_satellite",
-        **more,
+        **{"sleep": lambda _s: None, **more},
         client=httpx.Client(transport=httpx.MockTransport(ha)), owner_person_id=OWNER,
         phone_notify=notify, phone_media_sensor=sensor,
     )
@@ -229,3 +243,64 @@ def test_a_speaker_with_phone_inside_its_name_does_not_take_his_phone():
                             "data": {"media_command": "pause", "media_package_name": "com.spotify.music"}}]
         out = tool(ha, players=players, ma=ma).invoke({"operation": "new_playlist", "target": "phone", "query": "X"}, config=him())
         assert "can't start a song" in out and ma.used == []
+
+
+# --- 11/28 (board #273): a pause, resume or stop reads the phone again and says what its reading shows ---------------
+
+PAUSED = attrs(com__spotify__music=("Paused", "Example Song"))
+
+
+def test_a_pause_the_phone_then_shows_is_reported_as_seen():
+    ha = HA(attributes=SPOTIFY, after=PAUSED, after_reads=2)          # the reading catches up on the third look
+    naps = []
+    out = call(ha, "pause", sleep=naps.append)
+    assert out.startswith(WRITE_OK_PREFIX) and "the phone's own reading now shows it" in out and "is paused" in out
+    assert "can't confirm" not in out
+    assert len(naps) == 3 and len(ha.sent) == 1                        # it stops looking once it has seen it
+
+
+def test_a_resume_the_phone_then_shows_is_reported_as_seen():
+    ha = HA(state="Paused", attributes=PAUSED, after=SPOTIFY)
+    out = call(ha, "resume")
+    assert "the phone's own reading now shows it" in out and "is playing" in out
+
+
+def test_a_stop_counts_when_the_app_leaves_the_reading():
+    ha = HA(attributes=SPOTIFY, after={"total_media_session_count": 0})
+    out = call(ha, "stop")
+    assert "the phone's own reading now shows it" in out and "no longer in a session" in out
+
+
+def test_a_pause_the_phone_never_shows_is_not_called_done():
+    ha = HA(attributes=SPOTIFY)                                         # the reading never changes
+    naps = []
+    out = call(ha, "pause", sleep=naps.append)
+    assert out.startswith(WRITE_OK_PREFIX) and "sent to his phone" in out
+    assert "still shows spotify as playing" in out.lower() and "can't confirm" in out
+    assert "now shows it" not in out and len(naps) == 6 and len(ha.sent) == 1     # one command, never sent twice
+
+
+def test_a_phone_that_cannot_be_read_again_is_not_called_done():
+    ha = HA(attributes=SPOTIFY, after=PAUSED, later_status=500)
+    out = call(ha, "pause")
+    assert "could not be read again" in out and "can't confirm" in out and "now shows it" not in out
+
+
+def test_a_skip_is_still_only_sent():
+    ha = HA(attributes=SPOTIFY)
+    naps = []
+    out = call(ha, "next", sleep=naps.append)
+    assert "sent to his phone" in out and naps == [] and "can't confirm" not in out
+
+
+def test_an_old_reading_is_said_to_be_old_when_she_refuses_on_it():
+    from datetime import datetime, timedelta, timezone
+
+    old = (datetime.now(timezone.utc) - timedelta(minutes=14)).isoformat()
+    fresh = (datetime.now(timezone.utc) - timedelta(seconds=20)).isoformat()
+    out = call(HA(attributes=SPOTIFY, last_updated=old), "resume")      # the 11/26 case: "already playing", but stale
+    assert "already playing" in out and "14 minutes old" in out and "may no longer be true" in out
+    out = call(HA(attributes=SPOTIFY, last_updated=fresh), "resume")
+    assert "already playing" in out and "minutes old" not in out
+    assert "minutes old" not in call(HA(attributes=SPOTIFY), "resume")  # no timestamp: nothing is invented
+    assert "minutes old" not in call(HA(attributes=SPOTIFY, last_updated="not a time"), "resume")

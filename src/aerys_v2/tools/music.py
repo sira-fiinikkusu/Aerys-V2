@@ -74,6 +74,15 @@ _PHONE_STATE_KEY = "playback_state_"
 # What Spotify can start on his phone, and the media type Home Assistant's Spotify player wants for it.
 _PHONE_PLAY_TYPES = {"track": "music", "artist": "artist", "album": "album", "playlist": "playlist"}
 _SPOTIFY_URI = re.compile(r"spotify[^:/]*://(track|artist|album|playlist)/([A-Za-z0-9]{22})")   # a Spotify id: 22 base62
+# After a pause, resume or stop on the phone, the phone's own media reading is read again until it shows the
+# change (11/28, board #273: "sent" was all she was told, and a stale reading once had her say music was
+# back on while the phone sat paused). What that app's state must be for the change to count as seen:
+_PHONE_SETTLED = {"pause": ("Paused", "Stopped", "None"), "stop": ("Stopped", "Paused", "None"),
+                  "resume": ("Playing", "Buffering")}
+_PHONE_SEEN_TRIES = 6
+_PHONE_SEEN_STEP_S = 0.5
+#: A reading older than this is said to be old, in minutes, whenever she refuses on the strength of it.
+_PHONE_READING_OLD_S = 120.0
 _PHONE_CONFIRM_TRIES = 5
 _PHONE_CONFIRM_S = 10.0          # the whole wait for Spotify to say it started, slow reads included
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+")
@@ -265,6 +274,24 @@ def phone_session(attributes: dict, op: str) -> tuple[str, str] | str:
     if len(pick) > 1:
         return f"More than one app has media on the phone ({', '.join(_app_name(p) for p in pick)}); which one?"
     return pick[0], str(attributes.get(f"title_{pick[0]}") or "")
+
+
+def _reading_age_note(state: dict, now: float | None = None) -> str:
+    """' (That reading is N minutes old.)' when the phone's media reading is old, else ''."""
+    from datetime import datetime, timezone
+
+    stamp = state.get("last_updated") or state.get("last_reported") or state.get("last_changed")
+    try:
+        at = datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return ""
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    age = (now if now is not None else time.time()) - at.timestamp()
+    if age < _PHONE_READING_OLD_S:
+        return ""
+    return (f" (The phone's reading is {int(age // 60)} minutes old, so it may no longer be true: "
+            "say what the reading said and how old it is, not what the phone is doing now.)")
 
 
 def _app_name(package: str) -> str:
@@ -816,7 +843,9 @@ def build_music_tool(
             return "I can't see anything playing on the phone right now, so nothing was sent."
         found = phone_session(state.get("attributes"), op)
         if isinstance(found, str):
-            return found
+            # She is about to do nothing because of what the phone's reading says. If that reading is old,
+            # say so: it may no longer be true, and she must not pass it on as what is happening now.
+            return found + _reading_age_note(state)
         package, title = found
         try:
             r = http.post(
@@ -829,8 +858,27 @@ def build_music_tool(
         except httpx.HTTPError as e:
             return f"The {op} on the phone FAILED — Home Assistant said: {e}."
         about = f" ({_app_name(package)}" + (f": {title}" if title and op in ("pause", "resume", "stop") else "") + ")"
-        # A push to the phone: Home Assistant accepted it, the phone hasn't confirmed anything.
-        return f"{WRITE_OK_PREFIX} {op} sent to his phone{about}. It usually lands in a second or two."
+        # A push to the phone: Home Assistant accepted it, the phone hasn't confirmed anything. For a pause,
+        # resume or stop, read the phone again until its own reading shows the change, and say which it was.
+        want = _PHONE_SETTLED.get(op)
+        if want is None:                    # a skip: the reading has no before and after worth trusting
+            return f"{WRITE_OK_PREFIX} {op} sent to his phone{about}. It usually lands in a second or two."
+        seen = ""
+        for _ in range(_PHONE_SEEN_TRIES):
+            sleep(_PHONE_SEEN_STEP_S)
+            try:
+                r = http.get(f"{base}/api/states/{phone_media_sensor}", headers=headers)
+                r.raise_for_status()
+                now_attrs = (r.json() or {}).get("attributes") or {}
+            except (httpx.HTTPError, ValueError, AttributeError):
+                continue
+            seen = str(now_attrs.get(f"{_PHONE_STATE_KEY}{package}") or "None")
+            if seen in want:
+                return (f"{WRITE_OK_PREFIX} {op} sent to his phone{about}, and the phone's own reading now "
+                        f"shows it: {_app_name(package)} is {seen.lower() if seen != 'None' else 'no longer in a session'}.")
+        still = f"still shows {_app_name(package)} as {seen.lower()}" if seen else "could not be read again"
+        return (f"{WRITE_OK_PREFIX} {op} sent to his phone{about}, but {int(_PHONE_SEEN_TRIES * _PHONE_SEEN_STEP_S)} "
+                f"seconds later the phone's reading {still}. I can't confirm it took effect; say that, not that it worked.")
 
     @tool
     def music(
