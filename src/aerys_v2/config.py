@@ -617,6 +617,22 @@ class Settings(BaseSettings):
             return None
         return v
 
+    # ---- HIS TYPED LINE AT HIS DESK (POST /desk; Chris 11/28: "go on the build, own key") ----
+    # The window beside her on his desktop sends what he types to /desk with desk_token: a key of its own,
+    # because api_token opens every route (voice, Kael's notes and tickets) and must not sit on a desktop.
+    # The door does one thing: a typed turn from the owner on his own thread. Unset = the door answers 503.
+    # desk_private: False (default) = the desk window is a screen others in the room may see, so she keeps
+    # his private things back there, as on the panel; True = as private as his DMs. His call, his switch.
+    desk_token: SecretStr | None = None
+    desk_private: bool = False
+
+    @field_validator("desk_token", mode="after")
+    @classmethod
+    def _blank_desk_token_is_none(cls, v: SecretStr | None) -> SecretStr | None:
+        if v is not None and not v.get_secret_value().strip():
+            return None
+        return v
+
     # ---- PANEL FACE (reTerminal desk avatar) ---------------------------------
     # The panel's state endpoint (e.g. "http://<panel-ip>:8300/state"). When set,
     # the brain mirrors each turn's phase onto her face: working while tools

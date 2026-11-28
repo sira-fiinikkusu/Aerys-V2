@@ -64,7 +64,7 @@ from aerys_v2.services.content_privacy import (
     SEALED_ROOM_KEY,
     gate_for_room,
 )
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, Identity, is_lens_surface, is_voice_turn
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, channel_enum, current_trace_id, derive_channel, extract_tool_calls,
@@ -981,7 +981,11 @@ def text_one_loop_eligible(identity: dict, action_allowlist, owner_id: str = "")
     identity = identity or {}
     if identity.get("voice"):
         return False
-    if is_lens_surface(identity):
+    if is_lens_surface(identity) or is_desk_surface(identity):
+        # The desk (Chris 11/28, "typed lane sounds good ... go on the build, own key"): his typed line in
+        # the window beside her on his desktop arrives on its own door with its own key, surface 'desk', no
+        # platform. Same rule as the lens: the configured owner's person id and nobody else. Without this a
+        # desk turn took the old two-sided path (the "twins") and was never judged.
         user = str(identity.get("user_id") or "")
         return bool(owner_id) and user == str(owner_id)
     if str(identity.get("platform") or "").lower() not in ("discord", "telegram"):

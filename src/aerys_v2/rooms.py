@@ -20,10 +20,12 @@ def shared_room(identity) -> bool:
 def on_his_face(identity) -> bool:
     """His G2 glasses (the lens surface, voice=False on a glasses: thread): his own screen, so it gets
     the same view as his DMs (D47, 11/14 09:10). The panel and the Sticky stay shared surfaces."""
-    from aerys_v2.state import LENS_SURFACE
+    from aerys_v2.state import LENS_SURFACE, desk_is_private
 
     ident = identity if isinstance(identity, dict) else {}
-    return str(ident.get("surface") or "") == LENS_SURFACE
+    # The desk window is his own screen only when his setting says so (state.desk_is_private); by default
+    # it is a monitor others in the room may see, like the panel.
+    return str(ident.get("surface") or "") == LENS_SURFACE or desk_is_private(ident)
 
 
 NOT_HIM, SHARED, UNSURE = "not him", "shared", "unsure"

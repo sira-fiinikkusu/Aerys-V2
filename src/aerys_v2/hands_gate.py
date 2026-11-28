@@ -47,7 +47,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from aerys_v2.approvals import DEFAULT_FOR, DETAIL_CHARS, approvals_for, person_id_for
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_lens_surface, is_voice_turn
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +144,8 @@ def _line(identity, thread_id) -> str:
         return "Kael's line"
     if is_lens_surface(identity if isinstance(identity, dict) else None):
         return "the G2 lens"
+    if is_desk_surface(identity if isinstance(identity, dict) else None):
+        return "your desk"
     return "the panel or Sticky"
 
 

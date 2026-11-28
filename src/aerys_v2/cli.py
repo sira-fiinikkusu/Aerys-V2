@@ -361,6 +361,10 @@ def main() -> None:
                 home_notice_fn=home_notices.receive if home_notices is not None else None,
                 home_webhook_token=(settings.home_webhook_token.get_secret_value()
                                     if settings.home_webhook_token is not None else None),
+                # His typed line at his desk: its own door, its own key.
+                desk_token=(settings.desk_token.get_secret_value()
+                            if settings.desk_token is not None else None),
+                desk_private=settings.desk_private,
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),

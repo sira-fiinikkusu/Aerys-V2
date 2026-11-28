@@ -36,7 +36,7 @@ from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
 from aerys_v2.services.room_context import PUBLIC_CHANNELS
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, is_lens_surface, is_voice_turn
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, desk_is_private, is_lens_surface, is_voice_turn
 
 EASTERN = ZoneInfo("America/New_York")
 
@@ -107,7 +107,7 @@ def unsure_who(identity: dict, thread_id: str = "", shared_surfaces: Iterable[st
     if (str(ident.get("surface") or "") == "sticky"
             or str(ident.get("device_id") or "") in set(shared_surfaces or ())):
         return "this is a shared screen in the house"
-    if is_lens_surface(ident):
+    if is_lens_surface(ident) or desk_is_private(ident):
         return ""
     if is_voice_turn(ident, thread_id):
         speaker = ident.get("speaker") if isinstance(ident.get("speaker"), dict) else {}

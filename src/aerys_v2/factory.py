@@ -32,7 +32,7 @@ from aerys_v2.config import Settings
 from aerys_v2.house_names import NAMES, wife_or
 from aerys_v2.history import prompt_with_context, window_messages
 from aerys_v2.router import DEFAULT_TIER, HANDOFF_MARKER, normalize_tier
-from aerys_v2.state import ChatState, identity_from_config, is_lens_surface, is_voice_turn
+from aerys_v2.state import ChatState, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import channel_enum
 from contextlib import ExitStack, contextmanager
 
@@ -1872,6 +1872,17 @@ LENS_SURFACE_OVERLAY = (
 )
 
 
+# Appended when identity.surface == 'desk' (state.is_desk_surface): the window beside her on the owner's
+# desktop (Chris 11/28). It rides on top of the typed styling, which already says nothing is spoken; this
+# only says where the reply is read, so she can size it. Facts about the surface, nothing about her manner.
+DESK_SURFACE_OVERLAY = (
+    "WHERE THIS IS READ: they typed this in the small window beside you on their desktop screen, and "
+    "your reply prints in that same window, whole, the moment it is ready. The window is narrow: a few "
+    "short paragraphs read well there; long lists and tables do not. If an answer needs more room than "
+    "that, give the heart of it here and say you can send the rest to their Discord."
+)
+
+
 # The counterpart the text path never had. Her thread is PERSON-keyed, so voice,
 # glasses and typed turns share one history — and the voice branch styles only the
 # turn it is on. On a typed turn nothing was said at all, so the thread's own
@@ -2278,6 +2289,8 @@ def _action_prompt_builder(
         # voice turns whose reply is read, not heard.
         if is_lens_surface(identity):
             ack_block = f"{ack_block}\n\n{LENS_SURFACE_OVERLAY}"
+        elif is_desk_surface(identity):
+            ack_block = f"{ack_block}\n\n{DESK_SURFACE_OVERLAY}"
         # Identity facts for the action path (2026-07-03 live gap): "does the
         # car have enough charge to get to Tampa FROM HOME?" routed here, the
         # tool read the battery fine, but this prompt had no profile block —
@@ -3906,6 +3919,8 @@ def build_graph(
         # the surface styling must not depend on which graph the router picked.
         if is_lens_surface(identity):
             voice_style = f"{voice_style}\n\n{LENS_SURFACE_OVERLAY}"
+        elif is_desk_surface(identity):
+            voice_style = f"{voice_style}\n\n{DESK_SURFACE_OVERLAY}"
         messages = window_messages(messages, history_window_messages)
         if context_trailing:
             prompt = prompt_with_context(
