@@ -36,6 +36,9 @@ dependencies = [
     "typesafe-sdk==0.7.0",
     "uvicorn>=0.32",
     "youtube-transcript-api>=1.2.4",
+    # tts_link.py asks Home Assistant where her voice is over a websocket. It was only present because another
+    # package pulled it in; named here so it cannot vanish under us.
+    "websockets>=15",
 ]
 
 [project.scripts]
