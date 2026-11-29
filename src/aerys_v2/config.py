@@ -605,6 +605,9 @@ class Settings(BaseSettings):
     # notice goes on what it says itself). Addresses and tokens stay in the environment. Off
     # unless home_notices is true.
     home_notices: bool = False
+    # Board #276 (her home jobs as her own work): her own record of a job is closed when the home body's
+    # notice arrives, not when she next looks at it. Off unless set.
+    home_job_close_record: bool = False
     home_webhook_token: SecretStr | None = None
     home_url: str = ""
     home_api_token: SecretStr | None = None

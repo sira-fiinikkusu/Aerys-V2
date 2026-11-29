@@ -101,6 +101,12 @@ PLAIN = {
 }
 
 
+#: How many passes try to close her record of a job before giving up on that notice.
+CLOSE_TRIES = 5
+#: The notices that end a job (a check-in pauses it; an interrupted run was replaced by a newer one).
+ENDED = ("success", "error", "cancelled", "timeout")
+
+
 @dataclass
 class Notice:
     id: int
@@ -285,7 +291,8 @@ class HomeNotices:
                  asked_on: Callable[[Notice], str | None] | None = None,
                  whose: Callable[[Notice], str | None] | None = None, owner: str | None = None,
                  tell_member: Callable[[str, str, bool], None] | None = None,
-                 quiet: Callable[[datetime], bool] | None = None):
+                 quiet: Callable[[datetime], bool] | None = None,
+                 close_record: Callable[[Notice, datetime], str] | None = None):
         self.desk, self.store, self.fetch, self.compose = desk, store, fetch, compose
         self.asked_on = asked_on
         # D19 rule 4: whose job a notice is about. Unset (no household members): every notice is his,
@@ -298,6 +305,10 @@ class HomeNotices:
         # and the notices she's already been told whose "handled" mark hasn't landed yet: told once.
         self._dm_fails: dict = {}
         self._told: set = set()
+        # #276: her own record of the job is closed when its notice arrives (close_record), not when she
+        # next looks. Tried after the telling, never before it: a slow lock must not hold his notice up.
+        self.close_record = close_record
+        self._to_close: dict = {}           # notice id -> (notice, tries so far)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.wake = threading.Event()
 
@@ -341,7 +352,59 @@ class HomeNotices:
 
     def tick(self) -> dict:
         out = {"handed": 0, "waiting": 0, "skipped": 0}
-        for notice in self.store.open():
+        try:
+            self._tell_open(out)
+        finally:
+            self._close_records()
+        return out
+
+    def _close_records(self) -> None:
+        """Her record of each job whose notice came in is closed here, after the telling. A failure is
+        tried again on later passes, a few times; it never raises."""
+        if self.close_record is None:
+            self._to_close.clear()
+            return
+        for nid, (notice, tries) in list(self._to_close.items()):
+            try:
+                outcome = self.close_record(notice, self.clock())
+            except Exception as e:
+                if tries + 1 >= CLOSE_TRIES:
+                    log.warning("home notice %s: her record of the job couldn't be closed after %d tries (%s)",
+                                nid, CLOSE_TRIES, type(e).__name__)
+                    self._to_close.pop(nid, None)
+                else:
+                    self._to_close[nid] = (notice, tries + 1)
+                continue
+            self._to_close.pop(nid, None)
+            if outcome == "closed":
+                log.info("home notice %s (run %s %s): her record of the job is closed", nid, notice.run_id,
+                         notice.status)
+
+    def _tell_open(self, out: dict) -> None:
+        seen = self.store.open()
+        try:
+            self._tell(seen, out)
+        finally:
+            if self.close_record is not None:
+                self._queue_closes(seen)
+
+    def _queue_closes(self, seen) -> None:
+        """Only a notice that has been dealt with (told, or found already told) has its record closed:
+        one still waiting is seen again next pass, and is queued once, when it is done. Never raises,
+        and never hides an error from the telling."""
+        ended = [n for n in seen if n.status in ENDED]
+        if not ended:
+            return
+        try:
+            still_open = {n.id for n in self.store.open()}
+        except Exception:
+            return
+        for n in ended:
+            if n.id not in still_open and n.id not in self._to_close:
+                self._to_close[n.id] = (n, 0)
+
+    def _tell(self, seen, out: dict) -> None:
+        for notice in seen:
             now = self.clock()
             if notice.status == "interrupted":
                 self.store.handled(notice.id, now, "superseded: the newer request's notice says how it went")
@@ -412,7 +475,6 @@ class HomeNotices:
             self.store.handled(notice.id, now, f"desk: {outcome}")
             log.info("home notice %s (run %s %s): %s", notice.id, notice.run_id, notice.status, outcome)
             out["handed"] += 1
-        return out
 
     def _tell_member(self, notice: Notice, member: str, job: Job, now: datetime) -> str:
         """Her finished job, told to her (D19 rule 4): "handed", "waiting" (tried again next pass) or
@@ -590,12 +652,52 @@ def tell_member_for(settings, *, send=None, discord_id=None) -> Callable[[str, s
     return tell
 
 
+def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
+    """Closes her own record of a job when the home body says it ended (#276): "closed", "kept" (her
+    record already says so, or she restarted the job after this notice) or "unknown" (no such job on
+    record, or one her job tools no longer load: ended long ago, or left at an odd word for days). One load, one change, one save, under the job owner's lock, as her own job tools do; no
+    network or model call is made while it is held. Her record keeps the official fields only."""
+    from aerys_v2.desk_signals import JobRow, NoticeRow, _stamp, ended_by
+
+    def close(notice: Notice, now: datetime) -> str:
+        if notice.status not in ENDED:
+            return "kept"
+        owner = ledger.owner_of(notice.thread_id)
+        if not owner:
+            return "unknown"
+        with ledger.locked(owner) as session:
+            tasks = session.load(owner)
+            found = next(((tid, t) for tid, t in tasks.items() if t.get("thread_id") == notice.thread_id), None)
+            if found is None:
+                return "unknown"
+            tid, task = found
+            since = _stamp(task.get("last_updated_at")) or _stamp(task.get("created_at"))
+            received = notice.received_at
+            if since is None or received is None:
+                return "kept"               # no time to compare: never close on a guess
+            if not ended_by(JobRow(notice.thread_id, str(task.get("status") or ""), since),
+                            NoticeRow(notice.id, notice.thread_id, notice.status, received)):
+                return "kept"
+            session.save(owner, {tid: {**task, "status": notice.status,
+                                       "last_updated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}})
+        return "closed"
+
+    return close
+
+
 def home_notices_for(settings, desk) -> HomeNotices | None:
-    """None unless armed: home_notices on, a webhook token, a desk and a database."""
+    """None unless armed: home_notices on, a webhook token, a desk and a database. With
+    home_job_close_record (#276; off unless set) her record of a job closes when its notice arrives."""
     if (not getattr(settings, "home_notices", False) or getattr(settings, "home_webhook_token", None) is None
             or desk is None or not getattr(settings, "database_url", None)):
         return None
+    close = None
+    if getattr(settings, "home_job_close_record", False):
+        from aerys_v2.home_jobs import PostgresHomeTaskLedger
+
+        close = record_closer_for(PostgresHomeTaskLedger(settings.database_url))
+    log.info("home notices | her record of a job closes on its notice: %s", "yes" if close else "no")
     return HomeNotices(desk, PostgresNoticeStore(settings.database_url), fetch=fetcher_for(settings),
                        compose=composer_for(settings), asked_on=asked_on_for(settings),
                        whose=whose_for(settings), owner=str(getattr(settings, "owner_person_id", None) or ""),
-                       tell_member=tell_member_for(settings))
+                       tell_member=tell_member_for(settings), close_record=close)

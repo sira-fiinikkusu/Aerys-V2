@@ -115,6 +115,16 @@ def job_state(job: JobRow, notices: Iterable[NoticeRow], now: datetime) -> str:
     return "over"
 
 
+def ended_by(job: JobRow, notice: NoticeRow) -> bool:
+    """True when this one notice says the job her record still holds open has ended: the same reading
+    job_state gives it, for the one place that writes her record (home_notices.record_closer_for)."""
+    if job.status in FINISHED or not job.status or notice.status not in OVER or notice.thread_id != job.thread_id:
+        return False
+    # An odd word in her record (see the module note) is closed by a notice of any time; a record that
+    # says working or asking only by one that came after her record last changed.
+    return notice.received_at >= job.since or job.status not in (*WORKING, *ASKING)
+
+
 def count(jobs: Iterable[JobRow], notices: Iterable[NoticeRow], wakeups_running: int,
           approvals_waiting: int, now: datetime) -> Signals:
     notices = list(notices)
