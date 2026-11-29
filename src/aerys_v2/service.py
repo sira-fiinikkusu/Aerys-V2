@@ -3495,11 +3495,13 @@ def _voice_parallel_start(
             spoke_followup = failed or blank or _needs_spoken_followup(
                 result_messages, elapsed, followup_skip_s, confirm_writes
             )
+            # Her words go to the panel and her desktop BEFORE she speaks them. The announce below waits until
+            # the satellite has finished talking, so pushing after it showed her reply when she was done.
+            _face(face_push, "speaking" if spoke_followup else "idle", final)
             if spoke_followup:
                 _deliver_followup(
                     final, device_id, followup_router, speak_fn, satellite_for
                 )
-            _face(face_push, "speaking" if spoke_followup else "idle", final)
 
             # History write happens EITHER WAY (silent record) — the next turn's
             # model must see what actually happened, spoken aloud or not. The
@@ -3668,8 +3670,8 @@ def _voice_parallel_start(
         else:
             result_messages, final, work_degraded, _ = out
             final = _quiet_music_reply(final, result_messages)
+        _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
         _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
-        _face(face_push, "speaking", final)
         graph.update_state(
             {"configurable": real_configurable},
             {"messages": [_action_reply(final, config, result_messages)]},
@@ -3703,6 +3705,9 @@ def _voice_parallel_start(
                 break
             if time.monotonic() >= deadline:
                 box["handed_off"] = True
+                # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
+                # until the lock is released, so the short line can never land after the answer and replace it.
+                _face(face_push, "speaking", interim)
                 out = None
                 break
         time.sleep(0.05)
@@ -3716,7 +3721,6 @@ def _voice_parallel_start(
                                        owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
             as_node="chat",
         )
-        _face(face_push, "speaking", interim)
         return interim
 
     gate_degraded: list[str] = []

@@ -9,6 +9,7 @@ action verdict -> immediate ack + background result landing in the SAME thread),
 and ask() without router/action_graph is byte-for-byte the old chat path.
 """
 
+import threading
 import time
 
 import httpx
@@ -1270,3 +1271,73 @@ def test_a_quick_banter_turn_is_unchanged(monkeypatch):
     assert out == "You were at the fair from noon to three." and followups == []
     msgs = graph.get_state({"configurable": {"thread_id": "voice:handoff"}}).values["messages"]
     assert [m.content for m in msgs] == ["where was I this afternoon?", "You were at the fair from noon to three."]
+
+
+# 11/28: her words must reach the wall panel and her desktop BEFORE she speaks them. The spoken follow-up waits until the
+# satellite has finished talking, so sending the words after it meant they showed up when she was done (seen on a voice
+# turn: the short line landed in the window, the real reply only once she had finished speaking).
+def test_on_an_action_turn_her_words_reach_the_panel_before_she_speaks_them():
+    events: list[tuple[str, str]] = []
+    graph = build_graph(fake_model("speculative chat"), soul="s")
+    stub = ToolNoteActionGraph(["Not done: light.desk did not respond."], final="The desk light didn't answer me.")
+    ask(graph, "turn off the desk light", identity=CHRIS, thread_id="voice:order-action",
+        router=action_router, action_graph=stub,
+        speak_fn=lambda text, _entity: events.append(("spoke", text)),
+        satellite_for=fixed_satellite, followup_skip_s=6.0,
+        face_push=lambda phase, text="": events.append((phase, text)))
+    assert wait_until(lambda: ("spoke", "The desk light didn't answer me.") in events)
+    assert wait_until(lambda: ("speaking", "The desk light didn't answer me.") in events)
+    assert events.index(("speaking", "The desk light didn't answer me.")) < events.index(("spoke", "The desk light didn't answer me."))
+
+
+def test_after_a_handoff_her_words_reach_the_panel_before_she_speaks_them(monkeypatch):
+    import aerys_v2.service as service
+
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 0.2)
+    events: list[tuple[str, str]] = []
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    identity = {**CHRIS, "device_id": "dev-office", "voice": True}
+    ask(graph, "where was I this afternoon?", identity=identity, thread_id="voice:order-handoff",
+        router=chat_router, action_graph=SlowStubActionGraph(),
+        followup_router=lambda text, _device: events.append(("spoke", text)),
+        face_push=lambda phase, text="": events.append((phase, text)))
+    final = "You were at the fair from noon to three."
+    assert wait_until(lambda: ("spoke", final) in events)
+    assert wait_until(lambda: ("speaking", final) in events)
+    assert events.index(("speaking", final)) < events.index(("spoke", final))
+
+
+def test_after_a_handoff_her_short_line_never_overwrites_her_answer_on_the_panel(monkeypatch):
+    # The short line ("one moment") must reach the panel BEFORE her answer can. Her answer used to be held back for
+    # seconds by the spoken follow-up; now that it is pushed first, an answer that lands while his words are still
+    # being written must not be followed by the short line (which would replace her answer on the panel and desktop).
+    import aerys_v2.service as service
+
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 0.2)
+    monkeypatch.setattr(service, "VOICE_HANDOFF_LINES", ("One moment.",))
+    events: list[tuple[str, str]] = []
+    final = "You were at the fair from noon to three."
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    real_update = graph.update_state
+    his_words_are_being_written = threading.Event()
+
+    class AnswersWhileHisWordsAreWritten(StubActionGraph):      # no sleeps to race: her answer waits for the exact moment
+        def invoke(self, inp, config):
+            assert his_words_are_being_written.wait(5.0)
+            return super().invoke(inp, config)
+
+    def update_that_lets_her_answer_land_first(*args, **kwargs):
+        his_words_are_being_written.set()
+        wait_until(lambda: ("speaking", final) in events, timeout_s=2.0)     # her answer is on the panel before his words finish
+        return real_update(*args, **kwargs)
+
+    object.__setattr__(graph, "update_state", update_that_lets_her_answer_land_first)
+    identity = {**CHRIS, "device_id": "dev-office", "voice": True}
+    out = ask(graph, "where was I this afternoon?", identity=identity, thread_id="voice:order-interim",
+              router=chat_router, action_graph=AnswersWhileHisWordsAreWritten(final),
+              followup_router=lambda text, _device: events.append(("spoke", text)),
+              face_push=lambda phase, text="": events.append((phase, text)))
+    assert out == "One moment."
+    assert wait_until(lambda: ("speaking", final) in events)
+    assert events.index(("speaking", "One moment.")) < events.index(("speaking", final))
+
