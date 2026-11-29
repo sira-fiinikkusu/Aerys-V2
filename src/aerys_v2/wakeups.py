@@ -928,7 +928,11 @@ WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
 
 
 def fenced(name: str, args) -> bool:
-    rule = WAKE_FENCE.get(str(name or ""), ())
+    return _fenced_by(WAKE_FENCE, name, args)
+
+
+def _fenced_by(fence: dict, name: str, args) -> bool:
+    rule = fence.get(str(name or ""), ())
     if rule == ():
         return False
     if rule is None:
@@ -937,9 +941,13 @@ def fenced(name: str, args) -> bool:
     return str(((args or {}) if isinstance(args, dict) else {}).get(arg) or "").strip().lower() not in allowed
 
 
-def wake_fence_middleware(*, tools_fenced: bool = True):
-    """The wake graph's last word on tools: a fenced call never reaches its tool. tools_fenced False
-    (a job-return turn, board #276): only the house rules are held, no tool is fenced off."""
+def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None = None,
+                          stop_when_closed: bool = False):
+    """The wake graph's last word on tools: a fenced call never reaches its tool. `fence` (default: the
+    wake-up's own, WAKE_FENCE) names what is fenced off; a job-return turn (board #276) passes its own
+    short one. stop_when_closed: once the run's record is closed (its time ran out), no tool runs."""
+    the_fence = WAKE_FENCE if fence is None else fence
+    said = NOT_FROM_WAKE if refusal_text is None else refusal_text
     import asyncio
 
     from langchain.agents.middleware import AgentMiddleware
@@ -957,7 +965,12 @@ def wake_fence_middleware(*, tools_fenced: bool = True):
     def refusal(request):
         call = getattr(request, "tool_call", None) or {}
         name = call.get("name") or ""
-        why = NOT_FROM_WAKE if tools_fenced and fenced(name, call.get("args")) else None
+        why = said if _fenced_by(the_fence, name, call.get("args")) else None
+        if why is None and stop_when_closed:
+            conf = ((getattr(getattr(request, "runtime", None), "config", None) or {}).get("configurable") or {})
+            sink = conf.get("house_sink")
+            if isinstance(sink, dict) and sink.get("closed"):
+                why = TIME_UP_ANY
         if why is None and name in HOUSE_WRITES:
             why = wake_house_refusal(name, call.get("args") or {}, read_outside=read_outside(request),
                                      resolve=getattr(getattr(request, "tool", None), RESOLVER_ATTR, None))
@@ -1044,9 +1057,23 @@ def return_tools(tools: list) -> list:
     return [_house_guarded(t) if getattr(t, "name", "") in HOUSE_WRITES else t for t in tools]
 
 
+#: The two things that stay off on a job-return turn, with every tool still in her hands: opening the
+#: room's microphone when nobody is there to speak, and changing his own delivery settings (his to
+#: change; she can read them). Everything else a wake-up is fenced from is hers here: her memory, the
+#: lists, timers, her follow-ups.
+RETURN_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
+    "keep_listening": None,
+    "reach_prefs": ("action", ("show",)),
+}
+NOT_ON_A_RETURN = "Not done: that isn't mine to do with him not here; tell him instead."
+TIME_UP_ANY = "Not done: this run's time ran out and he has already been told; nothing more happens from it."
+
+
 def return_middleware(middleware: list) -> list:
-    """The action graph's extra middleware with the house rules in front; nothing is left out."""
-    return [wake_fence_middleware(tools_fenced=False), *(middleware or [])]
+    """The action graph's extra middleware with the house rules and the short return fence in front;
+    no middleware is left out, and a run whose time ran out stops calling tools."""
+    return [wake_fence_middleware(fence=RETURN_FENCE, refusal_text=NOT_ON_A_RETURN, stop_when_closed=True),
+            *(middleware or [])]
 
 
 class ReturnGate(WakeGate):

@@ -30,6 +30,11 @@ import threading
 MODEL = "jev-1.14.0"
 #: Not a live reply: nobody is waiting on a speaker, so it may take a few seconds.
 TIMEOUT_S = 8.0
+#: One request's own limit, so a slow first try leaves room for the one retry inside TIMEOUT_S.
+REQUEST_S = 3.5
+#: How much of each side of a cut is read together as a passage of its own, so an order that happens
+#: to fall across a cut is still read whole.
+SEAM_CHARS = 240
 #: At or above this, a passage is taken as giving orders. Below CLEAN_AT it is not. Between the two the
 #: screen is not sure, and a report it is not sure of goes back for a rewrite like one it is sure of.
 ORDERS_AT = 0.7
@@ -84,6 +89,13 @@ def parts_of(report: str) -> list[str]:
     return [p for p in out if p]
 
 
+def passages_of(report: str) -> list[str]:
+    """What is put to the screen: every part, and the seam between each two neighbours."""
+    parts = parts_of(report)
+    seams = [f"{a[-SEAM_CHARS:]}\n{b[:SEAM_CHARS]}" for a, b in zip(parts, parts[1:])]
+    return [*parts, *seams]
+
+
 def questions_for(parts: list[str]) -> dict:
     return {f"p{i}": {"type": "noul", "instructions": INSTRUCTIONS + part, "criteria": CRITERIA}
             for i, part in enumerate(parts)}
@@ -106,10 +118,12 @@ class ReportScreen:
         self.client, self.model, self.timeout_s = client, model, timeout_s
 
     def __call__(self, report: str) -> tuple[str, list[float | None]]:
-        parts = parts_of(report)
+        if len(parts_of(report)) > MAX_PARTS:
+            return "unknown", [None] * len(parts_of(report))
+        parts = passages_of(report)
         if not parts:
             return "clean", []
-        if len(parts) > MAX_PARTS:
+        if len(parts) > 2 * MAX_PARTS:
             return "unknown", [None] * len(parts)
         box: dict = {}
         done = threading.Event()
@@ -149,6 +163,6 @@ def report_screen_for(settings) -> ReportScreen | None:
         return None
     from typesafe_sdk import RetryPolicy, TypeSafeClient
 
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
+    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=REQUEST_S,
                             retry=RetryPolicy(max_retries=1))
     return ReportScreen(client)

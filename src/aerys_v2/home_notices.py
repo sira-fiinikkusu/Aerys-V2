@@ -408,7 +408,6 @@ class HomeNotices:
         # words again and her turn is never run twice for one report.
         self.returns = returns
         self._plans: dict = {}              # notice id -> (headline, detail)
-        self._sent_back: set = set()        # notices whose rewrite was asked for, until that is written down
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.wake = threading.Event()
 
@@ -501,14 +500,21 @@ class HomeNotices:
         (headline, detail) to tell."""
         if notice.id in self._plans:
             return self._plans[notice.id]
-        try:
+        # This run is the rewrite when the last thing said to the job was the brain's own rewrite
+        # request (the home body files it as the job's update, so it rides in the task): read from the
+        # job itself, so it is right after a restart and whatever older notices the thread has.
+        rewritten = REWRITE_MARK in str(job.task or "")
+        told_lost = False
+        if rewritten:
+            # A failed read here raises: the pass is retried, never guessed (a guess could ask twice).
             prev = self.store.previous(notice.thread_id, notice.id)
-        except Exception:
-            prev = None
-        rewritten = prev is not None and prev.outcome in (SENT_BACK, SENT_BACK_LOST)
+            told_lost = prev is not None and prev.outcome == SENT_BACK_LOST
         if notice.status != "success":
-            if rewritten and prev.outcome == SENT_BACK and notice.status in ("error", "timeout", "cancelled"):
+            if rewritten and notice.status in ("error", "timeout", "cancelled"):
                 # The job itself finished; what failed is the rewrite. Never "that job didn't finish".
+                if told_lost:
+                    self.store.handled(notice.id, now, "the rewrite failed; he was already told none came")
+                    return "sent back"
                 return self._plans.setdefault(notice.id, (REWRITE_LOST.format(about=self._about(job)), ""))
             return None
         if not str(job.result or "").strip():
@@ -524,24 +530,28 @@ class HomeNotices:
         if verdict == "unknown":
             return None                              # unread is never clean: the old tool-free line
         if verdict == "instructions":
+            if rewritten and told_lost:
+                # He was told its rewrite never came; a late one still in doubt changes nothing for him.
+                self.store.handled(notice.id, now, "a late rewrite, still in doubt; he was already told")
+                return "sent back"
             if not rewritten and self.returns.send_back is not None:
-                sent = "sent" if notice.id in self._sent_back else None
-                if sent is None:
-                    try:
-                        sent = self.returns.send_back(notice, job, now)
-                    except Exception as e:
-                        log.warning("home notice %s: the report couldn't be sent back (%s)", notice.id,
-                                    type(e).__name__)
+                # Written down BEFORE it is asked for: a restart between the two can then never ask
+                # twice, and a request that was never made is caught by the wait (he is told).
+                self.store.handled(notice.id, now, SENT_BACK)
+                sent = None
+                try:
+                    sent = self.returns.send_back(notice, job, now)
+                except Exception as e:
+                    log.warning("home notice %s: the report couldn't be sent back (%s)", notice.id,
+                                type(e).__name__)
                 if sent == "sent":
-                    self._sent_back.add(notice.id)
-                    self.store.handled(notice.id, now, SENT_BACK)
-                    self._sent_back.discard(notice.id)
                     log.info("home notice %s (run %s): its report went back to her home body", notice.id,
                              notice.run_id)
                     return "sent back"
                 if sent == "superseded":
                     self.store.handled(notice.id, now, "superseded: he changed the job after this report")
                     return "sent back"
+                # Not sent: it is told now as withheld (the mark above is replaced when the desk takes it).
             plan = (WITHHELD.format(about=self._about(job)), "")
         else:
             text, did = "", []
@@ -569,10 +579,13 @@ class HomeNotices:
             log.warning("home notices: couldn't look for rewrites that never came", exc_info=True)
             return
         for notice in waiting:
+            key = f"home-job:{notice.run_id}:rewrite-lost"
             try:
-                self.desk.reach_out(ReachEvent(
-                    source=SOURCE, topic=TOPIC, headline=REWRITE_LOST.format(about=""), owed=True,
-                    dedupe_key=f"home-job:{notice.run_id}:rewrite-lost"))
+                if not self.desk.store.decided(key, EPOCH):          # told once, ever
+                    text_to = self._text_to(notice)
+                    self.desk.reach_out(ReachEvent(
+                        source=SOURCE, topic=TOPIC, headline=REWRITE_LOST.format(about=""), owed=True,
+                        dedupe_key=key, text_only=text_to is not None, text_to=text_to))
                 self.store.handled(notice.id, now, SENT_BACK_LOST)
             except Exception:
                 log.warning("home notice %s: couldn't tell him its rewrite never came; next pass", notice.id,
@@ -915,7 +928,8 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
 
         def work():
             try:
-                from aerys_v2.service import _action_history_seed, _reply_text, _run_action_gated
+                from aerys_v2.factory import _untag_own_replies
+                from aerys_v2.service import _action_history_seed, _human_index, _reply_text
                 from aerys_v2.services.location_guard import LOCATION_TURN
                 from aerys_v2.services.presence import TRAVEL_ZONE
                 from aerys_v2.tools.remember import CURRENT_TURN_TEXT
@@ -925,8 +939,12 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
                 TRAVEL_ZONE.set({})
                 config = return_config(str(owner), thread=thread, steps=steps)
                 his_thread = {"thread_id": f"person:{owner}", "identity": config["configurable"]["identity"]}
-                seed = _action_history_seed(chat_graph, his_thread, note, specialist=False)
-                result, _ = _run_action_gated(graph, seed, config)
+                seed = _untag_own_replies(_action_history_seed(chat_graph, his_thread, note, specialist=False))
+                # Invoked as her conversation turns are (service._text_one_loop_turn): no specialist gate
+                # that sends a plain reply back to "call a tool". Telling him what came of a job often
+                # needs no tool at all.
+                config["configurable"]["turn_human_index"] = _human_index(seed)
+                result = graph.invoke({"messages": seed}, config)
                 messages = result["messages"]
                 last = messages[-1] if messages else None
                 box["text"] = (_reply_text(last) if isinstance(last, AIMessage)
