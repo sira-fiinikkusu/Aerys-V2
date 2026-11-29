@@ -61,9 +61,29 @@ def test_a_job_whose_notice_never_came_does_not_stay_lit_for_good():
     assert job_state(JobRow("t1", "running", NOW - just_over), [], NOW) == "over"
 
 
-def test_a_status_her_record_does_not_call_working_is_never_counted():
-    for status in ("waiting", "success", "error", "", "anything"):
+def test_a_job_her_record_calls_ended_is_never_counted():
+    for status in ("success", "error", "cancelled", "timeout", "interrupted", ""):
         assert job_state(job(status=status), [], NOW) == "over", status
+
+
+def test_her_record_itself_can_say_a_job_waits_on_him():
+    # She checked on a job at its check-in: the official tool wrote the home body's word into her
+    # record and moved its "last changed" time past the notice. It still waits on him.
+    checked = job(status="check_in", ago_h=0.1)
+    assert job_state(checked, [notice(1, "check_in", ago_h=0.5)], NOW) == "paused"
+    assert job_state(checked, [], NOW) == "paused"
+    assert job_state(job(status="waiting"), [], NOW) == "paused"
+    assert count([checked], [], 0, 0, NOW) == Signals(jobs=0, attn=1)
+    assert job_state(JobRow("t1", "check_in", NOW - PAUSED_FOR - timedelta(hours=1)), [], NOW) == "over"
+
+
+def test_an_odd_word_in_her_record_never_keeps_a_finished_job_lit():
+    # A check on a long job can leave a word that is neither running nor ended, with a fresh
+    # "last changed" time. The notices on its thread still decide, whatever their time.
+    odd = job(status="continued", ago_h=0.1)
+    assert job_state(odd, [notice(1, "success", ago_h=2)], NOW) == "over"
+    assert job_state(odd, [], NOW) == "working"
+    assert job_state(odd, [notice(1, "check_in", ago_h=2)], NOW) == "paused"
 
 
 def test_the_two_counts():
@@ -219,16 +239,20 @@ def test_the_source_reads_her_record_the_notices_and_asks_approvals_by_his_appro
              ("t2", "running", "not a time", (NOW - 30 * hour).strftime("%Y-%m-%dT%H:%M:%SZ"), NOW, "owner-person"),
              ("t3", "running", None, None, NOW - hour, "someone else"),
              (None, "running", None, None, NOW, "owner-person")]
-    notices = [(7, "t1", "check_in", NOW - timedelta(minutes=5))]
+    tasks.append(("t4", "running", (NOW - hour).strftime("%Y-%m-%dT%H:%M:%SZ"), None, NOW, "someone else"))
+    notices = [(7, "t1", "check_in", NOW - timedelta(minutes=5)), (8, "t4", "check_in", NOW - timedelta(minutes=5))]
     conn = Conn(tasks, notices, wakeups=1, approvals=2)
     asked = []
     source = PostgresSignalSource("unused", "owner-person", approver=lambda: asked.append(1) or 4242,
                                   connect=lambda: conn)
     # t1 paused and his; t2 fell back to created_at, 30 h old with no notice: over; t3 works on the
-    # row's own time; the row with no thread is skipped.
+    # row's own time; t4 is paused but someone else's, so it does not wait on him; the row with no
+    # thread is skipped.
     assert source.read(NOW) == Signals(jobs=2, attn=3)
     notice_sql, notice_args = next(x for x in conn.asked if "v2_home_notices" in x[0])
-    assert notice_args == (["t1", "t2", "t3"],)
+    assert notice_args == (["t1", "t2", "t3", "t4"],)
+    task_sql, task_args = next(x for x in conn.asked if "v2_home_tasks" in x[0])
+    assert "NOT (" in task_sql and "success" in task_args[0] and "check_in" not in task_args[0]
     approval_sql, approval_args = next(x for x in conn.asked if "v2_approvals" in x[0])
     assert approval_args == (NOW, "4242") and "owner-person" not in approval_args
     source.read(NOW + timedelta(seconds=10))
@@ -239,3 +263,20 @@ def test_with_no_unfinished_job_the_notices_are_not_read_at_all():
     conn = Conn([], [], wakeups=0, approvals=0)
     assert PostgresSignalSource("unused", "o", connect=lambda: conn).read(NOW) == Signals(0, 0)
     assert not any("v2_home_notices" in sql for sql, _ in conn.asked)
+
+
+def test_a_failed_lookup_of_his_approval_id_keeps_the_last_answer_and_tries_again():
+    answers = [4242, None, RuntimeError("identities away"), 77]
+
+    def approver():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    source = PostgresSignalSource("unused", "o", approver=approver, connect=lambda: Conn([], [], 0, 0))
+    later = timedelta(seconds=PostgresSignalSource.APPROVER_FOR_S + 1)
+    assert source._approver(NOW) == "4242"
+    assert source._approver(NOW + later) == "4242"            # found nothing: the last answer stands
+    assert source._approver(NOW + later) == "4242"            # and it asks again at once, here failing
+    assert source._approver(NOW + later) == "77" and answers == []
