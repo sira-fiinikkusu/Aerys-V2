@@ -2,14 +2,14 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from aerys_v2.desk_signals import (MAX_JOBS, STALE_AFTER, DeskSignals, JobRow, NoticeRow, Signals, count,
-                                   desk_signals_for, job_state)
+from aerys_v2.desk_signals import (MAX_JOBS, PAUSED_FOR, STALE_AFTER, DeskSignals, JobRow, NoticeRow,
+                                   PostgresSignalSource, Signals, count, desk_signals_for, job_state)
 
 NOW = datetime(2026, 11, 29, 6, 0, tzinfo=timezone.utc)
 
 
-def job(thread="t1", status="running", ago_h=1.0):
-    return JobRow(thread_id=thread, status=status, since=NOW - timedelta(hours=ago_h))
+def job(thread="t1", status="running", ago_h=1.0, his=True):
+    return JobRow(thread_id=thread, status=status, since=NOW - timedelta(hours=ago_h), his=his)
 
 
 def notice(n, status, thread="t1", ago_h=0.5):
@@ -148,3 +148,94 @@ def test_after_a_post_that_may_have_landed_the_desktop_is_told_where_things_stan
     assert w.tick() == "failed"
     d.value = Signals(); d.down = False
     assert w.tick() == "sent" and d.posts[-1][1] == {"signals": {"jobs": 0, "attn": 0}}
+
+
+def test_a_job_not_started_yet_counts_as_working():
+    assert job_state(job(status="pending"), [], NOW) == "working"
+
+
+def test_a_late_resent_interrupted_never_outranks_how_the_job_ended():
+    # The home body resends from an outbox: the replaced run's notice can land after the newer run's.
+    late = [notice(1, "success", ago_h=0.4), notice(2, "interrupted", ago_h=0.1)]
+    assert job_state(job(), late, NOW) == "over"
+    assert job_state(job(ago_h=25), [notice(1, "check_in", ago_h=0.4), notice(2, "interrupted", ago_h=0.1)],
+                     NOW) == "paused"
+
+
+def test_a_replaced_run_whose_follow_up_never_reports_does_not_stay_lit_for_good():
+    old = STALE_AFTER + timedelta(hours=1)
+    stale = [NoticeRow(1, "t1", "interrupted", NOW - old)]
+    assert job_state(JobRow("t1", "running", NOW - old - timedelta(hours=1)), stale, NOW) == "over"
+
+
+def test_a_check_in_nobody_answers_stops_counting_in_the_end():
+    asked = NOW - PAUSED_FOR
+    assert job_state(JobRow("t1", "running", asked - timedelta(hours=24)),
+                     [NoticeRow(1, "t1", "check_in", asked + timedelta(minutes=1))], NOW) == "paused"
+    assert job_state(JobRow("t1", "running", asked - timedelta(hours=24)),
+                     [NoticeRow(1, "t1", "check_in", asked - timedelta(minutes=1))], NOW) == "over"
+
+
+def test_a_household_members_job_lights_her_work_but_does_not_wait_on_him():
+    theirs = job("m", ago_h=25, his=False)
+    assert count([theirs], [notice(1, "check_in", thread="m")], 0, 0, NOW) == Signals(jobs=0, attn=0)
+    assert count([job("m2", his=False)], [], 0, 0, NOW) == Signals(jobs=1, attn=0)
+
+
+def test_counts_never_go_below_nothing():
+    assert count([], [], -3, -1, NOW) == Signals(0, 0)
+
+
+def test_a_failed_read_after_a_good_send_keeps_what_was_confirmed():
+    d = Desk(); w = d.watcher()
+    assert w.tick() == "sent"
+    d.read_fails = True; assert w.tick() == "failed"
+    d.read_fails = False; assert w.tick() == "same" and len(d.posts) == 1
+
+
+class Conn:
+    """Stands in for a database connection: answers each of the four reads from a canned table."""
+
+    def __init__(self, tasks, notices, wakeups, approvals):
+        self.tables, self.asked = dict(tasks=tasks, notices=notices, wakeups=wakeups, approvals=approvals), []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, args=()):
+        self.asked.append((sql, args))
+        name = next(k for k, t in (("tasks", "v2_home_tasks"), ("notices", "v2_home_notices"),
+                                   ("wakeups", "v2_wakeups"), ("approvals", "v2_approvals")) if t in sql)
+        rows = self.tables[name]
+        return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: (rows,))
+
+
+def test_the_source_reads_her_record_the_notices_and_asks_approvals_by_his_approval_id():
+    hour = timedelta(hours=1)
+    tasks = [("t1", "running", (NOW - hour).strftime("%Y-%m-%dT%H:%M:%SZ"), None, NOW, "owner-person"),
+             ("t2", "running", "not a time", (NOW - 30 * hour).strftime("%Y-%m-%dT%H:%M:%SZ"), NOW, "owner-person"),
+             ("t3", "running", None, None, NOW - hour, "someone else"),
+             (None, "running", None, None, NOW, "owner-person")]
+    notices = [(7, "t1", "check_in", NOW - timedelta(minutes=5))]
+    conn = Conn(tasks, notices, wakeups=1, approvals=2)
+    asked = []
+    source = PostgresSignalSource("unused", "owner-person", approver=lambda: asked.append(1) or 4242,
+                                  connect=lambda: conn)
+    # t1 paused and his; t2 fell back to created_at, 30 h old with no notice: over; t3 works on the
+    # row's own time; the row with no thread is skipped.
+    assert source.read(NOW) == Signals(jobs=2, attn=3)
+    notice_sql, notice_args = next(x for x in conn.asked if "v2_home_notices" in x[0])
+    assert notice_args == (["t1", "t2", "t3"],)
+    approval_sql, approval_args = next(x for x in conn.asked if "v2_approvals" in x[0])
+    assert approval_args == (NOW, "4242") and "owner-person" not in approval_args
+    source.read(NOW + timedelta(seconds=10))
+    assert asked == [1]                                     # his approval id is not looked up on every read
+
+
+def test_with_no_unfinished_job_the_notices_are_not_read_at_all():
+    conn = Conn([], [], wakeups=0, approvals=0)
+    assert PostgresSignalSource("unused", "o", connect=lambda: conn).read(NOW) == Signals(0, 0)
+    assert not any("v2_home_notices" in sql for sql, _ in conn.asked)

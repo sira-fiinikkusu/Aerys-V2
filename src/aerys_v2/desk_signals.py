@@ -15,9 +15,14 @@ by a run id. For each job her record calls unfinished, the newest notice on its 
 last started or changed it decides:
 
     none yet            working (unless it is older than a job can run before it checks in)
-    interrupted         working (a newer request replaced that run on the same thread)
+    interrupted         working: a newer request replaced that run on the same thread. It never
+                        outranks a notice that the job ended or paused (the home body resends from
+                        an outbox, so one can arrive late and out of order)
     check_in            paused: it waits for his word, and counts as "something for you"
     anything else       over
+
+Whose: every job she is running lights a job light (her work is her work), but only the owner's own
+paused job counts as waiting on him (a household member is told about hers in her own messages).
 
 A separate watcher, not a face push: the face pusher keeps only the latest message, and a count must
 never be dropped behind her words or drop them. It sends when a number changes, and again every
@@ -43,6 +48,10 @@ MAX_JOBS = 4
 #: that never came must not leave a light on for good.
 STALE_AFTER = timedelta(hours=26)
 
+#: A check-in nobody answered stops counting after this long (her record can also be left behind
+#: when a "keep going" reached the home body but could not be written down).
+PAUSED_FOR = timedelta(days=7)
+
 WORKING = ("pending", "running")
 OVER = ("success", "error", "cancelled", "timeout")
 
@@ -54,6 +63,7 @@ class JobRow:
     thread_id: str
     status: str
     since: datetime
+    his: bool = True
 
 
 @dataclass(frozen=True)
@@ -78,22 +88,22 @@ def job_state(job: JobRow, notices: Iterable[NoticeRow], now: datetime) -> str:
     if job.status not in WORKING:
         return "over"
     mine = [n for n in notices if n.thread_id == job.thread_id and n.received_at >= job.since]
-    if not mine:
-        return "working" if now - job.since <= STALE_AFTER else "over"
-    last = max(mine, key=lambda n: n.id)
+    decided = [n for n in mine if n.status == "check_in" or n.status in OVER]
+    if not decided:
+        latest = max([job.since, *(n.received_at for n in mine)])
+        return "working" if now - latest <= STALE_AFTER else "over"
+    last = max(decided, key=lambda n: n.id)
     if last.status == "check_in":
-        return "paused"
-    if last.status == "interrupted":
-        return "working" if now - last.received_at <= STALE_AFTER else "over"
+        return "paused" if now - last.received_at <= PAUSED_FOR else "over"
     return "over"
 
 
 def count(jobs: Iterable[JobRow], notices: Iterable[NoticeRow], wakeups_running: int,
           approvals_waiting: int, now: datetime) -> Signals:
     notices = list(notices)
-    states = [job_state(j, notices, now) for j in jobs]
-    working = states.count("working") + max(0, int(wakeups_running))
-    waiting = states.count("paused") + max(0, int(approvals_waiting))
+    states = [(job_state(j, notices, now), j.his) for j in jobs]
+    working = sum(1 for state, _ in states if state == "working") + max(0, int(wakeups_running))
+    waiting = sum(1 for state, his in states if state == "paused" and his) + max(0, int(approvals_waiting))
     return Signals(jobs=min(MAX_JOBS, working), attn=waiting)
 
 
@@ -107,10 +117,31 @@ def _stamp(value) -> datetime | None:
 class PostgresSignalSource:
     """Reads the four things the counts are made of. One short connection per read."""
 
-    def __init__(self, database_url: str, owner: str = ""):
-        self.database_url, self.owner = database_url, str(owner or "")
+    #: How long the owner's approval address is remembered between lookups.
+    APPROVER_FOR_S = 600.0
+
+    def __init__(self, database_url: str, owner: str = "", approver: Callable[[], int | None] | None = None,
+                 connect: Callable | None = None):
+        # owner: his person id, as her job record keeps it. approver(): the id approvals are addressed
+        # to (a different id: the one his approval button is tied to); looked up now and then, not on
+        # every read.
+        self.database_url, self.owner, self.approver = database_url, str(owner or ""), approver
+        self._connect_with = connect
+        self._approver_id, self._approver_at = "", None
+
+    def _approver(self, now: datetime) -> str:
+        fresh = self._approver_at is not None and (now - self._approver_at).total_seconds() < self.APPROVER_FOR_S
+        if self.approver is not None and not fresh:
+            try:
+                self._approver_id = str(self.approver() or "")
+            except Exception:
+                self._approver_id = ""
+            self._approver_at = now
+        return self._approver_id
 
     def _connect(self):
+        if self._connect_with is not None:
+            return self._connect_with()
         import psycopg
 
         return psycopg.connect(self.database_url, connect_timeout=5, options="-c statement_timeout=5000")
@@ -119,8 +150,9 @@ class PostgresSignalSource:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT task->>'thread_id', task->>'status', task->>'last_updated_at', task->>'created_at', "
-                "updated_at FROM v2_home_tasks WHERE task->>'status' = ANY(%s)", (list(WORKING),)).fetchall()
-            jobs = [JobRow(thread_id=str(r[0]), status=str(r[1]), since=_stamp(r[2]) or _stamp(r[3]) or r[4])
+                "updated_at, owner FROM v2_home_tasks WHERE task->>'status' = ANY(%s)", (list(WORKING),)).fetchall()
+            jobs = [JobRow(thread_id=str(r[0]), status=str(r[1]), since=_stamp(r[2]) or _stamp(r[3]) or r[4],
+                           his=str(r[5] or "") == self.owner)
                     for r in rows if r[0]]
             notices: list[NoticeRow] = []
             if jobs:
@@ -131,10 +163,10 @@ class PostgresSignalSource:
                            for r in found]
             # A wake-up being run holds a claim until it ends (released) or its claim runs out.
             wakeups = conn.execute("SELECT count(*) FROM v2_wakeups WHERE claimed_until > %s", (now,)).fetchone()[0]
-            # His to answer: addressed to no one in particular (the owner's own), or to him by id.
+            # His to answer: addressed to no one in particular (the owner's own), or to him among others.
             approvals = conn.execute(
                 "SELECT count(*) FROM v2_approvals WHERE status = 'pending' AND expires_at > %s "
-                "AND (approvers IS NULL OR %s = ANY(approvers))", (now, self.owner)).fetchone()[0]
+                "AND (approvers IS NULL OR %s = ANY(approvers))", (now, self._approver(now))).fetchone()[0]
         return count(jobs, notices, wakeups, approvals, now)
 
 
@@ -207,5 +239,8 @@ def desk_signals_for(settings) -> DeskSignals | None:
     url = getattr(settings, "panel_mirror_url", None)
     if not url or not getattr(settings, "desk_signals", True) or not getattr(settings, "database_url", None):
         return None
-    source = PostgresSignalSource(settings.database_url, str(getattr(settings, "owner_person_id", "") or ""))
+    from aerys_v2.approvals import owner_id_for
+
+    source = PostgresSignalSource(settings.database_url, str(getattr(settings, "owner_person_id", "") or ""),
+                                  approver=owner_id_for(settings))
     return DeskSignals(str(url), source.read)
