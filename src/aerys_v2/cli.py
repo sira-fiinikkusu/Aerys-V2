@@ -447,6 +447,13 @@ def main() -> None:
 
             start_wakeups(wakeups_for(settings, reach_desk, action_graph=action_graph))
             start_home_notices(home_notices)
+            # Her desktop's job lights and its "something for you" (desk_signals.py): two counts to the
+            # mirror listener. None unless the mirror is set.
+            from aerys_v2.desk_signals import desk_signals_for
+
+            desk_signals = desk_signals_for(settings)
+            if desk_signals is not None:
+                desk_signals.start()
             # Her long jobs at home (s3-02): a job he approved by button is started by this one
             # watcher (the other transports only ask), and she's told in her thread how it went.
             hands_watcher = getattr(action_graph, "hands_watcher", None)

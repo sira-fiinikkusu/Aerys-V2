@@ -1,0 +1,211 @@
+"""Two small numbers for her desktop: how many things she is working on, and how many wait on him.
+
+Her desktop (the mirror listener, panel_mirror_url) lights its job lights and a "something for you"
+pulse from these. The owner's rule (2026-11-28): the job lights are her home jobs and her wake-ups;
+"something for you" is an approval waiting for his tap or a home job paused at a check-in:
+"basically any time she needs something from me".
+
+Only counts leave this module: never a task, a name or a word of a job.
+
+How a home job is read. Her own record of a job (v2_home_tasks) changes only when she calls a job
+tool, so on its own it says "running" long after a job has ended. The home body's notices
+(v2_home_notices) say how it really went. A job is ONE THREAD there: a long job is cut into hourly
+runs, each with a new run id and no notice in between, so a job is followed by its thread, never
+by a run id. For each job her record calls unfinished, the newest notice on its thread since she
+last started or changed it decides:
+
+    none yet            working (unless it is older than a job can run before it checks in)
+    interrupted         working (a newer request replaced that run on the same thread)
+    check_in            paused: it waits for his word, and counts as "something for you"
+    anything else       over
+
+A separate watcher, not a face push: the face pusher keeps only the latest message, and a count must
+never be dropped behind her words or drop them. It sends when a number changes, and again every
+minute, so a desktop that started late catches up and one that hears nothing can put the lights out.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Iterable
+
+log = logging.getLogger(__name__)
+
+TICK_S = 10.0
+HEARTBEAT_S = 60.0
+#: The desktop shows at most this many job lights.
+MAX_JOBS = 4
+#: A home job checks in after 24 hours of running. One her record still calls unfinished, with no
+#: notice of any kind, this long after she last touched it is not treated as working: a notice
+#: that never came must not leave a light on for good.
+STALE_AFTER = timedelta(hours=26)
+
+WORKING = ("pending", "running")
+OVER = ("success", "error", "cancelled", "timeout")
+
+
+@dataclass(frozen=True)
+class JobRow:
+    """One job from her record: its thread on the home body, what her record calls it, and when
+    she last started or changed it."""
+    thread_id: str
+    status: str
+    since: datetime
+
+
+@dataclass(frozen=True)
+class NoticeRow:
+    id: int
+    thread_id: str
+    status: str
+    received_at: datetime
+
+
+@dataclass(frozen=True)
+class Signals:
+    jobs: int = 0
+    attn: int = 0
+
+    def body(self) -> dict:
+        return {"signals": {"jobs": self.jobs, "attn": self.attn}}
+
+
+def job_state(job: JobRow, notices: Iterable[NoticeRow], now: datetime) -> str:
+    """"working", "paused" or "over" for one job her record calls unfinished."""
+    if job.status not in WORKING:
+        return "over"
+    mine = [n for n in notices if n.thread_id == job.thread_id and n.received_at >= job.since]
+    if not mine:
+        return "working" if now - job.since <= STALE_AFTER else "over"
+    last = max(mine, key=lambda n: n.id)
+    if last.status == "check_in":
+        return "paused"
+    if last.status == "interrupted":
+        return "working" if now - last.received_at <= STALE_AFTER else "over"
+    return "over"
+
+
+def count(jobs: Iterable[JobRow], notices: Iterable[NoticeRow], wakeups_running: int,
+          approvals_waiting: int, now: datetime) -> Signals:
+    notices = list(notices)
+    states = [job_state(j, notices, now) for j in jobs]
+    working = states.count("working") + max(0, int(wakeups_running))
+    waiting = states.count("paused") + max(0, int(approvals_waiting))
+    return Signals(jobs=min(MAX_JOBS, working), attn=waiting)
+
+
+def _stamp(value) -> datetime | None:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+class PostgresSignalSource:
+    """Reads the four things the counts are made of. One short connection per read."""
+
+    def __init__(self, database_url: str, owner: str = ""):
+        self.database_url, self.owner = database_url, str(owner or "")
+
+    def _connect(self):
+        import psycopg
+
+        return psycopg.connect(self.database_url, connect_timeout=5, options="-c statement_timeout=5000")
+
+    def read(self, now: datetime) -> Signals:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT task->>'thread_id', task->>'status', task->>'last_updated_at', task->>'created_at', "
+                "updated_at FROM v2_home_tasks WHERE task->>'status' = ANY(%s)", (list(WORKING),)).fetchall()
+            jobs = [JobRow(thread_id=str(r[0]), status=str(r[1]), since=_stamp(r[2]) or _stamp(r[3]) or r[4])
+                    for r in rows if r[0]]
+            notices: list[NoticeRow] = []
+            if jobs:
+                found = conn.execute(
+                    "SELECT id, thread_id, status, received_at FROM v2_home_notices WHERE thread_id = ANY(%s)",
+                    (sorted({j.thread_id for j in jobs}),)).fetchall()
+                notices = [NoticeRow(id=r[0], thread_id=str(r[1]), status=str(r[2]), received_at=r[3])
+                           for r in found]
+            # A wake-up being run holds a claim until it ends (released) or its claim runs out.
+            wakeups = conn.execute("SELECT count(*) FROM v2_wakeups WHERE claimed_until > %s", (now,)).fetchone()[0]
+            # His to answer: addressed to no one in particular (the owner's own), or to him by id.
+            approvals = conn.execute(
+                "SELECT count(*) FROM v2_approvals WHERE status = 'pending' AND expires_at > %s "
+                "AND (approvers IS NULL OR %s = ANY(approvers))", (now, self.owner)).fetchone()[0]
+        return count(jobs, notices, wakeups, approvals, now)
+
+
+class DeskSignals:
+    """tick() reads the counts and posts them when they changed or the heartbeat is due. A read or
+    a post that fails changes nothing and is tried again next tick: after a failed post the next
+    tick sends again, so the desktop never keeps a number the brain has moved on from."""
+
+    def __init__(self, url: str, read: Callable[[datetime], Signals], *, post: Callable[[str, dict], None] | None = None,
+                 clock: Callable[[], datetime] | None = None, tick_s: float = TICK_S,
+                 heartbeat_s: float = HEARTBEAT_S):
+        self.url, self.read = url, read
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.tick_s, self.heartbeat_s = tick_s, heartbeat_s
+        self._post = post or self._http_post
+        self._client = None
+        self._sent: Signals | None = None
+        self._sent_at: datetime | None = None
+        self._stop = threading.Event()
+
+    def _http_post(self, url: str, body: dict) -> None:
+        if self._client is None:
+            import httpx
+
+            self._client = httpx.Client(timeout=2.0)
+        self._client.post(url, json=body).raise_for_status()
+
+    def tick(self) -> str:
+        """"sent", "same" (nothing new and the heartbeat isn't due) or "failed"."""
+        now = self.clock()
+        try:
+            signals = self.read(now)
+        except Exception as e:
+            log.warning("desk signals: couldn't read the counts (%s)", type(e).__name__)
+            return "failed"
+        due = self._sent_at is None or (now - self._sent_at).total_seconds() >= self.heartbeat_s
+        if signals == self._sent and not due:
+            return "same"
+        try:
+            self._post(self.url, signals.body())
+        except Exception as e:
+            log.debug("desk signals: the desktop didn't take them (%s)", type(e).__name__)
+            self._sent, self._sent_at = None, None
+            return "failed"
+        if signals != self._sent:
+            log.info("desk signals: jobs=%d attn=%d", signals.jobs, signals.attn)
+        self._sent, self._sent_at = signals, now
+        return "sent"
+
+    def run_forever(self) -> None:  # pragma: no cover - thin loop over tick
+        log.info("desk signals armed | every %ss", self.tick_s)
+        while not self._stop.is_set():
+            try:
+                self.tick()
+            except Exception:
+                log.warning("desk signals tick failed", exc_info=True)
+            self._stop.wait(self.tick_s)
+
+    def start(self) -> threading.Thread:  # pragma: no cover - live only
+        t = threading.Thread(target=self.run_forever, name="desk-signals", daemon=True)
+        t.start()
+        return t
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def desk_signals_for(settings) -> DeskSignals | None:
+    """None unless armed: the mirror listener's address, a database, and desk_signals left on."""
+    url = getattr(settings, "panel_mirror_url", None)
+    if not url or not getattr(settings, "desk_signals", True) or not getattr(settings, "database_url", None):
+        return None
+    source = PostgresSignalSource(settings.database_url, str(getattr(settings, "owner_person_id", "") or ""))
+    return DeskSignals(str(url), source.read)

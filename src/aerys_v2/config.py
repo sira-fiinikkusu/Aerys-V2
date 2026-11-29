@@ -654,6 +654,10 @@ class Settings(BaseSettings):
     # level. Asked of Home Assistant on the pusher's thread, only when she speaks; needs
     # ha_token. False = the mirror gets state and words only.
     panel_mirror_audio: bool = False
+    # With the mirror, also send it two counts (desk_signals.py; owner ask 2026-11-28): how many things
+    # she is working on (home jobs, wake-ups) and how many wait on him (approvals, a home job paused
+    # at a check-in). Counts only. False = the mirror gets no counts.
+    desk_signals: bool = True
     # Her circadian rhythm (owner ask 2026-07-19): the --serve container runs a
     # presence watcher that darkens the panel when this occupancy entity goes
     # off AND the listed lights are out (the vacancy automation's fingerprint),
