@@ -42,6 +42,16 @@ def _arm_live_reflex(settings, reflex, router, action_graph=None):
 log = logging.getLogger("aerys_v2")
 
 
+def _desk_away_fn(settings):
+    """None when switched off (DESK_AWAY=false) or without the desk door's key: the route then answers
+    "not armed"."""
+    if not getattr(settings, "desk_away", True) or getattr(settings, "desk_token", None) is None:
+        return None
+    from aerys_v2.desk_away import away_for
+
+    return away_for(settings)
+
+
 def main() -> None:
     health = (
         "--health" in sys.argv
@@ -364,6 +374,8 @@ def main() -> None:
                 # His typed line at his desk: its own door, its own key.
                 desk_token=(settings.desk_token.get_secret_value()
                             if settings.desk_token is not None else None),
+                # "While you were out" on his desktop (desk_away.py): read-only, behind the desk key.
+                desk_away_fn=_desk_away_fn(settings),
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),
