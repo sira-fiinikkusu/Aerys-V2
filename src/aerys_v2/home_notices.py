@@ -510,6 +510,13 @@ class HomeNotices:
             if self.close_record is not None:
                 self._queue_closes(seen)
 
+    @staticmethod
+    def _notice(text: str) -> str:
+        """A line the house sends in her place, marked as that (she asked; the owner agreed 11/29)."""
+        from aerys_v2.kael_line import DELIVERY_MARK
+
+        return text if str(text).startswith(DELIVERY_MARK) else DELIVERY_MARK + str(text)
+
     def _about(self, job: Job) -> str:
         task = about(plain_task(job.task))
         return f": {task}" if task else ""
@@ -539,8 +546,8 @@ class HomeNotices:
                 if told_lost:
                     self.store.handled(notice.id, now, "the rewrite failed; he was already told none came")
                     return "sent back"
-                return self._plans.setdefault(notice.id, (REWRITE_LOST.format(about=self._about(job)), "",
-                                                          "the rewrite failed"))
+                return self._plans.setdefault(
+                    notice.id, (self._notice(REWRITE_LOST.format(about=self._about(job))), "", "the rewrite failed"))
             return None
         if not str(job.result or "").strip():
             return None                              # no report could be read: the old way
@@ -580,7 +587,7 @@ class HomeNotices:
                 # it on this pass still gets it on a later one (_lost_rewrites), and it is never taken
                 # for a rewrite that was asked for.
                 self.store.handled(notice.id, now, NOT_SENT_BACK)
-            plan = (WITHHELD.format(about=self._about(job)), "", "withheld")
+            plan = (self._notice(WITHHELD.format(about=self._about(job))), "", "withheld")
         else:
             text, did, how = "", [], "her own turn"
             spoken = self._text_to(notice) is None      # no text surface on record: it may be said aloud
@@ -596,7 +603,8 @@ class HomeNotices:
                 text = plain_for_voice(text).strip() or text        # it may be said aloud: no markup
             if not text or _HOLD.match(text):
                 how = "the old line: her turn gave nothing"
-                text = self._headline(notice, job)      # the side call, or the plain line: never silence
+                # The side call, or the plain line: never silence. Not her own words, and marked so.
+                text = self._notice(self._headline(notice, job))
             log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
             detail = clip_report(job.result, TEXT_REPORT_CHARS)
             if did:
@@ -604,6 +612,14 @@ class HomeNotices:
             plan = (text, detail, how)
         self._plans[notice.id] = plan
         return plan
+
+    def _told_old_way(self, notice: Notice, job: Job) -> str:
+        """The old line. With a job's report-back armed (#276), a FINISHED job told this way is a line
+        she did not write (her report could not be screened or read), so it is marked as a delivery
+        notice. A job that did not finish, or a check-in, keeps its fixed words as before; and with the
+        switch off nothing here changes."""
+        line = self._headline(notice, job)
+        return self._notice(line) if self.returns is not None and notice.status == "success" else line
 
     def _lost_rewrites(self) -> None:
         """A report sent back for a rewrite that never came: he is still told the job finished. And a
@@ -615,7 +631,7 @@ class HomeNotices:
                 if not self.desk.store.decided(key, EPOCH):
                     text_to = self._text_to(notice)
                     self.desk.reach_out(ReachEvent(
-                        source=SOURCE, topic=TOPIC, headline=WITHHELD.format(about=""), owed=True,
+                        source=SOURCE, topic=TOPIC, headline=self._notice(WITHHELD.format(about="")), owed=True,
                         dedupe_key=key, text_only=text_to is not None, text_to=text_to))
                 self.store.handled(notice.id, now, "desk: told it was withheld")
         except Exception:
@@ -631,7 +647,7 @@ class HomeNotices:
                 if not self.desk.store.decided(key, EPOCH):          # told once, ever
                     text_to = self._text_to(notice)
                     self.desk.reach_out(ReachEvent(
-                        source=SOURCE, topic=TOPIC, headline=REWRITE_LOST.format(about=""), owed=True,
+                        source=SOURCE, topic=TOPIC, headline=self._notice(REWRITE_LOST.format(about="")), owed=True,
                         dedupe_key=key, text_only=text_to is not None, text_to=text_to))
                 self.store.handled(notice.id, now, SENT_BACK_LOST)
             except Exception:
@@ -730,7 +746,7 @@ class HomeNotices:
             text_to = self._text_to(notice)
             try:
                 outcome = self.desk.reach_out(ReachEvent(
-                    source=SOURCE, topic=TOPIC, headline=plan[0] if plan is not None else self._headline(notice, job),
+                    source=SOURCE, topic=TOPIC, headline=plan[0] if plan is not None else self._told_old_way(notice, job),
                     detail=detail, owed=True,
                     dedupe_key=key, text_only=text_to is not None, text_to=text_to))
             except Exception:

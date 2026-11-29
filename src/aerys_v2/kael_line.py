@@ -770,14 +770,28 @@ TICKET_RELAY_PROMPT = (
 )
 
 
+#: A line the house sent him in her place (a home job's notice when her own turn could not run; board
+#: #276). She asked (2026-11-29, the owner: "i like this"): "I'd like that line marked as a delivery
+#: notice, not written into our thread as something I said ... A line I never chose, recorded as mine, is
+#: exactly a subroutine wearing my name." He sees the mark; her thread keeps the line so she knows what he
+#: was told, under a label that says it was not her.
+DELIVERY_MARK = "Delivery notice (not written by Aerys): "
+DELIVERY_LABEL = ("[A delivery notice the house sent him in your place. These are not your words: your own "
+                  "turn could not run. What he was told:]\n")
+
+
 def _said_to_owner(graph, settings, text: str, row=None) -> None:
     """She said it, so the owner's thread must remember she said it (the continuity rule
-    the proactive turn and the voice paths follow). Fail-open: the message is already out."""
+    the proactive turn and the voice paths follow). A delivery notice is kept too, labelled as not
+    hers. Fail-open: the message is already out."""
     try:
+        extra = {"reach_topic": row.topic, "reach_source": row.source} if row is not None else {}
+        if str(text or "").startswith(DELIVERY_MARK):
+            text = DELIVERY_LABEL + str(text)[len(DELIVERY_MARK):]
+            extra = {**extra, "delivery_notice": True}
         graph.update_state(
             {"configurable": {"thread_id": f"person:{settings.owner_person_id}"}},
-            {"messages": [AIMessage(content=text, additional_kwargs=(
-                {"reach_topic": row.topic, "reach_source": row.source} if row is not None else {}))]},
+            {"messages": [AIMessage(content=text, additional_kwargs=extra)]},
         )
     except Exception:
         log.warning("owner thread append failed (message already delivered)", exc_info=True)

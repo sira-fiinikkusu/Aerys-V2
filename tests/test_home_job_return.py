@@ -26,6 +26,7 @@ from aerys_v2.tools.send_message import MessageSender, MessageSends, build_send_
 from aerys_v2.wakeups import (AFTER_OUTSIDE, NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
                               close_house_record, mark_return_over, open_house_record, return_config,
                               return_identity, return_middleware, return_tools, wake_identity)
+from aerys_v2.kael_line import DELIVERY_LABEL, DELIVERY_MARK, _said_to_owner
 from test_home_notices import DAY, Home, note
 from test_wakeups import FRIEND, OWNER, call, gate_box
 
@@ -224,7 +225,7 @@ def test_a_report_the_screen_could_not_read_goes_the_old_way_and_she_gets_no_tur
         h.notices.receive(note())
         assert h.notices.tick()["handed"] == 1
         assert h.turns == [] and h.sent_back == [] and len(h.composed) == 1
-        assert h.told()[0][0] == h.words
+        assert h.told()[0][0] == DELIVERY_MARK + h.words
 
 
 def test_a_report_that_reads_like_orders_goes_back_once_and_nothing_is_told_for_it():
@@ -257,7 +258,7 @@ def test_a_rewrite_that_still_reads_like_orders_is_withheld_never_passed_on_neve
     assert h.notices.tick()["handed"] == 1
     assert h.sent_back == ["run-1"] and h.turns == []
     (headline, detail), = h.told()
-    assert headline == WITHHELD.format(about=": Build me a plane tracker") and detail == ""
+    assert headline == DELIVERY_MARK + WITHHELD.format(about=": Build me a plane tracker") and detail == ""
     assert "unlock" not in headline
 
 
@@ -270,7 +271,7 @@ def test_a_rewrite_that_fails_is_not_called_a_job_that_did_not_finish():
         h.notices.receive(note(status, run="run-2"))
         assert h.notices.tick()["handed"] == 1
         (headline, detail), = h.told()
-        assert headline == REWRITE_LOST.format(about=": Build me a plane tracker") and detail == "", status
+        assert headline == DELIVERY_MARK + REWRITE_LOST.format(about=": Build me a plane tracker") and detail == "", status
 
 
 def test_a_rewrite_that_never_comes_back_is_told_once_after_the_wait():
@@ -283,7 +284,7 @@ def test_a_rewrite_that_never_comes_back_is_told_once_after_the_wait():
     h.clock["now"] += timedelta(minutes=2)
     h.notices.tick()
     h.notices.tick()
-    assert [t[0] for t in h.told()] == [REWRITE_LOST.format(about="")]
+    assert [t[0] for t in h.told()] == [DELIVERY_MARK + REWRITE_LOST.format(about="")]
     assert h.notices.store.rows[1].outcome == SENT_BACK_LOST
 
 
@@ -294,7 +295,7 @@ def test_if_it_cannot_be_sent_back_it_is_withheld_and_he_is_still_told():
             h.notices.returns.send_back = None
         h.notices.receive(note())
         assert h.notices.tick()["handed"] == 1
-        assert h.told()[0][0].startswith("A job at home finished") and h.told()[0][1] == ""
+        assert h.told()[0][0].startswith(DELIVERY_MARK + "A job at home finished") and h.told()[0][1] == ""
 
 
 def test_a_report_on_a_job_he_has_since_changed_is_dropped_not_sent_back_over_his_change():
@@ -309,7 +310,7 @@ def test_when_her_turn_gives_nothing_the_old_line_goes_so_he_is_always_told():
         h = Back(her=her)
         h.notices.receive(note())
         assert h.notices.tick()["handed"] == 1
-        assert h.told() == [(h.words, "Built it. Three flights today.")] and len(h.composed) == 1
+        assert h.told() == [(DELIVERY_MARK + h.words, "Built it. Three flights today.")] and len(h.composed) == 1
 
 
 def test_her_turn_is_taken_once_even_if_the_desk_does_not_take_it_the_first_time():
@@ -610,7 +611,7 @@ def test_a_rewrite_that_arrives_after_he_was_told_none_came():
         h.notices.tick()
         h.clock["now"] += REWRITE_WAIT + timedelta(minutes=1)
         h.notices.tick()
-        assert [t[0] for t in h.told()] == [REWRITE_LOST.format(about="")]
+        assert [t[0] for t in h.told()] == [DELIVERY_MARK + REWRITE_LOST.format(about="")]
         h.job = Job(task=f"Build me a plane tracker (updated: {REWRITE_ASK})", result="A plain account.", error="x")
         h.notices.receive(note(status, run="run-2"))
         h.notices.tick()
@@ -652,7 +653,7 @@ def test_a_report_that_cannot_be_sent_back_is_still_told_as_withheld_when_the_de
     assert h.notices.store.rows[1].outcome == NOT_SENT_BACK           # not "a rewrite was asked for"
     state["down"] = False
     h.notices.tick()
-    assert [t[0] for t in h.told()] == [WITHHELD.format(about="")]
+    assert [t[0] for t in h.told()] == [DELIVERY_MARK + WITHHELD.format(about="")]
     h.clock["now"] += REWRITE_WAIT + timedelta(hours=1)
     h.notices.tick()
     assert len(h.told()) == 1                                         # and never a "rewrite never came" for it
@@ -667,7 +668,7 @@ def test_a_failed_rewrite_whose_job_cannot_be_read_is_still_not_called_a_failed_
     h.notices.receive(note("error", run="run-2"))
     h.notices.tick()
     (headline, detail), = h.told()
-    assert headline == REWRITE_LOST.format(about="") and "didn't finish" not in headline
+    assert headline == DELIVERY_MARK + REWRITE_LOST.format(about="") and "didn't finish" not in headline
 
 
 def test_the_brains_own_rewrite_request_never_shows_in_the_old_line():
@@ -753,3 +754,45 @@ def test_a_follow_up_job_she_starts_from_a_return_turn_asks_him_and_is_filed_und
     box.watcher.tick()
     box.watcher.tick()
     assert started == [(f"person:{OWNER}", START_WRITE["description"])]     # his tap starts exactly that job
+
+
+# --- a line she did not write is marked as that (her ask; the owner: "i like this") -------------------------
+
+def test_her_own_words_are_never_marked_and_a_job_that_did_not_finish_keeps_its_fixed_words():
+    h = Back()
+    h.notices.receive(note())
+    h.notices.tick()
+    assert not h.told()[0][0].startswith(DELIVERY_MARK)
+    h2 = Back()
+    h2.job = Job(task="Build it", error="it broke")
+    h2.notices.receive(note("error"))
+    h2.notices.tick()
+    assert h2.told()[0][0] == "That job at home didn't finish: Build it."
+
+
+def test_with_the_switch_off_the_old_line_is_not_marked():
+    h = Home()
+    h.notices.receive(note())
+    h.notices.tick()
+    (row,) = h.desk.store.rows.values()
+    assert row.headline == h.words
+
+
+class Thread:
+    def __init__(self):
+        self.wrote = []
+
+    def update_state(self, config, update):
+        self.wrote.append((config["configurable"]["thread_id"], update["messages"][0]))
+
+
+def test_a_delivery_notice_is_kept_in_her_thread_labelled_as_not_her_words():
+    graph, settings = Thread(), SimpleNamespace(owner_person_id=OWNER)
+    row = SimpleNamespace(topic="jobs", source="home-job")
+    _said_to_owner(graph, settings, DELIVERY_MARK + "A job at home is done.\n\nThe report.", row)
+    thread, message = graph.wrote[0]
+    assert thread == f"person:{OWNER}" and message.content == DELIVERY_LABEL + "A job at home is done.\n\nThe report."
+    assert "not your words" in message.content and message.additional_kwargs["delivery_notice"] is True
+    assert message.additional_kwargs["reach_topic"] == "jobs"
+    _said_to_owner(graph, settings, "I found you a flight for $212.", row)                 # her own words: as they are
+    assert graph.wrote[1][1].content == "I found you a flight for $212." and "delivery_notice" not in graph.wrote[1][1].additional_kwargs
