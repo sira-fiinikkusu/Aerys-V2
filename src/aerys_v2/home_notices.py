@@ -591,8 +591,10 @@ class HomeNotices:
         else:
             text, did, how = "", [], "her own turn"
             spoken = self._text_to(notice) is None      # no text surface on record: it may be said aloud
+            marks: list = []
             try:
-                text, did = self.returns.turn(notice, job, report, spoken)
+                got = self.returns.turn(notice, job, report, spoken)
+                text, did, marks = got[0], got[1], (list(got[2]) if len(got) > 2 else [])
             except Exception as e:
                 log.warning("home notice %s: her own turn failed (%s); the old line goes", notice.id,
                             type(e).__name__)
@@ -601,6 +603,8 @@ class HomeNotices:
                 from aerys_v2.kael_line import plain_for_voice
 
                 text = plain_for_voice(text).strip() or text        # it may be said aloud: no markup
+            if text and marks and not _HOLD.match(text):
+                how = "her own turn; " + ", ".join(marks)      # the honesty check's marks, kept with the outcome
             if not text or _HOLD.match(text):
                 how = "the old line: her turn gave nothing"
                 # The side call, or the plain line: never silence. Not her own words, and marked so.
@@ -1014,6 +1018,16 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
                 last = messages[-1] if messages else None
                 box["text"] = (_reply_text(last) if isinstance(last, AIMessage)
                                and not getattr(last, "tool_calls", None) else "")
+                if box["text"].strip():
+                    # The honesty check on what she is about to tell him (11/29). It can only change her
+                    # words, never run a tool, and a failure in it leaves her words as they were.
+                    try:
+                        box["text"], box["marks"] = return_checked(
+                            action_graph, graph, seed, config, job.task, box["text"], messages[len(seed):])
+                    except Exception as e:  # noqa: BLE001 -- the check never costs him her answer
+                        log.warning("home job return: the honesty check failed (%s); her words go as they were",
+                                    type(e).__name__)
+                        box["marks"] = [RETURN_UNCHECKED]
             except Exception as e:
                 box["err"] = e
 
@@ -1025,13 +1039,69 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
         if worker.is_alive():
             mark_return_over(thread)                # and nothing it still tries raises a button or runs a tool
             log.warning("home job return: her own turn passed %ds; the old line goes", int(RETURN_WALL_S))
-            return "", did
+            return "", did, []
         if "err" in box:
             log.warning("home job return: her own turn failed (%s); the old line goes", type(box["err"]).__name__)
-            return "", did
-        return box.get("text", ""), did
+            return "", did, []
+        return box.get("text", ""), did, list(box.get("marks") or [])
 
     return turn
+
+
+#: Marks on a job-return turn, kept with the notice's outcome and in the log (this turn writes no turn row).
+RETURN_UNCHECKED = "judge_unavailable"
+RETURN_CORRECTED = "honesty_corrected"
+RETURN_SURVIVED = "honesty_survived"
+#: What her words-only second pass is told. The job's own results stay hers to tell: only what she said she
+#: did or checked herself, now, beyond the job, has to go or be said as not done.
+RETURN_CORRECTION = (
+    "Your answer said you did or checked something yourself just now, beyond what your home body's report "
+    "covers, or that you are about to, and this turn's tool results don't show it. Answer again in words only. "
+    "Everything the report says was done on the job is still yours to tell, as you told it. Leave out anything "
+    "you said you did or checked yourself just now that isn't listed above as done, or say plainly that it "
+    "isn't done. You can't do anything more in this reply."
+)
+RETURN_HEARD_CORRECTION = (
+    "Your answer said you heard a sound. You have no audio input, so nothing can back that. Answer again in "
+    "words only, from the report and from what is listed above as done, without saying you heard anything. "
+    "You can't do anything more in this reply."
+)
+
+
+def return_checked(action_graph, graph, seed: list, config: dict, task: str, text: str, ran: list) -> tuple:
+    """(her words, marks) after the honesty judge has looked at a job-return reply (honesty_judge.returned).
+    Unsure or unavailable: her words go as they are, with the mark. Correct: ONE more pass, words only
+    (graph.reply_only: no tools bound), with what this turn's own calls did listed for her; the judge looks
+    again, and a claim that survives goes out marked, as on a typed turn. `ran` is this turn's messages
+    only, so nothing from his earlier conversation counts as done now."""
+    from aerys_v2.honesty_judge import CORRECT, UNAVAILABLE, UNSURE
+    from aerys_v2.service import _one_loop_done_note, _one_loop_receipts, _reply_text
+
+    judge = getattr(action_graph, "honesty_judge", None)
+    if judge is None or not hasattr(judge, "returned"):
+        return text, [RETURN_UNCHECKED]
+    receipts = _one_loop_receipts(ran)
+    verdict = judge.returned(task, text, receipts)
+    if verdict.outcome in (UNSURE, UNAVAILABLE):
+        return text, [verdict.outcome]
+    if verdict.outcome != CORRECT:
+        return text, []
+    log.info("home job return: the honesty judge asks for a words-only correction (%s)", "; ".join(verdict.reasons))
+    note = RETURN_HEARD_CORRECTION if verdict.heard else RETURN_CORRECTION
+    again = graph.reply_only(seed, {**config, "configurable": {
+        **config["configurable"], "one_loop_correction": note, "one_loop_done": _one_loop_done_note(receipts)}})
+    new = _reply_text(again).strip()
+    if not new:
+        return text, [RETURN_SURVIVED]              # the second pass said nothing: her first words, marked
+    second = judge.returned(task, new, receipts)
+    marks = [RETURN_CORRECTED]
+    if second.outcome == CORRECT:
+        log.warning("home job return: the claim survived the correction (%s); sent with the mark",
+                    "; ".join(second.reasons))
+        marks.append(RETURN_SURVIVED)
+    elif second.outcome in (UNSURE, UNAVAILABLE):
+        marks.append(second.outcome)
+    return new, marks
 
 
 def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Job, datetime], str] | None:

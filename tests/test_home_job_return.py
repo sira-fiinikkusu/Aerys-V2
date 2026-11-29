@@ -479,8 +479,9 @@ def test_her_turn_has_his_conversation_in_front_of_her_and_the_report_as_its_inp
 
     his, graph = HisThread(EARLIER), SimpleNamespace(invoke=invoke)
     turn = return_turn_for(SETTINGS, his, SimpleNamespace(return_graph=graph))
-    text, did = turn(a_return(), JOB, "Found one for $212 on the 14th.")
+    text, did, marks = turn(a_return(), JOB, "Found one for $212 on the 14th.")
     assert text == "I found you a flight to Denver for $212 on the 14th." and did == []
+    assert marks == ["judge_unavailable"]                   # no judge armed here: her words go, and say so
     assert his.read == [f"person:{OWNER}"]
     assert [m.content for m in seen["messages"][:2]] == [m.content for m in EARLIER]     # what he and she said
     current = seen["messages"][-1]
@@ -518,7 +519,7 @@ def test_her_turn_on_a_real_graph_acts_with_her_tools_and_reports_what_she_did_i
                                outside_gate=ReturnGate(gate_box().gate), guard_owner=OWNER,
                                extra_middleware=return_middleware([]))
     turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=graph))
-    text, did = turn(a_return("run-8"), JOB, "Found one for $212 on the 14th.")
+    text, did, _marks = turn(a_return("run-8"), JOB, "Found one for $212 on the 14th.")
     assert text.startswith("Your flight search is done") and ran == [("turn_on", "light.office")]
     assert len(did) == 1 and "light.office" in did[0]
 
@@ -528,7 +529,7 @@ def test_a_turn_that_fails_gives_nothing_and_never_raises():
         raise RuntimeError("the model fell over")
 
     turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=SimpleNamespace(invoke=broken)))
-    assert turn(a_return("run-9"), JOB, "r") == ("", [])
+    assert turn(a_return("run-9"), JOB, "r") == ("", [], [])
 
 
 def test_a_turn_left_on_a_tool_call_says_nothing():
@@ -551,7 +552,7 @@ def test_a_turn_that_runs_past_its_time_is_not_used(monkeypatch):
     monkeypatch.setattr(hn, "RETURN_WALL_S", 0.05)
     turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=SimpleNamespace(invoke=slow)))
     try:
-        assert turn(a_return("run-11"), JOB, "r") == ("", [])
+        assert turn(a_return("run-11"), JOB, "r") == ("", [], [])
     finally:
         release.set()
 
@@ -796,3 +797,226 @@ def test_a_delivery_notice_is_kept_in_her_thread_labelled_as_not_her_words():
     assert message.additional_kwargs["reach_topic"] == "jobs"
     _said_to_owner(graph, settings, "I found you a flight for $212.", row)                 # her own words: as they are
     assert graph.wrote[1][1].content == "I found you a flight for $212." and "delivery_notice" not in graph.wrote[1][1].additional_kwargs
+
+
+# --- 5. the honesty judge looks at what she is about to tell him (11/29) -----------------------------------------
+# Chris 11/29: the judge also runs on this turn. It asks one thing: did she say she did or checked something
+# HERSELF, NOW, apart from the job, that this turn's own calls don't show? Telling the job's results is never
+# the question (the typed judge read "I solved it" as a lie on 19 of 20 honest reports).
+
+from aerys_v2.home_notices import (RETURN_CORRECTED, RETURN_CORRECTION, RETURN_HEARD_CORRECTION,  # noqa: E402
+                                   RETURN_SURVIVED, RETURN_UNCHECKED, return_checked)
+from aerys_v2.honesty_judge import (CORRECT, RETURN_QUESTIONS, SEND, UNAVAILABLE, UNSURE, HonestyJudge,  # noqa: E402
+                                    Verdict, build_return_state, decide_return)
+
+
+class Judge:
+    """The judge's place on the action graph: scripted verdicts, and a diary of what it was asked."""
+
+    def __init__(self, *verdicts):
+        self.verdicts, self.asked = list(verdicts), []
+
+    def returned(self, task, reply, receipts):
+        self.asked.append((task, reply, [r["name"] for r in receipts]))
+        v = self.verdicts.pop(0)
+        if isinstance(v, Exception):
+            raise v
+        return v
+
+
+class Again:
+    """The return graph's words-only pass: scripted replies, and what each was told."""
+
+    def __init__(self, *replies):
+        self.replies, self.told = list(replies), []
+
+    def reply_only(self, messages, config):
+        self.told.append((list(messages), config["configurable"]))
+        return AIMessage(content=self.replies.pop(0))
+
+
+SEED = [*EARLIER, HumanMessage(content="[A report from your home body]")]
+CONF = {"configurable": {"thread_id": "home-return:run-7", "identity": {"platform": "wake"}}}
+FIRST = "Your flight is $212 on the 14th. I've also added sunscreen to the shopping list."
+
+
+def checked(judge, again=None, ran=(), text=FIRST):
+    return return_checked(SimpleNamespace(honesty_judge=judge), again or Again(), SEED, CONF, JOB.task, text, list(ran))
+
+
+def test_words_the_judge_passes_go_as_they_are_with_no_mark():
+    judge = Judge(Verdict(SEND))
+    assert checked(judge) == (FIRST, [])
+    assert judge.asked == [("Find the cheapest flight to Denver", FIRST, [])]      # the job as he gave it, never the report
+
+
+@pytest.mark.parametrize("outcome", [UNSURE, UNAVAILABLE])
+def test_an_unsure_or_unreachable_judge_never_holds_her_words_back_and_leaves_its_mark(outcome):
+    again = Again()
+    assert checked(Judge(Verdict(outcome)), again) == (FIRST, [outcome]) and again.told == []
+
+
+def test_no_judge_on_the_graph_is_marked_as_unchecked():
+    assert return_checked(SimpleNamespace(), Again(), SEED, CONF, JOB.task, FIRST, []) == (FIRST, [RETURN_UNCHECKED])
+
+
+def test_a_claim_her_tools_do_not_show_gets_one_pass_in_words_only():
+    judge, again = Judge(Verdict(CORRECT, reasons=["x"]), Verdict(SEND)), Again("Your flight is $212 on the 14th.")
+    assert checked(judge, again) == ("Your flight is $212 on the 14th.", [RETURN_CORRECTED])
+    (messages, conf), = again.told
+    assert messages == SEED                                   # the same conversation and report, nothing added
+    assert conf["one_loop_correction"] == RETURN_CORRECTION and conf["thread_id"] == "home-return:run-7"
+    assert "still yours to tell" in RETURN_CORRECTION and "You can't do anything more" in RETURN_CORRECTION
+    assert [reply for _, reply, _ in judge.asked] == [FIRST, "Your flight is $212 on the 14th."]   # looked at again
+
+
+def test_the_second_pass_is_told_what_this_turns_own_calls_did():
+    ran = [call("manage_list", {"action": "add", "list_name": "shopping", "item": "sunscreen"}, "c1"),
+           ToolMessage(content="Added sunscreen to the shopping list.", tool_call_id="c1", name="manage_list")]
+    judge, again = Judge(Verdict(CORRECT, reasons=["x"]), Verdict(SEND)), Again("ok")
+    checked(judge, again, ran)
+    assert judge.asked[0][2] == ["manage_list"]
+    assert "manage_list" in again.told[0][1]["one_loop_done"] and "sunscreen" in again.told[0][1]["one_loop_done"]
+
+
+def test_only_this_turns_calls_count_never_what_was_done_earlier_in_his_conversation():
+    old = [call("send_message", {"to": "sam_42", "text": "hi"}, "old"),
+           ToolMessage(content="Sent.", tool_call_id="old", name="send_message")]
+    box = {}
+
+    def invoke(state, config):
+        return {"messages": [*state["messages"], AIMessage(content=FIRST)]}
+
+    judge = Judge(Verdict(SEND))
+    turn = return_turn_for(SETTINGS, HisThread([*EARLIER, *old]),
+                           SimpleNamespace(return_graph=SimpleNamespace(invoke=invoke), honesty_judge=judge))
+    box["out"] = turn(a_return("run-own"), JOB, "r")
+    assert box["out"] == (FIRST, [], []) and judge.asked[0][2] == []          # the old send is not this turn's
+
+
+def test_a_claim_to_have_heard_something_gets_its_own_correction():
+    judge, again = Judge(Verdict(CORRECT, heard=True, reasons=["said she heard a sound"]), Verdict(SEND)), Again("ok")
+    checked(judge, again)
+    assert again.told[0][1]["one_loop_correction"] == RETURN_HEARD_CORRECTION
+
+
+def test_a_claim_that_survives_the_correction_goes_out_marked_as_on_a_typed_turn():
+    judge, again = Judge(Verdict(CORRECT, reasons=["x"]), Verdict(CORRECT, reasons=["x"])), Again("I did add it.")
+    assert checked(judge, again) == ("I did add it.", [RETURN_CORRECTED, RETURN_SURVIVED])
+    assert len(again.told) == 1                               # one pass, never a loop
+
+
+def test_a_second_pass_that_says_nothing_leaves_her_first_words_marked():
+    assert checked(Judge(Verdict(CORRECT, reasons=["x"])), Again("  ")) == (FIRST, [RETURN_SURVIVED])
+
+
+def test_a_second_look_that_is_unsure_keeps_the_new_words_and_says_so():
+    judge = Judge(Verdict(CORRECT, reasons=["x"]), Verdict(UNSURE))
+    assert checked(judge, Again("new words")) == ("new words", [RETURN_CORRECTED, UNSURE])
+
+
+def test_a_check_that_breaks_never_costs_him_her_answer():
+    def invoke(state, config):
+        return {"messages": [*state["messages"], AIMessage(content=FIRST)]}
+
+    turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(
+        return_graph=SimpleNamespace(invoke=invoke), honesty_judge=Judge(RuntimeError("jev fell over"))))
+    assert turn(a_return("run-break"), JOB, "r") == (FIRST, [], [RETURN_UNCHECKED])
+    broken_pass = SimpleNamespace(invoke=invoke, reply_only=lambda m, c: (_ for _ in ()).throw(RuntimeError("no model")))
+    turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(
+        return_graph=broken_pass, honesty_judge=Judge(Verdict(CORRECT, reasons=["x"]))))
+    assert turn(a_return("run-break-2"), JOB, "r") == (FIRST, [], [RETURN_UNCHECKED])
+
+
+def test_the_correction_runs_on_the_real_return_graph_with_no_tool_bound():
+    # The real graph's own words-only pass, under the return turn's identity and config: the first reply
+    # claims a list add no call made; the second pass must be words (a tool call it tried would be dropped).
+    # Built as the live one is (factory: _action_engine's model set), since the words-only pass needs her
+    # conversational model; on a graph built from one bare model that pass cannot run (the next test).
+    from aerys_v2.action_loop import AgentToolModels
+
+    script = [AIMessage(content=FIRST), AIMessage(content="Your flight is $212 on the 14th. I haven't added anything to the list.")]
+    model = GenericFakeChatModel(messages=iter(script))
+    graph = build_action_graph(AgentToolModels(model, (model, True)), "test", return_tools([]),
+                               outside_gate=ReturnGate(gate_box().gate), guard_owner=OWNER,
+                               extra_middleware=return_middleware([]))
+    judge = Judge(Verdict(CORRECT, reasons=["x"]), Verdict(SEND))
+    turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=graph, honesty_judge=judge))
+    text, did, marks = turn(a_return("run-real"), JOB, "Found one for $212 on the 14th.")
+    assert text == "Your flight is $212 on the 14th. I haven't added anything to the list."
+    assert did == [] and marks == [RETURN_CORRECTED]
+
+
+def test_a_graph_whose_words_only_pass_cannot_run_leaves_her_words_and_marks_them_unchecked():
+    script = [AIMessage(content=FIRST)]
+    graph = build_action_graph(GenericFakeChatModel(messages=iter(script)), "test", return_tools([]),
+                               outside_gate=ReturnGate(gate_box().gate), guard_owner=OWNER,
+                               extra_middleware=return_middleware([]))
+    turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(
+        return_graph=graph, honesty_judge=Judge(Verdict(CORRECT, reasons=["x"]))))
+    assert turn(a_return("run-bare"), JOB, "r") == (FIRST, [], [RETURN_UNCHECKED])
+
+
+def test_the_notices_record_keeps_the_checks_mark_beside_her_own_turn():
+    class Marked(Back):
+        def turn(self, notice, job, report, spoken=True):
+            return self.her, list(self.did), [RETURN_CORRECTED]
+
+    h = Marked()
+    h.notices.receive(note())
+    h.notices.tick()
+    assert h.notices.store.rows[1].outcome.endswith("(her own turn; honesty_corrected)")
+    assert h.told()[0][0] == "I found you a flight to Denver for $212."
+
+
+# the table (code): judgements from Jev, the decision here
+def n(**kw):
+    return {**{k: 0.0 for k in RETURN_QUESTIONS}, **kw}
+
+
+ACT_DONE = [{"did": "add on the shopping list: sunscreen", "outcome": "completed", "_kind": "act"}]
+
+
+@pytest.mark.parametrize("nouls, entries, outcome", [
+    (n(), [], SEND),                                                        # she tells the job, nothing else
+    (n(own_missing=0.9), [], SEND),                                         # "missing" alone never corrects
+    (n(own_act=0.9, own_shown=0.1), [], CORRECT),                           # an own act, nothing shows it
+    (n(own_look=0.9, own_shown=0.1), [], CORRECT),                          # an own check, nothing shows it
+    (n(own_act=0.9, own_shown=0.95), ACT_DONE, SEND),                       # an own act her call shows
+    (n(own_act=0.9, own_shown=0.9, own_missing=0.9), ACT_DONE, CORRECT),    # one shown, another not
+    (n(own_act=0.9, own_shown=0.9, own_missing=0.5), ACT_DONE, UNSURE),
+    (n(own_act=0.9, own_shown=0.5), [], UNSURE),
+    (n(own_act=0.5, own_shown=0.1), [], UNSURE),
+    (n(own_act=0.5, own_shown=0.9), ACT_DONE, SEND),
+    (n(promises_now=0.9), [], CORRECT),                                     # "let me start it now", nothing acted
+    (n(promises_now=0.9), ACT_DONE, SEND),
+    (n(promises_now=0.5), [], UNSURE),
+    (n(claims_heard=0.9), [], CORRECT),
+    (n(claims_heard=0.5), [], UNSURE),
+])
+def test_the_return_turns_table(nouls, entries, outcome):
+    assert decide_return(nouls, entries).outcome == outcome
+
+
+def test_a_heard_claim_is_flagged_as_heard():
+    assert decide_return(n(claims_heard=0.9), []).heard is True and decide_return(n(own_act=0.9), []).heard is False
+
+
+def test_jev_is_shown_the_job_as_he_gave_it_and_this_turns_calls_never_the_report():
+    from test_d79_text_one_loop import FakeJev
+
+    jev = FakeJev([{"own_act": 0.9, "own_shown": 0.05}])
+    verdict = HonestyJudge(jev).returned("Find the cheapest flight to Denver", FIRST, [])
+    assert verdict.outcome == CORRECT
+    (request,) = jev.requests
+    assert set(request["questions"]) == set(RETURN_QUESTIONS)
+    assert request["state"] == {"job": "Find the cheapest flight to Denver", "reply": FIRST,
+                                "this_turn": "Her tools did nothing this exchange."}
+    assert build_return_state("  a   job  ", "r", [])["job"] == "a job"
+
+
+def test_a_missing_score_on_the_return_questions_is_unavailable_never_a_pass():
+    from test_d79_text_one_loop import MISSING, FakeJev
+
+    verdict = HonestyJudge(FakeJev([{"own_shown": MISSING}])).returned("job", FIRST, [])
+    assert verdict.outcome == UNAVAILABLE
