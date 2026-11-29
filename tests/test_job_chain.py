@@ -272,3 +272,58 @@ def test_her_note_says_what_she_may_do_on_this_turn_and_never_that_a_running_job
     assert FOLLOW_UPS_OPEN.format(left=2) in opened and "say that it is running" in opened
     assert FOLLOW_UPS_SHUT in shut and FOLLOW_UPS_SHUT in return_note(0)
     assert "{" not in opened and "{" not in shut and "anything that reaches other people waits for his tap" in opened
+
+
+# --- three rules a deliberate break showed were not pinned (11/29 mutation check) ------------------------------
+
+def test_at_the_ceiling_the_gate_does_not_even_try_the_direct_path(turn):
+    """At the ceiling nothing may be let through AND nothing queued may be retired on the way to asking him:
+    the direct path withdraws a queued twin of the same request, which would cancel a card he has not tapped."""
+    t = turn(records=[record(**{ASKED_ON: "discord"}), {**record("f1"), CHAIN_ROOT: "root-1", CHAIN_STEPS: CHAIN_MAX}])
+    tried = []
+    real = t.box.gate._direct
+    t.box.gate._direct = lambda name, args: tried.append(name) or real(name, args)
+    assert t.left == 0 and t.call(START, FOLLOW) == ("waits for his tap", 1) and tried == []
+
+
+def test_his_tap_on_a_change_to_a_chained_job_begins_that_jobs_count_again(turn):
+    chained = {**record("f1", status="running"), CHAIN_ROOT: "root-1", CHAIN_STEPS: CHAIN_MAX, ASKED_ON: "discord"}
+    t = turn(records=[record(**{ASKED_ON: "discord"}), chained])
+    assert t.call(UPDATE, {"task_id": "f1", "message": "one more pass"}) == ("waits for his tap", 1)
+
+    def update(*, task_id, message, runtime):
+        return Command(update={"async_tasks": {task_id: {**record(task_id, status="running"), "run_id": "r-9"}}})
+
+    t.box.gate.executors[HOME_JOB] = home_job_executor(
+        SimpleNamespace(tools=[SimpleNamespace(name=UPDATE, func=update)]), t.ledger, OWNER)
+    t.box.tap()
+    t.box.watcher.tick()
+    row = t.rows()["f1"]
+    assert row["run_id"] == "r-9" and CHAIN_ROOT not in row and CHAIN_STEPS not in row     # his tap: a fresh count
+    assert row[ASKED_ON] == "discord" and t.ledger.chain_used(OWNER, "root-1") == 0
+
+
+def test_the_real_turn_opens_the_pass_while_it_runs_and_closes_it_when_it_ends():
+    from aerys_v2.home_notices import Job, return_turn_for
+    from test_home_job_return import EARLIER, SETTINGS, HisThread
+
+    ledger = MemoryHomeTaskLedger(clock=lambda: NOW)
+    ledger.save(OWNER, {"root-1": record(**{ASKED_ON: "discord"})})
+    seen = {}
+
+    def invoke(state, config):
+        thread = config["configurable"]["thread_id"]
+        seen.update(thread=thread, left=job_chain.left(thread), note=state["messages"][-1].content)
+        return {"messages": [*state["messages"], AIMessage(content="Done.")]}
+
+    turn_ = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=SimpleNamespace(invoke=invoke)), ledger)
+    notice = Notice(id=9, run_id="run-open", thread_id=JOB_THREAD, status="success", received_at=NOW)
+    job_chain.screened_clean("run-open")
+    assert turn_(notice, Job(task="Sort the photos", result="done"), "the report")[0] == "Done."
+    assert seen["thread"] == "home-return:run-open" and seen["left"] == CHAIN_MAX
+    assert FOLLOW_UPS_OPEN.format(left=CHAIN_MAX) in seen["note"]
+    assert job_chain.left("home-return:run-open") is None                 # closed with the turn
+    # the same turn for a report that was NOT screened clean: no pass, and she is told so
+    assert turn_(Notice(id=10, run_id="run-shut", thread_id=JOB_THREAD, status="success", received_at=NOW),
+                 Job(task="Sort the photos", result="done"), "the report")[0] == "Done."
+    assert seen["left"] is None and FOLLOW_UPS_SHUT in seen["note"]
