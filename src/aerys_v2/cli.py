@@ -278,7 +278,7 @@ def main() -> None:
             # runs chat-only, exactly as before tools existed.
             from aerys_v2.kael_line import reach_desk_for
 
-            reach_desk = reach_desk_for(settings, graph)
+            reach_desk = reach_desk_for(settings, graph, face_push=face_push)
             router = action_graph = guest_action_graph = None
             stack = action_stack_for(
                 settings, soul, room_context_fn=room_context,
