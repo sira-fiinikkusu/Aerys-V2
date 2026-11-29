@@ -122,12 +122,15 @@ def _answer(request, verdict, conf):
 
 
 def _owner_typed_on_discord(conf, gate):
-    """D62: this turn is the owner's own typed Discord message (hands_gate.asker decides who)."""
+    """D62: this turn is the owner's own typed message, on Discord or (2026-11-29, his ruling: "stuff
+    from this lane shouldnt require me to approve on discord") in her window on his own desktop.
+    hands_gate.asker decides who."""
     if gate is None:
         return False
     from aerys_v2.hands_gate import OWNER_TEXT, asker
+    from aerys_v2.state import is_desk_surface
     identity = conf.get('identity') or {}
-    return (str(identity.get('platform') or '').strip().lower() == 'discord'
+    return ((str(identity.get('platform') or '').strip().lower() == 'discord' or is_desk_surface(identity))
             and asker(identity, conf.get('thread_id', ''), gate.owner, gate.members) == OWNER_TEXT)
 
 

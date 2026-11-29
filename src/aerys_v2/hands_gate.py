@@ -135,6 +135,12 @@ def asker(identity, thread_id, owner_person_id, members=None) -> str:
         return OWNER_VOICE if strong else VOICE_UNSURE
     if str(ident.get("platform") or "").strip().lower() in TEXT_PLATFORMS:
         return OWNER_TEXT
+    if is_desk_surface(ident):
+        # The owner, 2026-11-29, on a card raised for a job he typed for in her window on his own desktop:
+        # "stuff from this lane shouldnt require me to approve on discord". The desk door has a key of its
+        # own, only that door can set this surface, and it is his words typed at his desk: his own typing,
+        # as his Discord DM is.
+        return OWNER_TEXT
     return OWNER_ASK        # his id, no voice, no Discord/Telegram account: an /ask caller (D17 Q4)
 
 

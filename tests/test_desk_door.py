@@ -251,12 +251,44 @@ def test_the_desk_prompt_is_typed_and_says_where_it_is_read():
 
 # --- what she will do and show there ------------------------------------------------------------------
 
-def test_an_approval_from_the_desk_is_an_ask_line_named_as_his_desk():
+def test_a_line_typed_at_his_desk_is_his_own_typing_like_his_discord_dm():
+    # The owner, 2026-11-29, on a card raised for a job he typed for in her window: "stuff from this lane
+    # shouldnt require me to approve on discord".
+    from aerys_v2.hands_gate import OWNER_TEXT
+
     thread = person_thread_key(OWNER)
-    assert asker(desk(), thread, OWNER) == OWNER_ASK          # the same strict line as any /ask caller
+    assert asker(desk(), thread, OWNER) == OWNER_TEXT
+    assert asker(desk(user_id="someone-else"), thread, OWNER) != OWNER_TEXT        # only him
+    assert asker({"user_id": OWNER}, thread, OWNER) == OWNER_ASK                   # a plain /ask caller: unchanged
+    assert asker({"user_id": OWNER, "surface": "lens"}, thread, OWNER) == OWNER_ASK
     assert _line(desk(), thread) == "your desk"
     assert _line({"user_id": OWNER}, thread) == "the panel or Sticky"
     assert _line({"user_id": OWNER, "surface": "lens"}, thread) == "the G2 lens"
+
+
+def test_a_home_job_he_types_for_at_his_desk_starts_without_a_card():
+    from test_hands_gate import OWNER as HIM, START_WRITE, Box
+
+    b = Box()
+    thread = person_thread_key(HIM)
+    verdict = b.gate.home_job(desk(user_id=HIM), thread, "start_async_task", dict(START_WRITE), {})
+    assert verdict.go and not b.approval_store.rows
+    # A plain /ask caller with his id still gets a card.
+    b2 = Box()
+    waits = b2.gate.home_job({"user_id": HIM}, thread, "start_async_task", dict(START_WRITE), {})
+    assert not waits.go and len(b2.approval_store.rows) == 1
+
+
+def test_after_she_reads_something_his_typed_desk_ask_still_starts_the_job_as_on_discord():
+    from langchain_core.messages import ToolMessage
+    from aerys_v2.outside_guard import outside_guard
+    from test_hands_gate import OWNER as HIM, Box
+    from test_outside_guard import _home_job_request
+
+    b = Box()
+    web = [ToolMessage(content="page words", name="read_web_page", tool_call_id="w")]
+    assert outside_guard(_home_job_request(desk(user_id=HIM), web), lambda r: "started", gate=b.gate) == "started"
+    assert not b.approval_store.rows
 
 
 def test_the_desk_window_is_his_own_space_like_his_dms():
