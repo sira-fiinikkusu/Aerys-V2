@@ -173,13 +173,15 @@ class SpeakerRedirect:
             log.debug("speaker redirect stop failed (harmless)", exc_info=True)
             return False
 
-    def say(self, device_id: str | None, text: str, *, then: Callable[[], None] | None = None) -> None:
+    def say(self, device_id: str | None, text: str, *, then: Callable[[], None] | None = None) -> str | None:
+        """Returns "hushed" when he had stopped her there since this turn began and the words stayed
+        unsaid (the caller marks the turn's row); None otherwise."""
         if not self.handles(device_id) or not (text or "").strip():
-            return
+            return None
         since = _since()
         if hushed_at(device_id) > since:
             log.info("speaker redirect: hushed on %s since this turn began; not saying it", device_id)
-            return
+            return "hushed"
         note_said(device_id, text)
         if self._async:
             threading.Thread(target=self._say, args=(device_id, text, then, since), daemon=True).start()

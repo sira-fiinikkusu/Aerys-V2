@@ -313,8 +313,8 @@ class ReflectDb:
         elif sql == sl.PREVIOUS_SQL:
             rows = self.previous
         elif sql == sl.SECOND_LINES_SQL:
-            rows = [(str(t["id"]), t.get("raw_reply"), t.get("classifier_intent")) for t in self.turns
-                    if str(t["id"]) in params["ids"]]
+            rows = [(t["id"], t.get("raw_reply"), t.get("classifier_intent")) for t in self.turns
+                    if t["id"] in params["ids"]]
         else:
             rows = []
         one = (1,) if (sql == sl.EXISTS_SQL and self.exists) else None
@@ -534,7 +534,7 @@ def test_the_days_read_fetches_each_turns_full_answer_by_its_own_id():
     conn = ReflectDb([voice(ident=41), {**turn(), "id": 42}])
     got = sl.day_turns(conn, ME, date(2026, 11, 25))
     (ids,) = [p["ids"] for s, p in conn.calls if s == sl.SECOND_LINES_SQL]
-    assert sorted(ids) == ["41", "42"]
+    assert sorted(ids) == [41, 42]                           # as numbers, so the table's own index is used
     by = {t["id"]: t for t in got}
     assert by[41]["raw_reply"].startswith("Cloudy") and by[41]["classifier_intent"] == "action"
     assert by[42]["raw_reply"] is None and sl.second_line(by[42]) is None

@@ -428,7 +428,7 @@ def resolve_announce_entity(
     return satellite_map.get(device_id, default_entity) if device_id else default_entity
 
 
-def followup_router_for(settings: Settings) -> Callable[[str, str | None], None] | None:
+def followup_router_for(settings: Settings) -> Callable[[str, str | None], str | None] | None:
     """Route a spoken follow-up to the right delivery for the ORIGINATING device.
 
     A mapped satellite (device_id in HA_SATELLITE_MAP) gets an assist_satellite
@@ -485,10 +485,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], None]
                     r.raise_for_status()
                     mark_opened(device_id)
 
-                redirect.say(device_id, text, then=reopen)
-            else:
-                redirect.say(device_id, text)
-            return
+                return redirect.say(device_id, text, then=reopen)
+            return redirect.say(device_id, text)        # "hushed" when he had stopped her there, else None
         if device_id and device_id in satellite_map:
             from .speaker_redirect import held
 

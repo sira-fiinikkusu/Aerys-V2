@@ -86,7 +86,11 @@ BY_DESIGN_MARKERS = frozenset({"chat_handoff", "escalated_from_chat", "dropped_u
                                # Board #214 working: a slow spoken turn said "one sec" inside HA's
                                # 15 s window and the answer followed (service.VOICE_HANDOFF_MARKER;
                                # mined as her gap #200 on its first appearance, 11/26).
-                               "voice_handoff"})
+                               "voice_handoff",
+                               # 11/29: a voice turn's full answer stayed unsaid BY RULE (a quick clean
+                               # action needs no second line) or because he stopped her on that speaker.
+                               # followup_unsaid_failed stays a gap: the speaker could not be reached.
+                               "followup_unsaid_silent", "followup_unsaid_hushed"})
 
 # These channels are test rigs whose failures describe the harness, not a
 # missing capability. The skip lives in Python, NOT in the miner's SQL: an

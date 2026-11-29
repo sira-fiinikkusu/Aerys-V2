@@ -574,7 +574,7 @@ TWO_LINE_MARK = "voice_handoff"
 UNSAID_PREFIX = "followup_unsaid_"
 UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "he had stopped you on that speaker",
               "failed": "the speaker could not be reached", "nowhere": "there was no speaker to say it on"}
-SECOND_LINES_SQL = "SELECT id::text, raw_reply, classifier_intent FROM v2_turns WHERE id::text = ANY(%(ids)s)"
+SECOND_LINES_SQL = "SELECT id, raw_reply, classifier_intent FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])"
 PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
 
 PREVIOUS_SQL = """\
@@ -608,7 +608,7 @@ def day_turns(v2_conn, person_id: str, day: date, *, test_bodies=(), sealed_ids=
     out = [dict(zip(rs._HISTORY_COLUMNS, r)) for r in rows]
     # Her full answer on a two-line voice turn (see TWO_LINE_INTENTS). Read here, for these turns only: recall's
     # own query is shared with her search of old chats and is left as it is.
-    ids = [str(r["id"]) for r in out if r.get("id") is not None]
+    ids = [int(r["id"]) for r in out if r.get("id") is not None]
     if ids:
         second = {str(i): (raw, intent) for i, raw, intent in v2_conn.execute(SECOND_LINES_SQL, {"ids": ids}).fetchall()}
         for r in out:

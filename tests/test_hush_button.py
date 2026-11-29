@@ -282,3 +282,17 @@ def test_a_voice_stop_and_the_button_both_hush(monkeypatch):
     sp2 = Sp(playing=True)
     r, opened, asked = press(sp2, monkeypatch)
     assert r.json() == {"did": "hushed"} and sp2.stops[-1][1] == hushed_at("office")
+
+
+def test_a_hushed_say_tells_its_caller_so_the_turn_can_be_marked(monkeypatch):
+    """11/29 (review): on a redirected speaker the hush is decided inside say(); the caller has to hear of
+    it, or the turn's row would read as if her full answer had been spoken."""
+    from aerys_v2.speaker_redirect import hush
+    tick(monkeypatch)
+    desk = Desk()
+    r = redirect_on(desk)
+    turn = in_a_turn()
+    assert turn.run(r.say, "office", "said before the hush") is None and len(desk.played) == 1
+    hush("office")
+    assert turn.run(r.say, "office", "the answer, arriving after he stopped her") == "hushed"
+    assert len(desk.played) == 1

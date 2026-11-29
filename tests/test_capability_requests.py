@@ -647,3 +647,11 @@ def test_a_withdrawn_request_is_not_a_gap():
     from aerys_v2.service import DROPPED_CANCELLED_MARKER, DROPPED_UNADDRESSED_MARKER
     assert classify_turn(turn(degraded=[DROPPED_CANCELLED_MARKER])) == []
     assert classify_turn(turn(degraded=[DROPPED_UNADDRESSED_MARKER])) == []
+
+
+def test_an_answer_left_unsaid_by_rule_or_by_his_hush_is_not_a_gap_and_a_dead_speaker_is():
+    """11/29: a voice turn's full answer that stayed unsaid is marked on its row. Silent by rule and hushed by
+    him are her working as designed; a speaker that could not be reached is a real failure and stays mined."""
+    assert classify_turn(turn(degraded=["followup_unsaid_silent", "followup_unsaid_hushed"])) == []
+    sigs = classify_turn(turn(degraded=["followup_unsaid_failed"]))
+    assert [s.fingerprint for s in sigs] == ["degraded::followup_unsaid_failed"]
