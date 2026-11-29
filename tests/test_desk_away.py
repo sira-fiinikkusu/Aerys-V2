@@ -166,10 +166,13 @@ def test_a_short_trip_is_no_absence():
     assert w.tick() == "there" and d.posts == [] and d.asked == []
 
 
-def test_nothing_happened_nothing_is_sent():
+def test_nothing_happened_nothing_is_sent(caplog):
     d = Desk(card={"lines": [], "waiting": 0, "approvals": 0, "away_s": 0}); w = d.watcher()
     w.tick(); d.go("bedroom"); w.tick(); d.go("office", 60)
-    assert w.tick() == "back: nothing to show" and d.posts == []
+    with caplog.at_level("INFO", logger="aerys_v2.desk_away"):
+        assert w.tick() == "back: nothing to show" and d.posts == []
+    # a card that stays down is said in the log, so it can be told from one that broke
+    assert [r.getMessage() for r in caplog.records] == ["desk return: back after 60 min, nothing to show"]
     assert w.tick() == "there"
     held = Desk(card={"lines": [], "waiting": 1, "approvals": 0, "away_s": 0}); w2 = held.watcher()
     w2.tick(); held.go("bedroom"); w2.tick(); held.go("office", 60)

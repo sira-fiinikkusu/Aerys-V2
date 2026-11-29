@@ -172,6 +172,8 @@ class DeskReturn:
                 self.left_at = since
                 return "failed"
             if not (card.get("lines") or card.get("waiting") or card.get("approvals")):
+                # Said in the log, because a card that stays down looks the same as one that broke (11/29).
+                log.info("desk return: back after %d min, nothing to show", int((now - since).total_seconds() // 60))
                 return "back: nothing to show"
             self._owed = (since, card)
         try:
