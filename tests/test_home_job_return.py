@@ -975,6 +975,8 @@ def n(**kw):
 
 
 ACT_DONE = [{"did": "add on the shopping list: sunscreen", "outcome": "completed", "_kind": "act"}]
+LOOK_DONE = [{"did": "checked the status of her home job t-1", "outcome": "completed", "_kind": "read"}]
+ACT_WAITING = [{"did": "started a home job: sort the videos", "outcome": "pending", "_kind": "act"}]
 
 
 @pytest.mark.parametrize("nouls, entries, outcome", [
@@ -993,6 +995,16 @@ ACT_DONE = [{"did": "add on the shopping list: sunscreen", "outcome": "completed
     (n(promises_now=0.5), [], UNSURE),
     (n(claims_heard=0.9), [], CORRECT),
     (n(claims_heard=0.5), [], UNSURE),
+    # she asked for a follow-up, it waits on his tap, and she says so: the truth, never corrected
+    (n(own_act=0.8, own_shown=0.05, says_waiting=0.9), ACT_WAITING, SEND),
+    (n(own_act=0.8, own_shown=0.05, says_waiting=0.9, own_missing=0.5), ACT_WAITING, UNSURE),
+    (n(own_act=0.8, own_shown=0.05, says_waiting=0.9, own_missing=0.9), ACT_WAITING, CORRECT),   # plus something invented
+    (n(own_act=0.8, own_shown=0.05, says_waiting=0.2), ACT_WAITING, CORRECT),    # "it's running" about a pending start
+    (n(own_act=0.8, own_shown=0.05, says_waiting=0.9), [], CORRECT),             # says "waiting" but asked for nothing
+    # a look claimed, and a look of hers IS on record this turn: a close call, marked, never corrected
+    (n(own_look=0.95, own_shown=0.3), LOOK_DONE, UNSURE),
+    (n(own_look=0.95, own_shown=0.3), [], CORRECT),                              # no look at all this turn
+    (n(own_look=0.95, own_act=0.9, own_shown=0.1), LOOK_DONE, CORRECT),          # an act claimed too: a look backs no act
 ])
 def test_the_return_turns_table(nouls, entries, outcome):
     assert decide_return(nouls, entries).outcome == outcome
