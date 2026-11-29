@@ -106,8 +106,17 @@ def _desk(monkeypatch, router, **kw):
     monkeypatch.setattr(factory, "followup_router_for", router)
     settings = Settings(_env_file=None, anthropic_api_key="x", database_url="postgresql://u:p@db.invalid/aerys",
                         owner_person_id="6e6bcbed-03ef-4d17-95d2-89c467414335", discord_bot_token="t",
-                        ha_token="h", ha_base_url="http://ha.example")
+                        ha_token="h", ha_base_url="http://ha.example", reach_room_devices="office=sat,kitchen=sat-k")
     return reach_desk_for(settings, None, **kw)
+
+
+def test_a_line_that_goes_to_his_phone_or_a_note_display_is_not_shown(monkeypatch):
+    fake, shown = FakeRouter(), []
+    desk = _desk(monkeypatch, fake, face_push=lambda phase, text: shown.append(text))
+    desk.deliverer.speak("Your package arrived.", "his-phone")
+    desk.deliverer.speak("Dinner's in ten.", "sat-k")
+    assert [c[0] for c in fake.calls] == ["Your package arrived.", "Dinner's in ten."]
+    assert shown == ["Dinner's in ten."]
 
 
 def test_what_she_says_aloud_on_her_own_is_shown_before_the_room_hears_it(monkeypatch):

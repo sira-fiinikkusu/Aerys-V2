@@ -1171,9 +1171,10 @@ def reach_desk_for(settings, graph, *, face_push=None):
         route = followup_router_for(settings)
         if route is None:
             raise RuntimeError("followup router unarmed (no ha_token)")
-        if face_push is not None:
+        if face_push is not None and device_id in rooms.values():
             # Her words reach the panel and the desktop before she speaks them, as on a reply. Shown
-            # only once there is a speaker to say them; a failed push costs the delivery nothing.
+            # only when a speaker in the house is about to say them aloud (never for a line that goes to
+            # his phone or a note display instead); a failed push costs the delivery nothing.
             from aerys_v2.service import _face
 
             _face(face_push, "speaking", text)
