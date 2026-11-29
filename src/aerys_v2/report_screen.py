@@ -123,8 +123,6 @@ class ReportScreen:
         parts = passages_of(report)
         if not parts:
             return "clean", []
-        if len(parts) > 2 * MAX_PARTS:
-            return "unknown", [None] * len(parts)
         box: dict = {}
         done = threading.Event()
 

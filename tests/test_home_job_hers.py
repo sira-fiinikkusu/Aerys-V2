@@ -202,8 +202,6 @@ def test_an_error_while_telling_still_surfaces_with_the_closer_on():
     def away():
         raise ConnectionError("database away")
 
-    real_tell = h.notices._tell
-
     def tell_then_lose_the_database(seen, out):
         h.notices.store.open = away              # the same outage hits the second read too
         raise ConnectionError("database away")
@@ -211,7 +209,7 @@ def test_an_error_while_telling_still_surfaces_with_the_closer_on():
     h.notices._tell = tell_then_lose_the_database
     with pytest.raises(ConnectionError):
         h.notices.tick()
-    assert real_tell is not None and h.diary == []
+    assert h.diary == []
 
 
 def test_closing_agrees_with_what_the_desktop_lights_call_over():

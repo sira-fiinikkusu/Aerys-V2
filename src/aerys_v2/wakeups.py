@@ -1076,12 +1076,46 @@ def return_middleware(middleware: list) -> list:
             *(middleware or [])]
 
 
+#: Job-return turns whose time ran out (by their thread): nothing they still try may raise a button.
+#: The outside guard runs before the fence, so the gate itself has to know. Bounded: the newest few.
+_RETURNS_OVER: dict = {}
+_RETURNS_OVER_KEPT = 200
+
+
+def mark_return_over(thread: str) -> None:
+    _RETURNS_OVER[str(thread)] = True
+    while len(_RETURNS_OVER) > _RETURNS_OVER_KEPT:
+        _RETURNS_OVER.pop(next(iter(_RETURNS_OVER)))
+
+
+def return_over(thread) -> bool:
+    return str(thread) in _RETURNS_OVER
+
+
 class ReturnGate(WakeGate):
     """The hands gate as a job-return turn's outside guard sees it: a house write that is never hers to
-    make on her own (the alarm) is refused before a button is raised for it. Everything else is the
-    same gate."""
+    make on her own (the alarm) is refused before a button is raised for it, and a turn whose time ran
+    out raises no button at all. Everything else is the same gate."""
+
+    def home_job(self, identity, thread_id, *args, **kw):
+        if return_over(thread_id):
+            from aerys_v2.hands_gate import Verdict
+
+            return Verdict(False, TIME_UP_ANY)
+        return self._gate.home_job(identity, thread_id, *args, **kw)
+
+    def message(self, thread_id, *args, **kw):
+        if return_over(thread_id):
+            from aerys_v2.hands_gate import Verdict
+
+            return Verdict(False, TIME_UP_ANY)
+        return self._gate.message(thread_id, *args, **kw)
 
     def _ask(self, action, base_key, thread_id, args, **kw):
+        if return_over(thread_id):
+            from aerys_v2.hands_gate import Verdict
+
+            return Verdict(False, TIME_UP_ANY)
         tool = str((args or {}).get("tool") or "")
         if tool in HOUSE_WRITES:
             why = wake_house_refusal(tool, (args or {}).get("tool_args") or {})

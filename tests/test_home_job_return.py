@@ -18,14 +18,14 @@ from langchain_core.tools import tool
 from aerys_v2.factory import build_action_graph
 from aerys_v2.hands_gate import MESSAGE
 from aerys_v2.home_jobs import MemoryHomeTaskLedger
-from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
+from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, NOT_SENT_BACK, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
                                    SENT_BACK_LOST, WITHHELD, Job, Notice, Returns, plain_task, return_turn_for,
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
 from aerys_v2.tools.send_message import MessageSender, MessageSends, build_send_message_tool
 from aerys_v2.wakeups import (AFTER_OUTSIDE, NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
-                              close_house_record, open_house_record, return_config, return_identity,
-                              return_middleware, return_tools, wake_identity)
+                              close_house_record, mark_return_over, open_house_record, return_config,
+                              return_identity, return_middleware, return_tools, wake_identity)
 from test_home_notices import DAY, Home, note
 from test_wakeups import FRIEND, OWNER, call, gate_box
 
@@ -634,3 +634,62 @@ def test_if_her_record_of_the_notices_cannot_be_read_the_pass_is_retried_never_g
     assert h.notices.tick()["waiting"] == 1 and h.sent_back == [] and h.told() == []
     h.notices.store.previous = real
     assert h.notices.tick()["handed"] == 1 and h.sent_back == []
+
+
+def test_a_report_that_cannot_be_sent_back_is_still_told_as_withheld_when_the_desk_was_away():
+    h = Back(verdicts=("instructions",), send=RuntimeError("home body away"))
+    real, state = h.desk.reach_out, {"down": True}
+
+    def desk(event):
+        if state["down"]:
+            raise ConnectionError("desk away")
+        return real(event)
+
+    h.desk.reach_out = desk
+    h.notices.receive(note())
+    assert h.notices.tick()["waiting"] == 1 and h.told() == []
+    assert h.notices.store.rows[1].outcome == NOT_SENT_BACK           # not "a rewrite was asked for"
+    state["down"] = False
+    h.notices.tick()
+    assert [t[0] for t in h.told()] == [WITHHELD.format(about="")]
+    h.clock["now"] += REWRITE_WAIT + timedelta(hours=1)
+    h.notices.tick()
+    assert len(h.told()) == 1                                         # and never a "rewrite never came" for it
+    assert h.sent_back == ["run-1"]
+
+
+def test_a_failed_rewrite_whose_job_cannot_be_read_is_still_not_called_a_failed_job():
+    h = Back(verdicts=("instructions",))
+    h.notices.receive(note())
+    h.notices.tick()
+    h.job = Job()                                   # the home body could not be read for the rewrite's run
+    h.notices.receive(note("error", run="run-2"))
+    h.notices.tick()
+    (headline, detail), = h.told()
+    assert headline == REWRITE_LOST.format(about="") and "didn't finish" not in headline
+
+
+def test_the_brains_own_rewrite_request_never_shows_in_the_old_line():
+    h = Back(verdicts=("instructions", "unknown"))
+    h.notices.receive(note())
+    h.notices.tick()
+    h.job = Job(task=f"Build me a plane tracker (updated: {REWRITE_ASK})", result="A plain account.")
+    h.notices.receive(note(run="run-2"))
+    h.notices.tick()
+    assert h.composed and REWRITE_MARK not in h.composed[0].task and h.composed[0].task == "Build me a plane tracker"
+
+
+def test_a_turn_whose_time_ran_out_can_raise_no_button():
+    # The outside guard asks the gate before the fence is reached, so the gate itself must refuse.
+    box = gate_box()
+    gate = ReturnGate(box.gate)
+    thread = "home-return:late"
+    before = len(box.approvals.rows)
+    payload = {"tool": "send_email", "tool_args": {"to": "x@example.test", "body": "b"}, "identity": return_identity(OWNER),
+               "what": "an email"}
+    mark_return_over(thread)
+    out = gate._ask(OUTSIDE_ACTION, "outside:k", thread, payload, kind="email", summary="s", detail="d", what="w")
+    assert not out.go and out.text == TIME_UP_ANY and len(box.approvals.rows) == before
+    assert gate.home_job(return_identity(OWNER), thread, "start_async_task", {}, {}, tainted=("x",)).text == TIME_UP_ANY
+    assert gate.message(thread, "discord", "friend_b", "hi", return_identity(OWNER)).text == TIME_UP_ANY
+    # (A live turn still asks him: the table test above counts its four buttons.)

@@ -142,6 +142,9 @@ REWRITE_ASK = (
 #: was given up on.
 SENT_BACK = "sent back to her home body for a plain report"
 SENT_BACK_LOST = "sent back to her home body for a plain report; none came"
+#: A report in doubt that could not be sent back: it is withheld, and he is told so. Written down at
+#: once, so that if the telling fails on that pass it is still told on a later one.
+NOT_SENT_BACK = "its report couldn't be sent back; withheld, he is still to be told"
 #: A rewrite that hasn't come back after this long is given up on, and he is told.
 REWRITE_WAIT = timedelta(hours=3)
 #: Fixed sentences for a report that can't be passed on: never her words, never the report's.
@@ -307,6 +310,9 @@ class MemoryNoticeStore:
         earlier = [r for r in self.rows.values() if r.thread_id == thread_id and r.id < before_id]
         return max(earlier, key=lambda r: r.id) if earlier else None
 
+    def left_withheld(self) -> list[Notice]:
+        return sorted((r for r in self.rows.values() if r.outcome == NOT_SENT_BACK), key=lambda r: r.id)
+
     def sent_back_waiting(self, before: datetime) -> list[Notice]:
         newest = {}
         for r in self.rows.values():
@@ -361,6 +367,12 @@ class PostgresNoticeStore:
             row = conn.execute(f"SELECT {self.COLUMNS} FROM v2_home_notices WHERE thread_id = %s AND id < %s "
                                "ORDER BY id DESC LIMIT 1", (thread_id, before_id)).fetchone()
         return self._row(row) if row else None
+
+    def left_withheld(self) -> list[Notice]:
+        with self._connect() as conn:
+            rows = conn.execute(f"SELECT {self.COLUMNS} FROM v2_home_notices WHERE outcome = %s ORDER BY id",
+                                (NOT_SENT_BACK,)).fetchall()
+        return [self._row(r) for r in rows]
 
     def sent_back_waiting(self, before: datetime) -> list[Notice]:
         with self._connect() as conn:
@@ -420,6 +432,7 @@ class HomeNotices:
         return "new" if new else "duplicate"
 
     def _headline(self, notice: Notice, job: Job) -> str:
+        job = replace(job, task=plain_task(job.task))       # never the brain's own rewrite request (#276)
         task = about(job.task)
         if notice.status != "success":
             return PLAIN[notice.status].format(about=f": {task}" if task else "",
@@ -505,10 +518,14 @@ class HomeNotices:
         # job itself, so it is right after a restart and whatever older notices the thread has.
         rewritten = REWRITE_MARK in str(job.task or "")
         told_lost = False
-        if rewritten:
+        if rewritten or not str(job.task or "").strip():
             # A failed read here raises: the pass is retried, never guessed (a guess could ask twice).
             prev = self.store.previous(notice.thread_id, notice.id)
             told_lost = prev is not None and prev.outcome == SENT_BACK_LOST
+            if not rewritten:
+                # The job could not be read at all (the home body away, or a newer run on its thread):
+                # then the notice before this one on the thread is what is left to go by.
+                rewritten = prev is not None and prev.outcome in (SENT_BACK, SENT_BACK_LOST)
         if notice.status != "success":
             if rewritten and notice.status in ("error", "timeout", "cancelled"):
                 # The job itself finished; what failed is the rewrite. Never "that job didn't finish".
@@ -551,7 +568,10 @@ class HomeNotices:
                 if sent == "superseded":
                     self.store.handled(notice.id, now, "superseded: he changed the job after this report")
                     return "sent back"
-                # Not sent: it is told now as withheld (the mark above is replaced when the desk takes it).
+                # Not sent: it is told now as withheld. Marked as that first, so a desk that doesn't take
+                # it on this pass still gets it on a later one (_lost_rewrites), and it is never taken
+                # for a rewrite that was asked for.
+                self.store.handled(notice.id, now, NOT_SENT_BACK)
             plan = (WITHHELD.format(about=self._about(job)), "")
         else:
             text, did = "", []
@@ -571,8 +591,20 @@ class HomeNotices:
         return plan
 
     def _lost_rewrites(self) -> None:
-        """A report sent back for a rewrite that never came: he is still told the job finished."""
+        """A report sent back for a rewrite that never came: he is still told the job finished. And a
+        report that could not be sent back, whose withheld line the desk has not taken yet."""
         now = self.clock()
+        try:
+            for notice in self.store.left_withheld():
+                key = f"home-job:{notice.run_id}:{notice.status}"
+                if not self.desk.store.decided(key, EPOCH):
+                    text_to = self._text_to(notice)
+                    self.desk.reach_out(ReachEvent(
+                        source=SOURCE, topic=TOPIC, headline=WITHHELD.format(about=""), owed=True,
+                        dedupe_key=key, text_only=text_to is not None, text_to=text_to))
+                self.store.handled(notice.id, now, "desk: told it was withheld")
+        except Exception:
+            log.warning("home notices: a withheld report's line didn't go; next pass", exc_info=True)
         try:
             waiting = self.store.sent_back_waiting(now - REWRITE_WAIT)
         except Exception:
@@ -913,7 +945,7 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
     owner = getattr(settings, "owner_person_id", None)
     if graph is None or chat_graph is None or owner is None:
         return None
-    from aerys_v2.wakeups import WakeRails, close_house_record, open_house_record, return_config
+    from aerys_v2.wakeups import WakeRails, close_house_record, mark_return_over, open_house_record, return_config
 
     steps = WakeRails.from_settings(settings).steps
 
@@ -944,6 +976,7 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
                 # that sends a plain reply back to "call a tool". Telling him what came of a job often
                 # needs no tool at all.
                 config["configurable"]["turn_human_index"] = _human_index(seed)
+                config["configurable"]["action_context_memo"] = {}      # her context is built once per turn
                 result = graph.invoke({"messages": seed}, config)
                 messages = result["messages"]
                 last = messages[-1] if messages else None
@@ -958,6 +991,7 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
         worker.join(RETURN_WALL_S)
         did = close_house_record(thread)            # closing it refuses a still-running turn's house writes
         if worker.is_alive():
+            mark_return_over(thread)                # and nothing it still tries raises a button or runs a tool
             log.warning("home job return: her own turn passed %ds; the old line goes", int(RETURN_WALL_S))
             return "", did
         if "err" in box:
