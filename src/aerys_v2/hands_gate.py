@@ -383,6 +383,13 @@ class HandsGate:
         who = asker(identity, thread_id, self.owner, self.members)
         if who == OTHER or name not in HOME_TOOLS:
             return Verdict(False, REFUSED_HOME)
+        if name in (START, UPDATE):
+            # A follow-up the job-return gate already let through on this turn (job_chain.py): this gate is
+            # the second one that call meets, and asking here would raise the card the first one spared.
+            from aerys_v2 import job_chain
+
+            if job_chain.granted(thread_id, name, args):
+                return GO
         person = str((identity or {}).get("user_id") or "")
         member = person in self.members
         args = {k: v for k, v in args.items() if not k.startswith("_")}

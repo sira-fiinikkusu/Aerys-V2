@@ -237,6 +237,23 @@ class MemoryHomeTaskLedger:
                     return who
         return None
 
+    def record_on(self, thread_id: str) -> dict | None:
+        """Her record of the job running on her home thread `thread_id` (any age), or None."""
+        with self._lock:
+            for tid, (_, task) in self.rows.items():
+                if thread_id in (tid, task.get("thread_id")):
+                    return dict(task)
+        return None
+
+    def chain_used(self, owner: str, root: str) -> int:
+        """How many follow-ups she has made on her own for the job he asked for (`root`), over every
+        record of his that belongs to it, however old."""
+        from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
+
+        with self._lock:
+            return sum(int(task.get(CHAIN_STEPS) or 0) for who, task in self.rows.values()
+                       if who == owner and task.get(CHAIN_ROOT) == root)
+
 
 class PostgresHomeTaskLedger:
     """v2_home_tasks (db/migrations/024): one row per job, the official task record as JSON.
@@ -293,6 +310,23 @@ class PostgresHomeTaskLedger:
                                "ORDER BY updated_at DESC LIMIT 1", (thread_id, thread_id)).fetchone()
         return str(row[0]) if row else None
 
+    def record_on(self, thread_id: str) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT task FROM v2_home_tasks WHERE task_id = %s OR task->>'thread_id' = %s "
+                               "ORDER BY updated_at DESC LIMIT 1", (thread_id, thread_id)).fetchone()
+        if not row:
+            return None
+        return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+
+    def chain_used(self, owner: str, root: str) -> int:
+        from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
+
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(SUM(CASE WHEN (task->>%s) ~ '^[0-9]+$' THEN (task->>%s)::int ELSE 0 END), 0) "
+                               "FROM v2_home_tasks WHERE owner = %s AND task->>%s = %s",
+                               (CHAIN_STEPS, CHAIN_STEPS, owner, CHAIN_ROOT, root)).fetchone()
+        return int(row[0] or 0)
+
     def save(self, owner: str, tasks: dict) -> None:
         if tasks:
             with self._connect() as conn:
@@ -334,18 +368,45 @@ def asked_from(identity, thread_id) -> str | None:
     return platform if platform in TEXT_PLATFORMS else None
 
 
-def keep_asked_on(tasks: dict, before: dict, asked: str | None = None) -> dict:
+def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain: dict | None = None,
+                  his: bool = False) -> dict:
     """The official tools rebuild a job's record on every call, and only with their own fields: what
     the record already said about where he asked is carried over; `asked` (his ask that moved the job:
-    a start or a change) replaces it."""
+    a start or a change) replaces it.
+
+    The same goes for the follow-up count (job_chain.py; every writer of a job's record comes through
+    here, or the count would reset silently):
+    - `chain` ({"root", "asked_on"}): this call is a follow-up she made on her own from a job's return.
+      The record joins that root and its count goes up by one; a new job is told where the first was asked.
+    - `his`: he started or changed the job himself, or tapped its card: the record begins a fresh count.
+    - neither (a check, the record closer, the brain's rewrite request): what the record said is kept."""
+    from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
+
     out = {}
     for tid, task in (tasks or {}).items():
         if not isinstance(task, dict):
             out[tid] = task
             continue
-        where = asked or task.get(ASKED_ON) or (before.get(tid) or {}).get(ASKED_ON)
-        out[tid] = {**task, ASKED_ON: where} if where else task
+        old = before.get(tid) if isinstance(before.get(tid), dict) else {}
+        where = asked or task.get(ASKED_ON) or old.get(ASKED_ON) or (chain or {}).get("asked_on")
+        kept = {k: v for k, v in task.items() if k not in (CHAIN_ROOT, CHAIN_STEPS)}
+        if chain is not None:
+            steps = int(old.get(CHAIN_STEPS) or 0) if old.get(CHAIN_ROOT) == chain["root"] else 0
+            kept.update({CHAIN_ROOT: chain["root"], CHAIN_STEPS: steps + 1})
+        elif not his:
+            for key in (CHAIN_ROOT, CHAIN_STEPS):
+                value = task.get(key, old.get(key))
+                if value is not None:
+                    kept[key] = value
+        out[tid] = {**kept, ASKED_ON: where} if where else kept
     return out
+
+
+def chain_root(task: dict) -> str:
+    """The job he asked for that this record's count belongs to: its own id unless it is a follow-up."""
+    from aerys_v2.job_chain import CHAIN_ROOT
+
+    return str(task.get(CHAIN_ROOT) or task.get("task_id") or "")
 
 
 # --- the middleware ----------------------------------------------------------------------------
@@ -506,18 +567,28 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         merged = {**state, "async_tasks": jobs}
         return request.override(state=merged, runtime=dataclasses.replace(request.runtime, state=merged))
 
-    def kept(session, result, before: dict, asked: str | None, person: str):
+    def kept(session, result, before: dict, asked: str | None, person: str, request=None):
         update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
         tasks = (update or {}).get("async_tasks")
         if not tasks:
             return result
+        # A start or a change either is a follow-up the gate let through on a job-return turn (it joins
+        # that job's count) or is his own (a fresh count). A check, a list or a stop changes neither.
+        call = (request.tool_call or {}) if request is not None else {}
+        moved = call.get("name") in (START, UPDATE)
+        chain = None
+        if moved:
+            from aerys_v2.job_chain import take
+
+            config = getattr(request.runtime, "config", None) or {}
+            chain = take((config.get("configurable") or {}).get("thread_id"), call.get("name"), dict(call.get("args") or {}))
         if person != owner_person_id:
             # A member's jobs live in her ledger only, never in a thread's state, which a room's
             # voice turns share with him.
             update = {k: v for k, v in update.items() if k != "async_tasks"}
             result = dataclasses.replace(result, update=update)
         try:
-            session.save(person, keep_asked_on(tasks, before, asked))
+            session.save(person, keep_asked_on(tasks, before, asked, chain=chain, his=moved and chain is None))
             return result
         except Exception:
             # The job itself went (or changed); only her record of it didn't: say so.
@@ -540,7 +611,7 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
             except Exception:
                 log.warning("home jobs: couldn't read the jobs; nothing runs", exc_info=True)
                 return refused(request)
-            result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person)
+            result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person, request)
         if (request.tool_call or {}).get("name") == "check_async_task":
             return with_live(result, live_fetch)        # outside his lock: a slow home can't hold it
         return result
@@ -601,7 +672,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 return False, _plain_failure(result)
             recorded = ""
             try:
-                session.save(job_owner, keep_asked_on(tasks, state["async_tasks"]))
+                session.save(job_owner, keep_asked_on(tasks, state["async_tasks"], his=name in (START, UPDATE)))
             except Exception:
                 log.warning("home jobs: an approved job went, but recording it failed", exc_info=True)
                 recorded = NOT_RECORDED
@@ -677,7 +748,7 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                 if not changed:
                     return failure
                 try:
-                    session.save(owner_person_id, keep_asked_on(changed, tasks, asked_from(identity, thread)))
+                    session.save(owner_person_id, keep_asked_on(changed, tasks, asked_from(identity, thread), his=True))
                 except Exception:
                     return "The continuation was queued." + NOT_RECORDED
                 return result

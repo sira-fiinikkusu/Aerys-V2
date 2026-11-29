@@ -118,12 +118,26 @@ HOME_RETURN_NOTE = (
     "This turn is yours. Read the report and decide what came of the job. Tell him in your own words, the "
     "most useful part first; if it needs him (a decision, a login, a handoff), say that first. You have "
     "your usual tools: look the job up again if the report leaves you unsure, and do what you would "
-    "sensibly do with the result. He isn't in this turn, so anything that reaches other people, or starts "
-    "or changes work at home, waits for his tap: if you ask for one, tell him why. Say only what the report "
+    "sensibly do with the result. He isn't in this turn, so anything that reaches other people waits for "
+    "his tap: if you ask for one, tell him why. {follow_ups} Say only what the report "
     "or your own checks show; your home body did the work and it is yours to tell, but add nothing you "
     "can't stand behind. Your last message is what he is told, as it is, so make it ONLY what you want him "
     "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
 )
+#: What she is told about follow-up jobs on this turn (job_chain.py; his 11/29 "chained jobs, yes build that").
+FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start or change a home job yourself, with "
+                   "no tap: {left} more for this job (after that, or once you have read anything else from "
+                   "outside in this turn, a job waits for his tap). When you do start one, say that it is "
+                   "running, not that it waits on him.")
+FOLLOW_UPS_SHUT = "Starting or changing work at home also waits for his tap on this turn."
+
+
+def return_note(left: int | None) -> str:
+    """The note her return turn opens with, with the follow-up rule as it stands for this turn."""
+    rule = FOLLOW_UPS_OPEN.format(left=left) if left else FOLLOW_UPS_SHUT
+    return HOME_RETURN_NOTE.format(follow_ups=rule)
+
+
 #: How her words will reach him, said to her before she writes them (she asked for this: one short line
 #: aloud, the detail in text). By day the desk says her reply on a speaker where he is.
 RETURN_SPOKEN = ("How this reaches him: your reply may be said aloud in the room he is in and shown on a small "
@@ -593,6 +607,10 @@ class HomeNotices:
             spoken = self._text_to(notice) is None      # no text surface on record: it may be said aloud
             marks: list = []
             try:
+                if verdict == "clean":
+                    from aerys_v2.job_chain import screened_clean
+
+                    screened_clean(notice.run_id)           # only a report read as clean opens the follow-up pass
                 got = self.returns.turn(notice, job, report, spoken)
                 text, did, marks = got[0], got[1], (list(got[2]) if len(got) > 2 else [])
             except Exception as e:
@@ -971,7 +989,7 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
     return close
 
 
-def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job, str], tuple] | None:
+def return_turn_for(settings, chat_graph, action_graph, ledger=None) -> Callable[[Notice, Job, str], tuple] | None:
     """Her own turn on a job that reported back (#276): her conversation with him in front of her (read
     from his thread, never written to), the report as the turn's input, all her tools, on the return
     graph. Returns (her words, what she did in the house). None without the return graph or an owner.
@@ -988,10 +1006,11 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
     def turn(notice: Notice, job: Job, report: str, spoken: bool = True) -> tuple:
         from langchain_core.messages import AIMessage
 
-        note = (HOME_RETURN_NOTE + (RETURN_SPOKEN if spoken else RETURN_TEXT) + DATA_ONLY
+        thread = f"home-return:{notice.run_id}"
+        left = open_follow_ups(ledger, str(owner), notice, thread)
+        note = (return_note(left) + (RETURN_SPOKEN if spoken else RETURN_TEXT) + DATA_ONLY
                 + f"The job he gave you: {clip(job.task, TASK_CHARS) or '(not recorded)'}\n"
                 + f"Your home body's report:\n{report}")
-        thread = f"home-return:{notice.run_id}"
         box: dict = {}
 
         def work():
@@ -1038,6 +1057,10 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
         did = close_house_record(thread)            # closing it refuses a still-running turn's house writes
         if worker.is_alive():
             mark_return_over(thread)                # and nothing it still tries raises a button or runs a tool
+        from aerys_v2.job_chain import close_chain
+
+        close_chain(thread)                         # no follow-up passes once the turn is over
+        if worker.is_alive():
             log.warning("home job return: her own turn passed %ds; the old line goes", int(RETURN_WALL_S))
             return "", did, []
         if "err" in box:
@@ -1046,6 +1069,32 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
         return box.get("text", ""), did, list(box.get("marks") or [])
 
     return turn
+
+
+def open_follow_ups(ledger, owner: str, notice: Notice, thread: str) -> int | None:
+    """Opens this turn's follow-up count (job_chain.py) and returns how many she may still make on her own,
+    or None when no pass applies: no ledger, the report was not screened clean, the returning job is not on
+    his record, or anything here failed. None keeps every tap, as before."""
+    from aerys_v2 import job_chain
+
+    try:
+        if ledger is None or not job_chain.take_clean(notice.run_id):
+            return None
+        record = ledger.record_on(notice.thread_id)
+        if not isinstance(record, dict) or ledger.owner_of(notice.thread_id) != owner:
+            return None
+        from aerys_v2.home_jobs import ASKED_ON, chain_root
+
+        root = chain_root(record)
+        if not root:
+            return None
+        job_chain.open_chain(thread, root=root, used=ledger.chain_used(owner, root), asked_on=record.get(ASKED_ON))
+        return job_chain.left(thread)
+    except Exception as e:  # noqa: BLE001 -- a count that can't be read is a turn with every tap
+        log.warning("home job return: couldn't open the follow-up count (%s); every job waits for his tap",
+                    type(e).__name__)
+        job_chain.close_chain(thread)
+        return None
 
 
 #: Marks on a job-return turn, kept with the notice's outcome and in the log (this turn writes no turn row).
@@ -1160,7 +1209,12 @@ def returns_for(settings, *, graph=None, action_graph=None) -> Returns | None:
     from aerys_v2.report_screen import report_screen_for
 
     screen = report_screen_for(settings)
-    turn = return_turn_for(settings, graph, action_graph)
+    ledger = None
+    if getattr(settings, "database_url", None):
+        from aerys_v2.home_jobs import PostgresHomeTaskLedger
+
+        ledger = PostgresHomeTaskLedger(settings.database_url)
+    turn = return_turn_for(settings, graph, action_graph, ledger)
     if screen is None or turn is None:
         log.warning("home notices: HOME_JOB_HER_TURN is set but %s; the old line goes",
                     "there is no report screen (no TypeSafe key)" if screen is None else "there is no return graph")

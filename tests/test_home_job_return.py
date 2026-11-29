@@ -18,7 +18,7 @@ from langchain_core.tools import tool
 from aerys_v2.factory import build_action_graph
 from aerys_v2.hands_gate import MESSAGE
 from aerys_v2.home_jobs import MemoryHomeTaskLedger
-from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, NOT_SENT_BACK, RETURN_SPOKEN, RETURN_TEXT, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
+from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, return_note, NOT_SENT_BACK, RETURN_SPOKEN, RETURN_TEXT, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
                                    SENT_BACK_LOST, WITHHELD, Job, Notice, Returns, plain_task, return_turn_for,
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
@@ -485,7 +485,7 @@ def test_her_turn_has_his_conversation_in_front_of_her_and_the_report_as_its_inp
     assert his.read == [f"person:{OWNER}"]
     assert [m.content for m in seen["messages"][:2]] == [m.content for m in EARLIER]     # what he and she said
     current = seen["messages"][-1]
-    assert isinstance(current, HumanMessage) and current.content.startswith(HOME_RETURN_NOTE + RETURN_SPOKEN + DATA_ONLY)
+    assert isinstance(current, HumanMessage) and current.content.startswith(return_note(None) + RETURN_SPOKEN + DATA_ONLY)
     assert "Find the cheapest flight to Denver" in current.content and "$212" in current.content
     conf = seen["config"]["configurable"]
     assert conf["thread_id"] == "home-return:run-7" and conf["identity"] == return_identity(OWNER)

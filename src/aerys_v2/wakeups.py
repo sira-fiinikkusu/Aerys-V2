@@ -1109,7 +1109,43 @@ class ReturnGate(WakeGate):
             from aerys_v2.hands_gate import Verdict
 
             return Verdict(False, TIME_UP_ANY)
+        passed = self._follow_up(thread_id, args, kw)
+        if passed is not None:
+            return passed
+        from aerys_v2 import job_chain
+        from aerys_v2.outside_guard import HOME_JOB_RETURN
+
+        if job_chain.left(thread_id) == 0 and set(kw.get("tainted") or ()) == {HOME_JOB_RETURN}:
+            # The count is the only reason this one needs him: his card says so.
+            kw = {**kw, "tainted": [*kw["tainted"], job_chain.limit_note()]}
         return self._gate.home_job(identity, self._his(thread_id), *args, **kw)
+
+    def _follow_up(self, thread_id, args, kw):
+        """A follow-up job she starts or changes on her own from a job's return (job_chain.py; his 11/29
+        "chained jobs, yes build that"): go with no card, when the only outside text this turn has read is
+        the returned job's own report and the count for the job he asked for has room. None = not that
+        case: the ordinary path decides (and asks him, saying so when the count is the reason)."""
+        from aerys_v2 import job_chain
+        from aerys_v2.hands_gate import START, UPDATE
+        from aerys_v2.outside_guard import HOME_JOB_RETURN
+
+        name = args[0] if args else kw.get("name")
+        call = args[1] if len(args) > 1 else kw.get("args")
+        if name not in (START, UPDATE) or not isinstance(call, dict):
+            return None
+        if set(kw.get("tainted") or ()) != {HOME_JOB_RETURN}:
+            return None                     # she read something else from outside this turn: his tap stays
+        room = job_chain.left(thread_id)
+        if not room:                        # not an open return turn (None), or the count is used up (0)
+            return None
+        clean = {k: v for k, v in call.items() if not str(k).startswith("_")}
+        verdict = self._gate._direct(name, clean)
+        if getattr(verdict, "go", False) and not job_chain.grant(thread_id, name, clean):
+            return None                     # another call took the last place meanwhile: ask him
+        if getattr(verdict, "go", False):
+            log.info("job return: %s passed with no card (follow-up %d of %d for this ask)", name,
+                     job_chain.CHAIN_MAX - (job_chain.left(thread_id) or 0), job_chain.CHAIN_MAX)
+        return verdict
 
     def message(self, thread_id, *args, **kw):
         if return_over(thread_id):
