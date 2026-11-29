@@ -1135,16 +1135,24 @@ class ReturnGate(WakeGate):
             return None
         if set(kw.get("tainted") or ()) != {HOME_JOB_RETURN}:
             return None                     # she read something else from outside this turn: his tap stays
-        room = job_chain.left(thread_id)
-        if not room:                        # not an open return turn (None), or the count is used up (0)
-            return None
+        if name == START and call.get("subagent_type") in set((getattr(self._gate, "members", None) or {}).values()):
+            return None                     # a household member's own project is never hers to start a job in
+        if name == UPDATE and not job_chain.ours(thread_id, call.get("task_id")):
+            return None                     # a change to a job that is not part of this ask: his tap
         clean = {k: v for k, v in call.items() if not str(k).startswith("_")}
-        verdict = self._gate._direct(name, clean)
-        if getattr(verdict, "go", False) and not job_chain.grant(thread_id, name, clean):
-            return None                     # another call took the last place meanwhile: ask him
-        if getattr(verdict, "go", False):
-            log.info("job return: %s passed with no card (follow-up %d of %d for this ask)", name,
-                     job_chain.CHAIN_MAX - (job_chain.left(thread_id) or 0), job_chain.CHAIN_MAX)
+        # The place is reserved BEFORE anything of his is touched: _direct retires a card of his that is
+        # waiting for this same call, and that must never happen for a call that then has no place.
+        if not job_chain.grant(thread_id, name, clean):
+            return None                     # not an open return turn, or the count is used up: ask him
+        try:
+            verdict = self._gate._direct(name, clean)
+        except BaseException:
+            job_chain.revoke(thread_id, name, clean)
+            raise
+        if not getattr(verdict, "go", False):
+            job_chain.revoke(thread_id, name, clean)
+            return verdict
+        log.info("job return: %s passed with no card (%d more may for this ask)", name, job_chain.left(thread_id) or 0)
         return verdict
 
     def message(self, thread_id, *args, **kw):

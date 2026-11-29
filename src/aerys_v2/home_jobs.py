@@ -248,11 +248,16 @@ class MemoryHomeTaskLedger:
     def chain_used(self, owner: str, root: str) -> int:
         """How many follow-ups she has made on her own for the job he asked for (`root`), over every
         record of his that belongs to it, however old."""
-        from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
+        with self._lock:
+            return sum(chain_spent_on(task, root) for who, task in self.rows.values() if who == owner)
+
+    def chain_ids(self, owner: str, root: str) -> list[str]:
+        """The ids of his records that belong to the job he asked for (`root`) now: the follow-ups she made
+        for it on her own. (A job he has since changed himself began its own count and is not one.)"""
+        from aerys_v2.job_chain import CHAIN_ROOT
 
         with self._lock:
-            return sum(int(task.get(CHAIN_STEPS) or 0) for who, task in self.rows.values()
-                       if who == owner and task.get(CHAIN_ROOT) == root)
+            return [tid for tid, (who, task) in self.rows.items() if who == owner and task.get(CHAIN_ROOT) == root]
 
 
 class PostgresHomeTaskLedger:
@@ -319,13 +324,14 @@ class PostgresHomeTaskLedger:
         return row[0] if isinstance(row[0], dict) else json.loads(row[0])
 
     def chain_used(self, owner: str, root: str) -> int:
-        from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
-
         with self._connect() as conn:
-            row = conn.execute("SELECT COALESCE(SUM(CASE WHEN (task->>%s) ~ '^[0-9]+$' THEN (task->>%s)::int ELSE 0 END), 0) "
-                               "FROM v2_home_tasks WHERE owner = %s AND task->>%s = %s",
-                               (CHAIN_STEPS, CHAIN_STEPS, owner, CHAIN_ROOT, root)).fetchone()
+            row = conn.execute(CHAIN_USED_SQL, {"owner": owner, "root": root}).fetchone()
         return int(row[0] or 0)
+
+    def chain_ids(self, owner: str, root: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(CHAIN_IDS_SQL, {"owner": owner, "root": root}).fetchall()
+        return [str(r[0]) for r in rows]
 
     def save(self, owner: str, tasks: dict) -> None:
         if tasks:
@@ -379,7 +385,10 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
     - `chain` ({"root", "asked_on"}): this call is a follow-up she made on her own from a job's return.
       The record joins that root and its count goes up by one; a new job is told where the first was asked.
     - `his`: he started or changed the job himself, or tapped its card: the record begins a fresh count.
-    - neither (a check, the record closer, the brain's rewrite request): what the record said is kept."""
+    - neither (a check, the record closer, the brain's rewrite request): what the record said is kept.
+    What a record already spent against an ask is never forgotten: when it begins a fresh count (or joins
+    another ask), the old steps move to CHAIN_SPENT, which still counts for the old ask. Otherwise his
+    change to one follow-up would hand the ask's other jobs their places back."""
     from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
 
     out = {}
@@ -389,24 +398,75 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
             continue
         old = before.get(tid) if isinstance(before.get(tid), dict) else {}
         where = asked or task.get(ASKED_ON) or old.get(ASKED_ON) or (chain or {}).get("asked_on")
-        kept = {k: v for k, v in task.items() if k not in (CHAIN_ROOT, CHAIN_STEPS)}
+        kept = {k: v for k, v in task.items() if k not in (CHAIN_ROOT, CHAIN_STEPS, CHAIN_SPENT, CHAIN_ASK)}
+        was_root, was_steps = old.get(CHAIN_ROOT), _steps(old.get(CHAIN_STEPS))
+        spent = {str(k): _steps(v) for k, v in (old.get(CHAIN_SPENT) or {}).items()} if isinstance(old.get(CHAIN_SPENT), dict) else {}
+        leaves = his or (chain is not None and was_root != chain["root"])
+        if leaves and was_root and was_steps:
+            spent[str(was_root)] = spent.get(str(was_root), 0) + was_steps
         if chain is not None:
-            steps = int(old.get(CHAIN_STEPS) or 0) if old.get(CHAIN_ROOT) == chain["root"] else 0
-            kept.update({CHAIN_ROOT: chain["root"], CHAIN_STEPS: steps + 1})
+            kept.update({CHAIN_ROOT: chain["root"], CHAIN_STEPS: (0 if leaves else was_steps) + 1})
         elif not his:
             for key in (CHAIN_ROOT, CHAIN_STEPS):
                 value = task.get(key, old.get(key))
                 if value is not None:
                     kept[key] = value
+        if spent:
+            kept[CHAIN_SPENT] = spent
+        # His own change to a job that already exists is a new ask of that job: what comes back from it
+        # counts from nothing again, and the follow-ups of the earlier ask stay with the earlier ask.
+        ask = _steps(old.get(CHAIN_ASK)) + (1 if his and old else 0)
+        if ask:
+            kept[CHAIN_ASK] = ask
         out[tid] = {**kept, ASKED_ON: where} if where else kept
     return out
+
+
+#: What a record spent against an ask it has since left: {root: steps}. It still counts for that ask.
+CHAIN_SPENT = "chain_spent"
+#: How many times he has changed this job himself since it began: each is a new ask of it (chain_root).
+CHAIN_ASK = "chain_ask"
+
+#: The follow-ups made on her own for one ask, over every record of his: the steps on records that belong
+#: to it now, plus what records that have left it had spent. One statement, so the two are read together.
+CHAIN_USED_SQL = """\
+SELECT COALESCE(SUM(CASE WHEN task->>'chain_root' = %(root)s AND (task->>'chain_steps') ~ '^[0-9]+$'
+                         THEN (task->>'chain_steps')::int ELSE 0 END), 0)
+     + COALESCE(SUM(CASE WHEN (task->'chain_spent'->>%(root)s) ~ '^[0-9]+$'
+                         THEN (task->'chain_spent'->>%(root)s)::int ELSE 0 END), 0)
+FROM v2_home_tasks WHERE owner = %(owner)s
+"""
+
+
+#: His records that belong to one ask now (the follow-ups she made for it on her own).
+CHAIN_IDS_SQL = "SELECT task_id FROM v2_home_tasks WHERE owner = %(owner)s AND task->>'chain_root' = %(root)s"
+
+
+def _steps(value) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def chain_spent_on(task: dict, root: str) -> int:
+    """What one record counts for the ask `root`: its steps if it belongs to it now, plus what it had
+    spent on it before it left."""
+    from aerys_v2.job_chain import CHAIN_ROOT, CHAIN_STEPS
+
+    spent = task.get(CHAIN_SPENT)
+    return ((_steps(task.get(CHAIN_STEPS)) if task.get(CHAIN_ROOT) == root else 0)
+            + (_steps(spent.get(root)) if isinstance(spent, dict) else 0))
 
 
 def chain_root(task: dict) -> str:
     """The job he asked for that this record's count belongs to: its own id unless it is a follow-up."""
     from aerys_v2.job_chain import CHAIN_ROOT
 
-    return str(task.get(CHAIN_ROOT) or task.get("task_id") or "")
+    if task.get(CHAIN_ROOT):
+        return str(task[CHAIN_ROOT])
+    own, ask = str(task.get("task_id") or ""), _steps(task.get(CHAIN_ASK))
+    return f"{own}#{ask}" if own and ask else own
 
 
 # --- the middleware ----------------------------------------------------------------------------
@@ -567,7 +627,8 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         merged = {**state, "async_tasks": jobs}
         return request.override(state=merged, runtime=dataclasses.replace(request.runtime, state=merged))
 
-    def kept(session, result, before: dict, asked: str | None, person: str, request=None):
+    def kept(session, result, before: dict, asked: str | None, person: str, request=None, landed=None):
+        landed = landed if landed is not None else []
         update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
         tasks = (update or {}).get("async_tasks")
         if not tasks:
@@ -576,19 +637,25 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         # that job's count) or is his own (a fresh count). A check, a list or a stop changes neither.
         call = (request.tool_call or {}) if request is not None else {}
         moved = call.get("name") in (START, UPDATE)
-        chain = None
+        chain, returning = None, False
         if moved:
-            from aerys_v2.job_chain import take
+            from aerys_v2.job_chain import mark
 
             config = getattr(request.runtime, "config", None) or {}
-            chain = take((config.get("configurable") or {}).get("thread_id"), call.get("name"), dict(call.get("args") or {}))
+            chain = mark((config.get("configurable") or {}).get("thread_id"), call.get("name"), dict(call.get("args") or {}))
+            # "His own" is decided by whose turn this is, never by a pass being absent: a job-return turn
+            # is hers, so a call of hers that has no pass keeps what the record said and resets nothing.
+            returning = bool((identity_from_config(config) or {}).get("home_job_return"))
         if person != owner_person_id:
             # A member's jobs live in her ledger only, never in a thread's state, which a room's
             # voice turns share with him.
             update = {k: v for k, v in update.items() if k != "async_tasks"}
             result = dataclasses.replace(result, update=update)
         try:
-            session.save(person, keep_asked_on(tasks, before, asked, chain=chain, his=moved and chain is None))
+            session.save(person, keep_asked_on(tasks, before, asked, chain=chain,
+                                               his=moved and chain is None and not returning))
+            if chain is not None:
+                landed.extend(str(t) for t in tasks)
             return result
         except Exception:
             # The job itself went (or changed); only her record of it didn't: say so.
@@ -604,6 +671,24 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         return asked_from(identity_from_config(config), (config.get("configurable") or {}).get("thread_id"))
 
     def guarded(request, handler, person: str):
+        from aerys_v2 import job_chain
+
+        call = request.tool_call or {}
+        config = getattr(request.runtime, "config", None) or {}
+        passed = (call.get("name"), dict(call.get("args") or {}))
+        thread = (config.get("configurable") or {}).get("thread_id")
+        # A follow-up the job-return gate let through is in the ledger's hands from here: whatever happens
+        # below (the jobs can't be read, the second gate refuses, the home server fails, the save fails),
+        # its place is given back or written down, never left held.
+        flying = call.get("name") in (START, UPDATE) and job_chain.fly(thread, *passed)
+        landed: list[str] = []
+        try:
+            return _guarded(request, handler, person, landed)
+        finally:
+            if flying:
+                job_chain.land(thread, *passed, wrote=landed)
+
+    def _guarded(request, handler, person: str, landed: list):
         with contextlib.ExitStack() as stack:
             try:
                 session = stack.enter_context(ledger.locked(person))
@@ -611,7 +696,7 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
             except Exception:
                 log.warning("home jobs: couldn't read the jobs; nothing runs", exc_info=True)
                 return refused(request)
-            result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person, request)
+            result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person, request, landed)
         if (request.tool_call or {}).get("name") == "check_async_task":
             return with_live(result, live_fetch)        # outside his lock: a slow home can't hold it
         return result

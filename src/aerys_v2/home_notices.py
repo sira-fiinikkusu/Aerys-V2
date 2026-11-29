@@ -125,10 +125,11 @@ HOME_RETURN_NOTE = (
     "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
 )
 #: What she is told about follow-up jobs on this turn (job_chain.py; his 11/29 "chained jobs, yes build that").
-FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start or change a home job yourself, with "
-                   "no tap: {left} more for this job (after that, or once you have read anything else from "
-                   "outside in this turn, a job waits for his tap). When you do start one, say that it is "
-                   "running, not that it waits on him.")
+FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start a home job, or change this one "
+                   "or a follow-up of it, yourself, with no tap: {left} more for this job (after that, or once "
+                   "you have read anything else from outside in this turn, a job waits for his tap; so does a "
+                   "change to any other job of his). When you do start one, say that it is running, not that "
+                   "it waits on him.")
 FOLLOW_UPS_SHUT = "Starting or changing work at home also waits for his tap on this turn."
 
 
@@ -1088,7 +1089,9 @@ def open_follow_ups(ledger, owner: str, notice: Notice, thread: str) -> int | No
         root = chain_root(record)
         if not root:
             return None
-        job_chain.open_chain(thread, root=root, used=ledger.chain_used(owner, root), asked_on=record.get(ASKED_ON))
+        job_chain.open_chain(thread, root=root, used=ledger.chain_used(owner, root), asked_on=record.get(ASKED_ON),
+                             ours=[str(record.get("task_id") or ""), *ledger.chain_ids(owner, root)],
+                             count=lambda: ledger.chain_used(owner, root))
         return job_chain.left(thread)
     except Exception as e:  # noqa: BLE001 -- a count that can't be read is a turn with every tap
         log.warning("home job return: couldn't open the follow-up count (%s); every job waits for his tap",
