@@ -629,3 +629,58 @@ def test_an_empty_action_reply_logs_what_came_back(caplog):
     rec.wait(1)
     lines = [r.getMessage() for r in caplog.records if "reply was empty" in r.getMessage()]
     assert any("kael:warmup" in m and "end_turn" in m and "thinking" in m for m in lines), lines
+
+
+# ── a voice turn's full answer that was NOT spoken is marked on its row (11/29, her gap 204) ───────────────────
+def _voice_action_row(followup_router, **more):
+    rec = Recorder()
+
+    class Fails:
+        def invoke(self, inp, config):
+            raise RuntimeError("HA melted")          # a failed action ALWAYS speaks its follow-up
+
+    graph = build_graph(fake_model("speculative"), soul="s")
+    ask(graph, "toggle the desk light", identity=OWNER, thread_id="voice:x", router=action_router,
+        action_graph=Fails(), record_turn=rec, followup_router=followup_router, **more)
+    (row,) = rec.wait(1)
+    return json.loads(row["degraded"])
+
+
+def test_a_follow_up_handed_to_the_house_leaves_no_mark():
+    said = []
+    assert _voice_action_row(lambda text, device: said.append(text)) == ["action_failed"]
+    assert len(said) == 1
+
+
+def test_a_follow_up_that_could_not_be_delivered_is_marked_failed():
+    def down(text, device):
+        raise ConnectionError("satellite unreachable")
+
+    assert _voice_action_row(down) == ["action_failed", "followup_unsaid_failed"]
+
+
+def test_a_follow_up_he_hushed_is_marked_hushed():
+    assert _voice_action_row(lambda text, device: "hushed") == ["action_failed", "followup_unsaid_hushed"]
+
+
+@pytest.mark.parametrize("outcome, mark", [("sent", []), ("nowhere", []), ("silent", ["followup_unsaid_silent"]),
+                                           ("hushed", ["followup_unsaid_hushed"]), ("failed", ["followup_unsaid_failed"])])
+def test_only_an_unspoken_answer_is_marked(outcome, mark):
+    from aerys_v2.service import _followup_mark
+
+    assert _followup_mark(outcome) == mark
+
+
+def test_delivery_says_what_became_of_the_follow_up():
+    from aerys_v2.service import _deliver_followup
+
+    assert _deliver_followup("x", "d", lambda t, d: None, None, None) == "sent"
+    assert _deliver_followup("x", "d", lambda t, d: "hushed", None, None) == "hushed"
+    assert _deliver_followup("x", "d", None, None, None) == "nowhere"
+    assert _deliver_followup("x", "d", None, lambda t, e: None, lambda d: None) == "nowhere"      # no speaker resolves
+    assert _deliver_followup("x", "d", None, lambda t, e: None, lambda d: "assist_satellite.office") == "sent"
+
+    def boom(t, d):
+        raise TimeoutError
+
+    assert _deliver_followup("x", "d", boom, None, None) == "failed"

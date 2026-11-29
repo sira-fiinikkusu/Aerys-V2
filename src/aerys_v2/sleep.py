@@ -565,6 +565,16 @@ PREVIOUS_NOTES = 3
 #: Code notes worth showing her: the honesty checks and escalations (code-owned marker names).
 FLAG_PREFIXES = ("honesty_", "claim_", "promise_", "no_tool", "escalated", "status_", "audio_claim",
                  "record_claim", "judge_", "chat_handoff", "one_loop_corrected")
+#: A VOICE turn that did work is two lines from her: a short first line ("Let me check…"), then her full answer
+#: once the work is done. The turn's row keeps the first as emitted_reply and the second as raw_reply. Until
+#: 11/29 this transcript showed only the first, so she read every such turn as "I stopped at the announcement"
+#: (her gap 204). Both are shown now; a mark on the row says when the second was not spoken, and why.
+TWO_LINE_INTENTS = ("action",)
+TWO_LINE_MARK = "voice_handoff"
+UNSAID_PREFIX = "followup_unsaid_"
+UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "he had stopped you on that speaker",
+              "failed": "the speaker could not be reached", "nowhere": "there was no speaker to say it on"}
+SECOND_LINES_SQL = "SELECT id::text, raw_reply, classifier_intent FROM v2_turns WHERE id::text = ANY(%(ids)s)"
 PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
 
 PREVIOUS_SQL = """\
@@ -596,7 +606,26 @@ def day_turns(v2_conn, person_id: str, day: date, *, test_bodies=(), sealed_ids=
                                limit=400)
     rows = v2_conn.execute(rs.HISTORY_DATES_SQL, params).fetchall()
     out = [dict(zip(rs._HISTORY_COLUMNS, r)) for r in rows]
+    # Her full answer on a two-line voice turn (see TWO_LINE_INTENTS). Read here, for these turns only: recall's
+    # own query is shared with her search of old chats and is left as it is.
+    ids = [str(r["id"]) for r in out if r.get("id") is not None]
+    if ids:
+        second = {str(i): (raw, intent) for i, raw, intent in v2_conn.execute(SECOND_LINES_SQL, {"ids": ids}).fetchall()}
+        for r in out:
+            r["raw_reply"], r["classifier_intent"] = second.get(str(r["id"]), (None, None))
     return sorted(out, key=lambda r: r["said_at"])
+
+
+def second_line(turn: dict) -> tuple[str, str] | None:
+    """(her full answer, why it was not spoken or "") for a voice turn that was two lines; None for any other."""
+    marks = [m for m in _listed(turn.get("degraded")) if isinstance(m, str)]
+    full = " ".join(str(turn.get("raw_reply") or "").split())
+    first = " ".join(str(turn.get("emitted_reply") or "").split())
+    if (turn.get("channel") != "voice" or not full or full == first
+            or not (turn.get("classifier_intent") in TWO_LINE_INTENTS or TWO_LINE_MARK in marks)):
+        return None
+    why = next((m[len(UNSAID_PREFIX):] for m in marks if m.startswith(UNSAID_PREFIX)), "")
+    return full[:REPLY_TEXT_MAX], (UNSAID_WHY.get(why, why) if why else "")
 
 
 def _listed(value) -> list:
@@ -624,7 +653,14 @@ def transcript(turns: list[dict], previous: list[tuple]) -> str:
         reply = " ".join(str(t.get("emitted_reply") or "").split())[:REPLY_TEXT_MAX]
         calls = [c for c in _listed(t.get("tool_calls")) if isinstance(c, dict)]
         flags = [m for m in _listed(t.get("degraded")) if isinstance(m, str) and m.startswith(FLAG_PREFIXES)]
-        entry = [f"{at} ({t.get('channel') or '?'}) He said: {said}", f"  You answered: {reply or '(nothing)'}"]
+        two = second_line(t)
+        if two is None:
+            entry = [f"{at} ({t.get('channel') or '?'}) He said: {said}", f"  You answered: {reply or '(nothing)'}"]
+        else:
+            entry = [f"{at} ({t.get('channel') or '?'}) He said: {said}",
+                     f"  You said first, while you worked: {reply or '(nothing)'}",
+                     (f"  Then your full answer, spoken when the work was done: {two[0]}" if not two[1]
+                      else f"  Your full answer was written but NOT spoken ({two[1]}): {two[0]}")]
         if calls:
             entry.append("  Tools: " + ", ".join(
                 f"{c.get('name', '?')} ({'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')})"

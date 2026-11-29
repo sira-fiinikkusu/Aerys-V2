@@ -3068,27 +3068,47 @@ def _needs_spoken_followup(
     return not all(note.startswith(WRITE_OK_PREFIX) for note in tool_notes)
 
 
+#: A voice turn's full answer that was NOT spoken after her first line is marked on the turn's row, with why
+#: (11/29, her gap 204: her record kept only the first line, so her nightly reflection read every voice action
+#: as "stopped at the announcement"). A follow-up that was handed to the house gets no mark: "sent" means the
+#: house took it, never that he heard it.
+FOLLOWUP_UNSAID = "followup_unsaid_"
+FOLLOWUP_SENT, FOLLOWUP_SILENT, FOLLOWUP_HUSHED, FOLLOWUP_FAILED, FOLLOWUP_NOWHERE = (
+    "sent", "silent", "hushed", "failed", "nowhere")
+
+
+def _followup_mark(outcome: str) -> list[str]:
+    """The row's mark for a full answer that was not spoken. "nowhere" (no speaker wiring at all: tests and dev;
+    the live brain always has the router) is left unmarked, as "sent" is."""
+    return [] if outcome in (FOLLOWUP_SENT, FOLLOWUP_NOWHERE) else [FOLLOWUP_UNSAID + outcome]
+
+
 def _deliver_followup(
     text: str,
     device_id: str | None,
-    followup_router: Callable[[str, str | None], None] | None,
+    followup_router: Callable[[str, str | None], object] | None,
     speak_fn: Callable[[str, str], None] | None,
     satellite_for: Callable[[str | None], str] | None,
-) -> None:
+) -> str:
     """Best-effort spoken follow-up, one place, fail-open. Prefers followup_router
     (per-device: mapped satellite -> announce, phone -> aerys_followup event); else
     the legacy speak_fn(text, resolved_entity) path (tests, dev). A delivery failure
-    is logged and swallowed — the durable history write never depends on it."""
+    is logged and swallowed — the durable history write never depends on it.
+
+    Returns what became of it: "sent" (handed to the house), "hushed" (he had stopped her on that
+    device, so it stayed unsaid), "failed" (the delivery raised) or "nowhere" (nothing to say it on)."""
     try:
         if followup_router is not None:
-            followup_router(text, device_id)
-            return
+            return FOLLOWUP_HUSHED if followup_router(text, device_id) == FOLLOWUP_HUSHED else FOLLOWUP_SENT
         if speak_fn is not None and satellite_for is not None:
             entity_id = satellite_for(device_id)
             if entity_id is not None:
                 speak_fn(text, entity_id)
+                return FOLLOWUP_SENT
+        return FOLLOWUP_NOWHERE
     except Exception:
         log.warning("spoken follow-up delivery failed", exc_info=True)
+        return FOLLOWUP_FAILED
 
 
 # ---- effectful-claim detection (voice banter branch + text claim gate) ------
@@ -3498,8 +3518,9 @@ def _voice_parallel_start(
             # Her words go to the panel and her desktop BEFORE she speaks them. The announce below waits until
             # the satellite has finished talking, so pushing after it showed her reply when she was done.
             _face(face_push, "speaking" if spoke_followup else "idle", final)
+            followup = FOLLOWUP_SILENT
             if spoke_followup:
-                _deliver_followup(
+                followup = _deliver_followup(
                     final, device_id, followup_router, speak_fn, satellite_for
                 )
 
@@ -3526,6 +3547,7 @@ def _voice_parallel_start(
                 degraded.append("local_model_fallback")
             if escalated:
                 degraded.append(ESCALATED_MARKER)
+            degraded.extend(_followup_mark(followup))
             _fire_turn_record(
                 record_turn, config, text,
                 int((time.monotonic() - started) * 1000),
@@ -3671,7 +3693,7 @@ def _voice_parallel_start(
             result_messages, final, work_degraded, _ = out
             final = _quiet_music_reply(final, result_messages)
         _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
-        _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
+        followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
         graph.update_state(
             {"configurable": real_configurable},
             {"messages": [_action_reply(final, config, result_messages)]},
@@ -3691,7 +3713,7 @@ def _voice_parallel_start(
             messages=result_messages,
             extra_degraded=[*work_degraded, *(["local_model_fallback"] if fallback else []),
                             *(["wall_clock_exceeded"] if time.monotonic() - started > rails.wall_clock_s else []),
-                            VOICE_HANDOFF_MARKER],
+                            VOICE_HANDOFF_MARKER, *_followup_mark(followup)],
         )
 
     device_id = real_configurable.get("identity", {}).get("device_id")

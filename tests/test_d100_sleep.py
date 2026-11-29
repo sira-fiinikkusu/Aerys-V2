@@ -312,6 +312,9 @@ class ReflectDb:
             rows = [tuple(t[c] for c in self.rs._HISTORY_COLUMNS) for t in self.turns]
         elif sql == sl.PREVIOUS_SQL:
             rows = self.previous
+        elif sql == sl.SECOND_LINES_SQL:
+            rows = [(str(t["id"]), t.get("raw_reply"), t.get("classifier_intent")) for t in self.turns
+                    if str(t["id"]) in params["ids"]]
         else:
             rows = []
         one = (1,) if (sql == sl.EXISTS_SQL and self.exists) else None
@@ -485,3 +488,53 @@ def test_a_plan_judged_still_current_is_asked_again_after_three_days():
     assert "plan-key" not in known and known["dup-key"] == "clear" and known["rej-key"] == "rejected"
     assert known["new-plan"] == "clear"
     assert "WHERE v2_memory_proposals.status = 'clear'" in sl.SAVE_SQL   # only a clear row is ever overwritten
+
+
+# ── a voice turn that did work is two lines (11/29, her gap 204) ─────────────────────────────────────
+def voice(reply="Let me check today's weather", full="Cloudy and 65 now, high of 73, no rain.", intent="action",
+          degraded=(), channel="voice", ident=7):
+    return {**turn(text="What's the weather today?", reply=reply, degraded=degraded), "id": ident, "channel": channel,
+            "raw_reply": full, "classifier_intent": intent}
+
+
+def test_her_reflection_reads_both_lines_of_a_voice_turn_that_did_work():
+    text = sl.transcript([voice()], [])
+    assert "You said first, while you worked: Let me check today's weather" in text
+    assert "Then your full answer, spoken when the work was done: Cloudy and 65 now, high of 73, no rain." in text
+    assert "You answered:" not in text                       # never the first line alone, as her whole answer
+
+
+def test_the_same_holds_for_a_voice_chat_that_was_handed_off():
+    text = sl.transcript([voice(reply="Give me a moment", intent="chat", degraded=["voice_handoff"])], [])
+    assert "You said first, while you worked: Give me a moment" in text and "Then your full answer" in text
+
+
+@pytest.mark.parametrize("why, said", [("silent", "a quick clean action needs no second line"),
+                                       ("hushed", "he had stopped you on that speaker"),
+                                       ("failed", "the speaker could not be reached"),
+                                       ("nowhere", "there was no speaker to say it on")])
+def test_a_full_answer_that_was_not_spoken_is_said_to_be_unspoken_with_why(why, said):
+    text = sl.transcript([voice(degraded=["followup_unsaid_" + why])], [])
+    assert f"Your full answer was written but NOT spoken ({said}): Cloudy and 65 now" in text
+    assert "Then your full answer, spoken" not in text
+
+
+@pytest.mark.parametrize("other", [
+    voice(channel="discord_dm"),                              # typed turns are one reply
+    voice(intent="chat"),                                     # a plain voice chat is one reply
+    voice(full=""),                                           # nothing further was written
+    voice(reply="Cloudy and 65 now, high of 73, no rain."),   # the same words: one reply
+])
+def test_every_other_turn_reads_as_one_answer(other):
+    assert sl.second_line(other) is None
+    assert "You answered:" in sl.transcript([other], []) and "You said first" not in sl.transcript([other], [])
+
+
+def test_the_days_read_fetches_each_turns_full_answer_by_its_own_id():
+    conn = ReflectDb([voice(ident=41), {**turn(), "id": 42}])
+    got = sl.day_turns(conn, ME, date(2026, 11, 25))
+    (ids,) = [p["ids"] for s, p in conn.calls if s == sl.SECOND_LINES_SQL]
+    assert sorted(ids) == ["41", "42"]
+    by = {t["id"]: t for t in got}
+    assert by[41]["raw_reply"].startswith("Cloudy") and by[41]["classifier_intent"] == "action"
+    assert by[42]["raw_reply"] is None and sl.second_line(by[42]) is None
