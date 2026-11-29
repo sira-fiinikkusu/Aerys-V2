@@ -18,7 +18,7 @@ from langchain_core.tools import tool
 from aerys_v2.factory import build_action_graph
 from aerys_v2.hands_gate import MESSAGE
 from aerys_v2.home_jobs import MemoryHomeTaskLedger
-from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, NOT_SENT_BACK, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
+from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, NOT_SENT_BACK, RETURN_SPOKEN, RETURN_TEXT, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
                                    SENT_BACK_LOST, WITHHELD, Job, Notice, Returns, plain_task, return_turn_for,
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
@@ -167,7 +167,7 @@ class Back(Home):
                  send="sent", **kw):
         super().__init__(**kw)
         self.verdicts, self.her, self.did, self.send = list(verdicts), her, list(did), send
-        self.screened, self.turns, self.sent_back = [], [], []
+        self.screened, self.turns, self.sent_back, self.spoken = [], [], [], []
         self.notices.returns = Returns(screen=self.screen, turn=self.turn, send_back=self.send_back_leg)
 
     def screen(self, report):
@@ -177,8 +177,9 @@ class Back(Home):
             raise v
         return v, [0.01]
 
-    def turn(self, notice, job, report):
+    def turn(self, notice, job, report, spoken=True):
         self.turns.append((notice.run_id, job.task, report))
+        self.spoken.append(spoken)
         if isinstance(self.her, Exception):
             raise self.her
         return self.her, list(self.did)
@@ -482,7 +483,7 @@ def test_her_turn_has_his_conversation_in_front_of_her_and_the_report_as_its_inp
     assert his.read == [f"person:{OWNER}"]
     assert [m.content for m in seen["messages"][:2]] == [m.content for m in EARLIER]     # what he and she said
     current = seen["messages"][-1]
-    assert isinstance(current, HumanMessage) and current.content.startswith(HOME_RETURN_NOTE + DATA_ONLY)
+    assert isinstance(current, HumanMessage) and current.content.startswith(HOME_RETURN_NOTE + RETURN_SPOKEN + DATA_ONLY)
     assert "Find the cheapest flight to Denver" in current.content and "$212" in current.content
     conf = seen["config"]["configurable"]
     assert conf["thread_id"] == "home-return:run-7" and conf["identity"] == return_identity(OWNER)
@@ -693,3 +694,62 @@ def test_a_turn_whose_time_ran_out_can_raise_no_button():
     assert gate.home_job(return_identity(OWNER), thread, "start_async_task", {}, {}, tainted=("x",)).text == TIME_UP_ANY
     assert gate.message(thread, "discord", "friend_b", "hi", return_identity(OWNER)).text == TIME_UP_ANY
     # (A live turn still asks him: the table test above counts its four buttons.)
+
+
+def test_she_is_told_how_her_words_will_reach_him_and_what_is_said_aloud_carries_no_markup():
+    h = Back(her="**Done.** Your flight is _$212_ on the 14th.\n\n- booked nothing")
+    h.notices.receive(note())
+    h.notices.tick()
+    assert h.spoken == [True]                               # no text surface on record: it may be said aloud
+    headline = h.told()[0][0]
+    assert "**" not in headline and "\n- " not in headline and "$212" in headline
+    h2 = Back(her="**Done.** $212 on the 14th.")
+    h2.notices.asked_on = lambda notice: "discord"          # he asked by text: it goes back as text, as she wrote it
+    h2.notices.receive(note())
+    h2.notices.tick()
+    assert h2.spoken == [False] and h2.told()[0][0] == "**Done.** $212 on the 14th."
+    seen = {}
+    graph = SimpleNamespace(invoke=lambda state, config: (seen.update(note=state["messages"][-1].content),
+                                                          {"messages": [*state["messages"], AIMessage(content="ok")]})[1])
+    turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=graph))
+    turn(a_return("run-text"), JOB, "r", False)
+    assert RETURN_TEXT in seen["note"] and RETURN_SPOKEN not in seen["note"]
+
+
+def test_the_record_says_whether_her_own_turn_or_the_old_line_told_him():
+    h = Back()
+    h.notices.receive(note())
+    h.notices.tick()
+    assert h.notices.store.rows[1].outcome.endswith("(her own turn)")
+    h2 = Back(her="")
+    h2.notices.receive(note())
+    h2.notices.tick()
+    assert "the old line" in h2.notices.store.rows[1].outcome
+
+
+def test_a_follow_up_job_she_starts_from_a_return_turn_asks_him_and_is_filed_under_his_conversation():
+    # The owner's reason for her whole tool set: she can run more work on what came back. With him not
+    # there it asks for his tap (his standing rule), and it is filed where she will read how it went.
+    from test_hands_gate import START_WRITE
+
+    from aerys_v2.hands_gate import HOME_JOB
+
+    box = gate_box()
+    started = []
+    box.gate.executors[HOME_JOB] = lambda row: (started.append((row.thread_id, row.args.get("description"))),
+                                                (True, "It's running on your home machine."))[1]
+    gate = ReturnGate(box.gate)
+    before = len(box.approvals.rows)
+    verdict = gate.home_job(return_identity(OWNER), "home-return:run-chain", "start_async_task", dict(START_WRITE), {},
+                            tainted=("home job return",))
+    assert not verdict.go and "Waiting" in verdict.text and len(box.approvals.rows) == before + 1
+    row = box.approvals.rows[max(box.approvals.rows)]
+    assert "Start a home job, asked after reading outside text" in row.summary and START_WRITE["description"] in row.summary
+    assert "home job return" in row.detail
+    filed = list(box.gate.store.rows.values())[-1]
+    assert filed.thread_id == f"person:{OWNER}" and not filed.thread_id.startswith("home-return:")
+    assert started == []                                    # nothing starts before his tap
+    box.tap()
+    box.watcher.tick()
+    box.watcher.tick()
+    assert started == [(f"person:{OWNER}", START_WRITE["description"])]     # his tap starts exactly that job

@@ -124,6 +124,12 @@ HOME_RETURN_NOTE = (
     "can't stand behind. Your last message is what he is told, as it is, so make it ONLY what you want him "
     "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
 )
+#: How her words will reach him, said to her before she writes them (she asked for this: one short line
+#: aloud, the detail in text). By day the desk says her reply on a speaker where he is.
+RETURN_SPOKEN = ("How this reaches him: your reply may be said aloud in the room he is in and shown on a small "
+                 "screen. Keep it to two or three plain sentences: no lists, no markdown, no emoji.\n")
+RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Keep "
+               "it short; plain sentences.\n")
 #: How much of a report she is given, and so how much is screened: the screen reads exactly this text.
 RETURN_REPORT_CHARS = 6000
 #: How long her turn may take before the old line goes instead (nobody is standing waiting).
@@ -164,10 +170,11 @@ def plain_task(task: str) -> str:
 @dataclass
 class Returns:
     """The three legs of a job reporting back to her: screen(report) -> (verdict, scores);
-    turn(notice, job, report) -> (her words, what she did in the house); send_back(notice, job, now) ->
-    "sent" or "superseded" (he changed the job after this report). Each is injected (tests)."""
+    turn(notice, job, report, spoken) -> (her words, what she did in the house), spoken True when her
+    reply may be said aloud; send_back(notice, job, now) -> "sent" or "superseded" (he changed the job
+    after this report). Each is injected (tests)."""
     screen: Callable[[str], tuple]
-    turn: Callable[[Notice, Job, str], tuple]
+    turn: Callable[[Notice, Job, str, bool], tuple]
     send_back: Callable[[Notice, Job, datetime], str] | None = None
 
 
@@ -532,7 +539,8 @@ class HomeNotices:
                 if told_lost:
                     self.store.handled(notice.id, now, "the rewrite failed; he was already told none came")
                     return "sent back"
-                return self._plans.setdefault(notice.id, (REWRITE_LOST.format(about=self._about(job)), ""))
+                return self._plans.setdefault(notice.id, (REWRITE_LOST.format(about=self._about(job)), "",
+                                                          "the rewrite failed"))
             return None
         if not str(job.result or "").strip():
             return None                              # no report could be read: the old way
@@ -572,21 +580,28 @@ class HomeNotices:
                 # it on this pass still gets it on a later one (_lost_rewrites), and it is never taken
                 # for a rewrite that was asked for.
                 self.store.handled(notice.id, now, NOT_SENT_BACK)
-            plan = (WITHHELD.format(about=self._about(job)), "")
+            plan = (WITHHELD.format(about=self._about(job)), "", "withheld")
         else:
-            text, did = "", []
+            text, did, how = "", [], "her own turn"
+            spoken = self._text_to(notice) is None      # no text surface on record: it may be said aloud
             try:
-                text, did = self.returns.turn(notice, job, report)
+                text, did = self.returns.turn(notice, job, report, spoken)
             except Exception as e:
                 log.warning("home notice %s: her own turn failed (%s); the old line goes", notice.id,
                             type(e).__name__)
             text = (text or "").strip()
+            if text and spoken:
+                from aerys_v2.kael_line import plain_for_voice
+
+                text = plain_for_voice(text).strip() or text        # it may be said aloud: no markup
             if not text or _HOLD.match(text):
+                how = "the old line: her turn gave nothing"
                 text = self._headline(notice, job)      # the side call, or the plain line: never silence
+            log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
             detail = clip_report(job.result, TEXT_REPORT_CHARS)
             if did:
                 detail = (detail + "\n\n" if detail else "") + "In the house: " + " ".join(str(d) for d in did)
-            plan = (text, detail)
+            plan = (text, detail, how)
         self._plans[notice.id] = plan
         return plan
 
@@ -722,7 +737,8 @@ class HomeNotices:
                 log.warning("home notice %s: the desk didn't take it; retried next pass", notice.id, exc_info=True)
                 out["waiting"] += 1
                 continue
-            self.store.handled(notice.id, now, f"desk: {outcome}")
+            # How the words were made is kept with the outcome (#276): "her own turn" or the old line.
+            self.store.handled(notice.id, now, f"desk: {outcome}" + (f" ({plan[2]})" if plan is not None else ""))
             log.info("home notice %s (run %s %s): %s", notice.id, notice.run_id, notice.status, outcome)
             out["handed"] += 1
 
@@ -949,10 +965,10 @@ def return_turn_for(settings, chat_graph, action_graph) -> Callable[[Notice, Job
 
     steps = WakeRails.from_settings(settings).steps
 
-    def turn(notice: Notice, job: Job, report: str) -> tuple:
+    def turn(notice: Notice, job: Job, report: str, spoken: bool = True) -> tuple:
         from langchain_core.messages import AIMessage
 
-        note = (HOME_RETURN_NOTE + DATA_ONLY
+        note = (HOME_RETURN_NOTE + (RETURN_SPOKEN if spoken else RETURN_TEXT) + DATA_ONLY
                 + f"The job he gave you: {clip(job.task, TASK_CHARS) or '(not recorded)'}\n"
                 + f"Your home body's report:\n{report}")
         thread = f"home-return:{notice.run_id}"

@@ -1097,19 +1097,26 @@ class ReturnGate(WakeGate):
     make on her own (the alarm) is refused before a button is raised for it, and a turn whose time ran
     out raises no button at all. Everything else is the same gate."""
 
+    def _his(self, thread_id):
+        """What she asks for from a job-return turn is filed under HIS conversation, as if she had asked
+        in it: the turn's own thread is thrown away, and "it's running" or "that didn't start" (the
+        watcher's note once he taps) has to land where she will read it."""
+        owner = getattr(self._gate, "owner", None)
+        return f"person:{owner}" if owner and str(thread_id or "").startswith("home-return:") else thread_id
+
     def home_job(self, identity, thread_id, *args, **kw):
         if return_over(thread_id):
             from aerys_v2.hands_gate import Verdict
 
             return Verdict(False, TIME_UP_ANY)
-        return self._gate.home_job(identity, thread_id, *args, **kw)
+        return self._gate.home_job(identity, self._his(thread_id), *args, **kw)
 
     def message(self, thread_id, *args, **kw):
         if return_over(thread_id):
             from aerys_v2.hands_gate import Verdict
 
             return Verdict(False, TIME_UP_ANY)
-        return self._gate.message(thread_id, *args, **kw)
+        return self._gate.message(self._his(thread_id), *args, **kw)
 
     def _ask(self, action, base_key, thread_id, args, **kw):
         if return_over(thread_id):
@@ -1124,7 +1131,7 @@ class ReturnGate(WakeGate):
 
                 log.info("job return: %s refused before any button", tool)
                 return Verdict(False, why)
-        return self._gate._ask(action, base_key, thread_id, args, **kw)
+        return self._gate._ask(action, base_key, self._his(thread_id), args, **kw)
 
 
 def return_config(owner: str, *, thread: str, steps: int = 40) -> dict:
