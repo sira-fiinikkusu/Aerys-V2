@@ -278,8 +278,10 @@ def test_a_failed_lookup_of_his_approval_id_keeps_the_last_answer_and_tries_agai
         return a
 
     source = PostgresSignalSource("unused", "o", approver=approver, connect=lambda: Conn([], [], 0, 0))
-    later = timedelta(seconds=PostgresSignalSource.APPROVER_FOR_S + 1)
+    later = NOW + timedelta(seconds=PostgresSignalSource.APPROVER_FOR_S + 1)
+    retry = timedelta(seconds=PostgresSignalSource.APPROVER_RETRY_S + 1)
     assert source._approver(NOW) == "4242"
-    assert source._approver(NOW + later) == "4242"            # found nothing: the last answer stands
-    assert source._approver(NOW + later) == "4242"            # and it asks again at once, here failing
-    assert source._approver(NOW + later) == "77" and answers == []
+    assert source._approver(later) == "4242" and len(answers) == 2     # found nothing: the last answer stands
+    assert source._approver(later + timedelta(seconds=10)) == "4242" and len(answers) == 2   # not asked on every read
+    assert source._approver(later + retry) == "4242" and len(answers) == 1                   # asked again soon; it fails
+    assert source._approver(later + retry + retry) == "77" and answers == []

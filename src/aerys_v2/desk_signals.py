@@ -146,6 +146,9 @@ class PostgresSignalSource:
 
     #: How long the owner's approval address is remembered between lookups.
     APPROVER_FOR_S = 600.0
+    #: After a lookup that found nothing, how long before it is asked again (not on every read: a
+    #: failing lookup logs each time).
+    APPROVER_RETRY_S = 60.0
 
     def __init__(self, database_url: str, owner: str = "", approver: Callable[[], int | None] | None = None,
                  connect: Callable | None = None):
@@ -154,17 +157,18 @@ class PostgresSignalSource:
         # every read.
         self.database_url, self.owner, self.approver = database_url, str(owner or ""), approver
         self._connect_with = connect
-        self._approver_id, self._approver_at = "", None
+        self._approver_id, self._approver_at, self._approver_wait = "", None, self.APPROVER_FOR_S
 
     def _approver(self, now: datetime) -> str:
-        fresh = self._approver_at is not None and (now - self._approver_at).total_seconds() < self.APPROVER_FOR_S
+        fresh = self._approver_at is not None and (now - self._approver_at).total_seconds() < self._approver_wait
         if self.approver is not None and not fresh:
             try:
                 found = str(self.approver() or "")
             except Exception:
                 found = ""
-            if found:           # a lookup that found nothing keeps the last answer and is tried again next read
-                self._approver_id, self._approver_at = found, now
+            # A lookup that found nothing keeps the last answer and is asked again soon, not at once.
+            self._approver_id = found or self._approver_id
+            self._approver_at, self._approver_wait = now, (self.APPROVER_FOR_S if found else self.APPROVER_RETRY_S)
         return self._approver_id
 
     def _connect(self):
