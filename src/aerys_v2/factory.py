@@ -3051,10 +3051,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     if outside_gate is not None:
         outside_gate.executors[OUTSIDE_ACTION] = action_executor(tools, skill_middleware=skill_layers)
     extra.update(outside_gate=outside_gate, guard_owner=str(settings.owner_person_id or ""))
-    action_graph = build(
-        models,
-        soul,  # used by voice banter turns; action routes swap in the charter per call
-        tools,
+    main_build = dict(
         context_fn=context_fn_for(settings, profile_only=True),
         # D79: her full memory for a household DM's conversation on this graph (Codex 11/20 #2). Only
         # the main graph: the guest and wake graphs keep the profile-only seam.
@@ -3075,6 +3072,28 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )
+    action_graph = build(
+        models,
+        soul,  # used by voice banter turns; action routes swap in the charter per call
+        tools,
+        **main_build,
+    )
+    # A HOME JOB REPORTING BACK TO HER (board #276; home_job_her_turn): the turn she takes on a returned
+    # job runs on a graph of its own, built by this same builder with ALL these same tools and her full
+    # memory, the house tools carrying the D54 rules for a run he isn't in (wakeups.return_tools). Off
+    # unless the switch is set: then nothing is built and nothing else changes.
+    action_graph.return_graph = None
+    if (getattr(settings, "home_job_her_turn", False) and settings.database_url
+            and settings.owner_person_id is not None):
+        from aerys_v2.wakeups import ReturnGate, return_middleware, return_tools
+
+        return_list = return_tools(tools)
+        return_models, _ = _action_engine(settings, return_list)
+        action_graph.return_graph = build(
+            return_models, soul, return_list,
+            **{**main_build, "outside_gate": ReturnGate(outside_gate) if outside_gate is not None else None,
+               "extra_middleware": return_middleware(extra.get("extra_middleware") or [])},
+        )
     from aerys_v2.dj import store_for
 
     action_graph.dj_store = store_for(settings.database_url)

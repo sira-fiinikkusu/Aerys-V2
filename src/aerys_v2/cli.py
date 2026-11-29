@@ -324,7 +324,7 @@ def main() -> None:
             # writes each notice down; its worker (started below) tells the owner via the desk.
             from aerys_v2.home_notices import home_notices_for, start_home_notices
 
-            home_notices = home_notices_for(settings, reach_desk)
+            home_notices = home_notices_for(settings, reach_desk, graph=graph, action_graph=action_graph)
             ticket_wake = threading.Event()
             app = build_app(
                 lambda text, identity, thread: ask(

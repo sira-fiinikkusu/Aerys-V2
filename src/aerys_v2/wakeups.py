@@ -937,8 +937,9 @@ def fenced(name: str, args) -> bool:
     return str(((args or {}) if isinstance(args, dict) else {}).get(arg) or "").strip().lower() not in allowed
 
 
-def wake_fence_middleware():
-    """The wake graph's last word on tools: a fenced call never reaches its tool."""
+def wake_fence_middleware(*, tools_fenced: bool = True):
+    """The wake graph's last word on tools: a fenced call never reaches its tool. tools_fenced False
+    (a job-return turn, board #276): only the house rules are held, no tool is fenced off."""
     import asyncio
 
     from langchain.agents.middleware import AgentMiddleware
@@ -956,7 +957,7 @@ def wake_fence_middleware():
     def refusal(request):
         call = getattr(request, "tool_call", None) or {}
         name = call.get("name") or ""
-        why = NOT_FROM_WAKE if fenced(name, call.get("args")) else None
+        why = NOT_FROM_WAKE if tools_fenced and fenced(name, call.get("args")) else None
         if why is None and name in HOUSE_WRITES:
             why = wake_house_refusal(name, call.get("args") or {}, read_outside=read_outside(request),
                                      resolve=getattr(getattr(request, "tool", None), RESOLVER_ATTR, None))
@@ -1019,6 +1020,58 @@ class WakeGate:
             log.info("wake-up: %s refused before any button", (args or {}).get("tool"))
             return Verdict(False, why)
         return self._gate._ask(action, base_key, thread_id, args, **kw)
+
+
+# --- a home job reporting back to her (board #276) ----------------------------------------------------
+#
+# The owner, 2026-11-29: "the jobs must report to her so she can reply as she deems fit ... She is to be
+# presenting as one entity, not a team of disconnected AI agents that dont talk to each other." And on
+# narrowing that turn's tools: "this kneecaps her ability to do something with the result of the data."
+# So this turn has ALL her tools and her memory, on a graph of its own. What it runs under are the rules
+# already set for a run he isn't in, nothing new: the D54 house rules (never the alarm, locks or garage
+# on her own; no house change after she reads outside text in the run), each tool's own "unattended"
+# rule, and the outside guard (reaching other people, or starting or changing a job, waits for his tap).
+
+
+def return_identity(owner: str) -> dict:
+    """Who a job-return turn is: him for her reads (as a wake turn is), with nobody there, and marked as
+    her own home job reporting back (outside_guard gives it its own origin)."""
+    return {**wake_identity(owner), "home_job_return": True, "display_name": "your home body's report"}
+
+
+def return_tools(tools: list) -> list:
+    """Every tool she has; the house tools carry the D54 autonomy blocklist in the tool itself."""
+    return [_house_guarded(t) if getattr(t, "name", "") in HOUSE_WRITES else t for t in tools]
+
+
+def return_middleware(middleware: list) -> list:
+    """The action graph's extra middleware with the house rules in front; nothing is left out."""
+    return [wake_fence_middleware(tools_fenced=False), *(middleware or [])]
+
+
+class ReturnGate(WakeGate):
+    """The hands gate as a job-return turn's outside guard sees it: a house write that is never hers to
+    make on her own (the alarm) is refused before a button is raised for it. Everything else is the
+    same gate."""
+
+    def _ask(self, action, base_key, thread_id, args, **kw):
+        tool = str((args or {}).get("tool") or "")
+        if tool in HOUSE_WRITES:
+            why = wake_house_refusal(tool, (args or {}).get("tool_args") or {})
+            if why is not None:
+                from aerys_v2.hands_gate import Verdict
+
+                log.info("job return: %s refused before any button", tool)
+                return Verdict(False, why)
+        return self._gate._ask(action, base_key, thread_id, args, **kw)
+
+
+def return_config(owner: str, *, thread: str, steps: int = 40) -> dict:
+    """A job-return turn's config: her own voice and her full memory (the one-loop conversation shape,
+    never the specialist charter), on a thread of its own, with the run's house record."""
+    config = wake_config(0, str(owner), steps=steps, thread=thread, house_key=thread)
+    config["configurable"].update(identity=return_identity(owner), specialist=False, text_one_loop=True)
+    return config
 
 
 def wake_identity(owner: str) -> dict:

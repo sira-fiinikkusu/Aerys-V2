@@ -26,6 +26,12 @@ REACH_OUT = frozenset({'send_message', 'send_email', 'start_async_task', 'update
 #: D29 #1 (2026-11-11): her own home jobs' results are trusted for her notes and for asking Kael;
 #: sending to people and starting or changing jobs after them still waits for his tap.
 HOME_JOB_READERS = frozenset({'check_async_task', 'list_async_tasks'})
+#: Board #276 (the owner, 2026-11-29): a finished home job reports back to her, and she takes a turn on
+#: it. That turn's origin: her own home job's result, screened before it reached her. It is outside
+#: text like any other (reaching other people, or starting or changing a job, waits for his tap), and
+#: for D29 it is what the job readers are: her own job's result.
+HOME_JOB_RETURN = 'home job return'
+HOME_JOB_RESULTS = HOME_JOB_READERS | {HOME_JOB_RETURN}
 TRUSTED_AFTER_HOME_JOBS = frozenset({'remember', 'message_kael'})
 OUTSIDE_ACTION = 'outside_action'
 REFUSAL = 'Not done: I could not check the outside-text guard, so nothing happened.'
@@ -54,7 +60,9 @@ def origin_sources(identity, thread_id, owner, shared_surface_ids=(), members=No
         sources.append('shared surface')
     # D40/D41 (wakeups.py): a wake-up she set herself runs with nobody there. Whatever it read or
     # was told, reaching anyone from it waits for his tap.
-    if identity.get('unattended'):
+    if identity.get('home_job_return'):
+        sources.append(HOME_JOB_RETURN)         # her own job reporting back: he isn't in this turn either
+    elif identity.get('unattended'):
         sources.append('unattended wake-up')
     return sources
 
@@ -240,7 +248,7 @@ def _decide(request, gate):
         if not writable_skill_path(path):
             return _refusal(request, HOME_SKILL_REFUSAL if path.startswith(BODY_SKILLS) else
                             'Not saved: I can only write my own skills, under /skills/<name>/. Nothing changed.'), None
-    if name in TRUSTED_AFTER_HOME_JOBS and set(sources) <= HOME_JOB_READERS:
+    if name in TRUSTED_AFTER_HOME_JOBS and set(sources) <= HOME_JOB_RESULTS:
         return None, D29_OWN_JOB_RESULTS
     if name == 'remember':
         return _remember_card(request, gate, conf, sources, args)

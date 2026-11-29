@@ -608,6 +608,12 @@ class Settings(BaseSettings):
     # Board #276 (her home jobs as her own work): her own record of a job is closed when the home body's
     # notice arrives, not when she next looks at it. Off unless set.
     home_job_close_record: bool = False
+    # Board #276, the owner's ruling 2026-11-29: a finished job reports back to HER. Its report is
+    # screened for writing that tries to direct her (report_screen.py, needs typesafe_api_key); a report
+    # in doubt goes back to her home body once for a plain rewrite; a clean one is put in front of her
+    # with her conversation, and she takes a turn of her own, all her tools in hand, to tell him and to
+    # act on it. The old tool-free line stays as the fallback. Off unless set.
+    home_job_her_turn: bool = False
     home_webhook_token: SecretStr | None = None
     home_url: str = ""
     home_api_token: SecretStr | None = None
