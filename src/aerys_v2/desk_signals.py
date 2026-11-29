@@ -99,6 +99,9 @@ def job_state(job: JobRow, notices: Iterable[NoticeRow], now: datetime) -> str:
     if job.status in FINISHED or not job.status:
         return "over"
     if job.status in ASKING:
+        # Her record says it is asking; a notice since then that it ended is newer than her record.
+        if any(n.thread_id == job.thread_id and n.status in OVER and n.received_at >= job.since for n in notices):
+            return "over"
         return "paused" if now - job.since <= PAUSED_FOR else "over"
     plain = job.status in WORKING
     mine = [n for n in notices if n.thread_id == job.thread_id and (n.received_at >= job.since or not plain)]

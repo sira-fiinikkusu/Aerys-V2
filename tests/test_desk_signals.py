@@ -75,6 +75,9 @@ def test_her_record_itself_can_say_a_job_waits_on_him():
     assert job_state(job(status="waiting"), [], NOW) == "paused"
     assert count([checked], [], 0, 0, NOW) == Signals(jobs=0, attn=1)
     assert job_state(JobRow("t1", "check_in", NOW - PAUSED_FOR - timedelta(hours=1)), [], NOW) == "over"
+    # The home body ended it after she looked: that is newer than her record.
+    assert job_state(job(status="check_in", ago_h=1), [notice(2, "timeout", ago_h=0.5)], NOW) == "over"
+    assert job_state(job(status="check_in", ago_h=0.1), [notice(2, "timeout", ago_h=0.5)], NOW) == "paused"
 
 
 def test_an_odd_word_in_her_record_never_keeps_a_finished_job_lit():
