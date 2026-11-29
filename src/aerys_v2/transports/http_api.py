@@ -250,7 +250,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               gaps_fn=None, health_probe=None, kael_note_fn=None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
-              guest_clock=None, desk_token: str | None = None, desk_away_fn=None) -> FastAPI:
+              guest_clock=None, desk_token: str | None = None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -805,18 +805,6 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     def desk_probe(_: None = Depends(require_desk_key)) -> dict:
         """Is the door armed and is this the right key? Says yes and nothing else: no turn, nothing read."""
         return {"ok": True}
-
-    @app.get("/desk/away")
-    async def desk_away(request: Request, _: None = Depends(require_desk_key)) -> dict:
-        """While he was out (desk_away.py): what was said aloud in the house since the office emptied,
-        and how many things wait on him. Read-only, counts and already-spoken words only; the desk key
-        can read this and nothing else. `ago` is how many seconds the room was empty, as the desktop saw
-        it; it is read off the request after the key check, so a wrong key learns nothing."""
-        from starlette.concurrency import run_in_threadpool
-
-        if desk_away_fn is None:
-            raise HTTPException(status_code=503, detail="not armed")
-        return await run_in_threadpool(desk_away_fn, request.query_params.get("ago"))
 
     # The key is checked BEFORE the body is read: the body is taken off the raw request here, after the
     # dependency, never as a declared body parameter (FastAPI parses those first and would answer 422 to

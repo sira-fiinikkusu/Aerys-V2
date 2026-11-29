@@ -667,10 +667,14 @@ class Settings(BaseSettings):
     # she is working on (home jobs, wake-ups) and how many wait on him (approvals, a home job paused
     # at a check-in). Counts only. False = the mirror gets no counts.
     desk_signals: bool = True
-    # "While you were out" on his desktop (desk_away.py; owner 2026-11-29): the desk door answers a
-    # read-only GET /desk/away with what was said aloud in the house since the office emptied, and how
-    # many things wait on him. Needs desk_token. False = the route answers "not armed".
+    # "While you were out" on his desktop (desk_away.py; owner 2026-11-29): when his phone settles back
+    # in desk_away_room after at least desk_away_minutes elsewhere (the same settled-room signal his
+    # welcome home uses, presence_settled_entity), the mirror listener is sent what was said aloud in
+    # the house meanwhile and how many things wait on him. Needs panel_mirror_url and ha_token. False =
+    # nothing is sent.
     desk_away: bool = True
+    desk_away_room: str = "office"
+    desk_away_minutes: int = 15
     # Her circadian rhythm (owner ask 2026-07-19): the --serve container runs a
     # presence watcher that darkens the panel when this occupancy entity goes
     # off AND the listed lights are out (the vacancy automation's fingerprint),

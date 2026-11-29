@@ -42,16 +42,6 @@ def _arm_live_reflex(settings, reflex, router, action_graph=None):
 log = logging.getLogger("aerys_v2")
 
 
-def _desk_away_fn(settings):
-    """None when switched off (DESK_AWAY=false) or without the desk door's key: the route then answers
-    "not armed"."""
-    if not getattr(settings, "desk_away", True) or getattr(settings, "desk_token", None) is None:
-        return None
-    from aerys_v2.desk_away import away_for
-
-    return away_for(settings)
-
-
 def main() -> None:
     health = (
         "--health" in sys.argv
@@ -374,8 +364,6 @@ def main() -> None:
                 # His typed line at his desk: its own door, its own key.
                 desk_token=(settings.desk_token.get_secret_value()
                             if settings.desk_token is not None else None),
-                # "While you were out" on his desktop (desk_away.py): read-only, behind the desk key.
-                desk_away_fn=_desk_away_fn(settings),
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),
@@ -466,6 +454,13 @@ def main() -> None:
             desk_signals = desk_signals_for(settings)
             if desk_signals is not None:
                 desk_signals.start()
+            # "While you were out" on his desktop (desk_away.py): when his phone settles back in the office
+            # after being elsewhere, the card is sent to the mirror listener. None unless armed.
+            from aerys_v2.desk_away import desk_return_for
+
+            desk_return = desk_return_for(settings)
+            if desk_return is not None:
+                desk_return.start()
             # Her long jobs at home (s3-02): a job he approved by button is started by this one
             # watcher (the other transports only ask), and she's told in her thread how it went.
             hands_watcher = getattr(action_graph, "hands_watcher", None)
