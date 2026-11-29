@@ -100,6 +100,62 @@ def test_the_reach_desk_speaks_with_the_chime(monkeypatch):
     assert fake.calls == [("Your 3 PM is in ten minutes.", "sat", {"chime": True})]
 
 
+def _desk(monkeypatch, router, **kw):
+    from aerys_v2.kael_line import reach_desk_for
+
+    monkeypatch.setattr(factory, "followup_router_for", router)
+    settings = Settings(_env_file=None, anthropic_api_key="x", database_url="postgresql://u:p@db.invalid/aerys",
+                        owner_person_id="6e6bcbed-03ef-4d17-95d2-89c467414335", discord_bot_token="t",
+                        ha_token="h", ha_base_url="http://ha.example")
+    return reach_desk_for(settings, None, **kw)
+
+
+def test_what_she_says_aloud_on_her_own_is_shown_before_the_room_hears_it(monkeypatch):
+    events = []
+
+    def router(settings):
+        return lambda text, device_id, **kw: events.append(("spoke", text))
+
+    desk = _desk(monkeypatch, router, face_push=lambda phase, text: events.append((phase, text)))
+    desk.deliverer.speak("Morning. Your first meeting is at nine.", "sat")
+    assert events == [("speaking", "Morning. Your first meeting is at nine."),
+                      ("spoke", "Morning. Your first meeting is at nine.")]
+
+
+def test_a_panel_that_fails_never_costs_her_the_words(monkeypatch):
+    fake = FakeRouter()
+
+    def broken(phase, text):
+        raise RuntimeError("panel fell over")
+
+    _desk(monkeypatch, fake, face_push=broken).deliverer.speak("The laundry's done.", "sat")
+    assert fake.calls == [("The laundry's done.", "sat", {"chime": True})]
+
+
+def test_with_no_speaker_to_say_them_her_words_are_not_shown(monkeypatch):
+    shown = []
+    desk = _desk(monkeypatch, lambda settings: None, face_push=lambda phase, text: shown.append(text))
+    with pytest.raises(RuntimeError):
+        desk.deliverer.speak("The laundry's done.", "sat")
+    assert shown == []
+
+
+def test_text_she_sends_on_her_own_is_not_shown_on_the_panel(monkeypatch):
+    import aerys_v2.kael_line as kl
+
+    shown, sent = [], []
+    monkeypatch.setattr(kl, "_owner_platform_id", lambda settings, surface: "123")
+    monkeypatch.setattr(kl, "_discord_dm_send", lambda token, chat, body, silent=False: sent.append(body))
+    desk = _desk(monkeypatch, FakeRouter(), face_push=lambda phase, text: shown.append(text))
+    desk.deliverer.text("discord", "The full report, as text.", False)
+    assert sent == ["The full report, as text."] and shown == []
+
+
+def test_the_serve_process_hands_the_desk_its_panel_seam():
+    src = pathlib.Path(__file__).resolve().parents[1] / "src" / "aerys_v2" / "cli.py"
+    assert "reach_desk_for(settings, graph, face_push=face_push)" in src.read_text()
+
+
 def test_every_unsolicited_caller_passes_the_chime_and_the_router_defaults_off():
     """The three paths she speaks on her own (Kael notes, owner reach, the reach desk) all pass chime; the
     router's own default stays off, so her answers in a conversation are unchanged."""

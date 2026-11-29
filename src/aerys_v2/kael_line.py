@@ -1104,9 +1104,14 @@ def parse_room_devices(csv: str) -> dict:
     return out
 
 
-def reach_desk_for(settings, graph):
+def reach_desk_for(settings, graph, *, face_push=None):
     """The desk every message she starts herself goes through (reach.py). None without a
-    database, an owner, or any way to reach him: the callers then keep their old paths."""
+    database, an owner, or any way to reach him: the callers then keep their old paths.
+
+    face_push (the panel and desktop seam, factory.face_pusher_for): what she says ALOUD on her own
+    (her good morning, the evening heads-up, a finished job's line) is shown there too, as her replies
+    are (owner, 2026-11-29: "her good morning didnt land on her desktop"). Only the words she speaks,
+    never the text that follows them, and before the room hears them. None = nothing is shown."""
     if not getattr(settings, "database_url", None) or settings.owner_person_id is None:
         return None
     tg_token = getattr(settings, "telegram_bot_token", None)
@@ -1166,6 +1171,12 @@ def reach_desk_for(settings, graph):
         route = followup_router_for(settings)
         if route is None:
             raise RuntimeError("followup router unarmed (no ha_token)")
+        if face_push is not None:
+            # Her words reach the panel and the desktop before she speaks them, as on a reply. Shown
+            # only once there is a speaker to say them; a failed push costs the delivery nothing.
+            from aerys_v2.service import _face
+
+            _face(face_push, "speaking", text)
         try:
             route(text, device_id, chime=bool(getattr(settings, "reach_chime", True)))   # D93: unsolicited
         except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.RemoteProtocolError) as e:
