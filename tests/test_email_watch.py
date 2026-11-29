@@ -450,3 +450,53 @@ def test_backlog_summary_notify_failure_holds_the_watermark():
     stats = run_once(conn, lambda: _backlog_imap(BACKLOG_COLLAPSE_AT + 5), notify)
     assert not stats["ok"]
     assert watermark_saves(conn) == []  # nothing advanced; whole backlog retries
+
+
+# --- quiet senders (11/29): kept in her inbox, never announced ------------------------------------------------
+GITHUB = "sam-dev <notifications@github.com>"
+QUIET = frozenset({"notifications@github.com"})
+
+
+def test_mail_from_a_quiet_sender_is_not_announced_and_the_mark_still_moves_past_it():
+    from aerys_v2.workers.email_watch import run_once as run
+
+    conn = conn_with_watermark(UV, 2)
+    imap = FakeImap(messages={3: raw_email(sender=GITHUB, subject="Re: [repo] an issue"),
+                              4: raw_email(subject="from a person"),
+                              5: raw_email(sender="NOTIFICATIONS@GitHub.com", subject="another notice")})
+    notify = Notify()
+    stats = run(conn, lambda: imap, notify, quiet=QUIET)
+    assert len(notify.sent) == 1 and "from a person" in notify.sent[0]
+    assert stats["ok"] and stats["new"] == 3 and stats["pinged"] == 1 and stats["quiet"] == 2
+    assert watermark_saves(conn)[-1]["last_uid"] == 5            # never re-read, never announced later
+
+
+def test_without_a_quiet_list_everything_is_announced_as_before():
+    conn = conn_with_watermark(UV, 2)
+    imap = FakeImap(messages={3: raw_email(sender=GITHUB, subject="Re: [repo] an issue")})
+    notify = Notify()
+    stats = run_once(conn, lambda: imap, notify)
+    assert len(notify.sent) == 1 and stats["pinged"] == 1 and stats["quiet"] == 0
+
+
+def test_a_backlog_summary_counts_and_names_only_what_would_have_been_announced():
+    from aerys_v2.workers.email_watch import BACKLOG_COLLAPSE_AT, run_once as run
+
+    many = {i: raw_email(sender=GITHUB, subject=f"notice {i}") for i in range(3, 3 + BACKLOG_COLLAPSE_AT + 4)}
+    conn, notify = conn_with_watermark(UV, 2), Notify()
+    stats = run(conn, lambda: FakeImap(messages=dict(many)), notify, quiet=QUIET)
+    assert notify.sent == [] and stats["quiet"] == len(many)     # a pile of notices alone announces nothing
+    assert watermark_saves(conn)[-1]["last_uid"] == max(many)
+    loud = {100 + i: raw_email(subject=f"person {i}") for i in range(BACKLOG_COLLAPSE_AT + 1)}
+    conn, notify = conn_with_watermark(UV, 2), Notify()
+    run(conn, lambda: FakeImap(messages={**many, **loud}), notify, quiet=QUIET)
+    (summary,) = notify.sent
+    assert summary.startswith(f"{len(loud)} new emails arrived") and "notice" not in summary
+
+
+def test_the_quiet_list_is_a_setting_with_githubs_notice_address_by_default():
+    from aerys_v2.config import Settings
+    from aerys_v2.workers.email_watch import quiet_senders
+
+    assert quiet_senders(Settings.model_fields["email_watch_quiet_senders"].default) == QUIET
+    assert quiet_senders(" A@b.com, ,c@D.com ") == frozenset({"a@b.com", "c@d.com"}) and quiet_senders("") == frozenset()

@@ -176,7 +176,7 @@ def test_worker_never_builds_owner_tools(monkeypatch):
     observed = []
     monkeypatch.setattr(watch, 'imap_login_factory', lambda *args: observed.append(args) or 'her mailbox')
     monkeypatch.setattr(psycopg, 'connect', lambda *a, **kw: nullcontext(SimpleNamespace(execute=lambda *a: None)))
-    monkeypatch.setattr(watch, 'run_once', lambda conn, factory, notify: {'mailbox': factory})
+    monkeypatch.setattr(watch, 'run_once', lambda conn, factory, notify, **kw: {'mailbox': factory})
     configured = settings(**{**VALUES, 'gmail_read': True, 'email_address': 'hers@example.com',
                              'email_app_password': 'placeholder', 'database_url': 'postgresql://placeholder/aerys_v2'})
     assert worker._email_watch_once(configured, lambda *a: None) == {'mailbox': 'her mailbox'}

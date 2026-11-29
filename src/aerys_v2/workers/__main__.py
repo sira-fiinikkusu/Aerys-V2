@@ -415,7 +415,7 @@ def _email_watch_once(settings: Settings, notify_fn) -> dict:
     the transaction."""
     import psycopg
 
-    from .email_watch import imap_login_factory, run_once
+    from .email_watch import imap_login_factory, quiet_senders, run_once
 
     imap_factory = imap_login_factory(
         settings.email_imap_host,
@@ -425,7 +425,8 @@ def _email_watch_once(settings: Settings, notify_fn) -> dict:
     with psycopg.connect(settings.database_url, connect_timeout=10,
                          autocommit=True) as conn:
         conn.execute("SET statement_timeout = '30s'")
-        stats = run_once(conn, imap_factory, notify_fn)
+        stats = run_once(conn, imap_factory, notify_fn,
+                         quiet=quiet_senders(getattr(settings, "email_watch_quiet_senders", "")))
     log.info("email watch pass: %s", json.dumps(stats))
     return stats
 

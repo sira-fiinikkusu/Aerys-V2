@@ -839,6 +839,9 @@ class Settings(BaseSettings):
     # Where arrival pings land: the owner's Discord user id (DM via the bot's
     # REST API — the watcher is its own container and holds no gateway session).
     email_notify_discord_user_id: str | None = None
+    # Senders whose mail is never announced to him (comma-separated addresses). The mail still arrives in her
+    # inbox. 11/29: GitHub's notices about comments on the board issues she follows were reaching him one by one.
+    email_watch_quiet_senders: str = "notifications@github.com"
     # Board #176, Stage 2: the watcher's pings go through the reach-out desk (a queued
     # row in v2_reachouts the brain's desk delivers) instead of straight to a Discord
     # DM. Needs database_url + owner_person_id; the email container must be recreated

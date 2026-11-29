@@ -389,11 +389,23 @@ def _close_quietly(client: Any) -> None:
         log.debug("email watch: logout failed (ignored)", exc_info=True)
 
 
+def quiet_senders(text: object) -> frozenset:
+    """The addresses whose mail is never announced, from a comma-separated setting (case folded)."""
+    return frozenset(a.strip().lower() for a in str(text or "").split(",") if a.strip())
+
+
+def is_quiet(msg: EmailSummary, quiet: frozenset) -> bool:
+    """Mail from a quiet sender stays in her inbox for her to read; it is not announced to him (11/29: every
+    comment on a board issue she follows reached him as "New email from ...", three in an hour)."""
+    return bool(quiet) and parseaddr(msg.sender)[1].strip().lower() in quiet
+
+
 def run_once(
     conn: Any,
     imap_factory: Callable[[], Any],
     notify_fn: Callable[..., None],
     mailbox: str = DEFAULT_MAILBOX,
+    quiet: frozenset = frozenset(),
 ) -> dict:
     """One watch pass: read watermark -> connect -> check -> ping -> advance.
 
@@ -418,7 +430,7 @@ def run_once(
     watermark, error}.
     """
     stats: dict[str, Any] = {
-        "ok": True, "new": 0, "pinged": 0,
+        "ok": True, "new": 0, "pinged": 0, "quiet": 0,
         "first_run": False, "reset": False,
         "watermark": None, "error": None,
     }
@@ -462,10 +474,12 @@ def run_once(
     # one ping per accumulated message. Past the threshold, ONE summary ping
     # covers the whole backlog (naming the newest few so it's useful, not just
     # a count) and the mark advances past all of it in a single save.
-    if len(new_messages) > BACKLOG_COLLAPSE_AT:
-        lines = [f"• {m.sender} — {m.subject}" for m in reversed(new_messages[-3:])]
+    loud = [m for m in new_messages if not is_quiet(m, quiet)]
+    stats["quiet"] = len(new_messages) - len(loud)
+    if len(loud) > BACKLOG_COLLAPSE_AT:
+        lines = [f"• {m.sender} — {m.subject}" for m in reversed(loud[-3:])]
         summary = (
-            f"{len(new_messages)} new emails arrived while I wasn't watching. "
+            f"{len(loud)} new emails arrived while I wasn't watching. "
             "Most recent:\n" + "\n".join(lines)
         )
         top = {"uidvalidity": int(new_wm["uidvalidity"]), "last_uid": new_messages[-1].uid}
@@ -494,10 +508,14 @@ def run_once(
     # Normal path only (messages flow ONLY when uidvalidity matched the stored
     # mark, so `stored` is a dict here). Ping ascending, advance per message.
     for msg in new_messages:
+        told = not is_quiet(msg, quiet)
         try:
-            notify_fn(format_ping(msg), key=f"{mailbox}:{int(new_wm['uidvalidity'])}:{msg.uid}")
+            if told:
+                notify_fn(format_ping(msg), key=f"{mailbox}:{int(new_wm['uidvalidity'])}:{msg.uid}")
+            else:
+                log.info("email watch: uid %s is from a quiet sender; kept in the inbox, not announced", msg.uid)
         except Exception as e:
-            remaining = stats["new"] - stats["pinged"]
+            remaining = stats["new"] - stats["quiet"] - stats["pinged"]
             log.warning(
                 "email watch: notify failed at uid %s (%s) — watermark held below it; "
                 "%d ping(s) deferred to next tick", msg.uid, e, remaining, exc_info=True,
@@ -506,7 +524,7 @@ def run_once(
             stats["error"] = f"notify failed at uid {msg.uid}: {e}"
             break
         advanced = {"uidvalidity": int(new_wm["uidvalidity"]), "last_uid": msg.uid}
-        stats["pinged"] += 1
+        stats["pinged"] += 1 if told else 0
         try:
             save_db_watermark(conn, mailbox, advanced)
         except Exception as e:
