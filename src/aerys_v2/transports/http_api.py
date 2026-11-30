@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from aerys_v2.state import DESK_SURFACE, SURFACE_KEY, Identity, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.state import DESK_SURFACE, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity, VOICE_OWNER_ASSUMED_KEY
 
 log = logging.getLogger(__name__)
 
@@ -129,6 +129,11 @@ def _is_stop_phrase(text: str) -> bool:
 class SpeakerTag(BaseModel):
     id: str = "unknown"
     confidence: float = 0.0
+    # Every enrolled voice's score for this clip, when the caller has them (the recognizer returns them
+    # all). Only used to tell which way an UNSURE clip leans; who the turn belongs to is still id + confidence.
+    # Typed loosely on purpose: a malformed score must never reject a voice turn (it then simply
+    # does not lean).
+    scores: object = None
 
 
 class AskRequest(BaseModel):
@@ -331,6 +336,35 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         name = (speaker_id or "").strip().lower()
         return (speaker_persons.get(name) == owner_person_id
                 and confidence >= settings.voice_speaker_min_confidence)
+
+    def leans_owner(scores) -> bool:
+        """An unsure clip that still clearly leans the owner (his ruling 11/30: "it should be able to clearly
+        decide if it leans me or leans [her] since our voices are dramatically different"): his own print
+        scores highest, inside the unsure band or better (never down where a stranger scores), and ahead of
+        every other enrolled voice by the margin. It does not lean him when there are no scores, when any
+        score is not a plain finite number, when no other voice was scored to compare with, on a tie inside
+        the margin, or with someone else on top."""
+        import math
+
+        if settings is None or not owner_person_id or not isinstance(scores, dict) or not scores:
+            return False
+        his, others = [], []
+        for name, score in scores.items():
+            if isinstance(score, bool):
+                return False
+            try:
+                value = float(score)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not math.isfinite(value):
+                return False
+            (his if speaker_persons.get(str(name).strip().lower()) == owner_person_id else others).append(value)
+        if not his or not others:
+            return False
+        if max(his) < settings.voice_guest_demote_below:       # stranger territory: a carried or very faint clip
+            return False
+        # (a hair of slack: 0.35 - 0.25 is 0.0999... in floating point, and that is the margin)
+        return max(his) - max(others) >= settings.voice_owner_lean_margin - 1e-9
 
     clock = guest_clock or time.monotonic
     guest_sessions: dict[str, tuple[float, str]] = {}
@@ -548,6 +582,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 demoted = who is not None and who[0] == GUEST_VOICE_ID
                 identity["speaker"] = {"id": body.speaker.id, "confidence": body.speaker.confidence,
                                        "demoted": demoted}
+                if identity.get(VOICE_OWNER_ASSUMED_KEY) and leans_owner(body.speaker.scores):
+                    identity["speaker"][SPEAKER_LEANS_OWNER] = True     # unsure, but clearly his (owner_only.py)
                 if carried is not None:
                     identity["speaker"]["carried"] = True
                 elif who is None and owner_person_id:

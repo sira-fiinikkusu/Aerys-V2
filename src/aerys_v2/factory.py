@@ -3073,7 +3073,13 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             tools, skill_middleware=skill_layers,
             owner_only=lambda name, identity: refusal_for(owner, name, identity))
     if owner:
-        extra["outer_middleware"] = [owner_only_middleware(owner)]
+        # The unsure-voice rule (his 11/30 ruling) only while there is a second person an unsure clip could
+        # belong to: someone else on the action stack, or someone else's voice mapped to a person. With
+        # nobody else configured an unsure clip is his, as it has been since 9/22.
+        from aerys_v2.config import speaker_person_map
+        second = (len(action_allowlist_for(settings) or ()) > 1
+                  or any(str(p) != str(owner) for p in speaker_person_map(settings).values()))
+        extra["outer_middleware"] = [owner_only_middleware(owner, unsure_voice=second)]
     extra.update(outside_gate=outside_gate, guard_owner=str(settings.owner_person_id or ""))
     main_build = dict(
         context_fn=context_fn_for(settings, profile_only=True),
