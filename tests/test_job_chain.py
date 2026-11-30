@@ -770,3 +770,25 @@ def test_the_async_path_lands_its_pass_too(turn):
     out = asyncio.run(go())
     assert out.update["messages"][0].content == "Started." and t.passes() == []
     assert t.rows()["new-1"][CHAIN_ROOT] == "root-1" and job_chain.left(THREAD) == CHAIN_MAX - 1
+
+
+def test_keep_going_on_a_job_is_never_hers_to_give_on_a_job_return_even_with_a_pass_open(turn):
+    """"Keep going" saves the record as HIS change (a fresh count). From her own turn that would make the
+    chain endless, so it must stay refused there whatever the pass allows."""
+    from langchain.tools import ToolRuntime
+
+    from aerys_v2.home_jobs import continue_home_job_tool
+    from aerys_v2.wakeups import fenced
+
+    chained = {**record("f1", status="running"), CHAIN_ROOT: "root-1", CHAIN_STEPS: 2}
+    t = turn(records=[record(**{ASKED_ON: "discord"}), chained])
+    ran = []
+    tool_ = continue_home_job_tool(url="http://home.invalid", token="t", ledger=t.ledger, owner_person_id=OWNER,
+                                   subagents=SimpleNamespace(tools=[SimpleNamespace(
+                                       name=UPDATE, func=lambda **kw: ran.append(kw) or Command(update={"async_tasks": {"f1": record("f1")}}))]))
+    config = {"configurable": {"thread_id": THREAD, "identity": return_identity(OWNER), "outside_text": {"origin": [HOME_JOB_RETURN]}}}
+    rt = ToolRuntime(state={"messages": []}, context=None, stream_writer=lambda *_: None, store=None, tool_call_id="c", config=config)
+    out = tool_.func(task_id="f1", runtime=rt)
+    assert str(out).startswith("NOT DONE") and ran == []
+    assert t.rows()["f1"] == chained and job_chain.left(THREAD) == CHAIN_MAX - 2 and t.passes() == []
+    assert fenced("continue_home_job", {"task_id": "f1"}) and return_identity(OWNER).get("unattended") is True
