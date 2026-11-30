@@ -4,56 +4,78 @@ Chris, 11/29 16:54: "do we really need a tap for chained jobs?" and 17:02: "chai
 Until then every home job started or changed from a job-return turn waited for his Approve tap: he is not
 in that turn, and the report is outside text. That left her unable to do anything with a result but say it.
 
-The rule now:
+The rule (his ruling of 11/29 19:28, "parity please": the same rule Kael works under, nothing added):
 - From a job-return turn she may START or CHANGE a home job with no tap, when the only outside text that
   turn has read is the returned job's own report. That report was screened for instructions before she
   read it (report_screen.py); a turn runs at all only on a clean screen. If the turn has read anything
   else from outside (the web, a page, a job looked up again in full), the tap stays for that turn.
-- A ceiling: CHAIN_MAX follow-ups without him, IN TOTAL, for one thing he asked for, whatever their shape
-  (a job that comes back and starts two more has used two). The next one raises his card, which says why.
-- A change goes with no tap only to a job of the same ask: the job he asked for, a follow-up of it, or
-  one this turn itself started. A change to any other job of his keeps his tap. A household member's own
-  project is never started from here at all.
-- His own change of a job, and his tap on a card, begin a fresh count FOR THAT JOB: it is a new ask of it
-  (home_jobs.chain_root). What the job had already spent against the ask it came from still counts there
-  (CHAIN_SPENT), so his change to one follow-up never hands the others their places back.
-- Anything that reaches other people still waits for his tap. So does "keep going" on a job that has used
-  up its time: that is his to give.
+- There is NO count and NO limit on which of his jobs she may change. A first build had both (three
+  follow-ups per ask; only jobs of the same ask); he had asked for neither and removed them. Do not add a
+  ceiling, a scope or a brake here without his word.
+- One brake, which he asked for (19:32: "you suggested a brake for runaway issues, and you know what i agree
+  thats a good idea ... she can be stricter, just not handicapped"): nobody is in the room on these turns,
+  so a chain that loops would run until someone noticed. When RUNAWAY follow-ups have gone on her own
+  within RUNAWAY_WINDOW_S, the next one raises his ordinary card, which says why; the job does not start
+  until he taps, so a loop stops there. His tap means "carry on": the count starts over (resume). It is a
+  runaway stop, not a permission: in ordinary use she never meets it. The count lives in this process (a
+  restart clears it), which is enough for a brake.
+- What stays his, by his earlier rulings and the rest of her stack, not by this module: anything that
+  reaches other people, a stop, "keep going" on a job that has used up its time, and a household member's
+  own project (never started from here).
 
-Where the count lives: on the job's own record in the ledger (home_jobs.py), so it survives a restart and
-is computed by code, never taken from anything she writes. CHAIN_ROOT names the job he asked for;
-CHAIN_STEPS is how many untapped follow-ups were made on this record. The count for a root is the sum over
-its records.
+This module is the turn's working state only: which turns are open, and which calls the first gate let
+through, so the second gate and the ledger can tell a passed call from any other. It imports nothing of
+hers, so the gates and the ledger can all use it.
 
-This module is the turn's working state only: what a job-return turn may still pass, and which calls the
-gate let through, so the second gate and the ledger can tell a passed call from any other. It imports
-nothing of hers, so the gates and the ledger can all use it.
-
-A pass has three states (review of 11/29, eight findings):
-- RESERVED: the first gate let the call through and holds a place for it.
+A pass has three states:
+- RESERVED: the first gate let the call through.
 - FLYING: the ledger has the call in hand (it is running against the home server).
-- gone: written down (the count on the record went up) or released (the call failed, or the turn ended
-  before the ledger ever saw it).
+- gone: landed (the call finished, either way) or dropped (the turn ended before the ledger saw it).
 A turn that ends drops its reserved passes and keeps the flying ones until they land, so a follow-up still
-on the wire when the turn's time ran out is written down as a follow-up, never as his own change. The room
-for a root is the ceiling, less what its records say NOW, less every pass not yet landed for that root on
-any open turn: two turns for the same ask share one count.
-
-One process: the passes not yet landed live in this module, so the shared count holds for every turn in ONE
-process. Job-return turns are run by the notices worker, which only the serving brain starts (cli.py); a
-second process running that worker against the same records would need this state in the database.
+on the wire when the turn's time ran out is written down as hers.
 """
 from __future__ import annotations
 
 import json
 import threading
+import time
+from collections import deque
 
-CHAIN_MAX = 3
-CHAIN_ROOT, CHAIN_STEPS = "chain_root", "chain_steps"
 #: Job-return turns that are open, by their own thread ("home-return:<run>"). Bounded: the newest few.
 _OPEN: dict[str, dict] = {}
 _KEPT = 200
 _LOCK = threading.Lock()
+RESERVED, FLYING = "reserved", "flying"
+#: The runaway brake: this many follow-ups on her own within the window, and the next one asks him.
+RUNAWAY, RUNAWAY_WINDOW_S = 20, 24 * 3600
+_RAN: deque = deque()                      # when each follow-up that went on her own went
+_now = time.time                           # a seam for the tests
+
+
+def _recent() -> int:
+    """How many follow-ups went on her own within the window, plus those let through and not yet landed."""
+    edge = _now() - RUNAWAY_WINDOW_S
+    while _RAN and _RAN[0] <= edge:
+        _RAN.popleft()
+    return len(_RAN) + sum(len(c["passes"]) for c in _OPEN.values())
+
+
+def braked() -> bool:
+    """Has the runaway brake tripped (so the next follow-up asks him)?"""
+    with _LOCK:
+        return _recent() >= RUNAWAY
+
+
+def brake_note() -> str:
+    """Why his card is raised when the brake has tripped: a code-owned line for the card."""
+    return (f"she has started {RUNAWAY} follow-up jobs on her own in the last {RUNAWAY_WINDOW_S // 3600} hours; "
+            "this one needs you")
+
+
+def resume() -> None:
+    """He tapped a home job's card: carry on. The brake's count starts over."""
+    with _LOCK:
+        _RAN.clear()
 
 
 #: Runs whose report the screen passed as clean, set by the notices worker just before her turn: a turn is
@@ -74,24 +96,16 @@ def take_clean(run_id: str) -> bool:
         return bool(_CLEAN.pop(str(run_id), False))
 
 
-def limit_note() -> str:
-    """Why his card is raised when the count is used up: a code-owned line for the card."""
-    return f"she has already started {CHAIN_MAX} follow-ups for this job on her own"
-
-
 def _key(name: str, args: dict) -> str:
     return json.dumps([name, {k: v for k, v in sorted((args or {}).items()) if not str(k).startswith("_")}],
                       sort_keys=True, default=str)
 
 
-def open_chain(thread: str, *, root: str, used: int, asked_on: str | None = None, ours=(), count=None) -> None:
-    """A job-return turn opens: `root` is the job he asked for, `used` the follow-ups already made for it
-    without him (read from the ledger by code), `ours` the ids of his records that belong to that ask (the
-    only jobs a change may go to), `count` a callable that reads the used count again (so a pass decided
-    late in the turn sees what other turns wrote meanwhile). Only a clean-screened report opens a turn."""
+def open_chain(thread: str, *, asked_on: str | None = None) -> None:
+    """A job-return turn opens: `asked_on` is where he asked for the job that came back (a follow-up job
+    is told the same). Only a turn whose report screened clean is opened."""
     with _LOCK:
-        _OPEN[str(thread)] = {"root": str(root), "used": max(0, int(used)), "asked_on": asked_on, "count": count,
-                              "ours": {str(t) for t in ours}, "closed": False, "passes": [], "lost": 0}
+        _OPEN[str(thread)] = {"asked_on": asked_on, "closed": False, "passes": []}
         for old in [t for t, c in _OPEN.items() if c["closed"] and not c["passes"]]:
             _OPEN.pop(old)
         while len(_OPEN) > _KEPT:
@@ -111,80 +125,22 @@ def close_chain(thread: str) -> None:
             _OPEN.pop(str(thread), None)
 
 
-RESERVED, FLYING = "reserved", "flying"
-#: Bumped whenever a pass lands for a root, so a count read just before can be told from one read after.
-_LANDED: dict[str, int] = {}
-
-
-def _pending(root: str) -> int:
-    return sum(len(c["passes"]) for c in _OPEN.values() if c["root"] == root)
-
-
-def _used(chain: dict) -> int:
-    """What the records say now for this turn's root; the ceiling when that cannot be read (no pass)."""
-    count = chain.get("count")
-    if count is None:
-        return chain["used"] + chain["lost"]
-    try:
-        return max(chain["used"], int(count())) + chain["lost"]
-    except Exception:  # noqa: BLE001 -- a count that can't be read is a turn with every tap
-        return CHAIN_MAX
-
-
-def _room(thread: str) -> tuple[dict | None, int]:
-    """(the open turn, how many passes its root still has), read so that a pass landing meanwhile is never
-    missed: the record count is read outside the lock, and read again if anything landed while it was."""
-    for _ in range(4):
-        with _LOCK:
-            chain = _OPEN.get(str(thread))
-            if chain is None or chain["closed"]:
-                return None, 0
-            mark = _LANDED.get(chain["root"], 0)
-        used = _used(chain)
-        with _LOCK:
-            if _OPEN.get(str(thread)) is not chain or chain["closed"]:
-                return None, 0
-            if _LANDED.get(chain["root"], 0) == mark:
-                return chain, max(0, CHAIN_MAX - used - _pending(chain["root"]))
-    return chain, 0                                   # it kept moving under us: no pass on a guess
-
-
-def left(thread: str) -> int | None:
-    """How many follow-ups this turn may still make without him; None when it is not an open return turn."""
-    chain, room = _room(thread)
-    return None if chain is None else room
-
-
-def ours(thread: str, task_id) -> bool:
-    """Is `task_id` one of the jobs of this turn's ask (the job he asked for, its follow-ups, and what this
-    turn itself started)? A change to any other job is not a follow-up of this ask: it keeps his tap."""
+def is_open(thread: str) -> bool:
+    """Is this an open job-return turn (one that may still start or change a home job on its own)?"""
     with _LOCK:
         chain = _OPEN.get(str(thread))
-        return bool(chain is not None and not chain["closed"] and isinstance(task_id, str) and task_id in chain["ours"])
+        return chain is not None and not chain["closed"]
 
 
 def grant(thread: str, name: str, args: dict) -> bool:
-    """The first gate reserves a place for this call. False when the turn is not open, nothing is left, or
-    the call is a change to a job outside this ask."""
-    for _ in range(4):
-        with _LOCK:
-            chain = _OPEN.get(str(thread))
-            if chain is None or chain["closed"]:
-                return False
-            if "task_id" in (args or {}) and args.get("task_id") not in chain["ours"]:
-                return False
-            mark = _LANDED.get(chain["root"], 0)
-        used = _used(chain)
-        with _LOCK:
-            if _OPEN.get(str(thread)) is not chain or chain["closed"]:
-                return False
-            if _LANDED.get(chain["root"], 0) != mark:
-                continue
-            if used + _pending(chain["root"]) >= CHAIN_MAX:
-                return False
-            chain["passes"].append({"key": _key(name, args), "state": RESERVED})
-            return True
-    return False
+    """The first gate lets this call through. False when the turn is not open, or the runaway brake
+    has tripped."""
+    with _LOCK:
+        chain = _OPEN.get(str(thread))
+        if chain is None or chain["closed"] or _recent() >= RUNAWAY:
+            return False
+        chain["passes"].append({"key": _key(name, args), "state": RESERVED})
+        return True
 
 
 def _find(chain: dict | None, key: str, state: str) -> dict | None:
@@ -192,7 +148,7 @@ def _find(chain: dict | None, key: str, state: str) -> dict | None:
 
 
 def revoke(thread: str, name: str, args: dict) -> None:
-    """The first gate reserved a place and then could not let the call go after all: the place is free."""
+    """The first gate let the call through and then could not let it go after all."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = _find(chain, _key(name, args), RESERVED)
@@ -201,7 +157,7 @@ def revoke(thread: str, name: str, args: dict) -> None:
 
 
 def fly(thread: str, name: str, args: dict) -> bool:
-    """The ledger takes the call in hand. True when the first gate had reserved a place for exactly it."""
+    """The ledger takes the call in hand. True when the first gate had let exactly it through."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = None if chain is None or chain["closed"] else _find(chain, _key(name, args), RESERVED)
@@ -220,30 +176,25 @@ def granted(thread: str, name: str, args: dict) -> bool:
 
 
 def mark(thread: str, name: str, args: dict) -> dict | None:
-    """What the ledger writes on the record of a call in flight ({"root", "asked_on"}); None for any other
-    call. It does not land the pass: land() does, once the record is saved or the call has failed."""
+    """What the ledger writes on the record of a call in flight ({"asked_on"}); None for any other call.
+    It does not land the pass: land() does, once the call is over."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         if _find(chain, _key(name, args), FLYING) is None:
             return None
-        return {"root": chain["root"], "asked_on": chain["asked_on"]}
+        return {"asked_on": chain["asked_on"]}
 
 
-def land(thread: str, name: str, args: dict, *, wrote=(), lost: bool = False) -> None:
-    """The call in flight is over. `wrote`: the ids of the records it was written on (empty = it failed or
-    was refused: the place is simply free). `lost`: the job did go but its record could not be saved, so no
-    record will ever count it: this turn counts it itself. Only now does the place stop counting as
-    pending, so no other turn can see a free place between the save and here."""
+def land(thread: str, name: str, args: dict, *, went: bool = False) -> None:
+    """The call in flight is over: its pass is spent. `went`: the job did start or change (it counts
+    toward the runaway brake); a call that failed or was refused does not."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = _find(chain, _key(name, args), FLYING)
         if found is None:
             return
         chain["passes"].remove(found)
-        chain["ours"].update(str(t) for t in wrote)
-        chain["lost"] += 1 if lost else 0
-        _LANDED[chain["root"]] = _LANDED.get(chain["root"], 0) + 1
-        while len(_LANDED) > _KEPT:
-            _LANDED.pop(next(iter(_LANDED)))
+        if went:
+            _RAN.append(_now())
         if chain["closed"] and not chain["passes"]:
             _OPEN.pop(str(thread), None)

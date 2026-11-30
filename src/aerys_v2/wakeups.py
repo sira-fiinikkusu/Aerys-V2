@@ -1115,16 +1115,16 @@ class ReturnGate(WakeGate):
         from aerys_v2 import job_chain
         from aerys_v2.outside_guard import HOME_JOB_RETURN
 
-        if job_chain.left(thread_id) == 0 and set(kw.get("tainted") or ()) == {HOME_JOB_RETURN}:
-            # The count is the only reason this one needs him: his card says so.
-            kw = {**kw, "tainted": [*kw["tainted"], job_chain.limit_note()]}
+        if (job_chain.is_open(thread_id) and job_chain.braked() and set(kw.get("tainted") or ()) == {HOME_JOB_RETURN}):
+            # The runaway brake is the only reason this one needs him: his card says so.
+            kw = {**kw, "tainted": [*kw["tainted"], job_chain.brake_note()]}
         return self._gate.home_job(identity, self._his(thread_id), *args, **kw)
 
     def _follow_up(self, thread_id, args, kw):
         """A follow-up job she starts or changes on her own from a job's return (job_chain.py; his 11/29
-        "chained jobs, yes build that"): go with no card, when the only outside text this turn has read is
-        the returned job's own report and the count for the job he asked for has room. None = not that
-        case: the ordinary path decides (and asks him, saying so when the count is the reason)."""
+        "chained jobs, yes build that", and 19:28 "parity please": no count, no limit on which job): go
+        with no card when the only outside text this turn has read is the returned job's own report.
+        None = not that case: the ordinary path decides (and asks him)."""
         from aerys_v2 import job_chain
         from aerys_v2.hands_gate import START, UPDATE
         from aerys_v2.outside_guard import HOME_JOB_RETURN
@@ -1137,13 +1137,11 @@ class ReturnGate(WakeGate):
             return None                     # she read something else from outside this turn: his tap stays
         if name == START and call.get("subagent_type") in set((getattr(self._gate, "members", None) or {}).values()):
             return None                     # a household member's own project is never hers to start a job in
-        if name == UPDATE and not job_chain.ours(thread_id, call.get("task_id")):
-            return None                     # a change to a job that is not part of this ask: his tap
         clean = {k: v for k, v in call.items() if not str(k).startswith("_")}
-        # The place is reserved BEFORE anything of his is touched: _direct retires a card of his that is
-        # waiting for this same call, and that must never happen for a call that then has no place.
+        # The pass is taken BEFORE anything of his is touched: _direct retires a card of his that is
+        # waiting for this same call, and that must never happen on a turn that is not open.
         if not job_chain.grant(thread_id, name, clean):
-            return None                     # not an open return turn, or the count is used up: ask him
+            return None                     # not an open return turn: ask him
         try:
             verdict = self._gate._direct(name, clean)
         except BaseException:
@@ -1152,7 +1150,7 @@ class ReturnGate(WakeGate):
         if not getattr(verdict, "go", False):
             job_chain.revoke(thread_id, name, clean)
             return verdict
-        log.info("job return: %s passed with no card (%d more may for this ask)", name, job_chain.left(thread_id) or 0)
+        log.info("job return: %s passed with no card", name)
         return verdict
 
     def message(self, thread_id, *args, **kw):

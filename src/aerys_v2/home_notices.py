@@ -125,18 +125,15 @@ HOME_RETURN_NOTE = (
     "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
 )
 #: What she is told about follow-up jobs on this turn (job_chain.py; his 11/29 "chained jobs, yes build that").
-FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start a home job, or change this one "
-                   "or a follow-up of it, yourself, with no tap: {left} more for this job (after that, or once "
-                   "you have read anything else from outside in this turn, a job waits for his tap; so does a "
-                   "change to any other job of his). When you do start one, say that it is running, not that "
-                   "it waits on him.")
+FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start or change a home job yourself, with "
+                   "no tap (once you have read anything else from outside in this turn, a job waits for his "
+                   "tap). When you do start one, say that it is running, not that it waits on him.")
 FOLLOW_UPS_SHUT = "Starting or changing work at home also waits for his tap on this turn."
 
 
-def return_note(left: int | None) -> str:
+def return_note(open_: bool | None) -> str:
     """The note her return turn opens with, with the follow-up rule as it stands for this turn."""
-    rule = FOLLOW_UPS_OPEN.format(left=left) if left else FOLLOW_UPS_SHUT
-    return HOME_RETURN_NOTE.format(follow_ups=rule)
+    return HOME_RETURN_NOTE.format(follow_ups=FOLLOW_UPS_OPEN if open_ else FOLLOW_UPS_SHUT)
 
 
 #: How her words will reach him, said to her before she writes them (she asked for this: one short line
@@ -1072,32 +1069,27 @@ def return_turn_for(settings, chat_graph, action_graph, ledger=None) -> Callable
     return turn
 
 
-def open_follow_ups(ledger, owner: str, notice: Notice, thread: str) -> int | None:
-    """Opens this turn's follow-up count (job_chain.py) and returns how many she may still make on her own,
-    or None when no pass applies: no ledger, the report was not screened clean, the returning job is not on
-    his record, or anything here failed. None keeps every tap, as before."""
+def open_follow_ups(ledger, owner: str, notice: Notice, thread: str) -> bool:
+    """Opens this turn for follow-up jobs (job_chain.py) and says whether it did. Not opened when: no
+    ledger, the report was not screened clean, the returning job is not on his record, or anything here
+    failed. Not opened keeps every tap, as before."""
     from aerys_v2 import job_chain
 
     try:
         if ledger is None or not job_chain.take_clean(notice.run_id):
-            return None
+            return False
         record = ledger.record_on(notice.thread_id)
         if not isinstance(record, dict) or ledger.owner_of(notice.thread_id) != owner:
-            return None
-        from aerys_v2.home_jobs import ASKED_ON, chain_root
+            return False
+        from aerys_v2.home_jobs import ASKED_ON
 
-        root = chain_root(record)
-        if not root:
-            return None
-        job_chain.open_chain(thread, root=root, used=ledger.chain_used(owner, root), asked_on=record.get(ASKED_ON),
-                             ours=ledger.chain_ids(owner, root),
-                             count=lambda: ledger.chain_used(owner, root))
-        return job_chain.left(thread)
-    except Exception as e:  # noqa: BLE001 -- a count that can't be read is a turn with every tap
-        log.warning("home job return: couldn't open the follow-up count (%s); every job waits for his tap",
+        job_chain.open_chain(thread, asked_on=record.get(ASKED_ON))
+        return True
+    except Exception as e:  # noqa: BLE001 -- a record that can't be read is a turn with every tap
+        log.warning("home job return: couldn't open the turn for follow-up jobs (%s); every job waits for his tap",
                     type(e).__name__)
         job_chain.close_chain(thread)
-        return None
+        return False
 
 
 #: Marks on a job-return turn, kept with the notice's outcome and in the log (this turn writes no turn row).
