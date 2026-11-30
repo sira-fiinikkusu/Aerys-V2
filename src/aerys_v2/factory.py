@@ -2418,6 +2418,7 @@ def build_action_graph(
     guard_owner=None,
     *,
     extra_middleware=(),
+    outer_middleware=(),
     conversational_context_fn: ContextFn | None = None,
 ) -> object:
     """Build the sole action engine, retaining the public builder's call signature."""
@@ -2431,6 +2432,7 @@ def build_action_graph(
         voice_room_fn=voice_room_fn, shared_surface_ids=shared_surface_ids,
         charter=charter, checkpointer=checkpointer, context_trailing=context_trailing,
         outside_gate=outside_gate, guard_owner=guard_owner, extra_middleware=extra_middleware,
+        outer_middleware=outer_middleware,
     )
 
 
@@ -3046,8 +3048,16 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     from aerys_v2.hands_gate import hands_gate_for, HandsWatcher
     from aerys_v2.outside_guard import OUTSIDE_ACTION, action_executor
     outside_gate = home_jobs.gate if home_jobs is not None else hands_gate_for(settings)
+    # His tools stay his when a second household member is on this graph (owner_only.py): refused on
+    # the graph before the outside guard, and again at the approval replay.
+    from aerys_v2.owner_only import owner_only_middleware, refusal_for
+    owner = settings.owner_person_id
     if outside_gate is not None:
-        outside_gate.executors[OUTSIDE_ACTION] = action_executor(tools, skill_middleware=skill_layers)
+        outside_gate.executors[OUTSIDE_ACTION] = action_executor(
+            tools, skill_middleware=skill_layers,
+            owner_only=lambda name, identity: refusal_for(owner, name, identity))
+    if owner:
+        extra["outer_middleware"] = [owner_only_middleware(owner)]
     extra.update(outside_gate=outside_gate, guard_owner=str(settings.owner_person_id or ""))
     main_build = dict(
         context_fn=context_fn_for(settings, profile_only=True),

@@ -390,7 +390,7 @@ def outside_middleware(gate=None):
     return OutsideTextGuard()
 
 
-def action_executor(tools, *, skill_middleware=None):
+def action_executor(tools, *, skill_middleware=None, owner_only=None):
     """The watcher invokes only the exact registered tool and args shown on his button."""
     allowed = {t.name: t for t in tools if t.name in REACH_OUT - {
         'send_message', 'start_async_task', 'update_async_task'} or t.name == 'kael_tickets'}
@@ -405,6 +405,11 @@ def action_executor(tools, *, skill_middleware=None):
         if tool is None:
             return False, 'Not done: the approved tool is unavailable.'
         identity = dict(row.args.get('identity') or {})
+        # owner_only (owner_only.py): the replay runs outside any graph, so the tools that stay his
+        # are checked here against the identity the card was raised for.
+        why = owner_only(tool.name, identity) if owner_only is not None else None
+        if why is not None:
+            return False, why
         from aerys_v2.tools.remember import CURRENT_TURN_TEXT, KEPT_AFTER_READING
         # His tap on the button that showed this exact address is his word for it (contacts). A remember card is
         # different (D105): his tap means "keep it", never "I said it". The fact's words are checked against what

@@ -243,7 +243,10 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         tools=list(tools),
         # extra_middleware: official middleware mounted after hers, e.g. her home body's long
         # jobs (home_jobs.py, s3-02). The honesty retry must rebuild the prompt.
-        middleware=[outside_middleware(kw.get("outside_gate")), _honesty_middleware(), _act_middleware(build_prompt, models),
+        # outer_middleware: mounted OUTSIDE the outside-action guard, so what it refuses never raises
+        # an approval card first (owner_only.py).
+        middleware=[*kw.get("outer_middleware", ()),
+                    outside_middleware(kw.get("outside_gate")), _honesty_middleware(), _act_middleware(build_prompt, models),
                     *kw.get("extra_middleware", ())],
         checkpointer=kw.get("checkpointer"),
     )
