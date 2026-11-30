@@ -322,6 +322,10 @@ class Settings(BaseSettings):
     # match floor the turn is merely uncertain and stays the owner's — fail-open on
     # identity, the same posture the STT wrapper takes when the recognizer is down.
     voice_guest_demote_below: float = Field(default=0.25, ge=0, le=1)
+    # 11/30 (owner ruling, once a second voice is enrolled): an unsure clip keeps the tools that are his
+    # alone only when it still clearly leans him, i.e. his own print scores ahead of every other
+    # enrolled voice by at least this much. The same size as the recognizer's own margin (0.10).
+    voice_owner_lean_margin: float = Field(default=0.10, ge=0, le=1)
     # D43 (Chris 11/13, board #195): a short clip right after he spoke on the same speaker is his by default.
     # The week before, 3 of 9 clips answered as a guest came 16-30 s after him on the same satellite and all
     # three were him ("Thank you." is too short for the recognizer). An "unknown" verdict on a device that heard

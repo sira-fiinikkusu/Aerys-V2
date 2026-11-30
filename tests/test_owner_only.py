@@ -55,6 +55,98 @@ def test_no_owner_configured_means_nothing_is_enforced(owner):
     assert all(refusal_for(owner, name, ROBIN) is None for name in NINE)
 
 
+# The unsure voice (his ruling 11/30): once a second person is on the stack, a clip that was only
+# ASSUMED to be his keeps his tools when it clearly leans him, and not otherwise.
+ASSUMED = {"user_id": OWNER, "voice_owner_assumed": True, "speaker": {"id": "unknown", "confidence": 0.31}}
+LEANS_HIM = {"user_id": OWNER, "voice_owner_assumed": True, "speaker": {"id": "unknown", "confidence": 0.31, "leans_owner": True}}
+UNTAGGED = {"user_id": OWNER, "voice_owner_assumed": True}                # the recognizer gave no verdict at all
+
+
+@pytest.mark.parametrize("name", NINE)
+def test_an_unsure_clip_that_does_not_lean_him_may_not_use_his_tools(name):
+    from aerys_v2.owner_only import UNSURE
+
+    assert refusal_for(OWNER, name, ASSUMED, unsure_voice=True) == UNSURE
+    assert refusal_for(OWNER, name, UNTAGGED, unsure_voice=True) == UNSURE
+    assert refusal_for(OWNER, name, LEANS_HIM, unsure_voice=True) is None
+
+
+@pytest.mark.parametrize("identity", [
+    HIM, {"user_id": OWNER, "speaker": {"id": "chris", "confidence": 0.7}},      # a named match
+    {"user_id": OWNER, "platform": "wake", "unattended": True}, {"user_id": OWNER, "platform": "desk"}, {}, None,
+])
+def test_the_unsure_rule_touches_only_an_assumed_voice_turn(identity):
+    assert all(refusal_for(OWNER, name, identity, unsure_voice=True) is None for name in NINE)
+
+
+def test_the_unsure_rule_leaves_everything_else_open_and_is_off_without_a_second_person():
+    assert all(refusal_for(OWNER, name, ASSUMED, unsure_voice=True) is None for name in OPEN_TO_HER)
+    assert all(refusal_for(OWNER, name, ASSUMED) is None for name in NINE)          # nobody else configured
+
+
+def test_the_unsure_refusal_reads_as_a_refusal():
+    from aerys_v2.owner_only import UNSURE
+    from aerys_v2.service import _ONE_LOOP_READ_REFUSED, _ONE_LOOP_REFUSED_RE
+
+    assert _ONE_LOOP_REFUSED_RE.search(UNSURE) and _ONE_LOOP_READ_REFUSED.search(UNSURE)
+
+
+def voice_identity(speaker, **settings_kw):
+    """What the real voice door hands the brain for one clip."""
+    from fastapi.testclient import TestClient
+
+    from aerys_v2.config import Settings
+    from aerys_v2.transports.http_api import build_app
+
+    seen = {}
+
+    def ask(text, identity, thread_id):
+        seen.update(identity=identity, thread=thread_id)
+        return "ok"
+
+    him, her = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    s = Settings(_env_file=None, anthropic_api_key="x", owner_person_id=him,
+                 voice_speaker_persons=f"chris={him},robin={her}", **settings_kw)
+    body = {"text": "hi", "thread_id": "voice:beta", "voice": True, "display_name": "Chris (Voice)"}
+    if speaker is not None:
+        body["speaker"] = speaker
+    r = TestClient(build_app(ask, "sekrit", owner_person_id=him, settings=s)).post(
+        "/ask", json=body, headers={"Authorization": "Bearer sekrit"})
+    assert r.status_code == 200, r.text
+    return seen["identity"], him, her
+
+
+@pytest.mark.parametrize("scores, leans", [
+    ({"chris": 0.33, "robin": 0.05}, True),            # low but clearly his: across the room
+    ({"chris": 0.33, "robin": 0.24}, False),           # inside the margin: could be either
+    ({"chris": 0.26, "robin": 0.34}, False),           # leans her
+    ({"chris": 0.35, "robin": 0.25}, True),            # exactly the margin
+    (None, False), ({}, False), ({"chris": "x"}, False), ({"robin": 0.3}, False),
+])
+def test_the_voice_door_says_which_way_an_unsure_clip_leans(scores, leans):
+    tag = {"id": "unknown", "confidence": 0.33}
+    if scores is not None:
+        tag["scores"] = scores
+    identity, him, _ = voice_identity(tag)
+    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True      # still his turn by default
+    assert bool(identity["speaker"].get("leans_owner")) is leans
+
+
+def test_a_named_match_or_a_guest_is_never_marked_as_leaning():
+    identity, him, her = voice_identity({"id": "chris", "confidence": 0.8, "scores": {"chris": 0.8, "robin": 0.1}})
+    assert identity["user_id"] == him and not identity.get("voice_owner_assumed") and "leans_owner" not in identity["speaker"]
+    identity, _, her = voice_identity({"id": "robin", "confidence": 0.8, "scores": {"chris": 0.1, "robin": 0.8}})
+    assert identity["user_id"] == her and "leans_owner" not in identity["speaker"]
+    identity, him, _ = voice_identity({"id": "unknown", "confidence": 0.1, "scores": {"chris": 0.1, "robin": 0.0}})
+    assert identity["user_id"] != him and "leans_owner" not in identity["speaker"]          # a guest turn
+
+
+def test_an_untagged_clip_does_not_lean():
+    identity, him, _ = voice_identity(None)
+    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True
+    assert not (identity.get("speaker") or {}).get("leans_owner")
+
+
 def test_the_refusal_counts_as_a_refusal_for_a_write_and_for_a_read():
     from aerys_v2.service import _ONE_LOOP_READ_REFUSED, _ONE_LOOP_REFUSED_RE
 
@@ -128,7 +220,7 @@ def fake_mailer(sent):
     return send_email
 
 
-def real_stack(monkeypatch, owner):
+def real_stack(monkeypatch, owner, **settings_kw):
     """factory.action_stack_for as it really runs, with only the model, the tool list and the gate
     faked: what reaches build_agent_action_graph, and the replay executor the stack registered."""
     import aerys_v2.action_loop as action_loop
@@ -149,9 +241,28 @@ def real_stack(monkeypatch, owner):
     monkeypatch.setattr(action_loop, "build_agent_action_graph", capture)
     monkeypatch.setattr(hands_gate, "hands_gate_for", lambda settings: gate)
     kw = {"owner_person_id": owner} if owner else {}
-    factory.action_stack_for(Settings(_env_file=None, anthropic_api_key="placeholder", **kw), "soul")
+    factory.action_stack_for(Settings(_env_file=None, anthropic_api_key="placeholder", **kw, **settings_kw), "soul")
     assert built, "the main graph was never built"
     return built, gate.executors[OUTSIDE_ACTION], sent
+
+
+def test_the_real_stack_applies_the_unsure_rule_only_when_a_second_person_is_configured(monkeypatch):
+    from aerys_v2.owner_only import UNSURE
+
+    alone, _, _ = real_stack(monkeypatch, OWNER)
+    mw = alone[0]["outer_middleware"][0]
+    assert mw.wrap_tool_call(request("check_back", ASSUMED), lambda r: "ran") == "ran"       # as it has been since 9/22
+    both, execute, sent = real_stack(monkeypatch, OWNER, house_control_person_ids=ROBIN["user_id"])
+    for kw in both:
+        mw = kw["outer_middleware"][0]
+        out = mw.wrap_tool_call(request("check_back", ASSUMED), lambda r: "ran")
+        assert isinstance(out, ToolMessage) and out.content == UNSURE
+        assert mw.wrap_tool_call(request("check_back", LEANS_HIM), lambda r: "ran") == "ran"
+        assert mw.wrap_tool_call(request("check_back", HIM), lambda r: "ran") == "ran"
+        assert mw.wrap_tool_call(request("calendar_events", ASSUMED), lambda r: "ran") == "ran"
+    # the replay: his tap on a card raised from an unsure clip is his answer to "was this you"
+    ok, _ = execute(replay_row(ASSUMED))
+    assert ok is True and sent == ["a@b.example"]
 
 
 def test_the_real_stack_mounts_it_first_on_every_graph_it_builds(monkeypatch):

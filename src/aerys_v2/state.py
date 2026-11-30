@@ -91,6 +91,10 @@ VOICE_KEY = "voice"
 # that wasn't clearly his (his wife, a guest, the TV) can't be written in as him.
 VOICE_OWNER_ASSUMED_KEY = "voice_owner_assumed"
 VOICE_OWNER_ASSUMED_MARKER = "voice_owner_assumed"
+# Set by the voice door inside identity["speaker"] on an assumed turn whose scores still clearly lean
+# the owner (his own print on top, ahead of every other enrolled voice by the margin). Read by
+# owner_only.py: an assumed turn without it may not use the tools that are his alone.
+SPEAKER_LEANS_OWNER = "leans_owner"
 
 # The Identity key the rendering-surface hint lives under, and the one surface
 # value with behavior attached — same writer/reader-can-never-drift rationale.
