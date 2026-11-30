@@ -922,6 +922,8 @@ WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     "continue_home_job": None,
     "cancel_async_task": None,                       # stopping his home job is his call
     "manage_list": ("action", ("show",)),            # the family's lists: read, never change
+    # the chore lists: the same (owner 11/30: "I suppose we can have it follow shopping and task list")
+    "chores": ("action", ("show",)),
     "reach_prefs": ("action", ("show",)),            # his delivery settings: read, never change
     # the house tools aren't here: D54's wake_house_refusal decides them (blocklist + outside text)
 }

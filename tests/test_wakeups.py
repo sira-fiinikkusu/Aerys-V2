@@ -878,6 +878,12 @@ def test_cart_link_never_dms_from_a_wake_turn():
     ("timer", {"action": "cancel"}, True),
     ("manage_list", {"action": "add", "list_name": "shopping", "item": "x"}, True),
     ("manage_list", {"action": "show", "list_name": "shopping"}, False),
+    # chores follow the lists (owner 11/30): read from a wake-up, never changed
+    ("chores", {"action": "done", "who": "robin", "chore": "Litter boxes"}, True),
+    ("chores", {"action": "add", "who": "robin", "chore": "x", "days": "mon"}, True),
+    ("chores", {"action": "not_done", "who": "robin", "chore": "x"}, True),
+    ("chores", {"action": "remove", "who": "robin", "chore": "x"}, True),
+    ("chores", {"action": "show"}, False),
     ("reach_prefs", {"action": "awake"}, True),
     ("reach_prefs", {"action": "show"}, False),
     ("send_file_to_chris", {"path": "report.txt"}, True),
