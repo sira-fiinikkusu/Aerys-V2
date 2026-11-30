@@ -122,6 +122,13 @@ def voice_identity(speaker, **settings_kw):
     ({"chris": 0.26, "robin": 0.34}, False),           # leans her
     ({"chris": 0.35, "robin": 0.25}, True),            # exactly the margin
     (None, False), ({}, False), ({"chris": "x"}, False), ({"robin": 0.3}, False),
+    # review findings 11/30: nothing to compare with, numbers that are not numbers, names as people write them
+    ({"chris": 0.33}, False),                          # no other voice was scored: it cannot be said to lean
+    ({"chris": 0.33, "robin": "nan"}, False), ({"chris": "inf", "robin": 0.2}, False),
+    ({"chris": True, "robin": False}, False), ({"chris": 10 ** 400, "robin": 0.1}, False),
+    ([0.3, 0.1], False), ("bad", False),
+    ({" Chris ": 0.33, "ROBIN": 0.05}, True), ({"chris": 0.33, "someone-not-mapped": 0.30}, False),
+    ({"chris": 0.33, "someone-not-mapped": 0.05, "robin": 0.02}, True),
 ])
 def test_the_voice_door_says_which_way_an_unsure_clip_leans(scores, leans):
     tag = {"id": "unknown", "confidence": 0.33}
@@ -130,6 +137,38 @@ def test_the_voice_door_says_which_way_an_unsure_clip_leans(scores, leans):
     identity, him, _ = voice_identity(tag)
     assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True      # still his turn by default
     assert bool(identity["speaker"].get("leans_owner")) is leans
+
+
+@pytest.mark.parametrize("confidence, scores", [
+    (0.12, {"chris": 0.12, "robin": 0.01}),            # a short clip right after him: down where a stranger scores
+    (0.20, {"chris": 0.20, "robin": -0.10}),
+    (-0.10, {"chris": -0.10, "robin": -0.25}),
+])
+def test_a_clip_from_stranger_territory_never_leans_him(confidence, scores):
+    for extra in ({}, {"voice_unknown_speaker": "owner"}):
+        identity, _, _ = voice_identity({"id": "unknown", "confidence": confidence, "scores": scores}, **extra)
+        assert not (identity.get("speaker") or {}).get("leans_owner")
+
+
+def test_a_low_named_match_to_him_is_still_a_named_match_and_leaning_changes_nothing_else():
+    from aerys_v2.hands_gate import VOICE_UNSURE, asker
+
+    identity, him, _ = voice_identity({"id": "chris", "confidence": 0.41, "scores": {"chris": 0.41, "robin": 0.1}})
+    assert identity["user_id"] == him and not identity.get("voice_owner_assumed")
+    assert refusal_for(him, "check_back", identity, unsure_voice=True) is None
+    # a clip that leans him keeps his nine tools and nothing more: it is still an assumed voice everywhere else
+    identity, him, _ = voice_identity({"id": "unknown", "confidence": 0.33, "scores": {"chris": 0.33, "robin": 0.05}})
+    assert identity["speaker"]["leans_owner"] is True and identity["voice_owner_assumed"] is True
+    assert asker(identity, f"person:{him}", him) == VOICE_UNSURE
+
+
+def test_his_glasses_are_his_and_are_not_an_unsure_clip():
+    from aerys_v2.owner_only import UNSURE
+
+    lens = {"user_id": OWNER, "voice": True, "voice_owner_assumed": True, "surface": "lens"}
+    assert all(refusal_for(OWNER, name, lens, unsure_voice=True) is None for name in NINE)
+    panel = {"user_id": OWNER, "voice": True, "voice_owner_assumed": True, "surface": "panel"}
+    assert refusal_for(OWNER, "check_back", panel, unsure_voice=True) == UNSURE
 
 
 def test_a_named_match_or_a_guest_is_never_marked_as_leaning():
@@ -252,6 +291,12 @@ def test_the_real_stack_applies_the_unsure_rule_only_when_a_second_person_is_con
     alone, _, _ = real_stack(monkeypatch, OWNER)
     mw = alone[0]["outer_middleware"][0]
     assert mw.wrap_tool_call(request("check_back", ASSUMED), lambda r: "ran") == "ran"       # as it has been since 9/22
+    # a second voice mapped to a person is enough, even before she is on the action stack
+    voiced, _, _ = real_stack(monkeypatch, OWNER, voice_speaker_persons=f"chris={OWNER},robin={ROBIN['user_id']}")
+    out = voiced[0]["outer_middleware"][0].wrap_tool_call(request("check_back", ASSUMED), lambda r: "ran")
+    assert isinstance(out, ToolMessage) and out.content == UNSURE
+    only_him, _, _ = real_stack(monkeypatch, OWNER, voice_speaker_persons=f"chris={OWNER}")
+    assert only_him[0]["outer_middleware"][0].wrap_tool_call(request("check_back", ASSUMED), lambda r: "ran") == "ran"
     both, execute, sent = real_stack(monkeypatch, OWNER, house_control_person_ids=ROBIN["user_id"])
     for kw in both:
         mw = kw["outer_middleware"][0]

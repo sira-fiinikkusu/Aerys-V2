@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 
-from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY, is_lens_surface
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ REFUSAL = ("Not done: only Chris can use this one. It is his alone, even for som
 # "I'm not sure it's him" is a phrase the one-loop checks already read as a refusal.
 UNSURE = ("Not done: I'm not sure it's him. That voice was not clear enough to tell who spoke, and this "
           "one is his alone. Nothing was read, changed or sent. Say so plainly and ask him to say it "
-          "again, or to type it.")
+          "again, or to type it; do not try another way.")
 
 
 def refusal_for(owner_person_id, name: str, identity, *, unsure_voice: bool = False) -> str | None:
@@ -63,7 +63,9 @@ def refusal_for(owner_person_id, name: str, identity, *, unsure_voice: bool = Fa
     caller = str(ident.get("user_id") or "")
     if caller and caller != str(owner_person_id):
         return REFUSAL
-    if unsure_voice and caller and ident.get(VOICE_OWNER_ASSUMED_KEY):
+    # His glasses are his own (his 11/27 ruling: "trust it, this is my prescription glasses so they'll come
+    # from me either way"): a lens turn arrives with no speaker verdict at all and is not an unsure clip.
+    if unsure_voice and caller and ident.get(VOICE_OWNER_ASSUMED_KEY) and not is_lens_surface(ident):
         speaker = ident.get("speaker") if isinstance(ident.get("speaker"), dict) else {}
         if not speaker.get(SPEAKER_LEANS_OWNER):
             return UNSURE

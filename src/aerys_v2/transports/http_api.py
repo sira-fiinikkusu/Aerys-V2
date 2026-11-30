@@ -340,21 +340,31 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     def leans_owner(scores) -> bool:
         """An unsure clip that still clearly leans the owner (his ruling 11/30: "it should be able to clearly
         decide if it leans me or leans [her] since our voices are dramatically different"): his own print
-        scores highest, and ahead of every other enrolled voice by the margin. No scores, a tie inside the
-        margin, or someone else on top: it does not lean him."""
+        scores highest, inside the unsure band or better (never down where a stranger scores), and ahead of
+        every other enrolled voice by the margin. It does not lean him when there are no scores, when any
+        score is not a plain finite number, when no other voice was scored to compare with, on a tie inside
+        the margin, or with someone else on top."""
+        import math
+
         if settings is None or not owner_person_id or not isinstance(scores, dict) or not scores:
             return False
         his, others = [], []
         for name, score in scores.items():
+            if isinstance(score, bool):
+                return False
             try:
                 value = float(score)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not math.isfinite(value):
                 return False
             (his if speaker_persons.get(str(name).strip().lower()) == owner_person_id else others).append(value)
-        if not his:
+        if not his or not others:
+            return False
+        if max(his) < settings.voice_guest_demote_below:       # stranger territory: a carried or very faint clip
             return False
         # (a hair of slack: 0.35 - 0.25 is 0.0999... in floating point, and that is the margin)
-        return max(his) - (max(others) if others else -1.0) >= settings.voice_owner_lean_margin - 1e-9
+        return max(his) - max(others) >= settings.voice_owner_lean_margin - 1e-9
 
     clock = guest_clock or time.monotonic
     guest_sessions: dict[str, tuple[float, str]] = {}
