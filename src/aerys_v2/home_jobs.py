@@ -643,6 +643,13 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                                else "I couldn't read his home jobs, so nothing was started")
             runtime = ToolRuntime(state=state, context=None, config={"configurable": {"thread_id": row.thread_id}},
                                   stream_writer=lambda *_: None, tool_call_id=f"approved-{row.id}", store=None)
+            if name in (START, UPDATE) and job_owner == str(owner_person_id):
+                # HIS tap on a start or a change means "carry on": the runaway brake (job_chain.py) starts
+                # over, whatever the home server then answers. A household member's tap on her own card is
+                # not his word, and a stop is not "carry on".
+                from aerys_v2.job_chain import resume
+
+                resume()
             result = tools[name].func(**call, runtime=runtime)
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
             tasks = (update or {}).get("async_tasks")
@@ -651,10 +658,6 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
             recorded = ""
             try:
                 session.save(job_owner, keep_asked_on(tasks, state["async_tasks"]))
-                if name in (START, UPDATE):
-                    from aerys_v2.job_chain import resume
-
-                    resume()                # his tap on a home job: carry on (the runaway brake starts over)
             except Exception:
                 log.warning("home jobs: an approved job went, but recording it failed", exc_info=True)
                 recorded = NOT_RECORDED

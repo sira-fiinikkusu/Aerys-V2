@@ -53,11 +53,13 @@ _now = time.time                           # a seam for the tests
 
 
 def _recent() -> int:
-    """How many follow-ups went on her own within the window, plus those let through and not yet landed."""
+    """How many follow-ups WENT on her own within the window. A call let through and not yet finished is
+    not counted (it may fail): calls made at the same moment can take the total a little past RUNAWAY,
+    which is fine for a brake and never holds her back before twenty have really gone."""
     edge = _now() - RUNAWAY_WINDOW_S
     while _RAN and _RAN[0] <= edge:
         _RAN.popleft()
-    return len(_RAN) + sum(len(c["passes"]) for c in _OPEN.values())
+    return len(_RAN)
 
 
 def braked() -> bool:

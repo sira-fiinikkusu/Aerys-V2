@@ -184,6 +184,31 @@ def test_his_tap_means_carry_on_the_brake_starts_over(turn):
     assert t.call(START, {**FOLLOW, "description": "after his tap"}) == ("ran", 0)
 
 
+def test_only_his_own_tap_restarts_the_brake_a_members_tap_and_a_stop_do_not(turn):
+    def run(name, args, func):
+        t = turn()
+        job_chain._RAN.clear(); job_chain._RAN.extend([job_chain._now()] * job_chain.RUNAWAY)
+        execute = home_job_executor(SimpleNamespace(tools=[SimpleNamespace(name=name, func=func)]), t.ledger, OWNER)
+        t.ledger.save("member-1", {"hers": {**record("hers", status="running"), "owner": "member-1"}})
+        execute(SimpleNamespace(id=1, thread_id="t", args={"tool": name, **args}))
+        t.close()
+        return job_chain.braked()
+
+    started = lambda **kw: Command(update={"async_tasks": {"x": record("x", status="running")}})
+    assert run(START, dict(FOLLOW), started) is False                                  # his tap: carry on
+    assert run(START, dict(FOLLOW), lambda **kw: "the home server said no") is False   # he tapped; the server failing changes nothing
+    assert run(START, {**FOLLOW, "_job_owner": "member-1"}, started) is True           # a member's tap is not his word
+    assert run("cancel_async_task", {"task_id": "root-1"}, started) is True            # a stop is not "carry on"
+
+
+def test_a_call_let_through_but_not_finished_does_not_count_toward_the_brake(turn):
+    t = turn()
+    job_chain._RAN.extend([job_chain._now()] * (job_chain.RUNAWAY - 1))
+    assert job_chain.grant(THREAD, START, {**FOLLOW, "description": "still out"})        # reserved, not landed
+    assert job_chain.braked() is False and t.call(START, FOLLOW) == ("ran", 0)           # the twentieth still goes
+    assert job_chain.braked() is True
+
+
 def test_the_brake_forgets_what_is_older_than_a_day_and_never_counts_a_call_that_did_not_go(turn, monkeypatch):
     t = turn()
     clock = {"t": 1_000_000.0}
