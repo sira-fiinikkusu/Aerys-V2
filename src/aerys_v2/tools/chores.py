@@ -84,7 +84,7 @@ def parse_days(days: str) -> list[int] | None:
     for word in re.split(r"[\s,;/&]+|\band\b", text):
         word = word.strip(" .")
         if not word or word in ("every", "each", "on", "weekly"):
-            continue
+            continue                      # filler around the day names; alone it names no day (None below)
         if word.endswith("s") and word[:-1] in DAY_WORDS:
             word = word[:-1]
         if word in DAY_WORDS:
@@ -93,7 +93,8 @@ def parse_days(days: str) -> list[int] | None:
             out.append(DOW.index(word))
         else:
             return None
-    return sorted(set(out))
+    # "weekly" or "every" with no day named is not a one-time chore: ask which day rather than guess.
+    return sorted(set(out)) if out else None
 
 
 def days_said(rep: list[int]) -> str:
@@ -122,25 +123,28 @@ def build_chores_tool(*, base_url: str, token: str, lists: dict[str, str], today
 
     def _items(entity: str) -> list[dict]:
         r = _call("get_items", entity, {}, respond=True)
-        return ((r.json().get("service_response") or {}).get(entity, {}) or {}).get("items", []) or []
+        try:
+            body = r.json()
+        except ValueError as e:           # a 200 that is not JSON (a proxy's error page)
+            raise httpx.DecodingError(f"unreadable answer: {e}") from e
+        return ((body.get("service_response") or {}).get(entity, {}) or {}).get("items", []) or []
 
     def _line(item: dict, today: date) -> str:
-        rep = repeat_of(item.get("description"))
+        rep = sorted(set(repeat_of(item.get("description")) or []))
         name = item.get("summary", "")
         if not rep:
             return ("[x] " if item.get("status") == "completed" else "[ ] ") + name + " (one time)"
         start = week_start(today).isoformat()
-        done = [d for d in done_dates(item.get("description")) if d >= start]
+        done = sorted({d for d in done_dates(item.get("description")) if d >= start})
         ticked_today = today.isoformat() in done
         due = dow(today) in rep
         mark = "[x] " if ticked_today else "[ ] "
         when = "due today" if due and not ticked_today else ("done today" if ticked_today else "not due today")
         return f"{mark}{name} ({days_said(rep)}; {when}; done {min(len(done), len(rep))} of {len(rep)} this week)"
 
-    def _find(items: list[dict], text: str) -> dict | None:
+    def _named(items: list[dict], text: str) -> list[dict]:
         want = text.strip().lower()
-        exact = [i for i in items if (i.get("summary") or "").strip().lower() == want]
-        return exact[0] if len(exact) == 1 else None
+        return [i for i in items if (i.get("summary") or "").strip().lower() == want]
 
     @tool
     def chores(action: str, who: str = "", chore: str = "", days: str = "") -> str:
@@ -162,6 +166,8 @@ def build_chores_tool(*, base_url: str, token: str, lists: dict[str, str], today
         text = (chore or "").strip()
         today = today_fn()
         try:
+            if not lists:
+                return "Not available: no chore lists are set up."
             if act == "show":
                 if person and person not in lists:
                     return f"Not available: there is no chore list for '{who}'. The lists are: {people}."
@@ -185,7 +191,7 @@ def build_chores_tool(*, base_url: str, token: str, lists: dict[str, str], today
                 if rep is None:
                     return (f"Not added: I could not read '{days}' as days of the week. "
                             "Say them like 'monday' or 'mon,thu', or leave it empty for a one-time chore.")
-                if _find(_items(entity), text) is not None:
+                if _named(_items(entity), text):
                     return f"Not added: {person.capitalize()} already has a chore called '{text}'."
                 extra = {"item": text}
                 if rep:
@@ -193,10 +199,14 @@ def build_chores_tool(*, base_url: str, token: str, lists: dict[str, str], today
                 _call("add_item", entity, extra)
                 return (f"Added to {person.capitalize()}'s chores: {text} "
                         + (f"({days_said(rep)})." if rep else "(one time)."))
-            item = _find(_items(entity), text)
-            if item is None:
+            named = _named(_items(entity), text)
+            if not named:
                 return (f"Not done: there is no chore with exactly the text '{text}' on {person.capitalize()}'s "
                         "list. Call show and use the chore's exact text.")
+            if len(named) > 1:
+                return (f"Not done: {person.capitalize()} has {len(named)} chores called '{text}', and I can't tell "
+                        "which one is meant. One of them has to be removed or renamed on the planner first.")
+            item = named[0]
             ident = item.get("uid") or item.get("summary")
             name = item.get("summary", text)
             if act == "remove":
@@ -214,9 +224,10 @@ def build_chores_tool(*, base_url: str, token: str, lists: dict[str, str], today
             if ticking:
                 return f"Checked off for today on {person.capitalize()}'s chores: {name}"
             return f"Unticked on {person.capitalize()}'s chores: {name}"
+        # The same words manage_list uses, so a failure is recorded and judged as a failure, not as a refusal.
         except httpx.HTTPStatusError as e:
-            return f"Not done: the chore list change FAILED. Home Assistant said: {e}."
+            return f"The chore list change FAILED — Home Assistant said: {e}."
         except httpx.HTTPError as e:
-            return f"Not done: Home Assistant is unreachable right now ({e})."
+            return f"Home Assistant is unreachable right now ({e})."
 
     return chores

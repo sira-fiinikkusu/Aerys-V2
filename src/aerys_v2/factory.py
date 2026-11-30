@@ -2606,11 +2606,12 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
-        if settings.ha_chore_lists:
+        from aerys_v2.tools.todo_lists import lists_map as chore_lists_map
+
+        if chore_lists_map(settings.ha_chore_lists):       # a setting with no name=entity pair arms nothing
             # CHORES (owner ask 11/29): the per-person chore lists the hallway planner shows. A tool
             # of its own because a repeating chore keeps its days and ticks in the planner's format.
             from aerys_v2.tools.chores import build_chores_tool, house_today
-            from aerys_v2.tools.todo_lists import lists_map as chore_lists_map
 
             tools.append(
                 build_chores_tool(

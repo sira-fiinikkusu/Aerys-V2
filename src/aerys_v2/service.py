@@ -938,7 +938,7 @@ _ONE_LOOP_DONE_WORDS = {
     "control_alarm": ((r"^Alarm \w+ sent\b", {"device"}),),
     "home_control": ((r"^Done:", {"device"}),),
     "manage_list": ((r"^(?:Added to|Removed from|Checked off on) the\b", {"record"}),),
-    "chores": ((r"^(?:Added to|Removed from|Checked off for today on|Unticked on) \w+'s chores\b", {"record"}),),
+    "chores": ((r"^(?:Added to|Removed from|Checked off for today on|Unticked on) [^:\n]+'s chores\b", {"record"}),),
     "kael_tickets": ((r"^Added to T-\d+; Kael has it now\b", {"send", "record"}),
                      (r"^Added to T-\d+, but Kael's line didn't take it\b", {"record"}),   # kept, not delivered
                      (r"^Canceled T-\d+\b", {"record"})),           # its note to Kael is never checked
