@@ -121,3 +121,21 @@ def test_chat_prompt_forbids_invented_promises_and_pending_items():
     assert "Never say that someone promised, agreed to or owes you something" in system
     assert "still waiting on something from them" in system
     assert "If you are not sure, ask instead of asserting it." in system
+
+
+def test_chat_prompt_treats_an_unseen_detail_from_before_as_a_hunch():
+    """Her gap 208 (her own reflection, 11/29): "I state remembered details as fact without a lookup." The
+    conversational mode has no search, so the line there is: ask it or say you think so, no day or time on it.
+    The owner read the wording first (11/30). The with-search wording must NOT be here: it tells her to look."""
+    from aerys_v2.factory import VOLUNTEERED_RECALL_NO_SEARCH, VOLUNTEERED_RECALL_WITH_SEARCH
+    model = Recorder()
+    graph = build_graph(model, "SOUL_SENTINEL")
+    graph.invoke({"messages": [HumanMessage(content="hi", id="h")]},
+                 {"configurable": {"thread_id": "hunch-line"}})
+    system = model.prompts[0][0].content
+    assert VOLUNTEERED_RECALL_NO_SEARCH in system
+    assert "A detail from before that is not in front of you is a hunch" in system
+    assert "don't put a day or a time on it" in system
+    assert VOLUNTEERED_RECALL_WITH_SEARCH not in system and "come back from a lookup" not in system
+    # the handoff rule after it still reads on from the tools list
+    assert system.index("If you are not sure, ask instead of asserting it.") < system.index("is a hunch") < system.index("When the request needs any")

@@ -1733,6 +1733,21 @@ REMEMBER_OVERLAY = (
 )
 
 
+# Her own reflection, 11/29 (her gap 208): "I state remembered details as fact without a lookup." The lookup
+# paragraph below only covered what THEY ask about; these two cover what SHE brings up. The owner read both lines
+# before they went in (11/30: "yes this is fine"). Wording only: nothing is counted, gated or refused.
+VOLUNTEERED_RECALL_WITH_SEARCH = (
+    "The same goes for what you bring up yourself. Before you say \"you mentioned\", \"you told me\", "
+    "\"last night\", \"the other day\" or give a time, a place or a detail from before, it must be in front "
+    "of you (this conversation or the facts recalled above) or come back from a lookup. If you would rather "
+    "not stop to look, ask it instead (\"didn't you say...?\") or say it as a hunch. Never as fact. "
+)
+VOLUNTEERED_RECALL_NO_SEARCH = (
+    "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "
+    "ask it or say you think so, and don't put a day or a time on it. "
+)
+
+
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
     """D95-A (Chris 11/24): the two searches past the recalled handful, naming only the armed ones."""
     tools = [t for t, armed in (("search_history for past conversations word for word", history),
@@ -1745,6 +1760,7 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
         "that isn't there (what you told them, what they said on a day, an older plan, a name or a "
         f"detail you can't see) look before answering: {', '.join(tools)}. Quote and date from what "
         "comes back, and if nothing comes back, say you don't find it rather than guessing. "
+        + VOLUNTEERED_RECALL_WITH_SEARCH +
         # Preferences (11/25, Chris "queue it"): on the memory test she had "owns a portable power bank" saved and
         # still gave generic battery tips, because "any tips?" didn't read as a memory question; and where she
         # knew the taste she padded the answer with options that clash with it.
@@ -3828,6 +3844,7 @@ def build_graph(
             "that you are still waiting on something from them, unless it is in "
             "front of you — in this conversation or in what you know about them. "
             "If you are not sure, ask instead of asserting it. "
+            + VOLUNTEERED_RECALL_NO_SEARCH +
             "When the request needs any "
             "of those — touching or reading a device, mail, a message to send or to "
             "pass on to someone ('tell Chris…', 'let him know…', whatever the words), "
