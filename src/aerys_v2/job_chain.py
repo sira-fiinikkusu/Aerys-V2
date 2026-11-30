@@ -38,6 +38,10 @@ A turn that ends drops its reserved passes and keeps the flying ones until they 
 on the wire when the turn's time ran out is written down as a follow-up, never as his own change. The room
 for a root is the ceiling, less what its records say NOW, less every pass not yet landed for that root on
 any open turn: two turns for the same ask share one count.
+
+One process: the passes not yet landed live in this module, so the shared count holds for every turn in ONE
+process. Job-return turns are run by the notices worker, which only the serving brain starts (cli.py); a
+second process running that worker against the same records would need this state in the database.
 """
 from __future__ import annotations
 
@@ -87,7 +91,7 @@ def open_chain(thread: str, *, root: str, used: int, asked_on: str | None = None
     late in the turn sees what other turns wrote meanwhile). Only a clean-screened report opens a turn."""
     with _LOCK:
         _OPEN[str(thread)] = {"root": str(root), "used": max(0, int(used)), "asked_on": asked_on, "count": count,
-                              "ours": {str(root), *(str(t) for t in ours)}, "closed": False, "passes": []}
+                              "ours": {str(t) for t in ours}, "closed": False, "passes": [], "lost": 0}
         for old in [t for t, c in _OPEN.items() if c["closed"] and not c["passes"]]:
             _OPEN.pop(old)
         while len(_OPEN) > _KEPT:
@@ -120,9 +124,9 @@ def _used(chain: dict) -> int:
     """What the records say now for this turn's root; the ceiling when that cannot be read (no pass)."""
     count = chain.get("count")
     if count is None:
-        return chain["used"]
+        return chain["used"] + chain["lost"]
     try:
-        return max(chain["used"], int(count()))
+        return max(chain["used"], int(count())) + chain["lost"]
     except Exception:  # noqa: BLE001 -- a count that can't be read is a turn with every tap
         return CHAIN_MAX
 
@@ -225,10 +229,11 @@ def mark(thread: str, name: str, args: dict) -> dict | None:
         return {"root": chain["root"], "asked_on": chain["asked_on"]}
 
 
-def land(thread: str, name: str, args: dict, *, wrote=()) -> None:
+def land(thread: str, name: str, args: dict, *, wrote=(), lost: bool = False) -> None:
     """The call in flight is over. `wrote`: the ids of the records it was written on (empty = it failed or
-    was refused: the place is simply free). Only now does the place stop counting as pending, so no other
-    turn can see a free place between the save and here."""
+    was refused: the place is simply free). `lost`: the job did go but its record could not be saved, so no
+    record will ever count it: this turn counts it itself. Only now does the place stop counting as
+    pending, so no other turn can see a free place between the save and here."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = _find(chain, _key(name, args), FLYING)
@@ -236,6 +241,7 @@ def land(thread: str, name: str, args: dict, *, wrote=()) -> None:
             return
         chain["passes"].remove(found)
         chain["ours"].update(str(t) for t in wrote)
+        chain["lost"] += 1 if lost else 0
         _LANDED[chain["root"]] = _LANDED.get(chain["root"], 0) + 1
         while len(_LANDED) > _KEPT:
             _LANDED.pop(next(iter(_LANDED)))

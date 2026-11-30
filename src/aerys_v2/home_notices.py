@@ -1090,7 +1090,7 @@ def open_follow_ups(ledger, owner: str, notice: Notice, thread: str) -> int | No
         if not root:
             return None
         job_chain.open_chain(thread, root=root, used=ledger.chain_used(owner, root), asked_on=record.get(ASKED_ON),
-                             ours=[str(record.get("task_id") or ""), *ledger.chain_ids(owner, root)],
+                             ours=ledger.chain_ids(owner, root),
                              count=lambda: ledger.chain_used(owner, root))
         return job_chain.left(thread)
     except Exception as e:  # noqa: BLE001 -- a count that can't be read is a turn with every tap

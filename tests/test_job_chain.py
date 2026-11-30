@@ -17,7 +17,7 @@ from langgraph.types import Command
 
 from aerys_v2 import job_chain
 from aerys_v2.hands_gate import HOME_JOB, START, UPDATE, home_job_middleware
-from aerys_v2.home_jobs import (ASKED_ON, CHAIN_SPENT, MemoryHomeTaskLedger, chain_root, home_job_executor,
+from aerys_v2.home_jobs import (ASKED_ON, CHAIN_ASK, CHAIN_SPENT, MemoryHomeTaskLedger, chain_root, home_job_executor,
                                 home_ledger_middleware, keep_asked_on)
 from aerys_v2.home_notices import (FOLLOW_UPS_OPEN, FOLLOW_UPS_SHUT, Notice, open_follow_ups, return_note)
 from aerys_v2.job_chain import CHAIN_MAX, CHAIN_ROOT, CHAIN_STEPS
@@ -35,6 +35,9 @@ def record(tid="root-1", thread=None, **more):
             "created_at": "2026-11-29T15:00:00Z", "last_updated_at": "2026-11-29T15:00:00Z", **more}
 
 
+OFFICIAL = ("task_id", "agent_name", "thread_id", "run_id", "status", "created_at", "last_updated_at", "last_checked_at")
+
+
 class Turn:
     """One job-return turn: his ledger, the real gates and ledger middleware, and a stand-in home tool."""
 
@@ -49,6 +52,7 @@ class Turn:
         self.outer = outside_middleware(ReturnGate(self.box.gate))
         self.book = home_ledger_middleware(self.ledger, OWNER, {})
         self.second = home_job_middleware(self.box.gate)
+        self.before_second = None                 # a hook run between the ledger taking the call and the second gate
         self.read = list(read)
         if clean:
             job_chain.screened_clean(RUN)
@@ -72,7 +76,9 @@ class Turn:
             task = record(tid, thread=f"thread-{tid}", status="running")
         else:
             tid = call["args"]["task_id"]
-            task = {**request.runtime.state["async_tasks"][tid], "status": "running", "run_id": f"r-{self.n + 1}"}
+            # like the official tools: the record is rebuilt with their own fields only
+            task = {**{k: v for k, v in request.runtime.state["async_tasks"][tid].items() if k in OFFICIAL},
+                    "status": "running", "run_id": f"r-{self.n + 1}"}
         self.started.append((call["name"], dict(call["args"])))
         return Command(update={"messages": [ToolMessage("Started.", tool_call_id=call["id"], name=call["name"])],
                                "async_tasks": {tid: task}})
@@ -91,7 +97,7 @@ class Turn:
         rt = ToolRuntime(state=state, context=None, stream_writer=lambda *_: None, store=None, tool_call_id="c1", config=config)
         req = ToolCallRequest(tool_call={"id": "c1", "name": name, "args": dict(args)}, tool=None, state=state, runtime=rt)
         before = len(self.box.approvals.rows)
-        out = self.outer.wrap_tool_call(req, lambda r: self.book.wrap_tool_call(r, lambda r2: self.second.wrap_tool_call(r2, self._tool)))
+        out = self.outer.wrap_tool_call(req, lambda r: self.book.wrap_tool_call(r, lambda r2: (self.before_second and self.before_second(), self.second.wrap_tool_call(r2, self._tool))[1]))
         text = out.update["messages"][0].content if isinstance(out, Command) else str(getattr(out, "content", out))
         return ("ran" if text == "Started." else "waits for his tap" if "aiting" in text else text), len(self.box.approvals.rows) - before
 
@@ -546,7 +552,7 @@ def test_his_change_to_one_follow_up_does_not_hand_the_ask_its_places_back(turn)
                         "c2": {**record("c2", status="running"), CHAIN_ROOT: "root-1", CHAIN_STEPS: 2}})
     assert ledger.chain_used(OWNER, "root-1") == CHAIN_MAX
     ledger.save(OWNER, keep_asked_on({"c2": record("c2", status="running")}, ledger.load(OWNER), "discord", his=True))
-    assert ledger.chain_used(OWNER, "root-1") == CHAIN_MAX and ledger.chain_ids(OWNER, "root-1") == ["c1"]
+    assert ledger.chain_used(OWNER, "root-1") == CHAIN_MAX and sorted(ledger.chain_ids(OWNER, "root-1")) == ["c1", "root-1"]
     t = turn(ledger=ledger)
     assert t.left == 0 and t.call(START, FOLLOW) == ("waits for his tap", 1)
     assert t.call(UPDATE, {"task_id": "c2", "message": "x"})[0] == "waits for his tap"   # c2 is no longer this ask's
@@ -566,24 +572,30 @@ def test_his_own_change_to_the_job_he_asked_for_is_a_new_ask_with_a_fresh_count(
 # --- the writers of a job's record, each run for real (the review: the old test only called the helper) -----------
 
 def test_a_check_through_the_ledger_keeps_the_count(turn):
-    chained = {**record("f1", status="running"), CHAIN_ROOT: "root-1", CHAIN_STEPS: 2, CHAIN_SPENT: {"old": 1}}
+    marks = {CHAIN_ROOT: "root-1", CHAIN_STEPS: 2, CHAIN_SPENT: {"old": 1}, CHAIN_ASK: 2}
+    chained = {**record("f1", status="running"), **marks}
     t = turn(records=[record(**{ASKED_ON: "discord"}), chained])
     t.call("check_async_task", {"task_id": "f1"})
     row = t.rows()["f1"]
-    assert row["run_id"] != chained["run_id"]                          # the stand-in did rewrite the record
-    assert row[CHAIN_ROOT] == "root-1" and row[CHAIN_STEPS] == 2 and row[CHAIN_SPENT] == {"old": 1}
+    assert row["run_id"] != chained["run_id"]                          # the stand-in rebuilt the record without them
+    assert {k: row[k] for k in marks} == marks
 
 
 def test_the_record_closer_and_the_brains_rewrite_request_keep_the_count():
     from datetime import timedelta
 
     from aerys_v2.home_notices import Job, record_closer_for, rewrite_sender_for
-    from test_home_job_return import a_notice, ledger_with, update_tool
+    from test_home_job_return import a_notice, ledger_with
 
-    marks = {CHAIN_ROOT: "root-1", CHAIN_STEPS: 2, CHAIN_SPENT: {"old": 1}}
+    def official_update(task_id, message, runtime):                    # rebuilds the record, official fields only
+        old = runtime.state["async_tasks"][task_id]
+        return Command(update={"async_tasks": {task_id: {**{k: v for k, v in old.items() if k in OFFICIAL},
+                                                         "run_id": "run-new", "status": "running"}}})
+
+    marks = {CHAIN_ROOT: "root-1", CHAIN_STEPS: 2, CHAIN_SPENT: {"old": 1}, CHAIN_ASK: 2}
     ledger = ledger_with()
     ledger.rows["task-1"][1].update(marks)
-    send = rewrite_sender_for(None, SimpleNamespace(middleware=[SimpleNamespace(tools=[update_tool([])])]), ledger)
+    send = rewrite_sender_for(None, SimpleNamespace(middleware=[SimpleNamespace(tools=[SimpleNamespace(name=UPDATE, func=official_update)])]), ledger)
     assert send(a_notice(), Job(task="t", result="r"), NOW) == "sent"
     sent = ledger.rows["task-1"][1]
     assert sent["run_id"] == "run-new" and {k: sent[k] for k in marks} == marks
@@ -657,5 +669,104 @@ def test_an_open_pass_covers_home_jobs_only_everything_that_reaches_people_still
 
 def test_a_stop_is_not_a_follow_up_and_takes_no_place(turn):
     t = turn(records=[record(status="running", **{ASKED_ON: "discord"})])
-    out, _ = t.call("cancel_async_task", {"task_id": "root-1"})
+    out, cards = t.call("cancel_async_task", {"task_id": "root-1"})
+    assert (out, cards) == EXPECTED_STOP, (out, cards)
     assert t.passes() == [] and job_chain.left(THREAD) == CHAIN_MAX and CHAIN_STEPS not in t.rows()["root-1"]
+
+
+EXPECTED_STOP = ("waits for his tap", 1)        # a stop from her own turn is his to approve, as before
+
+
+# --- the second review (11/29): one more hole, and what it called weak ----------------------------------------------
+
+def test_the_job_he_asked_for_belongs_to_an_ask_only_while_that_is_the_ask_it_is_on(turn):
+    """He changed the first job himself after it had a follow-up: the job is a new ask now. The old ask's
+    follow-up, coming back later, may not change it with no card (it is not the old ask's any more); a
+    follow-up of the NEW ask may."""
+    ledger = MemoryHomeTaskLedger(clock=lambda: NOW)
+    ledger.save(OWNER, {"root-1": {**record(status="running", **{ASKED_ON: "discord"}), CHAIN_ASK: 1},
+                        "c1": {**record("c1", thread=JOB_THREAD + "-c1"), CHAIN_ROOT: "root-1", CHAIN_STEPS: 1},
+                        "n1": {**record("n1", thread=JOB_THREAD + "-n1"), CHAIN_ROOT: "root-1#1", CHAIN_STEPS: 1}})
+    assert ledger.chain_ids(OWNER, "root-1") == ["c1"] and sorted(ledger.chain_ids(OWNER, "root-1#1")) == ["n1", "root-1"]
+    old = Turn(ledger=ledger, clean=False)
+    job_chain.screened_clean(RUN)
+    old.left = open_follow_ups(ledger, OWNER, Notice(id=4, run_id=RUN, thread_id=JOB_THREAD + "-c1", status="success", received_at=NOW), THREAD)
+    try:
+        assert old.left == CHAIN_MAX - 1
+        assert old.call(UPDATE, {"task_id": "root-1", "message": "x"}) == ("waits for his tap", 1)
+        assert CHAIN_ROOT not in old.rows()["root-1"] and old.started == []
+    finally:
+        old.close()
+    job_chain.screened_clean(RUN)
+    assert open_follow_ups(ledger, OWNER, Notice(id=5, run_id=RUN, thread_id=JOB_THREAD + "-n1", status="success", received_at=NOW), THREAD) == CHAIN_MAX - 1
+    try:
+        assert old.call(UPDATE, {"task_id": "root-1", "message": "x"}) == ("ran", 0)
+        assert old.rows()["root-1"][CHAIN_ROOT] == "root-1#1" and old.rows()["root-1"][CHAIN_ASK] == 1
+    finally:
+        job_chain.close_chain(THREAD)
+
+
+def test_a_job_that_went_but_could_not_be_written_down_still_counts_on_that_turn(turn):
+    t = turn()
+    real = t.ledger.save
+    t.ledger.save = lambda *a, **k: (_ for _ in ()).throw(ConnectionError("db away"))
+    out = t.call(START, FOLLOW)[0]
+    t.ledger.save = real
+    assert "Started." in out and t.started and t.ledger.chain_used(OWNER, "root-1") == 0   # it ran; no record has it
+    assert job_chain.left(THREAD) == CHAIN_MAX - 1 and t.passes() == []
+
+
+def test_a_turn_whose_time_ran_out_between_the_two_gates_starts_nothing_and_raises_no_card(turn):
+    from aerys_v2.wakeups import TIME_UP_ANY
+
+    t = turn()
+    t.before_second = lambda: job_chain.close_chain(THREAD)
+    assert t.call(START, FOLLOW) == (TIME_UP_ANY, 0) and t.started == [] and THREAD not in job_chain._OPEN
+
+
+def test_only_a_job_return_turn_can_take_a_pass_in_hand(turn):
+    t = turn()
+    assert job_chain.grant(THREAD, START, FOLLOW)
+    t.outer = SimpleNamespace(wrap_tool_call=lambda req, handler: handler(req))      # a turn that skipped the first gate
+    t.call(START, FOLLOW, identity=DISCORD)
+    assert [p["state"] for p in t.passes()] == [job_chain.RESERVED]   # untouched: neither used nor thrown away
+
+
+def test_many_calls_at_once_get_exactly_the_places_there_are():
+    import threading
+
+    ledger = MemoryHomeTaskLedger(clock=lambda: NOW)
+    X = "home-return:many"
+    job_chain.open_chain(X, root="root-1", used=1, count=lambda: ledger.chain_used(OWNER, "root-1") + 1)
+    got = []
+    try:
+        threads = [threading.Thread(target=lambda i=i: got.append(job_chain.grant(X, START, {**FOLLOW, "description": str(i)})))
+                   for i in range(12)]
+        [th.start() for th in threads]
+        [th.join() for th in threads]
+        assert sorted(got) == [False] * 10 + [True] * 2 and job_chain.left(X) == 0
+    finally:
+        job_chain.close_chain(X)
+
+
+def test_the_async_path_lands_its_pass_too(turn):
+    import asyncio
+
+    from langchain.tools import ToolRuntime
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    t = turn()
+    config = {"configurable": {"thread_id": THREAD, "identity": return_identity(OWNER), "outside_text": {"origin": [HOME_JOB_RETURN]}}}
+    state = {"messages": [HumanMessage(content="[A report from your home body]")]}
+    rt = ToolRuntime(state=state, context=None, stream_writer=lambda *_: None, store=None, tool_call_id="c1", config=config)
+    req = ToolCallRequest(tool_call={"id": "c1", "name": START, "args": dict(FOLLOW)}, tool=None, state=state, runtime=rt)
+
+    async def tool(r):
+        return t._tool(r)
+
+    async def go():
+        return await t.outer.awrap_tool_call(req, lambda r: t.book.awrap_tool_call(r, lambda r2: t.second.awrap_tool_call(r2, tool)))
+
+    out = asyncio.run(go())
+    assert out.update["messages"][0].content == "Started." and t.passes() == []
+    assert t.rows()["new-1"][CHAIN_ROOT] == "root-1" and job_chain.left(THREAD) == CHAIN_MAX - 1

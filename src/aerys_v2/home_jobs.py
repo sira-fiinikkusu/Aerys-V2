@@ -252,12 +252,11 @@ class MemoryHomeTaskLedger:
             return sum(chain_spent_on(task, root) for who, task in self.rows.values() if who == owner)
 
     def chain_ids(self, owner: str, root: str) -> list[str]:
-        """The ids of his records that belong to the job he asked for (`root`) now: the follow-ups she made
-        for it on her own. (A job he has since changed himself began its own count and is not one.)"""
-        from aerys_v2.job_chain import CHAIN_ROOT
-
+        """The ids of his records that belong to the ask `root` NOW (chain_root): the job he asked for,
+        while that is still the ask it is on, and the follow-ups she made for it on her own. A job he has
+        since changed himself is a new ask and no longer one of them."""
         with self._lock:
-            return [tid for tid, (who, task) in self.rows.items() if who == owner and task.get(CHAIN_ROOT) == root]
+            return [tid for tid, (who, task) in self.rows.items() if who == owner and chain_root(task) == root]
 
 
 class PostgresHomeTaskLedger:
@@ -424,6 +423,7 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
 
 #: What a record spent against an ask it has since left: {root: steps}. It still counts for that ask.
 CHAIN_SPENT = "chain_spent"
+LOST = object()      # in the ledger middleware: a passed job that went but could not be written down
 #: How many times he has changed this job himself since it began: each is a new ask of it (chain_root).
 CHAIN_ASK = "chain_ask"
 
@@ -439,7 +439,15 @@ FROM v2_home_tasks WHERE owner = %(owner)s
 
 
 #: His records that belong to one ask now (the follow-ups she made for it on her own).
-CHAIN_IDS_SQL = "SELECT task_id FROM v2_home_tasks WHERE owner = %(owner)s AND task->>'chain_root' = %(root)s"
+#: The same rule as chain_root(): a record with a chain_root belongs to that ask; one without is its own
+#: ask, named by its id, with "#<n>" once he has changed it himself n times.
+CHAIN_IDS_SQL = """\
+SELECT task_id FROM v2_home_tasks
+WHERE owner = %(owner)s
+  AND CASE WHEN COALESCE(task->>'chain_root', '') <> '' THEN task->>'chain_root'
+           WHEN (task->>'chain_ask') ~ '^[1-9][0-9]*$' THEN task_id || '#' || ((task->>'chain_ask')::int)::text
+           ELSE task_id END = %(root)s
+"""
 
 
 def _steps(value) -> int:
@@ -658,6 +666,8 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
                 landed.extend(str(t) for t in tasks)
             return result
         except Exception:
+            if chain is not None:
+                landed.append(LOST)          # the job went; no record will count it, so this turn does
             # The job itself went (or changed); only her record of it didn't: say so.
             log.warning("home jobs: couldn't record %d job update(s)", len(tasks), exc_info=True)
         messages = [m.model_copy(update={"content": f"{m.content}{NOT_RECORDED}"}) if isinstance(m, ToolMessage) else m
@@ -680,13 +690,14 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         # A follow-up the job-return gate let through is in the ledger's hands from here: whatever happens
         # below (the jobs can't be read, the second gate refuses, the home server fails, the save fails),
         # its place is given back or written down, never left held.
-        flying = call.get("name") in (START, UPDATE) and job_chain.fly(thread, *passed)
+        flying = (call.get("name") in (START, UPDATE) and bool((identity_from_config(config) or {}).get("home_job_return"))
+                  and job_chain.fly(thread, *passed))
         landed: list[str] = []
         try:
             return _guarded(request, handler, person, landed)
         finally:
             if flying:
-                job_chain.land(thread, *passed, wrote=landed)
+                job_chain.land(thread, *passed, wrote=[t for t in landed if t is not LOST], lost=LOST in landed)
 
     def _guarded(request, handler, person: str, landed: list):
         with contextlib.ExitStack() as stack:

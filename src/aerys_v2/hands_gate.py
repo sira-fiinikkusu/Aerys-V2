@@ -424,6 +424,12 @@ class HandsGate:
 
                 if job_chain.granted(thread_id, name, args):
                     return GO
+                # Anything else of a job-return turn's is decided at its first gate and never reaches this
+                # one, except in one race: the turn's time ran out between the two. Nothing runs from it,
+                # and no card is raised for a turn he has already been told about.
+                from aerys_v2.wakeups import TIME_UP_ANY
+
+                return Verdict(False, TIME_UP_ANY)
         if who == VOICE_UNSURE and name == START and self.members:
             recipients = [self.owner, *self.members]
         if tainted:
