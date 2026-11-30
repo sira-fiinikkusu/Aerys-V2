@@ -2606,6 +2606,21 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
+        if settings.ha_chore_lists:
+            # CHORES (owner ask 11/29): the per-person chore lists the hallway planner shows. A tool
+            # of its own because a repeating chore keeps its days and ticks in the planner's format.
+            from aerys_v2.tools.chores import build_chores_tool, house_today
+            from aerys_v2.tools.todo_lists import lists_map as chore_lists_map
+
+            tools.append(
+                build_chores_tool(
+                    base_url=settings.ha_base_url,
+                    token=settings.ha_token.get_secret_value(),
+                    lists=chore_lists_map(settings.ha_chore_lists),
+                    today_fn=house_today,
+                )
+            )
+
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
             # read-only schedule lookups over HA's calendar API. Allowlisted

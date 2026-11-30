@@ -399,6 +399,10 @@ class Settings(BaseSettings):
     # 2026-08-08: she must be CONSISTENT about lists) — the tool refuses names
     # outside it, so items can't scatter into invented lists.
     ha_todo_lists: str = ""
+    # name=entity csv of the per-person chore lists the chores tool may touch (owner ask 11/29,
+    # the hallway planner's lists: "robin=todo.robin_chores,chris=todo.chris_chores"). Empty = the
+    # tool doesn't exist. A closed map, like ha_todo_lists.
+    ha_chore_lists: str = ""
     # csv of calendar entities the calendar_events tool may read (gap #27,
     # owner-blessed 2026-08-07). Empty = the tool doesn't exist. An explicit
     # ALLOWLIST on purpose, never auto-discovery: the hub aggregates calendars

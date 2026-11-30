@@ -159,6 +159,8 @@ WORDS = {
                               if _op(a, "action") == "show" else
                               f"{_op(a, 'action')} on the {_a(a, 'list_name') or 'shopping'} list: "
                               f"{_a(a, 'item')}"),
+    "chores": lambda a: ("read the chore lists" if _op(a, "action") == "show" else
+                         f"{_op(a, 'action').replace('_', ' ')} on {_a(a, 'who') or 'someone'}'s chores: {_a(a, 'chore')}"),
     "kael_tickets": lambda a: {
         "list": "read her list of tickets with Kael", "check": f"read her ticket {_a(a, 'ticket')} with Kael",
         "cancel": f"canceled her ticket {_a(a, 'ticket')} with Kael"}.get(
