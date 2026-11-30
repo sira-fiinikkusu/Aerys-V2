@@ -113,61 +113,80 @@ def test_it_is_mounted_outside_the_outside_guard(monkeypatch):
     assert len(seen["middleware"]) >= 4            # hers come after: the guard, honesty, act
 
 
-def test_the_real_stack_mounts_it_for_a_configured_owner(monkeypatch):
-    import aerys_v2.factory as factory
-    from aerys_v2.config import Settings
-
-    captured = []
-
-    def capture(models, soul, tools, **kw):
-        captured.append(kw)
-        return SimpleNamespace()
-
-    @tool
-    def no_action() -> str:
-        """Nothing to do."""
-        return "ok"
-
-    monkeypatch.setattr(factory, "action_tools_for", lambda settings, **kw: [no_action])
-    monkeypatch.setattr(factory, "_action_engine", lambda settings, tools: (SimpleNamespace(), capture))
-    settings = Settings(_env_file=None, anthropic_api_key="placeholder", owner_person_id=OWNER)
-    try:
-        factory.action_stack_for(settings, "soul")
-    except Exception:                                # the rest of the wiring is not this test's business
-        pass
-    assert captured, "the main graph was never built"
-    outer = captured[0].get("outer_middleware") or []
-    assert len(outer) == 1 and type(outer[0]).__name__ == "OwnerOnly"
-
-    captured.clear()
-    nobody = Settings(_env_file=None, anthropic_api_key="placeholder")
-    try:
-        factory.action_stack_for(nobody, "soul")
-    except Exception:
-        pass
-    assert captured and not captured[0].get("outer_middleware")
-
-
 def replay_row(identity):
     return SimpleNamespace(thread_id="t", args={"tool": "send_email", "identity": identity,
                                                 "tool_args": {"to": "a@b.example", "subject": "s", "body": "b"}})
+
+
+def fake_mailer(sent):
+    @tool
+    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+        """Send mail."""
+        sent.append(to)
+        return "Sent: " + subject + " to " + to
+
+    return send_email
+
+
+def real_stack(monkeypatch, owner):
+    """factory.action_stack_for as it really runs, with only the model, the tool list and the gate
+    faked: what reaches build_agent_action_graph, and the replay executor the stack registered."""
+    import aerys_v2.action_loop as action_loop
+    import aerys_v2.factory as factory
+    import aerys_v2.hands_gate as hands_gate
+    from aerys_v2.config import Settings
+    from aerys_v2.outside_guard import OUTSIDE_ACTION
+
+    built, sent = [], []
+    gate = SimpleNamespace(executors={}, members=None)
+
+    def capture(models, soul, tools, **kw):
+        built.append(kw)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(factory, "action_tools_for", lambda settings, **kw: [fake_mailer(sent)])
+    monkeypatch.setattr(action_loop, "build_agent_tool_models", lambda settings, tools: SimpleNamespace())
+    monkeypatch.setattr(action_loop, "build_agent_action_graph", capture)
+    monkeypatch.setattr(hands_gate, "hands_gate_for", lambda settings: gate)
+    kw = {"owner_person_id": owner} if owner else {}
+    factory.action_stack_for(Settings(_env_file=None, anthropic_api_key="placeholder", **kw), "soul")
+    assert built, "the main graph was never built"
+    return built, gate.executors[OUTSIDE_ACTION], sent
+
+
+def test_the_real_stack_mounts_it_first_on_every_graph_it_builds(monkeypatch):
+    built, _, _ = real_stack(monkeypatch, OWNER)
+    for kw in built:                                 # the main graph, and any wake or job-return graph
+        outer = list(kw.get("outer_middleware") or [])
+        assert len(outer) == 1
+        out = outer[0].wrap_tool_call(request("check_back", ROBIN), lambda r: "ran")
+        assert isinstance(out, ToolMessage) and out.content == REFUSAL      # it is the real one, for this owner
+        assert outer[0].wrap_tool_call(request("check_back", HIM), lambda r: "ran") == "ran"
+
+
+def test_the_real_stack_checks_the_replay_door(monkeypatch):
+    _, execute, sent = real_stack(monkeypatch, OWNER)
+    ok, said = execute(replay_row(ROBIN))
+    assert ok is False and said == REFUSAL and sent == []
+    ok, said = execute(replay_row(HIM))
+    assert ok is True and sent == ["a@b.example"]    # his own approved mail still goes
+
+
+def test_with_no_owner_the_real_stack_enforces_nothing(monkeypatch):
+    built, execute, sent = real_stack(monkeypatch, None)
+    assert not built[0].get("outer_middleware")
+    ok, _ = execute(replay_row(ROBIN))
+    assert ok is True and sent == ["a@b.example"]
 
 
 def test_the_approval_replay_refuses_a_card_raised_for_her():
     from aerys_v2.outside_guard import action_executor
 
     sent = []
-
-    @tool
-    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
-        """Send mail."""
-        sent.append(to)
-        return "Sent to " + to
-
-    execute = action_executor([send_email], owner_only=lambda name, identity: refusal_for(OWNER, name, identity))
+    execute = action_executor([fake_mailer(sent)], owner_only=lambda name, identity: refusal_for(OWNER, name, identity))
     ok, said = execute(replay_row(ROBIN))
     assert ok is False and said == REFUSAL and sent == []
-    execute(replay_row(HIM))
-    assert sent == ["a@b.example"]                   # his own approved mail still goes
-    execute(replay_row({}))
-    assert len(sent) == 2                            # a row with no id is left as it was
+    ok, _ = execute(replay_row(HIM))
+    assert ok is True and sent == ["a@b.example"]    # his own approved mail still goes
+    ok, _ = execute(replay_row({}))
+    assert ok is True and len(sent) == 2             # a row with no id is left as it was
