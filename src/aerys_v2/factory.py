@@ -1733,6 +1733,21 @@ REMEMBER_OVERLAY = (
 )
 
 
+# Her own reflection, 11/29 (her gap 208): "I state remembered details as fact without a lookup." The lookup
+# paragraph below only covered what THEY ask about; these two cover what SHE brings up. The owner read both lines
+# before they went in (11/30: "yes this is fine"). Wording only: nothing is counted, gated or refused.
+VOLUNTEERED_RECALL_WITH_SEARCH = (
+    "The same goes for what you bring up yourself. Before you say \"you mentioned\", \"you told me\", "
+    "\"last night\", \"the other day\" or give a time, a place or a detail from before, it must be in front "
+    "of you (this conversation or the facts recalled above) or come back from a lookup. If you would rather "
+    "not stop to look, ask it instead (\"didn't you say...?\") or say it as a hunch. Never as fact. "
+)
+VOLUNTEERED_RECALL_NO_SEARCH = (
+    "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "
+    "ask it or say you think so, and don't put a day or a time on it. "
+)
+
+
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
     """D95-A (Chris 11/24): the two searches past the recalled handful, naming only the armed ones."""
     tools = [t for t, armed in (("search_history for past conversations word for word", history),
@@ -1745,6 +1760,7 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
         "that isn't there (what you told them, what they said on a day, an older plan, a name or a "
         f"detail you can't see) look before answering: {', '.join(tools)}. Quote and date from what "
         "comes back, and if nothing comes back, say you don't find it rather than guessing. "
+        + VOLUNTEERED_RECALL_WITH_SEARCH +
         # Preferences (11/25, Chris "queue it"): on the memory test she had "owns a portable power bank" saved and
         # still gave generic battery tips, because "any tips?" didn't read as a memory question; and where she
         # knew the taste she padded the answer with options that clash with it.
@@ -3168,10 +3184,15 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
 
         wake_list = wake_tools(tools)
         wake_models, _ = _action_engine(settings, wake_list)
+        # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
+        # up herself is the no-search one there: told to look something up with nothing to look with, she would
+        # either stall or pretend she had.
+        searches = {getattr(t, "name", "") for t in wake_list} & {"search_memory", "search_history"}
+        wake_overlay = overlay if searches else overlay.replace(VOLUNTEERED_RECALL_WITH_SEARCH, VOLUNTEERED_RECALL_NO_SEARCH)
         action_graph.wake_graph = build(
             wake_models, soul, wake_list,
             context_fn=context_fn_for(settings, profile_only=True),
-            overlay=overlay,
+            overlay=wake_overlay,
             presence_fn=presence_fn_for(settings),
             context_trailing=settings.prompt_context_trailing,
             **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
@@ -3869,6 +3890,9 @@ def build_graph(
             "opinions, and general knowledge that does NOT depend on the present "
             "world: how a mojito is made is yours, which canned mojitos a store "
             "carries is not — and never anywhere but the very start of a reply."
+            # Last, after the handoff rule, so "can't look anything up" reads as being about her own memory (which
+            # this mode cannot hand off for) and not about the current-information lookups the rule above hands off.
+            " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
         )
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is

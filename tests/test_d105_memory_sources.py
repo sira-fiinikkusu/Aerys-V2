@@ -392,3 +392,37 @@ def test_her_search_guidance_says_to_look_before_advice_about_their_things():
     assert "Before advice or a recommendation about their own things" in text
     assert "leave out options that clash with it" in text
     assert search_recall_overlay(memory=False, history=False) == ""
+
+
+def test_her_search_guidance_covers_what_she_brings_up_herself():
+    """Her gap 208 (her own reflection, 11/29): the Kael build timing, the tea chat, the creamer, each said as
+    fact with no lookup. Where she holds a search, a remembered detail she volunteers must be in front of her or
+    come back from a lookup; otherwise she asks or says it as a hunch. Wording only, read by the owner first."""
+    from aerys_v2.factory import VOLUNTEERED_RECALL_NO_SEARCH, VOLUNTEERED_RECALL_WITH_SEARCH, search_recall_overlay
+    for kw in ({"memory": True, "history": True}, {"memory": True, "history": False}, {"memory": False, "history": True}):
+        text = search_recall_overlay(**kw)
+        assert VOLUNTEERED_RECALL_WITH_SEARCH in text
+        assert VOLUNTEERED_RECALL_NO_SEARCH not in text and "can't look anything up" not in text
+        # after the rule for what THEY ask, before the advice rule
+        assert text.index("rather than guessing.") < text.index("what you bring up yourself") < text.index("Before advice")
+    # the owner's words, whole (a drift in any part of the line fails here)
+    assert VOLUNTEERED_RECALL_WITH_SEARCH == (
+        'The same goes for what you bring up yourself. Before you say "you mentioned", "you told me", '
+        '"last night", "the other day" or give a time, a place or a detail from before, it must be in front '
+        "of you (this conversation or the facts recalled above) or come back from a lookup. If you would rather "
+        'not stop to look, ask it instead ("didn\'t you say...?") or say it as a hunch. Never as fact. ')
+    assert search_recall_overlay(memory=False, history=False) == ""
+
+
+def test_the_owner_action_prompt_carries_the_with_search_line_and_a_guest_gets_neither():
+    """The line rides the same paragraph as the searches: on his tool side when a search is armed. A guest's tool
+    side holds no search and gets neither line TODAY: the no-search wording says "can't look anything up", which
+    is untrue of a guest's weather tool, so words for that turn are the owner's to read first (asked 11/30)."""
+    from pydantic import SecretStr
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import VOLUNTEERED_RECALL_NO_SEARCH, VOLUNTEERED_RECALL_WITH_SEARCH, action_overlay_for
+    s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), database_url="postgresql://u:p@h/db",
+                 memories_database_url="postgresql://u:p@h/m")
+    owner, guest = action_overlay_for(s), action_overlay_for(s, guest=True)
+    assert VOLUNTEERED_RECALL_WITH_SEARCH in owner and VOLUNTEERED_RECALL_NO_SEARCH not in owner
+    assert VOLUNTEERED_RECALL_WITH_SEARCH not in guest and VOLUNTEERED_RECALL_NO_SEARCH not in guest

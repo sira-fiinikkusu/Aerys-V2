@@ -646,6 +646,42 @@ def test_the_action_stack_builds_the_wake_graph_with_the_same_gate(monkeypatch):
     assert said == {"m": NOT_FROM_WAKE, "h": "done", "g": NOT_ON_ITS_OWN} and not box.approvals.rows
 
 
+def test_a_wake_turn_is_not_told_to_look_up_what_it_cannot(monkeypatch):
+    """Review of the 'what you bring up yourself' lines (11/30): a wake turn has her memory taken out, so it must
+    carry the no-search line, never the one that says a detail may 'come back from a lookup'. Her main graph,
+    which holds the search, keeps the with-search line."""
+    import aerys_v2.factory as factory
+    import aerys_v2.hands_gate as hands
+
+    @tool("search_memory")
+    def search_memory(query: str) -> str:
+        """Look."""
+        return "nothing"
+
+    @tool("home_control")
+    def home_control(operation: str, entity_id: str) -> str:
+        """House."""
+        return "done"
+
+    built = []
+
+    def recording_build(models, soul, tools, **kw):
+        built.append(({t.name for t in tools}, kw.get("overlay") or ""))
+        return factory.build_action_graph(models, soul, tools, **kw)
+
+    monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
+    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory, home_control])
+    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+        GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording_build))
+    factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2", wakeups=True), "test")
+    main = [o for names, o in built if "search_memory" in names]
+    wake = [o for names, o in built if names == {"home_control"}]
+    assert main and wake
+    assert all(factory.VOLUNTEERED_RECALL_WITH_SEARCH in o and factory.VOLUNTEERED_RECALL_NO_SEARCH not in o for o in main)
+    assert all(factory.VOLUNTEERED_RECALL_NO_SEARCH in o and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in o for o in wake)
+    assert all("come back from a lookup" not in o for o in wake)
+
+
 def test_next_fire_is_strictly_after():
     t = datetime(2026, 11, 12, 18, 15, tzinfo=NY)
     assert next_fire("*/15 * * * *", t) == datetime(2026, 11, 12, 18, 30, tzinfo=NY)
