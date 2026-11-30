@@ -133,9 +133,16 @@ def test_chat_prompt_treats_an_unseen_detail_from_before_as_a_hunch():
     graph.invoke({"messages": [HumanMessage(content="hi", id="h")]},
                  {"configurable": {"thread_id": "hunch-line"}})
     system = model.prompts[0][0].content
-    assert VOLUNTEERED_RECALL_NO_SEARCH in system
+    assert VOLUNTEERED_RECALL_NO_SEARCH.rstrip() in system
     assert "A detail from before that is not in front of you is a hunch" in system
     assert "don't put a day or a time on it" in system
     assert VOLUNTEERED_RECALL_WITH_SEARCH not in system and "come back from a lookup" not in system
-    # the handoff rule after it still reads on from the tools list
-    assert system.index("If you are not sure, ask instead of asserting it.") < system.index("is a hunch") < system.index("When the request needs any")
+    # the owner's words, whole (a drift in any part of the line fails here)
+    assert VOLUNTEERED_RECALL_NO_SEARCH == (
+        "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "
+        "ask it or say you think so, and don't put a day or a time on it. ")
+    # Review 11/30: it sits LAST, after the handoff rule and named as being about her own memory, so "can't look
+    # anything up" is never read against "it can be looked up, so hand it off" (current information).
+    assert system.index("it can be looked up, so hand it off") < system.index("never anywhere but the very start of a reply.") \
+        < system.index("About your own memory of earlier talks: You can't look anything up in this turn.")
+    assert "If you are not sure, ask instead of asserting it. When the request needs any" in system

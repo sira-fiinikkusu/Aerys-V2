@@ -3168,10 +3168,15 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
 
         wake_list = wake_tools(tools)
         wake_models, _ = _action_engine(settings, wake_list)
+        # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
+        # up herself is the no-search one there: told to look something up with nothing to look with, she would
+        # either stall or pretend she had.
+        searches = {getattr(t, "name", "") for t in wake_list} & {"search_memory", "search_history"}
+        wake_overlay = overlay if searches else overlay.replace(VOLUNTEERED_RECALL_WITH_SEARCH, VOLUNTEERED_RECALL_NO_SEARCH)
         action_graph.wake_graph = build(
             wake_models, soul, wake_list,
             context_fn=context_fn_for(settings, profile_only=True),
-            overlay=overlay,
+            overlay=wake_overlay,
             presence_fn=presence_fn_for(settings),
             context_trailing=settings.prompt_context_trailing,
             **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
@@ -3844,7 +3849,6 @@ def build_graph(
             "that you are still waiting on something from them, unless it is in "
             "front of you — in this conversation or in what you know about them. "
             "If you are not sure, ask instead of asserting it. "
-            + VOLUNTEERED_RECALL_NO_SEARCH +
             "When the request needs any "
             "of those — touching or reading a device, mail, a message to send or to "
             "pass on to someone ('tell Chris…', 'let him know…', whatever the words), "
@@ -3870,6 +3874,9 @@ def build_graph(
             "opinions, and general knowledge that does NOT depend on the present "
             "world: how a mojito is made is yours, which canned mojitos a store "
             "carries is not — and never anywhere but the very start of a reply."
+            # Last, after the handoff rule, so "can't look anything up" reads as being about her own memory (which
+            # this mode cannot hand off for) and not about the current-information lookups the rule above hands off.
+            " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
         )
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is

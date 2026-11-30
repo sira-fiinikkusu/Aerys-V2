@@ -405,14 +405,19 @@ def test_her_search_guidance_covers_what_she_brings_up_herself():
         assert VOLUNTEERED_RECALL_NO_SEARCH not in text and "can't look anything up" not in text
         # after the rule for what THEY ask, before the advice rule
         assert text.index("rather than guessing.") < text.index("what you bring up yourself") < text.index("Before advice")
-    for phrase in ('"you mentioned"', '"you told me"', '"last night"', "come back from a lookup", "say it as a hunch. Never as fact."):
-        assert phrase in VOLUNTEERED_RECALL_WITH_SEARCH
+    # the owner's words, whole (a drift in any part of the line fails here)
+    assert VOLUNTEERED_RECALL_WITH_SEARCH == (
+        'The same goes for what you bring up yourself. Before you say "you mentioned", "you told me", '
+        '"last night", "the other day" or give a time, a place or a detail from before, it must be in front '
+        "of you (this conversation or the facts recalled above) or come back from a lookup. If you would rather "
+        'not stop to look, ask it instead ("didn\'t you say...?") or say it as a hunch. Never as fact. ')
     assert search_recall_overlay(memory=False, history=False) == ""
 
 
 def test_the_owner_action_prompt_carries_the_with_search_line_and_a_guest_gets_neither():
-    """The line rides the same paragraph as the searches: on his tool side when a search is armed, never for a
-    guest (who holds no search and whose prompt has no recalled facts to point at)."""
+    """The line rides the same paragraph as the searches: on his tool side when a search is armed. A guest's tool
+    side holds no search and gets neither line TODAY: the no-search wording says "can't look anything up", which
+    is untrue of a guest's weather tool, so words for that turn are the owner's to read first (asked 11/30)."""
     from pydantic import SecretStr
     from aerys_v2.config import Settings
     from aerys_v2.factory import VOLUNTEERED_RECALL_NO_SEARCH, VOLUNTEERED_RECALL_WITH_SEARCH, action_overlay_for
