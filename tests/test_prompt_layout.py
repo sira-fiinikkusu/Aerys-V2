@@ -137,6 +137,9 @@ def test_chat_prompt_treats_an_unseen_detail_from_before_as_a_hunch():
     assert "A detail from before that is not in front of you is a hunch" in system
     assert "don't put a day or a time on it" in system
     assert VOLUNTEERED_RECALL_WITH_SEARCH not in system and "come back from a lookup" not in system
+    # her gap 209: an unclear name or word in front of her is asked about, not filled in (once)
+    from aerys_v2.factory import ASK_DONT_FILL
+    assert system.count(ASK_DONT_FILL) == 1
     # the owner's words, whole (a drift in any part of the line fails here)
     assert VOLUNTEERED_RECALL_NO_SEARCH == (
         "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "

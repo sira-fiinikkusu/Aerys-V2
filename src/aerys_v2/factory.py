@@ -1749,6 +1749,16 @@ VOLUNTEERED_RECALL_NO_SEARCH = (
 VOLUNTEERED_RECALL_GUEST = (
     "A detail from an earlier talk that is not in front of you is a hunch: ask it or say you think so."
 )
+# Her own reflection, 11/30 (her gap 209): "I fill gaps with detail no tool or memory gave me." The lines above cover
+# details from BEFORE; this one covers what she did not catch NOW: an unclear name or word in the message in front of
+# her, around which she built a whole story (who it was, what it was to him, what was going on) and stated it as
+# fact. It goes in every mode, the owner's with or without a search, wake turns and a guest's. Wording only: nothing
+# is counted, gated or refused.
+ASK_DONT_FILL = (
+    "If a name, a word or who someone is isn't clear from what's in front of you, ask (\"who's that?\") "
+    "instead of filling it in. Don't build a story around a guess: who they are, what they are to anyone, "
+    "what was going on."
+)
 
 
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
@@ -3039,6 +3049,7 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
         # A guest's tool side holds no memory search, and "can't look anything up" would be untrue of the
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
         parts.append(VOLUNTEERED_RECALL_GUEST)
+    parts.append(ASK_DONT_FILL)               # every tool side, owner and guest (her gap 209)
     if not guest and settings.kael_desk_url and settings.kael_desk_token is not None:
         parts.append(MESSAGE_KAEL_OVERLAY)
     if not guest and settings.database_url:
@@ -3915,6 +3926,7 @@ def build_graph(
             # Last, after the handoff rule, so "can't look anything up" reads as being about her own memory (which
             # this mode cannot hand off for) and not about the current-information lookups the rule above hands off.
             " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
+            + " " + ASK_DONT_FILL
         )
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is

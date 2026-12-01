@@ -464,3 +464,50 @@ def test_the_real_guest_graph_is_built_with_the_guest_line(monkeypatch):
     text = seen[0]({"configurable": {"identity": {}, "thread_id": "voice:guest-check"}})
     assert text.count(factory.VOLUNTEERED_RECALL_GUEST) == 1
     assert factory.VOLUNTEERED_RECALL_WITH_SEARCH not in text and factory.VOLUNTEERED_RECALL_NO_SEARCH not in text
+
+
+def test_ask_dont_fill_is_on_every_tool_side():
+    """Her gap 209 (her own reflection, 11/30): "I fill gaps with detail no tool or memory gave me." She heard an
+    unclear name in his message and built a whole story round it, stated as fact. The line goes on his tool side
+    with and without a search, and on a guest's. Once each. Wording only: nothing is gated or refused."""
+    from pydantic import SecretStr
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import ASK_DONT_FILL, action_overlay_for
+    # the words, whole (a drift in any part of the line fails here)
+    assert ASK_DONT_FILL == (
+        "If a name, a word or who someone is isn't clear from what's in front of you, ask (\"who's that?\") "
+        "instead of filling it in. Don't build a story around a guess: who they are, what they are to anyone, "
+        "what was going on.")
+    for kw in ({"database_url": "postgresql://u:p@h/db", "memories_database_url": "postgresql://u:p@h/m"}, {}):
+        s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), **kw)
+        assert action_overlay_for(s).count(ASK_DONT_FILL) == 1
+        assert action_overlay_for(s, guest=True).count(ASK_DONT_FILL) == 1
+
+
+def test_the_real_guest_graph_carries_ask_dont_fill(monkeypatch):
+    """The guest graph takes its prompt through a function of its own: the line must be in what it hands the graph."""
+    from pydantic import SecretStr
+    import aerys_v2.factory as factory
+    from aerys_v2.config import Settings
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+
+    @tool("get_weather")
+    def get_weather(place: str = "") -> str:
+        """Weather."""
+        return "sunny"
+
+    seen = []
+
+    def recording_build(models, soul, tools, **kw):
+        seen.append(kw.get("overlay"))
+        return factory.build_action_graph(models, soul, tools, **kw)
+
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [get_weather])
+    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+        GenericFakeChatModel(messages=iter([AIMessage(content="ok")])), recording_build))
+    s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"))
+    assert factory.guest_action_graph_for(s, "soul") is not None
+    text = seen[0]({"configurable": {"identity": {}, "thread_id": "voice:guest-check"}})
+    assert text.count(factory.ASK_DONT_FILL) == 1

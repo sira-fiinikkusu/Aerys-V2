@@ -680,6 +680,8 @@ def test_a_wake_turn_is_not_told_to_look_up_what_it_cannot(monkeypatch):
     assert all(factory.VOLUNTEERED_RECALL_WITH_SEARCH in o and factory.VOLUNTEERED_RECALL_NO_SEARCH not in o for o in main)
     assert all(factory.VOLUNTEERED_RECALL_NO_SEARCH in o and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in o for o in wake)
     assert all("come back from a lookup" not in o for o in wake)
+    # her gap 209: the ask-don't-fill line rides along on both (a wake turn hears unclear names too)
+    assert all(o.count(factory.ASK_DONT_FILL) == 1 for o in main + wake)
 
 
 def test_next_fire_is_strictly_after():
