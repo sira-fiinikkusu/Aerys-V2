@@ -17,10 +17,23 @@ _MD = re.compile(r"(\*\*|__|`+|^#+\s*|^\s*[-*•]\s+|^\s*\d+[.)]\s+)", re.M)
 _LINK = re.compile(r"\[([^\]]+)\]\((?:https?://)[^)]+\)")
 _URL = re.compile(r"https?://\S+")
 _TAG_ONLY = re.compile(r"^(\[[a-z ]+\]\s*)+$", re.I)
+# The speech engine performs these as a WHISPER. The owner, 11/30: she "whispers at so many random times i think
+# its the [softly] tag". Measured over the week before: every [softly] she spoke was on the short first line before
+# a tool, copied from that line's own examples. They are no longer taught, and one that still turns up is dropped
+# here on the way to the speaker (her words are kept; only the tag goes). A whisper on purpose would be its own mode.
+_WHISPER_TAG = re.compile(r"\[(?:softly|quietly|soft|whispers?|whispering)\][ \t]*", re.I)
+
+
+def no_whisper(text: str) -> str:
+    """Drop the tags the engine speaks as a whisper; everything else, other tags included, stays as written."""
+    s = str(text or "")
+    if "[" not in s:
+        return s
+    return _WHISPER_TAG.sub("", s).strip()
 
 
 def spoken(text: str) -> str:
-    plain = _URL.sub("", _LINK.sub(r"\1", _MD.sub("", str(text or ""))))
+    plain = no_whisper(_URL.sub("", _LINK.sub(r"\1", _MD.sub("", str(text or "")))))
     lines: list[str] = []
     for ln in (ln.strip() for ln in plain.splitlines()):
         if not ln:

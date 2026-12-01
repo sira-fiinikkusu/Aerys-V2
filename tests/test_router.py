@@ -40,12 +40,32 @@ def test_chat_route_parsed():
 def test_action_route_passes_generated_ack_through():
     # the ack is the router's own words — it must survive verbatim to the caller
     router = build_router(
-        fake_model('{"route": "action", "ack": "[softly] Dousing the office light now"}'),
+        fake_model('{"route": "action", "ack": "[warmly] Dousing the office light now"}'),
         soul="s",
     )
     decision = router("kill the office light")
     assert decision.route == "action"
-    assert decision.ack == "[softly] Dousing the office light now"
+    assert decision.ack == "[warmly] Dousing the office light now"
+
+
+def test_an_ack_is_never_spoken_as_a_whisper():
+    """The owner, 11/30: she "whispers at so many random times". Every [softly] she spoke in the week before was
+    on this first line, copied from the two examples that taught it. The examples no longer carry it, and one that
+    still comes back from the model is dropped before it is spoken: her words stay, only the tag goes."""
+    from pathlib import Path
+
+    def ack_for(reply_ack):
+        return build_router(fake_model('{"route": "action", "ack": "%s"}' % reply_ack), soul="s")("kill the office light").ack
+
+    assert ack_for("[softly] Let me get the office light") == "Let me get the office light"
+    assert ack_for("[quietly] One second") == "One second"
+    assert ack_for("[whispers] One second [Softly] please") == "One second please"
+    assert ack_for("[warmly] Let me check [thoughtfully] that") == "[warmly] Let me check [thoughtfully] that"     # other tags stay
+    assert ack_for("[softly]") == "On it."                 # nothing left to say: the fallback, never silence
+    # the prompt that taught it (the snapshot test holds this file to the real prompt)
+    prompt = Path(__file__).with_name("fixtures").joinpath("router_default_prompt.txt").read_text()
+    assert '"[softly]' not in prompt and '"[quietly]' not in prompt
+    assert "Never open with [softly] or [quietly]: the speech engine says those as a whisper." in prompt
 
 
 def test_code_fenced_json_still_parses():
@@ -371,7 +391,8 @@ def test_the_ack_is_taught_as_an_attempt_never_an_outcome():
     # every example ack the prompt shows is an attempt or a check-in
     import re
     examples = re.findall(r'"\[[a-z]+\] ([^"]+)"', rule)
-    assert len(examples) >= 4
+    assert len(examples) >= 3 and '"One second"' in rule      # the plain beat carries no tag since 11/30 (it was [softly])
+    assert not re.search(r'"\[(?:softly|quietly)\]', rule)     # no example teaches a whisper
     for e in examples:
         assert e.startswith(("Let me ", "One second")), e
     assert "Dousing" not in prompt and "Getting the office light for you" not in (r.__doc__ or "")

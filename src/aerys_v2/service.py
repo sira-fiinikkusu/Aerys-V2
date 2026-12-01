@@ -630,7 +630,8 @@ def strip_emotion_tags(text: str) -> str:
 
 
 def _for_surface(text: str, config: dict) -> str:
-    """Emit-time surface policy: voice keeps its tags, every other surface loses them.
+    """Emit-time surface policy: voice keeps its tags (except the ones the engine speaks as a
+    whisper, spoken.no_whisper), every other surface loses them.
 
     Applied at ask()'s return, AFTER the face push (panel.py picks the mood from the
     tag) and after the audit row (raw_reply/emitted_reply keep the tag: what the
@@ -638,7 +639,9 @@ def _for_surface(text: str, config: dict) -> str:
     """
     configurable = (config or {}).get("configurable") or {}
     if is_voice_turn(configurable.get("identity"), configurable.get("thread_id")):
-        return text
+        from aerys_v2.spoken import no_whisper
+
+        return no_whisper(text)
     return strip_emotion_tags(text)
 
 
