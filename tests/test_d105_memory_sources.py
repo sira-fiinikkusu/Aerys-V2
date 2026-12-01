@@ -475,9 +475,9 @@ def test_ask_dont_fill_is_on_every_tool_side():
     from aerys_v2.factory import ASK_DONT_FILL, action_overlay_for
     # the words, whole (a drift in any part of the line fails here)
     assert ASK_DONT_FILL == (
-        "If a name, a word or who someone is isn't clear from what's in front of you, ask (\"who's that?\") "
-        "instead of filling it in. Don't build a story around a guess: who they are, what they are to anyone, "
-        "what was going on.")
+        "Don't fill in what you didn't catch. When a name or word isn't clear, or you don't know who someone is, "
+        "never state as fact who they are, what they are to anyone or what was going on unless it's in front of you "
+        "or came back from a lookup. If it matters, look it up or ask (\"who's that?\"); if it doesn't, answer without it.")
     for kw in ({"database_url": "postgresql://u:p@h/db", "memories_database_url": "postgresql://u:p@h/m"}, {}):
         s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), **kw)
         assert action_overlay_for(s).count(ASK_DONT_FILL) == 1

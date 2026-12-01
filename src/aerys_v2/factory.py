@@ -1754,10 +1754,13 @@ VOLUNTEERED_RECALL_GUEST = (
 # her, around which she built a whole story (who it was, what it was to him, what was going on) and stated it as
 # fact. It goes in every mode, the owner's with or without a search, wake turns and a guest's. Wording only: nothing
 # is counted, gated or refused.
+# Review (Gemini, 12/01): a first wording ("ask instead of filling it in") would have made her ask about names she
+# could look up or did not need, and fought the spoken-request rule against clarifying questions. So the line is
+# about the harm itself, stating a guess as fact; asking is only for when it matters, and a lookup comes first.
 ASK_DONT_FILL = (
-    "If a name, a word or who someone is isn't clear from what's in front of you, ask (\"who's that?\") "
-    "instead of filling it in. Don't build a story around a guess: who they are, what they are to anyone, "
-    "what was going on."
+    "Don't fill in what you didn't catch. When a name or word isn't clear, or you don't know who someone is, "
+    "never state as fact who they are, what they are to anyone or what was going on unless it's in front of you "
+    "or came back from a lookup. If it matters, look it up or ask (\"who's that?\"); if it doesn't, answer without it."
 )
 
 
@@ -3926,7 +3929,8 @@ def build_graph(
             # Last, after the handoff rule, so "can't look anything up" reads as being about her own memory (which
             # this mode cannot hand off for) and not about the current-information lookups the rule above hands off.
             " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
-            + " " + ASK_DONT_FILL
+            # its own lead-in (review 12/01): it is about the message in front of her, not earlier talks
+            + " About the message in front of you: " + ASK_DONT_FILL
         )
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is

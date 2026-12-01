@@ -140,6 +140,8 @@ def test_chat_prompt_treats_an_unseen_detail_from_before_as_a_hunch():
     # her gap 209: an unclear name or word in front of her is asked about, not filled in (once)
     from aerys_v2.factory import ASK_DONT_FILL
     assert system.count(ASK_DONT_FILL) == 1
+    # under its own lead-in, after the memory line (it is about the message now, not earlier talks)
+    assert system.index("About the message in front of you: " + ASK_DONT_FILL) > system.index(VOLUNTEERED_RECALL_NO_SEARCH.rstrip())
     # the owner's words, whole (a drift in any part of the line fails here)
     assert VOLUNTEERED_RECALL_NO_SEARCH == (
         "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "
