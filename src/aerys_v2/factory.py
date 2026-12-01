@@ -1746,6 +1746,9 @@ VOLUNTEERED_RECALL_NO_SEARCH = (
     "You can't look anything up in this turn. A detail from before that is not in front of you is a hunch: "
     "ask it or say you think so, and don't put a day or a time on it. "
 )
+VOLUNTEERED_RECALL_GUEST = (
+    "A detail from an earlier talk that is not in front of you is a hunch: ask it or say you think so."
+)
 
 
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
@@ -3017,6 +3020,10 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
                                        history=bool(settings.database_url))
         if recall:
             parts.append(recall)
+    else:
+        # A guest's tool side holds no memory search, and "can't look anything up" would be untrue of the
+        # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
+        parts.append(VOLUNTEERED_RECALL_GUEST)
     if not guest and settings.kael_desk_url and settings.kael_desk_token is not None:
         parts.append(MESSAGE_KAEL_OVERLAY)
     if not guest and settings.database_url:

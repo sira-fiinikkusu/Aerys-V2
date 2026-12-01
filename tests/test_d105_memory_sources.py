@@ -414,15 +414,53 @@ def test_her_search_guidance_covers_what_she_brings_up_herself():
     assert search_recall_overlay(memory=False, history=False) == ""
 
 
-def test_the_owner_action_prompt_carries_the_with_search_line_and_a_guest_gets_neither():
-    """The line rides the same paragraph as the searches: on his tool side when a search is armed. A guest's tool
-    side holds no search and gets neither line TODAY: the no-search wording says "can't look anything up", which
-    is untrue of a guest's weather tool, so words for that turn are the owner's to read first (asked 11/30)."""
+def test_the_owner_action_prompt_carries_the_with_search_line_and_a_guest_its_own():
+    """The with-search line rides the same paragraph as the searches: on his tool side when a search is armed. A
+    guest's tool side holds no memory search, and the no-search wording ("can't look anything up") is untrue of the
+    weather tool a guest does hold, so a guest gets one line of its own. The owner read it first (11/30)."""
     from pydantic import SecretStr
     from aerys_v2.config import Settings
-    from aerys_v2.factory import VOLUNTEERED_RECALL_NO_SEARCH, VOLUNTEERED_RECALL_WITH_SEARCH, action_overlay_for
-    s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), database_url="postgresql://u:p@h/db",
-                 memories_database_url="postgresql://u:p@h/m")
-    owner, guest = action_overlay_for(s), action_overlay_for(s, guest=True)
-    assert VOLUNTEERED_RECALL_WITH_SEARCH in owner and VOLUNTEERED_RECALL_NO_SEARCH not in owner
-    assert VOLUNTEERED_RECALL_WITH_SEARCH not in guest and VOLUNTEERED_RECALL_NO_SEARCH not in guest
+    from aerys_v2.factory import (VOLUNTEERED_RECALL_GUEST, VOLUNTEERED_RECALL_NO_SEARCH,
+                                  VOLUNTEERED_RECALL_WITH_SEARCH, action_overlay_for)
+    # the owner's words, whole
+    assert VOLUNTEERED_RECALL_GUEST == "A detail from an earlier talk that is not in front of you is a hunch: ask it or say you think so."
+    for kw in ({"database_url": "postgresql://u:p@h/db", "memories_database_url": "postgresql://u:p@h/m"}, {}):
+        s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), **kw)
+        owner, guest = action_overlay_for(s), action_overlay_for(s, guest=True)
+        assert VOLUNTEERED_RECALL_GUEST not in owner and VOLUNTEERED_RECALL_NO_SEARCH not in owner
+        assert (VOLUNTEERED_RECALL_WITH_SEARCH in owner) is bool(kw)
+        assert guest.count(VOLUNTEERED_RECALL_GUEST) == 1
+        assert VOLUNTEERED_RECALL_WITH_SEARCH not in guest and VOLUNTEERED_RECALL_NO_SEARCH not in guest
+        assert "can't look anything up" not in guest and "come back from a lookup" not in guest
+
+
+def test_the_real_guest_graph_is_built_with_the_guest_line(monkeypatch):
+    """The guest's tool side takes its prompt through a function of its own (it adds the report-a-problem words);
+    this checks the line is in what that function hands the graph, not only in the overlay helper."""
+    from pydantic import SecretStr
+    import aerys_v2.factory as factory
+    from aerys_v2.config import Settings
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+
+    @tool("get_weather")
+    def get_weather(place: str = "") -> str:
+        """Weather."""
+        return "sunny"
+
+    seen = []
+
+    def recording_build(models, soul, tools, **kw):
+        seen.append(kw.get("overlay"))
+        return factory.build_action_graph(models, soul, tools, **kw)
+
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [get_weather])
+    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+        GenericFakeChatModel(messages=iter([AIMessage(content="ok")])), recording_build))
+    s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"))
+    graph = factory.guest_action_graph_for(s, "soul")
+    assert graph is not None and len(seen) == 1 and callable(seen[0])
+    text = seen[0]({"configurable": {"identity": {}, "thread_id": "voice:guest-check"}})
+    assert text.count(factory.VOLUNTEERED_RECALL_GUEST) == 1
+    assert factory.VOLUNTEERED_RECALL_WITH_SEARCH not in text and factory.VOLUNTEERED_RECALL_NO_SEARCH not in text
