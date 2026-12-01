@@ -423,6 +423,12 @@ class Settings(BaseSettings):
     # nothing on its own — the timer tool itself is gated on ha_token like the
     # rest of the home half.
     ha_timer_fallback_entity: str | None = None
+    # A wall screen's copy of a room speaker's timers (owner ask 11/30: the kitchen speaker's timer
+    # counting down on the hallway planner). The entity is one Home Assistant state she writes
+    # (e.g. "sensor.kitchen_timers"); the devices are the csv of voice-device ids whose timers go
+    # there. Both must be set or nothing is written. See tools/timer_mirror.py.
+    ha_timer_mirror_entity: str | None = None
+    ha_timer_mirror_devices: str = ""
 
     # ---- MUSIC (Music Assistant + Spotify, the 07-01 Play Music rebirth) -----
     # Natural track-change commentary; spoken volume defaults to the player setting.

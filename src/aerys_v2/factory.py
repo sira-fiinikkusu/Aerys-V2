@@ -2455,6 +2455,17 @@ def build_action_graph(
     )
 
 
+def _timer_mirror_for(settings: Settings):
+    """The wall screen's copy of a room speaker's timers, or None when it is not configured."""
+    from aerys_v2.tools.timer_mirror import build_timer_mirror, devices_set
+
+    if settings.ha_token is None:
+        return None
+    return build_timer_mirror(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+                              entity=settings.ha_timer_mirror_entity,
+                              devices=devices_set(settings.ha_timer_mirror_devices))
+
+
 def action_tools_for(settings: Settings, *, guest: bool = False, reach_desk=None) -> list:
     """Every tool the action subgraph gets, assembled from what Settings arms.
 
@@ -2550,6 +2561,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 # Mirrors active timers onto the desk panel's top strip —
                 # armed off the same knob as the face (PANEL_STATE_URL).
                 strip_push=build_timer_strip(settings.panel_state_url),
+                # A room speaker's timers, written where a wall screen reads them
+                # (None unless both the entity and the devices are configured).
+                mirror=_timer_mirror_for(settings),
             )
         )
         # WEATHER (2026-07-19, the town-in-Switzerland incident): local weather

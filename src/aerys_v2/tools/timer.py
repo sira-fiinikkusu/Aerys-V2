@@ -188,6 +188,7 @@ def build_timer_tool(
     client: httpx.Client | None = None,
     fallback_entity: str | None = None,
     strip_push: Callable[[int | None, str, str], None] | None = None,
+    mirror: Callable[[str | None, int | None, str], None] | None = None,
 ):
     """Close over the HA config and return the LangChain timer tool.
 
@@ -200,6 +201,12 @@ def build_timer_tool(
     strip_push (panel.TimerStrip) mirrors the timer onto the desk panel's top
     strip: (seconds, desc, label) on a successful start, (None, "", "") on a
     successful cancel. Optional and fail-open — a dark panel costs nothing.
+
+    mirror (timer_mirror.build_timer_mirror) writes a DEVICE timer where a wall
+    screen can read it: (device_id, seconds, label) on a successful start,
+    (device_id, None, label) on a successful cancel. It decides itself which
+    devices count. Optional and fail-open, and never called for the no-device
+    fallback (that one rings nowhere, so a wall showing it would mislead).
     """
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -212,6 +219,14 @@ def build_timer_tool(
             strip_push(seconds, desc, label)
         except Exception:  # never let the panel cost a timer turn
             log.debug("timer strip push failed (harmless)", exc_info=True)
+
+    def _mirror(device_id: str | None, seconds: int | None, label: str = "") -> None:
+        if mirror is None:
+            return
+        try:
+            mirror(device_id, seconds, label)
+        except Exception:  # never let a wall screen cost a timer turn
+            log.debug("timer mirror failed (harmless)", exc_info=True)
 
     def _handle_intent(intent_name: str, data: dict, device_id: str) -> str | None:
         """POST the native intent for `device_id`; return an honest error string,
@@ -303,6 +318,7 @@ def build_timer_tool(
                     return f"I couldn't start the{named} timer — Home Assistant said: {err}"
                 named = f" '{label}'" if label else ""
                 _strip(total, desc, label)
+                _mirror(device_id, total, label)
                 # NO WRITE_OK_PREFIX on START: a timer has no universal visual — the
                 # LED ring is VPE-only, so on every other satellite a silent success
                 # is zero feedback. START confirms OUT LOUD, duration included, so a
@@ -339,6 +355,7 @@ def build_timer_tool(
                 return f"I couldn't cancel the timer — Home Assistant said: {err}"
             named = f" '{label}'" if label else ""
             _strip(None)
+            _mirror(device_id, None, label)
             return f"{WRITE_OK_PREFIX} cancelled the{named} timer on your device."
 
         if fallback_entity:
