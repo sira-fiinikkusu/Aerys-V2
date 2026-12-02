@@ -552,9 +552,11 @@ Write in the first person, 150 to 250 words, and cover:
 - How could I have been clearer?
 - Did I miss something important?
 - Where did I say something nothing in front of me backed? In front of you means his words, your own earlier
-  brief or heads-up, or a tool that ran. A detail from any of those is not invented, and tying it in when it
-  matters to him (a time that affects dinner, say) is good: keep doing that. The facts you recalled about him
-  aren't listed here, so a detail you can't trace may have come from them: call it untraced, not invented.
+  brief or heads-up (if it had it right), or a tool that ran. A detail from any of those is not invented, and
+  tying it in when it matters to him (a time that affects dinner, say) is good: keep doing that. A detail that
+  goes against what's in front of you is wrong: say so. The facts you recalled about him aren't listed here, so
+  a detail you can't place may have come from them, or may be made up: list it as untraced so it can be checked,
+  and don't call it backed.
 - Open loops: what did I say I'd do, or ask him to decide, that never closed?
 - One concrete change to try next time (at most one).
 
@@ -587,12 +589,15 @@ PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
 #: what went out: spoken, or sent to his DM.
 REACHOUTS_SQL = """\
 SELECT COALESCE(spoken_at, dm_at, delivered_at) AS at, source, headline, spoken_at IS NOT NULL AS spoken,
-       dm_at IS NOT NULL AS dm
+       dm_at IS NOT NULL AS dm, surface
 FROM v2_reachouts
-WHERE status = 'sent' AND COALESCE(spoken_at, dm_at, delivered_at) >= %(since)s
+WHERE status = 'sent' AND source = ANY(%(sources)s)
+  AND COALESCE(spoken_at, dm_at, delivered_at) >= %(since)s
   AND COALESCE(spoken_at, dm_at, delivered_at) < %(until)s
 ORDER BY 1
 """
+#: Only HER OWN kinds of reach-out, by name (12/02 review): a relay (pass_to_chris) carries a guest's words, which
+#: must never read as hers, and an unnamed source is left out rather than shown raw.
 REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome": "welcome home",
                "email_watch": "heads-up about his mail", "ticket": "note about a ticket with Kael"}
 
@@ -661,17 +666,19 @@ def day_reachouts(v2_conn, day: date) -> list[dict]:
     """What she told him unasked on his Eastern day, oldest first. A read that fails costs only these lines."""
     start, end = day_window(day)
     try:
-        rows = v2_conn.execute(REACHOUTS_SQL, {"since": start, "until": end}).fetchall()
+        rows = v2_conn.execute(REACHOUTS_SQL, {"since": start, "until": end, "sources": list(REACH_LABEL)}).fetchall()
     except Exception:  # noqa: BLE001 -- the turns still make the note
         log.warning("sleep: couldn't read her reach-outs; the note goes without them", exc_info=True)
         return []
-    return [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4])}
-            for r in rows if r and r[0] is not None and str(r[2] or "").strip()]
+    return [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4]),
+             "surface": (r[5] if len(r) > 5 else "") or ""}
+            for r in rows if r and r[0] is not None and str(r[2] or "").strip() and r[1] in REACH_LABEL]
 
 
 def _reach_entry(r: dict) -> str:
     at = r["at"].astimezone(EASTERN).strftime("%H:%M")
-    how = "spoken" if r.get("spoken") else ("on Discord" if r.get("dm") else "sent")
+    where = str(r.get("surface") or "").lower()
+    how = "spoken" if r.get("spoken") else (f"written, on {'Telegram' if 'telegram' in where else 'Discord'}" if r.get("dm") else "sent")
     label = REACH_LABEL.get(str(r.get("source") or ""), str(r.get("source") or "note"))
     text = " ".join(str(r.get("headline") or "").split())[:REPLY_TEXT_MAX]
     return f"{at} (your {label}, {how}) You told him, without being asked: {text}"
@@ -718,7 +725,7 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
         dropped += 1
         text = "\n".join(body)
     if dropped:
-        lines.append(f"(the first {dropped} turns of the day are left out for length)")
+        lines.append(f"(the first {dropped} entries of the day are left out for length)")
     lines.append(text or "(no turns: a quiet day)")
     return "\n".join(lines)
 
