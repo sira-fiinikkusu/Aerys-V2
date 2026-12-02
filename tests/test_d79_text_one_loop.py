@@ -769,7 +769,7 @@ ARMED = dict(
     embeddings_api_key="e", tavily_api_key="t", firecrawl_api_key="f", discord_bot_token="d",
     kael_desk_url="http://desk", kael_desk_token="k", email_address="a@b.c", email_app_password="p",
     email_imap_host="imap", email_smtp_host="smtp", ha_alarm_entity="alarm_control_panel.x",
-    ha_sticky_note_entity="input_text.x", ha_todo_lists="shopping=todo.s", ha_chore_lists="robin=todo.r", ha_calendar_entities="calendar.x",
+    ha_sticky_note_entity="input_text.x", ha_todo_lists="shopping=todo.s", ha_chore_lists="robin=todo.r", ha_dinner_calendar="calendar.d", ha_calendar_entities="calendar.x",
     ha_weather_entity="weather.x", ha_music_players="assist_satellite.x=media_player.x",
     ha_music_default_player="media_player.x", ha_music_config_entry="abc", ha_timer_fallback_entity="timer.x",
     presence_geocoded_entity="sensor.g", presence_person_entity="person.x", presence_coords_entity="sensor.c",
