@@ -1,0 +1,165 @@
+"""Her own pop-up cards on his desktop (tools/show_card.py)."""
+from types import SimpleNamespace
+
+import httpx
+
+from aerys_v2.tools.show_card import SHOWN, UNREACHABLE, build_show_card_tool, office_reader_for, wake_copy
+
+URL = "http://desk:8377/state"
+
+
+class Desk:
+    def __init__(self, code=200, body=None, fail=False):
+        self.code, self.body, self.fail, self.posts = code, body if body is not None else {"shown": True}, fail, []
+
+    def __call__(self, url, body):
+        if self.fail:
+            raise httpx.ConnectError("no route")
+        self.posts.append((url, body))
+        return httpx.Response(self.code, json=self.body)
+
+
+WEATHER = dict(title="This afternoon", label="weather", size="medium", importance="normal",
+               items=[{"t": "big", "value": "72°", "label": "rain after 4"},
+                      {"t": "hours", "points": [{"h": "3p", "v": "74°", "p": 0.5}]},
+                      {"t": "picture", "url": "https://example.org/radar.gif", "caption": "radar"},
+                      {"t": "button", "label": "Show radar"}])
+
+
+def card(desk, **kw):
+    return build_show_card_tool(mirror_url=URL, post=desk, **kw)
+
+
+# --- what goes to his desktop, and what she is told ----------------------------------------------------------
+
+def test_a_card_goes_to_his_desktop_as_she_composed_it_and_she_is_told_it_is_up():
+    desk = Desk()
+    out = card(desk).invoke(dict(WEATHER, key="weather-now"))
+    assert out == f"{SHOWN}: This afternoon."
+    url, body = desk.posts[0]
+    assert url == URL and set(body) == {"card"}
+    c = body["card"]
+    assert c["id"] == "weather-now" and c["size"] == "medium" and c["importance"] == "normal"
+    assert c["from"] == "weather" and c["title"] == "This afternoon" and c["items"] == WEATHER["items"]
+
+
+def test_without_a_key_each_card_gets_its_own_id():
+    desk = Desk()
+    t = card(desk)
+    t.invoke({"title": "One"}); t.invoke({"title": "Two"})
+    ids = [b["card"]["id"] for _, b in desk.posts]
+    assert len(set(ids)) == 2 and all(i.startswith("aerys-") for i in ids)
+
+
+def test_unknown_size_and_importance_fall_back_and_pieces_are_capped_at_eight():
+    desk = Desk()
+    card(desk).invoke({"title": "x", "size": "huge", "importance": "urgent", "items": [{"t": "line", "text": str(i)} for i in range(12)]})
+    c = desk.posts[0][1]["card"]
+    assert c["size"] == "small" and c["importance"] == "normal" and len(c["items"]) == 8
+
+
+def test_a_card_with_nothing_on_it_is_never_sent():
+    desk = Desk()
+    out = card(desk).invoke({})
+    assert out.startswith("Not done:") and desk.posts == []
+
+
+def test_a_card_her_desktop_would_not_show_is_reported_with_why_never_as_up():
+    desk = Desk(409, {"shown": False, "why": "his desk is locked"})
+    out = card(desk).invoke(WEATHER)
+    assert out == "Not done: his desk is locked, so the card isn't on his screen."
+    assert SHOWN not in out
+
+
+def test_an_unreadable_card_is_reported():
+    out = card(Desk(400, {})).invoke(WEATHER)
+    assert out.startswith("Not done:") and "couldn't read" in out
+
+
+def test_a_desktop_that_does_not_answer_is_a_failure_not_a_claim():
+    from aerys_v2.turns import classify_tool_result
+
+    out = card(Desk(fail=True)).invoke(WEATHER)
+    assert out == UNREACHABLE and classify_tool_result(out, None) == "unreachable"
+
+
+def test_a_200_without_shown_is_not_up():
+    out = card(Desk(200, {})).invoke(WEATHER)
+    assert out == UNREACHABLE
+
+
+def test_the_tool_tells_her_pictures_are_hers_to_use_without_disclaimers_and_how_a_tap_returns():
+    d = card(Desk()).description
+    assert "no need to" in d and "verified" in d
+    assert 'Tapped "Plan dinner" on' in d and "Never say it's up unless it says so" in d
+
+
+# --- her own wake-ups: only while he is in the office (his ruling) -------------------------------------------
+
+def test_on_a_wake_up_the_card_goes_only_while_he_is_in_the_office():
+    desk = Desk()
+    assert card(desk, office_only=lambda: None).invoke(WEATHER).startswith(SHOWN)
+    out = card(desk, office_only=lambda: "he isn't in the office").invoke(WEATHER)
+    assert out == "Not done: he isn't in the office, so the card isn't on his screen." and len(desk.posts) == 1
+
+
+def test_on_a_wake_up_a_house_that_cannot_say_where_he_is_sends_nothing():
+    desk = Desk()
+
+    def boom():
+        raise httpx.ConnectError("ha down")
+
+    out = card(desk, office_only=boom).invoke(WEATHER)
+    assert out.startswith("Not done:") and desk.posts == []
+
+
+def settings(**kw):
+    base = dict(panel_mirror_url=URL, ha_token=SimpleNamespace(get_secret_value=lambda: "t"), ha_base_url="http://ha:8123",
+                presence_settled_entity="sensor.settled", desk_away_room="office")
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_the_office_check_reads_his_settled_room(monkeypatch):
+    import aerys_v2.desk_away as da
+
+    room = ["office"]
+    monkeypatch.setattr(da, "room_reader_for", lambda s: (lambda: (room[0], None)))
+    check = office_reader_for(settings())
+    assert check() is None
+    room[0] = "kitchen"
+    assert check() == "he isn't in the office"
+    room[0] = "unknown"
+    assert check() == "I couldn't tell whether he's in the office"
+
+
+def test_the_wake_graph_gets_the_office_only_copy_or_none(monkeypatch):
+    import aerys_v2.desk_away as da
+
+    monkeypatch.setattr(da, "room_reader_for", lambda s: (lambda: ("kitchen", None)))
+    other = SimpleNamespace(name="dinners")
+    tools = [other, build_show_card_tool(mirror_url=URL)]
+    out = wake_copy(tools, settings())
+    assert out[0] is other and out[1].name == "show_card" and out[1] is not tools[1]
+    assert out[1].invoke(WEATHER) == "Not done: he isn't in the office, so the card isn't on his screen."
+    assert [t.name for t in wake_copy(tools, settings(presence_settled_entity=""))] == ["dinners"]
+    assert wake_copy([other], settings()) == [other]
+
+
+# --- how her turn reads the call -----------------------------------------------------------------------------
+
+def test_a_card_is_a_device_act_confirmed_only_by_its_own_words():
+    from aerys_v2.service import _one_loop_call_kinds, _one_loop_done_kinds
+
+    assert _one_loop_call_kinds("show_card", {}) == frozenset({"device"})
+    assert _one_loop_done_kinds("show_card", {}, f"{SHOWN}: This afternoon.") == frozenset({"device"})
+    assert not _one_loop_done_kinds("show_card", {}, "Not done: his desk is locked, so the card isn't on his screen.")
+    assert not _one_loop_done_kinds("show_card", {}, UNREACHABLE)
+
+
+def test_the_honesty_judge_sees_what_the_card_said():
+    from aerys_v2.honesty_judge import WORDS
+
+    line = WORDS["show_card"](WEATHER)
+    assert line.startswith("put a card on his screen: This afternoon")
+    for said in ("72°", "rain after 4", "3p 74°", "[button: Show radar]", "[picture: radar]"):
+        assert said in line

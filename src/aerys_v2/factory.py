@@ -2685,6 +2685,14 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
+        if getattr(settings, "panel_mirror_url", None):
+            # HER CARDS (owner 12/02, step 3): she composes pop-up cards on his desktop ("Jarvis level"), sent
+            # to the same listener her voice state uses. His turns only (this block is the owner's); her own
+            # wake-ups get the office-only copy (tools/show_card.wake_copy).
+            from aerys_v2.tools.show_card import build_show_card_tool
+
+            tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url)))
+
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
             # read-only schedule lookups over HA's calendar API. Allowlisted
@@ -3234,7 +3242,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     if getattr(settings, "wakeups", False) and settings.database_url and settings.owner_person_id is not None:
         from aerys_v2.wakeups import WakeGate, wake_middleware, wake_tools
 
-        wake_list = wake_tools(tools)
+        from aerys_v2.tools.show_card import wake_copy
+
+        # her cards on a wake-up only while he is in the office (his 12/02 ruling)
+        wake_list = wake_copy(wake_tools(tools), settings)
         wake_models, _ = _action_engine(settings, wake_list)
         # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
         # up herself is the no-search one there: told to look something up with nothing to look with, she would

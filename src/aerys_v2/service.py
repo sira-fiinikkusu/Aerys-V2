@@ -855,7 +855,7 @@ ONE_LOOP_READ_ONLY = frozenset({
 ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "save_contact_email", "draft_email",
                              "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file"})
 #: Tools that change something in the house, and nothing else.
-ONE_LOOP_DEVICE = frozenset({"keep_listening"})
+ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
 #: operations read, and what every other operation is. An operation not named in `reads` is the default kind.
 ONE_LOOP_BY_OPERATION = {
@@ -910,6 +910,7 @@ ONE_LOOP_ACT_WORDS = {
     "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
+    "show_card": "the card on his screen",
 }
 #: Policy outcomes, by the first line of a tool's answer (hands_gate, outside_guard, the tools' own refusals).
 _ONE_LOOP_PENDING_RE = re.compile(
@@ -937,6 +938,7 @@ _ONE_LOOP_DONE_WORDS = {
     "draft_in_his_gmail": ((r"^Drafted:", {"record"}),),
     "add_to_cart_link": ((r"^https://", {"record"}), (r"(?m)^Sent the link to his Discord DM\.", {"send"})),
     "keep_listening": ((r"^Keep listening is (?:on|off)\b", {"device"}),),
+    "show_card": ((r"^On his screen now\b", {"device"}),),
     "timer": ((r"^Timer set for\b", {"device"}), (r"\bI started a background\b", {"device"}),
               (r"^Done:", {"device"}), (r"^Cancelled the background timer\b", {"device"})),
     "control_alarm": ((r"^Alarm \w+ sent\b", {"device"}),),

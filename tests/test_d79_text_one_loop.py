@@ -777,7 +777,7 @@ ARMED = dict(
     hands_gates=True, approvals=True, reach_notify_service="mobile_app_x", home_url="http://home:1",
     home_api_token="tok", dj_breaks=True, reach_email_via_desk=True, messages_as_herself=True,
     message_people="Sam", gmail_drafts_client_id="ci", gmail_drafts_client_secret="cs",
-    gmail_drafts_refresh_token="rt", gmail_drafts_from="a@b.c")
+    gmail_drafts_refresh_token="rt", gmail_drafts_from="a@b.c", panel_mirror_url="http://desk:8377/state")
 
 
 @pytest.fixture(scope="module")

@@ -126,6 +126,31 @@ def _op(args: dict, key: str) -> str:
     return _a(args, key).lower()
 
 
+def _card_said(args) -> str:
+    """A card she put up, in words: its title and what its pieces said (pictures by caption only)."""
+    a = args if isinstance(args, dict) else {}
+    bits = []
+    for it in a.get("items") if isinstance(a.get("items"), list) else []:
+        if not isinstance(it, dict):
+            continue
+        t = it.get("t")
+        if t == "line":
+            bits.append(str(it.get("text") or ""))
+        elif t in ("list", "check"):
+            bits.extend(str(x.get("text") if isinstance(x, dict) else x) for x in (it.get("items") or [])[:7])
+        elif t == "big":
+            bits.append(f"{it.get('value', '')} {it.get('label', '')}")
+        elif t == "hours":
+            bits.append(", ".join(f"{p.get('h', '')} {p.get('v', '')}" for p in (it.get("points") or [])[:8] if isinstance(p, dict)))
+        elif t == "button":
+            bits.append(f"[button: {it.get('label', '')}]")
+        elif t in ("picture", "live"):
+            bits.append(f"[picture: {it.get('caption') or it.get('entity') or 'from the web'}]")
+    said = " ".join(" ".join(bits).split())
+    title = " ".join(str(a.get("title") or "").split())
+    return " ".join(f"put a card on his screen: {title} {('- ' + said) if said else ''}".split())[:400]
+
+
 #: What each call did, named by what was looked at and where, or what was changed, from its ARGS (the
 #: tools' own argument names). Someone reading the words can tell what they back: "searched the public web"
 #: can't back "checked your inbox".
@@ -151,6 +176,8 @@ WORDS = {
     "draft_in_his_gmail": lambda a: f"drafted an email in his Gmail (not sent) to {_a(a, 'to')}",
     "add_to_cart_link": lambda a: " ".join(f"made a cart link {('for ' + _a(a, 'store')) if _a(a, 'store') else ''}".split()),
     "keep_listening": lambda a: f"turned keep-listening {'on' if (a or {}).get('on') else 'off'}",
+    # what the card SAID, so a big "6 PM" or an hours strip is held to the same backing as her words
+    "show_card": lambda a: _card_said(a),
     "timer": lambda a: (" ".join(f"canceled the {_a(a, 'name')} timer".split())
                         if _op(a, "action") == "cancel" else f"set a {_a(a, 'duration')} timer"),
     "control_alarm": lambda a: ("read the alarm panel's state" if _op(a, "action") == "status"
