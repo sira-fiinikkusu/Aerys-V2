@@ -268,3 +268,10 @@ def test_the_desk_key_can_still_read_nothing():
     from test_desk_door import AUTH, Heard, door
 
     assert door(Heard()).get("/desk/away", headers=AUTH).status_code == 404
+
+
+def test_her_evening_heads_up_is_listed_as_a_heads_up_and_voice_tags_never_reach_the_screen():
+    rows = [("evening", "[warmly] Tomorrow is light: nothing before noon. [laughs] Dinner is on you.", ago(20))]
+    out = summary(rows, 0, 0, False, since=ago(60), now=NOW)
+    assert [(l["kind"], l["text"]) for l in out["lines"]] == [("heads-up", "Tomorrow is light: nothing before noon. Dinner is on you.")]
+

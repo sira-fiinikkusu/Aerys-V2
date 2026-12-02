@@ -11,7 +11,8 @@ The card is still on a monitor others can see, so it holds only what was already
 while he was elsewhere, and plain counts:
 
     lines       what she said aloud on her own since then (a finished job, a check she set herself, a
-                follow-up, a note from Kael, a storm heads-up), newest first: the words the room heard,
+                follow-up, a note from Kael, a storm heads-up, her evening heads-up (the owner 2026-12-02:
+                "could this potentially be included on the catch up while you were gone")), newest first: the words the room heard,
                 clipped. Never the text that followed them, never anything that went to him as text only,
                 never a greeting.
     waiting     how many things she still has to tell him (held for the night, a meeting, company)
@@ -34,7 +35,7 @@ log = logging.getLogger(__name__)
 EASTERN = ZoneInfo("America/New_York")
 #: What she says aloud on her own that belongs on the card, and what the card calls each.
 SHOWN = {"home-job": "job", "wakeup": "check", "follow-up": "follow-up", "check-in": "follow-up",
-         "kael_note": "Kael", "storm_watch": "weather"}
+         "kael_note": "Kael", "storm_watch": "weather", "evening": "heads-up"}
 MAX_LINES = 5
 LINE_CHARS = 160
 #: However long the desktop says the room was empty, nothing older than this is looked at.
@@ -54,13 +55,14 @@ def summary(rows, waiting: int, approvals: int, company: bool, since: datetime, 
     """The card's contents from what was read. rows: (source, headline, when it was said aloud)."""
     if company:
         return dict(EMPTY)
+    from aerys_v2.service import strip_emotion_tags
     from aerys_v2.spoken import spoken
 
     lines = []
     said = [r for r in rows if r[2] is not None]
     for source, headline, said_at in sorted(said, key=lambda r: r[2], reverse=True):
         # What the room HEARD: her words as the speaker said them (a link's address is never spoken).
-        kind, text = SHOWN.get(str(source)), clip_line(spoken(str(headline or "")))
+        kind, text = SHOWN.get(str(source)), clip_line(strip_emotion_tags(spoken(str(headline or ""))))   # voice tags never reach a screen
         if kind is None or not text or said_at < since:
             continue
         lines.append({"kind": kind, "at": said_at.astimezone(EASTERN).strftime("%-I:%M %p"), "text": text})
