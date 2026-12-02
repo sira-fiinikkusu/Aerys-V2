@@ -461,6 +461,13 @@ def main() -> None:
             desk_return = desk_return_for(settings)
             if desk_return is not None:
                 desk_return.start()
+            # Her evening heads-up as a card on his desktop (desk_cards.py): once it has been said aloud in a
+            # room, the words the room heard go to the mirror listener. None unless armed.
+            from aerys_v2.desk_cards import desk_cards_for
+
+            desk_cards = desk_cards_for(settings)
+            if desk_cards is not None:
+                desk_cards.start()
             # Her long jobs at home (s3-02): a job he approved by button is started by this one
             # watcher (the other transports only ask), and she's told in her thread how it went.
             hands_watcher = getattr(action_graph, "hands_watcher", None)

@@ -693,6 +693,11 @@ class Settings(BaseSettings):
     desk_away: bool = True
     desk_away_room: str = "office"
     desk_away_minutes: int = 15
+    # Her evening heads-up, also as a card on his desktop (desk_cards.py; owner 2026-12-02, her pop-up cards
+    # step 2): once it has been said aloud in a room, the mirror listener is sent the words the room heard,
+    # under the same rule as desk_away (spoken in a room, not text-only, nothing while he has company set).
+    # Needs panel_mirror_url and a database. False = no cards are sent.
+    desk_cards: bool = True
     # Her circadian rhythm (owner ask 2026-07-19): the --serve container runs a
     # presence watcher that darkens the panel when this occupancy entity goes
     # off AND the listed lights are out (the vacancy automation's fingerprint),
