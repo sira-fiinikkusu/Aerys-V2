@@ -84,15 +84,61 @@ def parse_day(text: str, today: date) -> date | None:
 
 
 def _month_day(month: int, day: int, today: date) -> date | None:
-    """A month and day with no year: this year, or next year when that date has already gone by."""
-    for year in (today.year, today.year + 1):
-        try:
-            d = date(year, month, day)
-        except ValueError:
-            return None
-        if d >= today:
-            return d
+    """A month and day with no year: this year's, unless it went by more than a month ago, then next year's (so
+    "nov 30" said on Dec 1 is yesterday, which has passed, not a date a year out)."""
+    try:
+        d = date(today.year, month, day)
+    except ValueError:
+        return None
+    if d >= today - timedelta(days=31):
+        return d
+    try:
+        return date(today.year + 1, month, day)
+    except ValueError:
+        return None
+
+
+def _days(ev, tz) -> tuple[date, date] | None:
+    """The first and last day an event covers, on the house's clock; None when it can't be read. All-day ends are
+    exclusive in Home Assistant (a one-day dinner ends the next day)."""
+    if not isinstance(ev, dict):
+        return None
+    s, e = ev.get("start") or {}, ev.get("end") or {}
+    try:
+        if s.get("date"):
+            first = date.fromisoformat(s["date"])
+            last = date.fromisoformat(e["date"]) - timedelta(days=1) if e.get("date") else first
+            return first, max(first, last)
+        if s.get("dateTime"):
+            a = datetime.fromisoformat(s["dateTime"])
+            b = datetime.fromisoformat(e["dateTime"]) if e.get("dateTime") else a
+            a = (a if a.tzinfo else a.replace(tzinfo=tz)).astimezone(tz)
+            b = (b if b.tzinfo else b.replace(tzinfo=tz)).astimezone(tz)
+            return a.date(), max(a.date(), (b - timedelta(microseconds=1)).date())
+    except (ValueError, TypeError, KeyError):
+        return None
     return None
+
+
+def plain_dinner(ev: dict) -> bool:
+    """A dinner the tool may change or delete: all-day, exactly one day, not part of a repeating series. Anything
+    else on the calendar (a repeating "Taco Tuesday", a trip over several days, a timed event) is never touched:
+    deleting or editing a repeating event by its id alone hits the WHOLE series (12/01 review)."""
+    s, e = ev.get("start") or {}, ev.get("end") or {}
+    if ev.get("rrule") or ev.get("recurrence_id") or not s.get("date") or not e.get("date"):
+        return False
+    try:
+        return date.fromisoformat(e["date"]) == date.fromisoformat(s["date"]) + timedelta(days=1)
+    except ValueError:
+        return False
+
+
+def _why_not(ev: dict) -> str:
+    if ev.get("rrule") or ev.get("recurrence_id"):
+        return "it repeats"
+    if not (ev.get("start") or {}).get("date"):
+        return "it has a time"
+    return "it spans several days"
 
 
 def _ws_call_default(base_url: str, token: str, timeout_s: float = 8.0) -> Callable[[dict], tuple[bool, object]]:
@@ -143,16 +189,17 @@ def build_dinners_tool(*, base_url: str, token: str, entity: str, today_fn: Call
             rows = r.json()
         except ValueError as e:                 # a 200 that is not JSON (a proxy's error page)
             raise httpx.DecodingError(f"unreadable answer: {e}") from e
+        # Every event is filed under EVERY day it covers (12/01 review: filing by its start day alone let a set
+        # shrink a trip or add a second dinner beside it). Timed events count by the house's clock.
         out: dict[date, list[dict]] = {}
         for ev in rows if isinstance(rows, list) else []:
-            start = (ev.get("start") or {}) if isinstance(ev, dict) else {}
-            raw = start.get("date") or (start.get("dateTime") or "")[:10]
-            try:
-                d = date.fromisoformat(raw)
-            except ValueError:
+            span = _days(ev, tz)
+            if span is None:
                 continue
-            if first <= d <= last:
+            d = max(span[0], first)
+            while d <= min(span[1], last):
                 out.setdefault(d, []).append(ev)
+                d += timedelta(days=1)
         return out
 
     def _ws(payload: dict) -> str | None:
@@ -205,6 +252,11 @@ def build_dinners_tool(*, base_url: str, token: str, entity: str, today_fn: Call
                 return f"Not done: {say_day(when, today)} has passed; its dinner stays as it was."
             have = _events(when, when).get(when, [])
             label = say_day(when, today)
+            odd = [e for e in have if not plain_dinner(e)]
+            if odd:
+                e = odd[0]
+                return (f"Not done: {label} is covered by '{str(e.get('summary') or '').strip()}', which isn't a single "
+                        f"day's dinner ({_why_not(e)}), so I won't touch it. Change that one in the calendar itself.")
             if act == "clear":
                 if not have:
                     return f"Nothing to clear: no dinner is planned for {label}."

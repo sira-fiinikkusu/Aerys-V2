@@ -7,7 +7,8 @@ calendar.create_event, and applies the websocket calendar/event/update and /dele
 test reads back what really landed.
 """
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -17,6 +18,13 @@ from aerys_v2.tools.dinners import build_dinners_tool, parse_day
 
 TUE = date(2026, 12, 1)            # a Tuesday
 CAL = "calendar.dinner"
+
+
+NY = ZoneInfo("America/New_York")
+
+
+def _at(when: dict) -> datetime:
+    return datetime.fromisoformat(when["dateTime"]) if "dateTime" in when else datetime.combine(date.fromisoformat(when["date"]), time(0), NY)
 
 
 class FakeHouse:
@@ -39,10 +47,11 @@ class FakeHouse:
         if request.method == "GET":
             assert url.path == f"/api/calendars/{CAL}", url.path
             q = parse_qs(url.query)
-            start, end = q["start"][0][:10], q["end"][0][:10]
             assert "+" in q["start"][0] or "-05:00" in q["start"][0] or "-04:00" in q["start"][0]   # an offset, not a bare time
-            self.calls.append(("read", start, end))
-            return httpx.Response(200, json=[e for e in self.events if start <= e["start"]["date"] < end])
+            qs, qe = datetime.fromisoformat(q["start"][0]), datetime.fromisoformat(q["end"][0])
+            self.calls.append(("read", q["start"][0][:10], q["end"][0][:10]))
+            # like Home Assistant: every event that OVERLAPS the window (an all-day day runs midnight to midnight, house time)
+            return httpx.Response(200, json=[e for e in self.events if _at(e["start"]) < qe and _at(e["end"]) > qs])
         body = json.loads(request.content)
         self.calls.append(("create", body))
         if self.fail_http:
@@ -94,7 +103,8 @@ def test_days_are_read_the_way_he_says_them():
              "tuesday": t, "next tuesday": date(2026, 12, 8), "next thursday": date(2026, 12, 3),
              "thursday night": date(2026, 12, 3), "fri": date(2026, 12, 4), "on saturday": date(2026, 12, 5),
              "2026-12-05": date(2026, 12, 5), "december 5": date(2026, 12, 5), "dec 5th": date(2026, 12, 5),
-             "12/5": date(2026, 12, 5), "january 3": date(2027, 1, 3), "nov 30": date(2027, 11, 30)}
+             "12/5": date(2026, 12, 5), "january 3": date(2027, 1, 3), "nov 30": date(2026, 11, 30),     # yesterday: passed, not a year out
+             "oct 15": date(2027, 10, 15)}
     for words, want in cases.items():
         assert parse_day(words, t) == want, words
     for words in ("someday", "the 5th", "13/40", "february 30", "", "dinner"):
@@ -254,3 +264,45 @@ def test_it_is_on_the_action_stack_only_when_the_calendar_is_configured():
     assert "dinners" not in {t.name for t in action_tools_for(on, guest=True)}
     assert "dinners" not in {t.name for t in action_tools_for(Settings(**base))}
     assert "dinners" not in {t.name for t in action_tools_for(Settings(**base, ha_dinner_calendar="  "))}
+
+
+def _raw(house, summary, start, end, **extra):
+    house.n += 1
+    house.events.append({"summary": summary, "start": start, "end": end, "uid": f"u{house.n}", **extra})
+
+
+def test_a_repeating_dinner_is_never_changed_or_cleared_by_its_series_id(house):
+    """12/01 review: delete/update by uid alone hits the WHOLE series of a repeating event, past weeks too."""
+    _raw(house, "Taco Tuesday", {"date": "2026-12-01"}, {"date": "2026-12-02"}, rrule="FREQ=WEEKLY", recurrence_id="20261201")
+    t = tool_for(house)
+    for kw in (dict(action="clear", day="tonight"), dict(action="set", day="tonight", dish="Pizza")):
+        out = run(t, **kw)
+        assert out.startswith("Not done: Tue Dec 1 (today) is covered by 'Taco Tuesday'") and "(it repeats)" in out, out
+    assert [c[0] for c in house.calls if c[0] != "read"] == [] and house.on(TUE) == ["Taco Tuesday"]
+    assert "Tue Dec 1 (today): Taco Tuesday" in run(t, action="show")
+
+
+def test_an_event_over_several_days_counts_on_every_day_and_is_never_shrunk_or_doubled(house):
+    _raw(house, "Trip", {"date": "2026-12-03"}, {"date": "2026-12-07"})          # Thu Dec 3 through Sun Dec 6
+    t = tool_for(house)
+    show = run(t, action="show")
+    for d in ("Thu Dec 3", "Fri Dec 4", "Sat Dec 5", "Sun Dec 6"):
+        assert f"{d}: Trip" in show, show
+    assert "Mon Dec 7: nothing planned" in show
+    for kw in (dict(action="set", day="thursday", dish="Pizza"), dict(action="set", day="friday", dish="Soup"),
+               dict(action="clear", day="saturday")):
+        out = run(t, **kw)
+        assert out.startswith("Not done:") and "(it spans several days)" in out, out
+    assert len(house.events) == 1 and house.events[0]["end"] == {"date": "2026-12-07"}
+    assert [c[0] for c in house.calls if c[0] != "read"] == []
+
+
+def test_a_timed_event_counts_on_its_day_by_the_house_clock_and_is_left_alone(house):
+    # 01:00 UTC on Dec 4 is 8 PM on Thursday Dec 3 in New York
+    _raw(house, "Dinner at the Parkers", {"dateTime": "2026-12-04T01:00:00+00:00"}, {"dateTime": "2026-12-04T03:00:00+00:00"})
+    t = tool_for(house)
+    assert run(t, action="show", day="thursday") == "Dinners:\n  Thu Dec 3: Dinner at the Parkers"
+    assert run(t, action="show", day="friday") == "Dinners:\n  Fri Dec 4: nothing planned"
+    out = run(t, action="set", day="thursday", dish="Pizza")
+    assert out.startswith("Not done: Thu Dec 3 is covered by 'Dinner at the Parkers'") and "(it has a time)" in out
+    assert [c[0] for c in house.calls if c[0] != "read"] == []
