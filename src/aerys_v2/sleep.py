@@ -542,15 +542,19 @@ It's night and nobody is waiting on you. This is your own time: reread the day b
 short note in your own words. You asked for it to work this way.
 
 Below are his turns from that day, what you answered, the tools that ran (each with ok or error; the full
-tool results aren't kept, only these receipts), and code notes where a check flagged a reply. Your last few
-notes come first, so you can see whether something repeats.
+tool results aren't kept, only these receipts), and code notes where a check flagged a reply. In among them, at
+their times, is what you told him without being asked: your morning brief, your evening heads-up, a welcome
+home, a heads-up about his mail. Your last few notes come first, so you can see whether something repeats.
 
 Write in the first person, 150 to 250 words, and cover:
 - What mattered to him?
 - What went right? (one line)
 - How could I have been clearer?
 - Did I miss something important?
-- Where did I say more than my tools showed?
+- Where did I say something nothing in front of me backed? In front of you means his words, your own earlier
+  brief or heads-up, or a tool that ran. A detail from any of those is not invented, and tying it in when it
+  matters to him (a time that affects dinner, say) is good: keep doing that. The facts you recalled about him
+  aren't listed here, so a detail you can't trace may have come from them: call it untraced, not invented.
 - Open loops: what did I say I'd do, or ask him to decide, that never closed?
 - One concrete change to try next time (at most one).
 
@@ -576,6 +580,21 @@ UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "
               "failed": "the speaker could not be reached", "nowhere": "there was no speaker to say it on"}
 SECOND_LINES_SQL = "SELECT id, raw_reply, classifier_intent FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])"
 PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
+
+#: What she told him unasked that day (12/02, Chris: her 22:21 dinner answer tied in "counseling at six" from her own
+#: 19:00 evening heads-up, and her reflection, which saw only his turns, called it invented. "I did like that she
+#: pointed out the counseling ... I would like to address it in a way that it doesnt take this away from her"). Only
+#: what went out: spoken, or sent to his DM.
+REACHOUTS_SQL = """\
+SELECT COALESCE(spoken_at, dm_at, delivered_at) AS at, source, headline, spoken_at IS NOT NULL AS spoken,
+       dm_at IS NOT NULL AS dm
+FROM v2_reachouts
+WHERE status = 'sent' AND COALESCE(spoken_at, dm_at, delivered_at) >= %(since)s
+  AND COALESCE(spoken_at, dm_at, delivered_at) < %(until)s
+ORDER BY 1
+"""
+REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome": "welcome home",
+               "email_watch": "heads-up about his mail", "ticket": "note about a ticket with Kael"}
 
 PREVIOUS_SQL = """\
 SELECT day, note FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day < %(day)s
@@ -638,7 +657,27 @@ def _listed(value) -> list:
         return []
 
 
-def transcript(turns: list[dict], previous: list[tuple]) -> str:
+def day_reachouts(v2_conn, day: date) -> list[dict]:
+    """What she told him unasked on his Eastern day, oldest first. A read that fails costs only these lines."""
+    start, end = day_window(day)
+    try:
+        rows = v2_conn.execute(REACHOUTS_SQL, {"since": start, "until": end}).fetchall()
+    except Exception:  # noqa: BLE001 -- the turns still make the note
+        log.warning("sleep: couldn't read her reach-outs; the note goes without them", exc_info=True)
+        return []
+    return [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4])}
+            for r in rows if r and r[0] is not None and str(r[2] or "").strip()]
+
+
+def _reach_entry(r: dict) -> str:
+    at = r["at"].astimezone(EASTERN).strftime("%H:%M")
+    how = "spoken" if r.get("spoken") else ("on Discord" if r.get("dm") else "sent")
+    label = REACH_LABEL.get(str(r.get("source") or ""), str(r.get("source") or "note"))
+    text = " ".join(str(r.get("headline") or "").split())[:REPLY_TEXT_MAX]
+    return f"{at} (your {label}, {how}) You told him, without being asked: {text}"
+
+
+def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = ()) -> str:
     lines = []
     if previous:
         lines.append("Your last notes, newest first:")
@@ -646,7 +685,9 @@ def transcript(turns: list[dict], previous: list[tuple]) -> str:
             lines.append(f"[{day}] {' '.join(str(note).split())}")
         lines.append("")
     lines.append("The day:")
-    body = []
+    timed = []                        # (when, entry): his turns and what she told him unasked, in one time order
+    for r in reached:
+        timed.append((r["at"], _reach_entry(r)))
     for t in turns:
         at = t["said_at"].astimezone(EASTERN).strftime("%H:%M") if t.get("said_at") else "?"
         said = " ".join(str(t.get("input_text") or "").split())[:TURN_TEXT_MAX]
@@ -667,7 +708,9 @@ def transcript(turns: list[dict], previous: list[tuple]) -> str:
                 for c in calls))
         if flags:
             entry.append("  Flagged by a check: " + ", ".join(flags))
-        body.append("\n".join(entry))
+        timed.append((t.get("said_at"), "\n".join(entry)))
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    body = [e for _, e in sorted(timed, key=lambda x: x[0] or floor)]
     text = "\n".join(body)
     dropped = 0
     while len(text) > TRANSCRIPT_MAX and body:
@@ -700,11 +743,12 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
             return {"status": "exists"}
         turns = day_turns(v2, person_id, day, test_bodies=test_bodies, sealed_ids=sealed_ids)
         previous = v2.execute(PREVIOUS_SQL, {"person_id": person_id, "day": day, "n": PREVIOUS_NOTES}).fetchall()
+        reached = day_reachouts(v2, day) if turns else []
     if not turns:
         log.info("sleep: no turns on %s; no note", day)
         return {"status": "quiet"}
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
-                          HumanMessage(content=transcript(turns, previous))])
+                          HumanMessage(content=transcript(turns, previous, reached))])
     from aerys_v2.service import _reply_text
 
     note = _reply_text(reply).strip()

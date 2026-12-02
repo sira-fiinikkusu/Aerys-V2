@@ -302,9 +302,10 @@ def turn(text="the router keeps dropping", reply="I'll check it", at=None, tools
 
 
 class ReflectDb:
-    def __init__(self, turns=(), previous=(), exists=False):
+    def __init__(self, turns=(), previous=(), exists=False, reached=(), reach_fails=False):
         from aerys_v2.services import recall_search as rs
         self.rs, self.turns, self.previous, self.exists, self.calls = rs, list(turns), list(previous), exists, []
+        self.reached, self.reach_fails = list(reached), reach_fails
 
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
@@ -312,6 +313,10 @@ class ReflectDb:
             rows = [tuple(t[c] for c in self.rs._HISTORY_COLUMNS) for t in self.turns]
         elif sql == sl.PREVIOUS_SQL:
             rows = self.previous
+        elif sql == sl.REACHOUTS_SQL:
+            if self.reach_fails:
+                raise RuntimeError("relation v2_reachouts does not exist")
+            rows = self.reached
         elif sql == sl.SECOND_LINES_SQL:
             rows = [(t["id"], t.get("raw_reply"), t.get("classifier_intent")) for t in self.turns
                     if t["id"] in params["ids"]]
@@ -538,3 +543,54 @@ def test_the_days_read_fetches_each_turns_full_answer_by_its_own_id():
     by = {t["id"]: t for t in got}
     assert by[41]["raw_reply"].startswith("Cloudy") and by[41]["classifier_intent"] == "action"
     assert by[42]["raw_reply"] is None and sl.second_line(by[42]) is None
+
+
+# ---- What she told him unasked (12/02: "counseling at six" came from her own 19:00 heads-up) ------------------
+
+def _reach(hh, mm, source, headline, spoken=True, dm=False):
+    return (datetime(2026, 12, 1, hh, mm, tzinfo=timezone.utc), source, headline, spoken, dm)
+
+
+def test_her_own_heads_up_sits_in_the_day_at_its_time():
+    turns = [turn(text="what's for dinner tomorrow", reply="On your own; counseling's at six.",
+                  at=datetime(2026, 12, 2, 3, 21, tzinfo=timezone.utc)),
+             turn(text="morning", reply="hi", at=datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc))]
+    reached = sl.day_reachouts(ReflectDb(reached=[_reach(17, 0, "evening", "Tomorrow: counseling at six."),
+                                                  _reach(12, 30, "email_watch", "A bill came in.", spoken=False, dm=True)]),
+                               date(2026, 12, 1))
+    text = sl.transcript(sorted(turns, key=lambda t: t["said_at"]), [], reached)
+    order = [text.index(x) for x in ("A bill came in.", "He said: morning", "Tomorrow: counseling at six.",
+                                     "He said: what's for dinner tomorrow")]
+    assert order == sorted(order), text
+    assert "(your evening heads-up, spoken) You told him, without being asked: Tomorrow: counseling at six." in text
+    assert "(your heads-up about his mail, on Discord)" in text
+
+
+def test_the_reflection_reads_what_went_out_on_his_eastern_day_and_hands_it_to_her():
+    conn, model = ReflectDb([turn()], reached=[_reach(17, 0, "evening", "Tomorrow: counseling at six.")]), Model("ok")
+    sl.reflect(db(conn), ME, date(2026, 12, 1), model=model, soul="")
+    (params,) = [p for s, p in conn.calls if s == sl.REACHOUTS_SQL]
+    assert params["since"].isoformat() == "2026-12-01T00:00:00-05:00" and params["until"].isoformat() == "2026-12-02T00:00:00-05:00"
+    assert "status = 'sent'" in sl.REACHOUTS_SQL and "spoken_at" in sl.REACHOUTS_SQL and "dm_at" in sl.REACHOUTS_SQL
+    assert "Tomorrow: counseling at six." in model.calls[0][1].content
+
+
+def test_she_is_told_what_counts_as_in_front_of_her_and_to_keep_tying_it_in():
+    p = sl.REFLECT_PROMPT
+    assert "Where did I say more than my tools showed?" not in p
+    for said in ("Where did I say something nothing in front of me backed?", "your own earlier",
+                 "brief or heads-up", "is not invented", "keep doing that", "call it untraced, not invented",
+                 "what you told him without being asked"):
+        assert said in p, said
+
+
+def test_a_reach_read_that_fails_still_lets_her_write_the_note():
+    conn, model = ReflectDb([turn()], reach_fails=True), Model("Today was fine.")
+    assert sl.reflect(db(conn), ME, date(2026, 12, 1), model=model, soul="")["status"] == "saved"
+    assert "He said: the router keeps dropping" in model.calls[0][1].content
+
+
+def test_a_quiet_day_never_reads_her_reach_outs():
+    conn = ReflectDb([], reached=[_reach(17, 0, "evening", "x")])
+    assert sl.reflect(db(conn), ME, date(2026, 12, 1), model=Model(), soul="")["status"] == "quiet"
+    assert not [s for s, _ in conn.calls if s == sl.REACHOUTS_SQL]
