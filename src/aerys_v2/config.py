@@ -407,6 +407,10 @@ class Settings(BaseSettings):
     # the hallway planner's lists: "robin=todo.robin_chores,chris=todo.chris_chores"). Empty = the
     # tool doesn't exist. A closed map, like ha_todo_lists.
     ha_chore_lists: str = ""
+    # The calendar the dinners tool reads and writes (owner ask 11/29, full set/change/clear allowed 11/30:
+    # the hallway planner's "calendar.dinner", one all-day event per day). Empty = the tool doesn't exist.
+    # One entity, never a list: no other calendar can be written.
+    ha_dinner_calendar: str = ""
     # csv of calendar entities the calendar_events tool may read (gap #27,
     # owner-blessed 2026-08-07). Empty = the tool doesn't exist. An explicit
     # ALLOWLIST on purpose, never auto-discovery: the hub aggregates calendars

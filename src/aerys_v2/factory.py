@@ -2669,6 +2669,22 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
+        if settings.ha_dinner_calendar.strip():
+            # DINNERS (owner ask 11/29; full set / change / clear allowed 11/30): the dinner plan the
+            # hallway planner shows, one all-day event per day on its own calendar. Main action stack,
+            # like the chores: open to the household as the rest of the house is.
+            from aerys_v2.tools.chores import house_today
+            from aerys_v2.tools.dinners import build_dinners_tool
+
+            tools.append(
+                build_dinners_tool(
+                    base_url=settings.ha_base_url,
+                    token=settings.ha_token.get_secret_value(),
+                    entity=settings.ha_dinner_calendar.strip(),
+                    today_fn=house_today,
+                )
+            )
+
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
             # read-only schedule lookups over HA's calendar API. Allowlisted

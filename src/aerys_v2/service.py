@@ -869,6 +869,7 @@ ONE_LOOP_BY_OPERATION = {
     "kael_tickets": {"arg": "action", "reads": {"check", "list"}, "default": {"send", "record"}},
     "manage_list": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "chores": {"arg": "action", "reads": {"show"}, "default": {"record"}},
+    "dinners": {"arg": "action", "reads": {"show", "list", ""}, "default": {"record"}},   # no action = show (the tool's default)
     "kael_checkins": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "reach_prefs": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "my_pending_requests": {"arg": "action", "reads": {"list"}, "default": {"record"}},
@@ -906,7 +907,7 @@ ONE_LOOP_ACT_WORDS = {
     "send_file_to_chris": "the file", "write_file": "the file change", "edit_file": "the file change",
     "home_control": "the house change", "music": "the music change", "timer": "the timer",
     "control_alarm": "the alarm change", "remember": "the note to my memory", "sticky_note": "the Sticky note",
-    "manage_list": "the list change", "chores": "the chore change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up",
+    "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
 }
@@ -942,6 +943,7 @@ _ONE_LOOP_DONE_WORDS = {
     "home_control": ((r"^Done:", {"device"}),),
     "manage_list": ((r"^(?:Added to|Removed from|Checked off on) the\b", {"record"}),),
     "chores": ((r"^(?:Added to|Removed from|Checked off for today on|Unticked on) [^:\n]+'s chores\b", {"record"}),),
+    "dinners": ((r"^(?:Set|Changed|Cleared) dinner for\b", {"record"}),),
     "kael_tickets": ((r"^Added to T-\d+; Kael has it now\b", {"send", "record"}),
                      (r"^Added to T-\d+, but Kael's line didn't take it\b", {"record"}),   # kept, not delivered
                      (r"^Canceled T-\d+\b", {"record"})),           # its note to Kael is never checked

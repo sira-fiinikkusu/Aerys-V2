@@ -222,6 +222,7 @@ TOOL_PHRASES = {
     "timer": "setting a timer",
     "manage_list": "updating a list",
     "chores": "on the chores",
+    "dinners": "on the dinner plan",
     "get_weather": "checking the weather",
     "search_web": "searching the web",
     "remember": "remembering that",

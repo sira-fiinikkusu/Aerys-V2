@@ -165,6 +165,10 @@ WORDS = {
                              {"add": "added", "done": "checked off for today", "not_done": "unticked", "not-done": "unticked",
                               "not done": "unticked", "remove": "removed"}.get(_op(a, "action"), _op(a, "action")),
                              _a(a, 'who') or 'someone', _a(a, 'chore'))),
+    "dinners": lambda a: ("read the dinner plan" if _op(a, "action") in ("show", "list", "") else
+                          "cleared the dinner for {}".format(_a(a, 'day') or 'a day')
+                          if _op(a, "action") in ("clear", "remove", "delete") else
+                          "set the dinner for {}: {}".format(_a(a, 'day') or 'a day', _a(a, 'dish'))),
     "kael_tickets": lambda a: {
         "list": "read her list of tickets with Kael", "check": f"read her ticket {_a(a, 'ticket')} with Kael",
         "cancel": f"canceled her ticket {_a(a, 'ticket')} with Kael"}.get(
