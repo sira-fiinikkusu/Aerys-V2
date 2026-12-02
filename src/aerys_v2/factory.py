@@ -2687,8 +2687,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
         if getattr(settings, "panel_mirror_url", None):
             # HER CARDS (owner 12/02, step 3): she composes pop-up cards on his desktop ("Jarvis level"), sent
-            # to the same listener her voice state uses. His turns only (this block is the owner's); her own
-            # wake-ups get the office-only copy (tools/show_card.wake_copy).
+            # to the same listener her voice state uses. His turns only: guests never get it, and a household
+            # member on this graph is refused (owner_only.OWNER_ONLY). Turns she starts herself (wake-ups,
+            # a home job's return) get the office-only copy (tools/show_card.wake_copy).
             from aerys_v2.tools.show_card import build_show_card_tool
 
             tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url)))
@@ -3193,7 +3194,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             and settings.owner_person_id is not None):
         from aerys_v2.wakeups import ReturnGate, return_middleware, return_tools
 
-        return_list = return_tools(tools)
+        from aerys_v2.tools.show_card import wake_copy
+
+        # a job's return is a turn she starts herself: her cards only while he is in the office (his 12/02 ruling)
+        return_list = wake_copy(return_tools(tools), settings)
         return_models, _ = _action_engine(settings, return_list)
         action_graph.return_graph = build(
             return_models, soul, return_list,

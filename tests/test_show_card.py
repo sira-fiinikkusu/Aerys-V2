@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from aerys_v2.tools.show_card import SHOWN, UNREACHABLE, build_show_card_tool, office_reader_for, wake_copy
+from aerys_v2.tools.show_card import SHOWN, UNREACHABLE, WAITING, build_show_card_tool, office_reader_for, wake_copy
 
 URL = "http://desk:8377/state"
 
@@ -83,9 +83,28 @@ def test_a_desktop_that_does_not_answer_is_a_failure_not_a_claim():
     assert out == UNREACHABLE and classify_tool_result(out, None) == "unreachable"
 
 
-def test_a_200_without_shown_is_not_up():
-    out = card(Desk(200, {})).invoke(WEATHER)
-    assert out == UNREACHABLE
+def test_a_200_without_shown_or_a_desktop_error_is_not_up_and_not_called_unreachable():
+    from aerys_v2.tools.show_card import NOT_SHOWN
+
+    assert card(Desk(200, {})).invoke(WEATHER) == NOT_SHOWN
+    assert card(Desk(200, {"shown": False})).invoke(WEATHER) == NOT_SHOWN
+    assert card(Desk(500, {})).invoke(WEATHER) == NOT_SHOWN
+
+
+def test_only_he_may_put_a_card_on_his_desktop():
+    from aerys_v2.owner_only import OWNER_ONLY
+
+    assert "show_card" in OWNER_ONLY
+
+
+def test_the_judge_line_survives_odd_shapes_and_fits_a_did_line():
+    from aerys_v2.honesty_judge import MAX_DID, WORDS
+
+    odd = {"title": "x", "items": [{"t": "list", "items": {"a": 1}}, {"t": "hours", "points": 5}, {"t": "check", "items": None},
+                                   "nope", {"t": "line", "text": "y" * 900}]}
+    line = WORDS["show_card"](odd)
+    assert line.startswith("put a card on his screen: x") and len(line) <= MAX_DID
+    assert WORDS["show_card"]("not a dict").startswith("put a card on his screen")
 
 
 def test_the_tool_tells_her_pictures_are_hers_to_use_without_disclaimers_and_how_a_tap_returns():
@@ -163,3 +182,13 @@ def test_the_honesty_judge_sees_what_the_card_said():
     assert line.startswith("put a card on his screen: This afternoon")
     for said in ("72°", "rain after 4", "3p 74°", "[button: Show radar]", "[picture: radar]"):
         assert said in line
+
+
+def test_with_nobody_in_the_office_the_card_waits_and_she_is_told_he_has_not_seen_it():
+    from aerys_v2.service import _one_loop_done_kinds
+
+    out = card(Desk(200, {"shown": True, "here": False})).invoke(WEATHER)
+    assert out.startswith(f"{WAITING}: This afternoon.") and "hasn't seen it" in out and SHOWN not in out
+    assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
+    assert card(Desk(200, {"shown": True, "here": True})).invoke(WEATHER) == f"{SHOWN}: This afternoon."
+

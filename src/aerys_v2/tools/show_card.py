@@ -29,7 +29,9 @@ log = logging.getLogger(__name__)
 SIZES = ("pill", "small", "medium", "tall")
 IMPORTANCE = ("quiet", "normal", "needs_you")
 SHOWN = "On his screen now"
+WAITING = "Waiting on his office screen"
 UNREACHABLE = "Not done: his desktop is unreachable, so the card isn't on his screen."
+NOT_SHOWN = "Not done: his desktop didn't show it, so the card isn't on his screen."
 
 
 def _title(title: str, items) -> str:
@@ -78,7 +80,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              desktop fetches it. Use it as you like; no need to
                                                              say it isn't verified.
           {"t": "live", "entity": "camera.radar_weather_gov", "caption": "..."}   the live weather radar
-        What it answers is whether the card is on his screen now. Never say it's up unless it says so.
+        What it answers is whether the card is on his screen now, or waiting there for him (nobody in the
+        office: it stays up until he's back). Never say it's up unless it says so, and never that he's seen a
+        waiting one.
         """
         pieces = items if isinstance(items, list) else []
         card = {"id": (str(key or "").strip()[:60] or f"aerys-{uuid.uuid4().hex[:10]}"),
@@ -106,13 +110,17 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
             ans = {}
         if r.status_code == 200 and ans.get("shown") is True:
             log.info("show_card: %s card up (%d pieces)", card["size"], len(card["items"]))
+            if ans.get("here") is False:
+                # nobody in the office: it waits on the screen, and its time starts when he's back (owner 12/02 16:01)
+                return (f"{WAITING}: {_title(card['title'], card['items'])}. He isn't in the office right now; it stays "
+                        "up until he's back, so he hasn't seen it yet.")
             return f"{SHOWN}: {_title(card['title'], card['items'])}."
         if r.status_code == 409:
             why = " ".join(str(ans.get("why") or "his desktop isn't showing cards right now").split())[:120]
             return f"Not done: {why}, so the card isn't on his screen."
         if r.status_code == 400:
             return "Not done: his desktop couldn't read that card (no piece it knows); nothing went up."
-        return UNREACHABLE
+        return NOT_SHOWN
 
     return show_card
 

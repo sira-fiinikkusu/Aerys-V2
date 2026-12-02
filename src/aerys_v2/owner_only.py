@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 OWNER_ONLY = frozenset({
     "my_pending_requests", "kael_tickets", "kael_checkins", "reach_prefs", "check_back",
     "search_email", "read_email", "draft_email", "send_email",
+    "show_card",          # her cards on HIS desktop: "mine and Aerys self starts" (owner 12/02)
 })
 # Starts with "Not done: only Chris can" so the one-loop checks count it as a refusal, for a read as
 # well as for a write (service._ONE_LOOP_REFUSED_RE and _ONE_LOOP_READ_REFUSED).

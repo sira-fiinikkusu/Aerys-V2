@@ -130,25 +130,28 @@ def _card_said(args) -> str:
     """A card she put up, in words: its title and what its pieces said (pictures by caption only)."""
     a = args if isinstance(args, dict) else {}
     bits = []
-    for it in a.get("items") if isinstance(a.get("items"), list) else []:
+    def seq(v):
+        return v if isinstance(v, list) else []
+
+    for it in seq(a.get("items")):
         if not isinstance(it, dict):
             continue
         t = it.get("t")
         if t == "line":
             bits.append(str(it.get("text") or ""))
         elif t in ("list", "check"):
-            bits.extend(str(x.get("text") if isinstance(x, dict) else x) for x in (it.get("items") or [])[:7])
+            bits.extend(str(x.get("text") if isinstance(x, dict) else x) for x in seq(it.get("items"))[:7])
         elif t == "big":
             bits.append(f"{it.get('value', '')} {it.get('label', '')}")
         elif t == "hours":
-            bits.append(", ".join(f"{p.get('h', '')} {p.get('v', '')}" for p in (it.get("points") or [])[:8] if isinstance(p, dict)))
+            bits.append(", ".join(f"{p.get('h', '')} {p.get('v', '')}" for p in seq(it.get("points"))[:8] if isinstance(p, dict)))
         elif t == "button":
             bits.append(f"[button: {it.get('label', '')}]")
         elif t in ("picture", "live"):
             bits.append(f"[picture: {it.get('caption') or it.get('entity') or 'from the web'}]")
     said = " ".join(" ".join(bits).split())
     title = " ".join(str(a.get("title") or "").split())
-    return " ".join(f"put a card on his screen: {title} {('- ' + said) if said else ''}".split())[:400]
+    return " ".join(f"put a card on his screen: {title} {('- ' + said) if said else ''}".split())[:MAX_DID]
 
 
 #: What each call did, named by what was looked at and where, or what was changed, from its ARGS (the
