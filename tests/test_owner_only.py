@@ -22,8 +22,12 @@ NINE = ["my_pending_requests", "kael_tickets", "kael_checkins", "reach_prefs", "
 OPEN_TO_HER = ["calendar_events", "home_control", "message_kael", "remember", "search_web", "no_action"]
 
 
+#: His 12/02 ruling on her cards ("whose turn can put up a card: mine and Aerys self starts"): his too.
+HIS_CARDS = ["show_card"]
+
+
 def test_the_nine_are_exactly_his_ruling():
-    assert OWNER_ONLY == frozenset(NINE)
+    assert OWNER_ONLY == frozenset(NINE + HIS_CARDS)
     assert not OWNER_ONLY & set(OPEN_TO_HER)
 
 
