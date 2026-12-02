@@ -924,6 +924,8 @@ WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     "manage_list": ("action", ("show",)),            # the family's lists: read, never change
     # the chore lists: the same (owner 11/30: "I suppose we can have it follow shopping and task list")
     "chores": ("action", ("show",)),
+    # the dinner plan: the same (owner 12/01 21:27: "Should be like chores for self wakes"); no action given = show
+    "dinners": ("action", ("show", "list", "")),
     "reach_prefs": ("action", ("show",)),            # his delivery settings: read, never change
     # the house tools aren't here: D54's wake_house_refusal decides them (blocklist + outside text)
 }

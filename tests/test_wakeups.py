@@ -922,6 +922,13 @@ def test_cart_link_never_dms_from_a_wake_turn():
     ("chores", {"action": "not_done", "who": "robin", "chore": "x"}, True),
     ("chores", {"action": "remove", "who": "robin", "chore": "x"}, True),
     ("chores", {"action": "show"}, False),
+    # dinners follow the chores (owner 12/01): read from a wake-up, never changed
+    ("dinners", {"action": "set", "day": "thursday", "dish": "Tacos"}, True),
+    ("dinners", {"action": "change", "day": "thursday", "dish": "Tacos"}, True),
+    ("dinners", {"action": "clear", "day": "friday"}, True),
+    ("dinners", {"action": "remove", "day": "friday"}, True),
+    ("dinners", {"action": "show"}, False),
+    ("dinners", {}, False),
     ("reach_prefs", {"action": "awake"}, True),
     ("reach_prefs", {"action": "show"}, False),
     ("send_file_to_chris", {"path": "report.txt"}, True),
