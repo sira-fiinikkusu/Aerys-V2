@@ -77,7 +77,7 @@ def test_what_was_already_said_at_start_is_never_sent():
     feed, desk = Feed([(41, "evening", HEADS_UP, ago(4))]), Desk()
     dc = cards(feed, desk)
     assert dc.tick() == [] and desk.posts == []
-    assert dc.tick() == [] and desk.posts == []          # still not: it was there before
+    assert dc.tick() == [] and desk.posts == []          # still not: it was said before this started
 
 
 def test_a_new_heads_up_is_sent_once_with_its_own_id():
@@ -100,20 +100,43 @@ def test_the_read_looks_back_far_enough_for_a_row_written_after_its_time():
     assert now == NOW and since == NOW - LOOKBACK and LOOKBACK >= timedelta(minutes=5)
 
 
-def test_a_failed_read_changes_nothing_and_does_not_prime():
-    feed, desk = Feed([(43, "evening", HEADS_UP, ago(1))]), Desk()
+def test_a_failed_read_changes_nothing():
+    feed, desk = Feed(), Desk()
     dc = cards(feed, desk)
     feed.fail = True
-    assert dc.tick() == ["failed"] and not dc.primed
-    feed.fail = False
-    assert dc.tick() == [] and desk.posts == []          # the first good read primes: 43 was already there
+    assert dc.tick() == ["failed"] and desk.posts == [] and dc.done == []
+    feed.fail, feed.rows = False, [(43, "evening", HEADS_UP, NOW)]
+    assert dc.tick() == ["sent 43"]
+
+
+def test_a_restart_while_he_has_company_never_replays_the_card_when_it_ends():
+    # 7:00 said aloud, 7:01 company set, 7:02 the brain restarts (the read is empty: company), 7:05 company ends.
+    t = [NOW]
+    feed, desk = Feed(), Desk()
+    dc = cards(feed, desk, clock=lambda: t[0])
+    assert dc.tick() == []
+    t[0] = NOW + timedelta(minutes=3)
+    feed.rows = [(50, "evening", HEADS_UP, NOW - timedelta(minutes=2))]
+    assert dc.tick() == [] and desk.posts == []
+
+
+def test_a_row_first_seen_late_is_not_posted():
+    # read outage (or company) until well after she said it: no card, however recent the read
+    t = [NOW]
+    feed, desk = Feed(), Desk()
+    dc = cards(feed, desk, clock=lambda: t[0])
+    dc.tick()
+    t[0] = NOW + GIVE_UP + timedelta(minutes=1)
+    feed.rows = [(51, "evening", HEADS_UP, NOW + timedelta(seconds=30))]
+    assert dc.tick() == ["gave up 51"] and desk.posts == []
+    assert dc.tick() == []
 
 
 def test_a_card_the_desktop_did_not_take_is_tried_again():
     feed, desk = Feed(), Desk()
     dc = cards(feed, desk)
     dc.tick()
-    feed.rows = [(44, "evening", HEADS_UP, ago(1))]
+    feed.rows = [(44, "evening", HEADS_UP, NOW)]
     desk.fail = True
     assert dc.tick() == ["failed 44"]
     desk.fail = False

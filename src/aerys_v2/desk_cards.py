@@ -11,9 +11,9 @@ anything is delivered: it only reads the reach-out desk's record after the fact.
     title   when she said it ("7:02 PM")
     items   one line: her words as the room heard them, voice tags taken out, clipped
 
-A card is sent once per reach-out. What was already said when this starts is never sent (a restart at nine
-does not show the seven o'clock card again). A post the desktop doesn't take is tried again for a few minutes,
-then given up: a heads-up card an hour late is worse than none.
+A card is sent once per reach-out. What was said before this started is never sent (a restart at nine does
+not show the seven o'clock card again, nor does one while he had company). Nothing said more than GIVE_UP ago
+is posted, first try or retry: a heads-up card long after the words is worse than none.
 """
 from __future__ import annotations
 
@@ -32,7 +32,8 @@ CARD_CHARS = 600
 #: How far back each read looks. The desk stamps spoken_at when it decides, and the row is written after the
 #: speaker has been handed the words, so a row can appear a little after its own time.
 LOOKBACK = timedelta(minutes=10)
-#: A card the desktop hasn't taken by then is given up.
+#: A card not on the desktop by then is given up (a failed post, or a row first seen late: after a read outage,
+#: or when his company ends).
 GIVE_UP = timedelta(minutes=5)
 #: Posted ids remembered (each is one reach-out); far more than a day holds.
 REMEMBER = 200
@@ -91,8 +92,8 @@ class PostgresCardSource:
 
 
 class DeskCards:
-    """tick() reads what was said aloud lately and posts a card for each reach-out not yet sent. The first
-    tick only notes what was already there. A read that fails changes nothing; a post that fails is tried
+    """tick() reads what was said aloud lately and posts a card for each reach-out not yet sent, said after
+    this started and no more than GIVE_UP ago. A read that fails changes nothing; a post that fails is tried
     next tick until GIVE_UP after it was said."""
 
     def __init__(self, url: str, reader: Callable[[datetime, datetime], list], *,
@@ -103,7 +104,7 @@ class DeskCards:
         self._post = post or self._http_post
         self._client = None
         self.done: list = []                 # reach-out ids already sent (or given up), oldest first
-        self.primed = False
+        self.started_at = self.clock()       # nothing said before this is ever sent
         self._stop = threading.Event()
 
     def _http_post(self, url: str, body: dict) -> None:
@@ -125,14 +126,17 @@ class DeskCards:
         except Exception as e:
             log.debug("desk cards: couldn't read what she said (%s)", type(e).__name__)
             return ["failed"]
-        if not self.primed:
-            for r in rows:
-                self._mark(r[0])
-            self.primed = True
-            return []
         out = []
         for rid, source, headline, said_at in rows:
             if rid in self.done:
+                continue
+            if said_at < self.started_at:
+                self._mark(rid)
+                continue
+            if now - said_at > GIVE_UP:
+                self._mark(rid)
+                log.info("desk cards: reach %s was said %d min ago; too late for a card", rid, int((now - said_at).total_seconds() // 60))
+                out.append(f"gave up {rid}")
                 continue
             card = card_for(source, headline, said_at)
             if card is None:
@@ -141,13 +145,8 @@ class DeskCards:
             try:
                 self._post(self.url, {"card": dict(card, id=f"reach-{rid}")})
             except Exception as e:
-                if now - said_at > GIVE_UP:
-                    self._mark(rid)
-                    log.info("desk cards: gave up on reach %s, the desktop didn't take it (%s)", rid, type(e).__name__)
-                    out.append(f"gave up {rid}")
-                else:
-                    log.debug("desk cards: the desktop didn't take reach %s (%s); tried again", rid, type(e).__name__)
-                    out.append(f"failed {rid}")
+                log.debug("desk cards: the desktop didn't take reach %s (%s); tried again", rid, type(e).__name__)
+                out.append(f"failed {rid}")
                 continue
             self._mark(rid)
             log.info("desk cards: reach %s (%s) sent as a card", rid, source)
