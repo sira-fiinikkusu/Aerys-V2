@@ -207,15 +207,17 @@ def test_company_that_has_ended_does_not_hold_cards():
 
 # --- arming -----------------------------------------------------------------------------------------------
 
-def test_armed_only_with_the_mirror_and_a_database_and_on_by_default():
-    base = dict(panel_mirror_url="http://desk:8377/state", database_url="postgres://x")
+def test_off_unless_switched_on_and_then_armed_only_with_the_mirror_and_a_database():
+    base = dict(panel_mirror_url="http://desk:8377/state", database_url="postgres://x", desk_cards=True)
     assert isinstance(desk_cards_for(SimpleNamespace(**base)), DeskCards)
-    assert desk_cards_for(SimpleNamespace(**base, desk_cards=False)) is None
+    assert desk_cards_for(SimpleNamespace(**dict(base, desk_cards=False))) is None
+    assert desk_cards_for(SimpleNamespace(panel_mirror_url="http://desk:8377/state", database_url="postgres://x")) is None
     assert desk_cards_for(SimpleNamespace(**dict(base, panel_mirror_url=None))) is None
     assert desk_cards_for(SimpleNamespace(**dict(base, database_url=None))) is None
 
 
-def test_the_setting_exists_and_defaults_on():
+def test_the_setting_exists_and_defaults_off():
+    # 12/02 19:05, the owner after the first real card: "basically a text regurgitation of what was in her chat window"
     from aerys_v2.config import Settings
 
-    assert Settings.model_fields["desk_cards"].default is True
+    assert Settings.model_fields["desk_cards"].default is False

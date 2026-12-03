@@ -371,7 +371,9 @@ EVENING_PROMPT = (
     "thing he'd most want to know first (an early start, something personal on the calendar, "
     "rain). Use ONLY the facts below and never add any. Say times the way people say them. Work "
     "meetings: how many and when, never what they're about. Nothing to read off a screen: no "
-    "lists, no markdown, no emoji. Reply with ONLY what to say."
+    "lists, no markdown, no emoji. If a card on his screen would back up what you say (tomorrow's "
+    "meetings as a list of times, a bit of the weather), you can put one up with show_card first; "
+    "what you say stays the same. Reply with ONLY what to say."
 )
 
 

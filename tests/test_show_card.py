@@ -192,3 +192,10 @@ def test_with_nobody_in_the_office_the_card_waits_and_she_is_told_he_has_not_see
     assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
     assert card(Desk(200, {"shown": True, "here": True})).invoke(WEATHER) == f"{SHOWN}: This afternoon."
 
+
+def test_her_evening_heads_up_may_put_up_her_own_card_and_keeps_its_words():
+    from aerys_v2.brief import EVENING_PROMPT
+
+    assert "show_card" in EVENING_PROMPT and "what you say stays the same" in EVENING_PROMPT
+    assert EVENING_PROMPT.rstrip().endswith("Reply with ONLY what to say.")
+

@@ -696,8 +696,10 @@ class Settings(BaseSettings):
     # Her evening heads-up, also as a card on his desktop (desk_cards.py; owner 2026-12-02, her pop-up cards
     # step 2): once it has been said aloud in a room, the mirror listener is sent the words the room heard,
     # under the same rule as desk_away (spoken in a room, not text-only, nothing while he has company set).
-    # Needs panel_mirror_url and a database. False = no cards are sent.
-    desk_cards: bool = True
+    # Needs panel_mirror_url and a database. False = no cards are sent. OFF since 12/02 19:05 (the owner, after
+    # the first real one: "it was basically a text regurgitation of what was in her chat window"); her own card
+    # tool (show_card) makes the card at heads-up time instead, and the away card still lists the heads-up.
+    desk_cards: bool = False
     # Her circadian rhythm (owner ask 2026-07-19): the --serve container runs a
     # presence watcher that darkens the panel when this occupancy entity goes
     # off AND the listed lights are out (the vacancy automation's fingerprint),

@@ -1,5 +1,9 @@
 """Her evening heads-up, also as a card on his desktop (the owner, 2026-12-02: her pop-up cards, step 2).
 
+OFF by default since 12/02 19:05: the first real card repeated, word for word, what her window had just printed
+(the owner: "basically a text regurgitation of what was in her chat window"). Her own card tool makes the card
+at heads-up time now, as visuals that support what she says; this stays as a switch (desk_cards).
+
 Her desktop can show small cards that rise out of her core on her screen (step 1, on the desktop itself). This
 sends one when her evening heads-up has been SAID ALOUD in a room of the house: the same words the room heard,
 so he can read again what he just heard. It is the "while you were out" card's road and its rule
@@ -173,7 +177,7 @@ class DeskCards:
 
 def desk_cards_for(settings) -> DeskCards | None:
     """None unless armed: desk_cards on, the mirror listener's address and a database."""
-    if (not getattr(settings, "desk_cards", True) or not getattr(settings, "panel_mirror_url", None)
+    if (not getattr(settings, "desk_cards", False) or not getattr(settings, "panel_mirror_url", None)
             or not getattr(settings, "database_url", None)):
         return None
     return DeskCards(str(settings.panel_mirror_url), PostgresCardSource(settings.database_url).read)
