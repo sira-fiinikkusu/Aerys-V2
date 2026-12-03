@@ -80,6 +80,12 @@ def looks_like_a_secret(text: str) -> bool:
     return bool(CREDENTIAL.search(text or ''))
 
 
+#: Her nightly reflection's "Pattern:" line goes on ONE issue as a comment, not a new issue a night (Chris
+#: 12/03: "you gonna leave the gaps up? its cluttering the board"). Board #291 holds them; env can move it.
+PATTERN_PREFIX = 'Reflection pattern:'
+PATTERNS_ISSUE = int(__import__('os').environ.get('GAP_PATTERNS_ISSUE', '291'))
+
+
 def issue_for(gap: dict) -> tuple[str, str]:
     """Title and body for one gap. Everything a reader needs to act, and its trust."""
     summary = (gap.get('summary') or '').strip() or 'an unnamed capability gap'
@@ -133,6 +139,16 @@ def publish_gaps(gaps, *, board, mark, limit: int = PER_RUN_LIMIT,
         # leaves a real issue with no marker — and the next pass would file it twice.
         # Asking the board first makes the common case genuinely once, and repairs
         # the marker when it finds one.
+        if (gap.get('summary') or '').strip().startswith(PATTERN_PREFIX) and hasattr(board, 'comment'):
+            try:
+                board.comment(PATTERNS_ISSUE, body[:BODY_LIMIT])
+            except Exception:
+                log.warning('could not add pattern gap %s to issue %s; it stays unpublished',
+                            gap.get('id'), PATTERNS_ISSUE, exc_info=True)
+                continue
+            mark(gap.get('id'), PATTERNS_ISSUE)
+            filed += 1
+            continue
         existing = getattr(board, 'find_issue', None)
         if existing is not None:
             try:
@@ -185,6 +201,18 @@ class GitHubBoard:
             json={'title': title, 'body': body, 'labels': labels})
         response.raise_for_status()
         return int(response.json()['number'])
+
+    def comment(self, number: int, body: str) -> None:
+        """A comment on one issue (her nightly patterns live together on one)."""
+        import httpx
+
+        client = self._client or httpx.Client(timeout=20)
+        response = client.post(
+            f'https://api.github.com/repos/{self._repo}/issues/{int(number)}/comments',
+            headers={'Authorization': f'Bearer {self._token}',
+                     'Accept': 'application/vnd.github+json'},
+            json={'body': body})
+        response.raise_for_status()
 
     def find_issue(self, gap_id) -> int | None:
         """An issue already filed for this gap, if one is there.

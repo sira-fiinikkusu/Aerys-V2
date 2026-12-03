@@ -208,3 +208,31 @@ def test_the_scanner_catches_the_shapes_it_missed(text):
 ])
 def test_the_scanner_still_does_not_hold_her_ordinary_work(text):
     assert not publish.looks_like_a_secret(text), text
+
+
+class CommentBoard(FakeBoard):
+    def __init__(self, fail=False):
+        super().__init__(fail=fail)
+        self.comments = []
+
+    def comment(self, number, body):
+        if self.fail:
+            raise RuntimeError('github down')
+        self.comments.append((number, body))
+
+
+def test_her_nightly_patterns_go_on_one_issue_as_comments():
+    # Chris 12/03: "you gonna leave the gaps up? its cluttering the board"
+    board, marked = CommentBoard(), []
+    rows = [gap(id=7, summary='Reflection pattern: I add detail the tools did not give me.'),
+            gap(id=8, summary='browse returned nothing on three tries')]
+    assert publish.publish_gaps(rows, board=board, mark=lambda i, n: marked.append((i, n))) == 2
+    assert [n for n, _ in board.comments] == [publish.PATTERNS_ISSUE] and len(board.opened) == 1
+    assert (7, publish.PATTERNS_ISSUE) in marked and (8, 101) in marked
+    assert 'Reflection pattern' in board.comments[0][1]
+
+
+def test_a_pattern_comment_that_fails_marks_nothing():
+    board, marked = CommentBoard(fail=True), []
+    publish.publish_gaps([gap(id=7, summary='Reflection pattern: x')], board=board, mark=lambda i, n: marked.append((i, n)))
+    assert marked == [] and board.comments == []
