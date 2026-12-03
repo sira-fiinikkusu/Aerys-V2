@@ -146,7 +146,7 @@ RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message w
 #: the 'i wanna show you' kinda energy". The report's end picture can go on his screen (show_card's "file" piece).
 RETURN_SHOW = ("If the report names an end picture (picture_file, a path like .tmp/browse/...-end.jpg) and he'd "
                "want to see how it ended, lean toward showing him: put it up with show_card first, a picture "
-               "piece {\"t\": \"picture\", \"file\": <that path>} on a \"large\" card. It's never required; "
+               "piece {\"t\": \"picture\", \"file\": <that path>} on a \"page\" card (the big one). It's never required; "
                "what you say stays the same.\n")
 #: How much of a report she is given, and so how much is screened: the screen reads exactly this text.
 RETURN_REPORT_CHARS = 6000

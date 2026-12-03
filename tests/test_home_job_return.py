@@ -1040,3 +1040,4 @@ def test_a_finished_browser_job_leans_toward_showing_its_end_picture():
     flat = " ".join(RETURN_SHOW.split())
     assert "picture_file" in flat and '"file": <that path>' in flat and "show_card" in flat
     assert "never required" in flat and "what you say stays the same" in flat
+    assert 'on a "page" card' in flat           # 12/03 09:57: a "large" card showed it "really small"

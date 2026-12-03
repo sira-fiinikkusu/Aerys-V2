@@ -201,7 +201,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              your card.
           {"t": "picture", "url": "https://...", "caption": "..."}   any picture on the web; his desktop fetches it.
                                                              Use it as you like; no need to say it isn't verified.
-          {"t": "picture", "file": ".tmp/browse/....jpg", "caption": "..."}   a picture from your home machine:
+          {"t": "picture", "file": ".tmp/browse/....jpg", "caption": "..."}   a picture from your home machine (a
+                                                             "page" card shows it big; he can click it open):
                                                              its path in your home workspace (a browser task's
                                                              picture_file, a screenshot your job saved)
           {"t": "web", "url": "windy:radar", "caption": "..."}   a LIVE page inside the card: "windy:radar" (also
