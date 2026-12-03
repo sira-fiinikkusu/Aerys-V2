@@ -111,6 +111,16 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              windy:rain, windy:wind, windy:temp, windy:clouds,
                                                              windy:satellite) is Windy's map of home, playing; or
                                                              any https page. Best on a "large" card.
+          {"t": "web", "html": "<style>..</style><div>..</div><script>..</script>"}   a page YOU write (up to
+                                                             200 KB): a timeline, a gauge, a custom chart, anything
+                                                             you can draw with HTML, CSS and JavaScript; it runs live
+                                                             in the card. Your colours are there as CSS variables:
+                                                             --ground --panel --raise --line --teal --gold --text
+                                                             --mute. Size it to the card (wide: ~730 x 180).
+          {"t": "value", "entity": "sensor.house_average_temp", "label": "house"}   a house value that keeps itself
+                                                             current (any Home Assistant entity)
+          {"t": "chart", "entity": "sensor.house_average_temp", "hours": 24, "label": "..."}   its recent history,
+                                                             drawn (numbers only; up to 48 hours)
           {"t": "live", "entity": "camera.radar_weather_gov", "caption": "..."}   weather.gov's radar image
         What it answers is which cards are on his screen now, or waiting there for him (nobody in the office: they
         stay up until he's back). Never say one is up unless it says so, and never that he's seen a waiting one.

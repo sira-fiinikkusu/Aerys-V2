@@ -270,3 +270,20 @@ def test_the_judge_sees_every_card_of_a_spread():
                                           {"title": "Live radar", "items": [{"t": "web", "url": "windy:radar"}]}]})
     assert line.startswith("put cards on his screen:") and "74°" in line and "Live radar" in line and "windy:radar" in line
 
+
+def test_she_can_put_up_her_own_page_and_live_house_values():
+    from aerys_v2.honesty_judge import WORDS
+
+    d = card(Desk()).description
+    for said in ('"html"', "--teal", '"value"', '"chart"', "keeps itself"):
+        assert said in d
+    desk = Desk()
+    page = "<div id=x>hi</div><script>document.getElementById('x').textContent='ok'</script>"
+    out = card(desk).invoke({"spread": [{"title": "Your day", "size": "wide", "items": [{"t": "web", "html": page}]},
+                                        {"title": "Inside", "items": [{"t": "value", "entity": "sensor.house_average_temp"},
+                                                                      {"t": "chart", "entity": "sensor.house_average_temp", "hours": 24}]}]})
+    assert out.startswith(SHOWN) and desk.posts[0][1]["card"]["items"][0]["html"] == page
+    line = WORDS["show_card"]({"spread": [{"title": "Your day", "items": [{"t": "web", "html": page}]},
+                                          {"title": "Inside", "items": [{"t": "value", "entity": "sensor.x"}, {"t": "chart", "entity": "sensor.x"}]}]})
+    assert "a page she wrote" in line and "live value of sensor.x" in line and "chart of sensor.x" in line
+
