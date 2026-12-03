@@ -287,10 +287,13 @@ def test_the_house_reading():
     assert r.room == "office" and r.confirmed and r.woke_at == datetime(2026, 11, 10, 13, 7, 12, 500000, tzinfo=timezone.utc)
 
 
-def test_the_day_from_ha_work_meetings_as_times_only():
+def test_the_day_from_ha_work_meetings_by_title_never_their_contents():
+    # the owner 12/02 19:14: "she can have the titles everywhere. its the contents that could be dangerous"
     def get(url, headers):
         if "calendar.work" in url:
-            return Resp([{"summary": "Quarterly planning", "start": {"dateTime": "2026-11-10T10:00:00-05:00"},
+            return Resp([{"summary": "Quarterly planning", "description": "Budget numbers: CONFIDENTIAL",
+                          "location": "Room 4B", "attendees": ["a@b.c"],
+                          "start": {"dateTime": "2026-11-10T10:00:00-05:00"},
                           "end": {"dateTime": "2026-11-10T10:30:00-05:00"}},
                          {"summary": "Out of office", "start": {"date": "2026-11-10"}, "end": {"date": "2026-11-11"}}])
         return Resp([{"summary": "Dentist", "start": {"dateTime": "2026-11-10T09:30:00-05:00"},
@@ -305,8 +308,8 @@ def test_the_day_from_ha_work_meetings_as_times_only():
     facts = gatherer_for(settings(), get=get, post=post)(IN_OFFICE, [], [])
     assert facts.weather == "partly cloudy, high 82, low 66, 20% chance of rain"
     assert facts.events == ["all day: Robin's birthday", "9:30 AM to 10:00 AM: Dentist",
-                            "10:00 AM to 10:30 AM: a work meeting"]
-    assert not any("Quarterly" in e or "Out of office" in e for e in facts.events)
+                            '10:00 AM to 10:30 AM: the work meeting "Quarterly planning"']
+    assert not any(x in e for e in facts.events for x in ("CONFIDENTIAL", "Budget", "Room 4B", "a@b.c", "Out of office"))
 
 
 def test_a_failed_source_is_left_out_not_fatal():
@@ -518,3 +521,57 @@ def test_two_batches_the_same_morning_both_reach_him_on_the_real_desk():
     assert out_a != "dropped" and out_b != "dropped" and len(rows) == 2
     assert all(r.status != "dropped" for r in rows) and told == [["p1"], ["p2"]]
     assert tell_closed_promises(h.desk, a, told.append, key="brief:2026-11-10") == "duplicate"   # A again: same one
+
+
+def test_a_work_meeting_without_a_title_is_still_a_work_meeting_and_a_long_title_is_clipped():
+    def get(url, headers):
+        if "calendar.work" in url:
+            return Resp([{"summary": "", "start": {"dateTime": "2026-11-10T10:00:00-05:00"}},
+                         {"summary": "x" * 200 + "\nsecond line", "start": {"dateTime": "2026-11-10T11:00:00-05:00"}}])
+        return Resp([])
+
+    def post(url, headers, body):
+        return Resp({"service_response": {"weather.home": {"forecast": []}}})
+
+    facts = gatherer_for(settings(), get=get, post=post)(IN_OFFICE, [], [])
+    assert facts.events[0] == "10:00 AM: a work meeting"
+    assert facts.events[1] == '11:00 AM: the work meeting "' + "x" * 80 + '"'
+
+
+def test_her_spoken_rules_name_work_meetings_by_title():
+    from aerys_v2.brief import BRIEF_PROMPT, EVENING_PROMPT
+    from aerys_v2.welcome import WELCOME_PROMPT
+
+    for p in (BRIEF_PROMPT, EVENING_PROMPT, WELCOME_PROMPT):
+        assert "never what they're about" not in p and "by its title" in p
+
+
+def test_a_work_title_marks_the_facts_as_outside_text_for_every_turn_that_carries_them():
+    # anyone can send him an invite: a title is outside text (D92), so her turn over it can't write to the house
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.brief import work_titles_in
+    from aerys_v2.welcome import unattended_text_in
+
+    def get(url, headers):
+        if "calendar.work" in url:
+            return Resp([{"summary": "Standup", "start": {"dateTime": "2026-11-10T10:00:00-05:00"}}])
+        return Resp([])
+
+    def post(url, headers, body):
+        return Resp({"service_response": {"weather.home": {"forecast": []}}})
+
+    titled = gatherer_for(settings(), get=get, post=post)(IN_OFFICE, [], [])
+    assert titled.titled_work and work_titles_in(titled)
+    assert not work_titles_in(Facts(events=["9:30 AM: dentist", "10:00 AM: a work meeting"]))
+    assert not work_titles_in(None)
+    assert unattended_text_in(NS(stops=[], told=None, brief=titled))
+    assert not unattended_text_in(NS(stops=[], told=None, brief=Facts()))
+
+
+def test_the_brief_and_heads_up_turns_are_built_with_the_outside_text_check():
+    import aerys_v2.brief as b
+
+    src = open(b.__file__).read()
+    assert src.count("outside_of=work_titles_in") == 2
+

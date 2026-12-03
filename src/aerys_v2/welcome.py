@@ -118,7 +118,7 @@ WELCOME_PROMPT = (
     "Never guess: if it isn't clear, just ask. Never pry, and it's fine if he doesn't say. If things came in while he was out, say so in a few "
     "words; the details are in his messages. If his morning brief is included, give it after the "
     "hello in two to four more short sentences: the weather, what's left on today's calendar "
-    "(work meetings: how many and when, never what they're about), anything that came in "
+    "(work meetings carry their titles: how many and when, and one by its title when it matters), anything that came in "
     "overnight. He's been up and out, so never talk as if he just woke up. Use ONLY the facts "
     "below (and what a look-up of one of his stops tells you) and never add any. Say times the way people say them (\"ten thirty\"). Nothing to read "
     "off a screen: no lists, no markdown, no emoji. Reply with ONLY what to say."
@@ -189,7 +189,10 @@ def unattended_text_in(facts) -> bool:
     """Whether her turn must run fenced (no house writes): the facts carry a map's place names (D92), or
     his own typed lines, which can hold text he pasted from anywhere. In a DM he is there to see what she
     does with it; here nobody is watching, so it counts like any outside read."""
-    return names_in(facts) or bool(getattr(facts, "told", None))
+    from aerys_v2.brief import work_titles_in
+
+    # ...or work meeting titles in the brief it carries (anyone can send him an invite; 12/02)
+    return names_in(facts) or bool(getattr(facts, "told", None)) or work_titles_in(getattr(facts, "brief", None))
 
 
 def names_in(facts) -> bool:

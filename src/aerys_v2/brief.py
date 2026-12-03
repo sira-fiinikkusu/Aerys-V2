@@ -13,7 +13,7 @@ Once a day, from START until CUTOFF (Eastern), when all of these hold:
      came on) or he's talked to her since START; from SOLO on, the room alone will do;
   3. nothing holds her voice (a meeting, a nap).
 She composes it from facts only (the day's weather, what's left on today's calendar with
-work meetings as times only, what she held or sent quietly overnight) and hands it to the
+work meetings by time and title only, what she held or sent quietly overnight) and hands it to the
 desk pinned to that room, outside the budget, carrying the items held overnight so they
 don't also go out one by one. If her words can't be had, a plain version goes. Past CUTOFF
 there's no brief; anything still held then goes on its own.
@@ -53,7 +53,7 @@ BRIEF_PROMPT = (
     "he's had coffee. Give him his morning brief out loud: two to five short sentences, warm, "
     "first person, your own voice, the most useful thing first. Use ONLY the facts below and "
     "never add any: no weather, plans or news that aren't listed. Say times the way people say "
-    "them (\"ten thirty\"). Work meetings: how many and when, never what they're about. If "
+    "them (\"ten thirty\"). Work meetings carry their titles: say how many and when, and name one by its title when it matters. If "
     "something came in overnight, say so in a few words; the details are in his messages. If "
     "nothing did, leave it out: don't say so. Each "
     "overnight note carries the time it happened: it is how things stood THEN, so say it as what "
@@ -87,7 +87,7 @@ class Reading:
 @dataclass
 class Facts:
     weather: str = ""
-    events: list = field(default_factory=list)    # "10:00 AM to 10:30 AM: a work meeting", ...
+    events: list = field(default_factory=list)    # '10:00 AM to 10:30 AM: the work meeting "Sprint review"', ...
     held: list = field(default_factory=list)      # Reach rows held overnight: the brief carries them
     quiet: list = field(default_factory=list)     # Reach rows already sent as quiet text overnight
     first_at: datetime | None = None              # the day's first timed event
@@ -96,6 +96,13 @@ class Facts:
     complete: bool = True                         # every source answered (else "quiet" may be a gap)
     promises: list = field(default_factory=list)  # #259: her open promises to him, newest first (<= 3)
     closed: list = field(default_factory=list)    # D101: closes he hasn't been told about: {"id", "text", "how"}
+    titled_work: bool = False                     # a work meeting's title is in events: outside text (anyone can send an invite)
+
+
+def work_titles_in(facts) -> bool:
+    """D92 applied to work meeting titles (12/02): anyone can send him an invite, so a title is outside text and
+    her turn over these facts runs as one that has read outside text (the wake fence refuses house writes)."""
+    return bool(getattr(facts, "titled_work", False))
 
 
 def _at(day: date, hour: int) -> datetime:
@@ -370,9 +377,9 @@ EVENING_PROMPT = (
     "TOMORROW, out loud: one to three short sentences, warm, first person, your own voice, the "
     "thing he'd most want to know first (an early start, something personal on the calendar, "
     "rain). Use ONLY the facts below and never add any. Say times the way people say them. Work "
-    "meetings: how many and when, never what they're about. Nothing to read off a screen: no "
+    "meetings carry their titles: how many and when, and one by its title when it matters. Nothing to read off a screen: no "
     "lists, no markdown, no emoji. If a card on his screen would back up what you say (tomorrow's "
-    "meetings as a list of times, a bit of the weather), you can put one up with show_card first; "
+    "meetings with their times and titles, a bit of the weather), you can put one up with show_card first; "
     "what you say stays the same. Reply with ONLY what to say."
 )
 
@@ -563,8 +570,8 @@ def _weather_line(forecast: dict) -> str:
 
 def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, list], Facts]:
     """The day's facts from HA: the daily forecast, and what's left on today's calendars.
-    Work calendars (owner_meeting_calendars) give times only; personal ones (brief_calendars)
-    give titles too. Each source fails open (logged) and the brief goes without it."""
+    Work calendars (owner_meeting_calendars) give times and the meeting's title, never its contents
+    (the owner 12/02); personal ones (brief_calendars) give titles too. Each source fails open (logged) and the brief goes without it."""
     import httpx
     from urllib.parse import urlencode
 
@@ -615,7 +622,12 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
                         raise ValueError("not an event")
                     start, start_day = _parse_when(ev.get("start"))
                     end_at, _ = _parse_when(ev.get("end"))
-                    title = "a work meeting" if entity in work else (str(ev.get("summary") or "").strip() or "something")
+                    # Work meetings carry their TITLE and nothing more (the owner 12/02 19:14: "she can have the titles
+                    # everywhere. its the contents that could be dangerous"): never the description, location,
+                    # attendees or links, which are never read here.
+                    summary = " ".join(str(ev.get("summary") or "").split())[:80]
+                    title = ((f'the work meeting "{summary}"' if summary else "a work meeting") if entity in work
+                             else (summary or "something"))
                     if start is None:
                         if start_day is not None and entity not in work:      # all-day: personal only
                             mine.append((datetime.combine(start_day, time(0), tzinfo=EASTERN), f"all day: {title}", True))
@@ -655,6 +667,7 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
         closed = closed_promises_for_brief(now) if day is None else []
         timed = [t for t, line, _ in found if not line.startswith("all day")]
         return Facts(weather=weather, events=[line for _, line, _ in found], held=held, quiet=quiet,
+                     titled_work=any('the work meeting "' in line for _, line, _ in found),
                      first_at=min(timed) if timed else None, personal=sum(1 for *_, mine in found if mine),
                      wet=wet, complete=not failed, promises=promised, closed=closed)
 
@@ -777,7 +790,7 @@ def evening_heads_up_for(settings, desk, *, action_graph=None) -> EveningHeadsUp
     log.info("evening heads-up armed | %s", "her own turn" if turn else "tool-free words (no wake graph)")
     return EveningHeadsUp(
         desk, read=reader_for(settings), gather=gatherer_for(settings),
-        compose=composer_for(settings, prompt=EVENING_PROMPT, text_of=evening_facts_text, turn=turn,
+        compose=composer_for(settings, prompt=EVENING_PROMPT, text_of=evening_facts_text, turn=turn, outside_of=work_titles_in,
                              kind="evening"), rooms=rooms,
         start_hour=int(getattr(settings, "evening_start_hour", 19)),
         quiet_start_hour=int(getattr(settings, "owner_quiet_start_hour", 21)))
@@ -816,7 +829,7 @@ def morning_brief_for(settings, desk, *, replied_since=None, action_graph=None) 
     log.info("morning brief armed | %s", "her own turn" if turn else "tool-free words (no wake graph)")
     return MorningBrief(
         desk, read=reader_for(settings), gather=gatherer_for(settings),
-        compose=composer_for(settings, turn=turn, kind="brief"), promises_told=promises_told_for(settings),
+        compose=composer_for(settings, turn=turn, kind="brief", outside_of=work_titles_in), promises_told=promises_told_for(settings),
         replied_since=replied_since or getattr(desk, "replied_since", None), room=room,
         start_hour=int(getattr(settings, "brief_start_hour", 5)),
         solo_hour=int(getattr(settings, "brief_solo_hour", 8)),

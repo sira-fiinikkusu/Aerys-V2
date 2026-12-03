@@ -148,7 +148,7 @@ def test_the_gatherer_reads_tomorrow_by_date():
 
     facts = gatherer_for(settings(), get=get, post=post)(EVENING, [], [], day=datetime(2026, 11, 10).date())
     assert facts.weather == "rain, high 75, low 66" and facts.wet
-    assert facts.events == ["8:30 AM to 9:00 AM: a work meeting", "2:00 PM to 3:00 PM: Dentist"]
+    assert facts.events == ['8:30 AM to 9:00 AM: the work meeting "Standup"', "2:00 PM to 3:00 PM: Dentist"]
     assert facts.first_at == TOMORROW_EARLY and facts.personal == 1
     assert all("start=2026-11-10T00%3A00%3A00-05%3A00" in u for u in seen["urls"])     # all of tomorrow
     assert worth_saying(facts)

@@ -536,7 +536,7 @@ class Settings(BaseSettings):
     # brief_cutoff_hour Eastern; before brief_solo_hour it also needs proof he's up: one of
     # brief_wake_entities moved this morning (an automation's last run, or a sensor that's on
     # and came on), or he talked to her. brief_calendars: personal calendars (titles spoken);
-    # the work ones are owner_meeting_calendars (times only). Entity ids stay in the
+    # the work ones are owner_meeting_calendars (times and titles, never contents). Entity ids stay in the
     # environment. Off unless morning_brief is true.
     morning_brief: bool = False
     # D100 (Chris 11/25 12:48, "yes to both Tidy and Reflect"): her sleep, nightly at 03:30 Eastern in the
