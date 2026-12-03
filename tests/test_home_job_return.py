@@ -18,7 +18,7 @@ from langchain_core.tools import tool
 from aerys_v2.factory import build_action_graph
 from aerys_v2.hands_gate import MESSAGE
 from aerys_v2.home_jobs import MemoryHomeTaskLedger
-from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, return_note, NOT_SENT_BACK, RETURN_SPOKEN, RETURN_TEXT, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
+from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, RETURN_SHOW, return_note, NOT_SENT_BACK, RETURN_SPOKEN, RETURN_TEXT, REWRITE_ASK, REWRITE_LOST, REWRITE_MARK, REWRITE_WAIT, SENT_BACK,
                                    SENT_BACK_LOST, WITHHELD, Job, Notice, Returns, plain_task, return_turn_for,
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
@@ -485,7 +485,7 @@ def test_her_turn_has_his_conversation_in_front_of_her_and_the_report_as_its_inp
     assert his.read == [f"person:{OWNER}"]
     assert [m.content for m in seen["messages"][:2]] == [m.content for m in EARLIER]     # what he and she said
     current = seen["messages"][-1]
-    assert isinstance(current, HumanMessage) and current.content.startswith(return_note(None) + RETURN_SPOKEN + DATA_ONLY)
+    assert isinstance(current, HumanMessage) and current.content.startswith(return_note(None) + RETURN_SPOKEN + RETURN_SHOW + DATA_ONLY)
     assert "Find the cheapest flight to Denver" in current.content and "$212" in current.content
     conf = seen["config"]["configurable"]
     assert conf["thread_id"] == "home-return:run-7" and conf["identity"] == return_identity(OWNER)
@@ -1032,3 +1032,11 @@ def test_a_missing_score_on_the_return_questions_is_unavailable_never_a_pass():
 
     verdict = HonestyJudge(FakeJev([{"own_shown": MISSING}])).returned("job", FIRST, [])
     assert verdict.outcome == UNAVAILABLE
+
+
+
+def test_a_finished_browser_job_leans_toward_showing_its_end_picture():
+    # Chris 12/03 09:35: her Wordle report named its end picture, but no card came up: the return turn was never told.
+    flat = " ".join(RETURN_SHOW.split())
+    assert "picture_file" in flat and '"file": <that path>' in flat and "show_card" in flat
+    assert "never required" in flat and "what you say stays the same" in flat

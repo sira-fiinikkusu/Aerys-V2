@@ -142,6 +142,12 @@ RETURN_SPOKEN = ("How this reaches him: your reply may be said aloud in the room
                  "screen. Keep it to two or three plain sentences: no lists, no markdown, no emoji.\n")
 RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Keep "
                "it short; plain sentences.\n")
+#: Chris 12/02 23:45 "if she completes a browser task I'd like to see it"; 12/03 09:03 "err on the side of more ...
+#: the 'i wanna show you' kinda energy". The report's end picture can go on his screen (show_card's "file" piece).
+RETURN_SHOW = ("If the report names an end picture (picture_file, a path like .tmp/browse/...-end.jpg) and he'd "
+               "want to see how it ended, lean toward showing him: put it up with show_card first, a picture "
+               "piece {\"t\": \"picture\", \"file\": <that path>} on a \"large\" card. It's never required; "
+               "what you say stays the same.\n")
 #: How much of a report she is given, and so how much is screened: the screen reads exactly this text.
 RETURN_REPORT_CHARS = 6000
 #: How long her turn may take before the old line goes instead (nobody is standing waiting).
@@ -1006,7 +1012,7 @@ def return_turn_for(settings, chat_graph, action_graph, ledger=None) -> Callable
 
         thread = f"home-return:{notice.run_id}"
         left = open_follow_ups(ledger, str(owner), notice, thread)
-        note = (return_note(left) + (RETURN_SPOKEN if spoken else RETURN_TEXT) + DATA_ONLY
+        note = (return_note(left) + (RETURN_SPOKEN if spoken else RETURN_TEXT) + RETURN_SHOW + DATA_ONLY
                 + f"The job he gave you: {clip(job.task, TASK_CHARS) or '(not recorded)'}\n"
                 + f"Your home body's report:\n{report}")
         box: dict = {}
