@@ -240,7 +240,7 @@ def test_a_spread_that_partly_goes_up_says_which_did_and_which_didnt():
                 return httpx.Response(400, json={})
             return httpx.Response(200, json={"shown": True, "here": True})
 
-    out = card(Half()).invoke({"spread": [{"title": "A"}, {"title": "B", "items": [{"t": "nope"}]}, {"title": "C"}]})
+    out = card(Half()).invoke({"spread": [{"title": "A"}, {"title": "B", "items": [{"t": "line", "text": "x"}]}, {"title": "C"}]})
     assert out.startswith(f"{SHOWN}: A, C.") and "Not shown: B" in out
     assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
 
@@ -286,4 +286,10 @@ def test_she_can_put_up_her_own_page_and_live_house_values():
     line = WORDS["show_card"]({"spread": [{"title": "Your day", "items": [{"t": "web", "html": page}]},
                                           {"title": "Inside", "items": [{"t": "value", "entity": "sensor.x"}, {"t": "chart", "entity": "sensor.x"}]}]})
     assert "a page she wrote" in line and "live value of sensor.x" in line and "chart of sensor.x" in line
+
+
+def test_a_piece_his_desktop_doesnt_know_is_refused_so_she_can_redo_it():
+    desk = Desk()
+    out = card(desk).invoke({"spread": [{"title": "Tomorrow", "items": [{"time": "9:00", "text": "Standup"}]}, {"title": "Inside"}]})
+    assert out.startswith("Not done:") and "piece 1" in out and '"t"' in out and "web" in out and desk.posts == []
 

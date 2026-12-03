@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 
 SIZES = ("pill", "small", "medium", "tall", "wide", "large")
 PLACES = ("left", "right", "center", "auto")
+PIECES = ("line", "list", "check", "big", "hours", "button", "picture", "web", "value", "chart", "live")
 IMPORTANCE = ("quiet", "normal", "needs_you")
 SHOWN = "On his screen now"
 WAITING = "Waiting on his office screen"
@@ -59,6 +60,12 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         if not isinstance(c, dict):
             return "a card must be an object"
         pieces = c.get("items") if isinstance(c.get("items"), list) else []
+        # a piece his desktop doesn't know would be dropped there and the card go up emptier than she meant: say so
+        # now, so she can redo it (12/02: her model once wrote a timeline as {"time", "text"} pieces)
+        for n, it in enumerate(pieces[:8], 1):
+            if not isinstance(it, dict) or it.get("t") not in PIECES:
+                return (f"piece {n} of \"{str(c.get('title') or 'a card')[:40]}\" isn't one I know: every piece needs \"t\", one of "
+                        + ", ".join(PIECES) + " (for a timeline, write it as a page: {\"t\": \"web\", \"html\": ...})")
         stay = c.get("stay")
         if isinstance(stay, str) and stay.strip().isdigit():
             stay = int(stay.strip())
