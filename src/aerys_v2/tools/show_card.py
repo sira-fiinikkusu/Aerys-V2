@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 SIZES = ("pill", "small", "medium", "tall", "wide", "large")
 PLACES = ("left", "right", "center", "auto")
-PIECES = ("line", "list", "check", "big", "hours", "button", "picture", "web", "value", "chart", "live")
+PIECES = ("line", "list", "check", "big", "hours", "button", "picture", "web", "value", "chart", "live", "timeline")
 IMPORTANCE = ("quiet", "normal", "needs_you")
 SHOWN = "On his screen now"
 WAITING = "Waiting on his office screen"
@@ -89,8 +89,12 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         the live radar, the hours), today laid out, a picture of what you're talking about, a checklist he ticks.
         There's no limit on how many: each area holds what fits, and its oldest card folds to a small pill he can
         reopen when you need the room.
-        Reach for the strongest form for what it is, not a plain list: a day is a timeline (a page you write), a
-        reading from the house is a live value, a trend is a chart, the weather is a spread with the live radar.
+        Reach for the strongest form for what it is, not a plain list: a day is a timeline piece, a reading from
+        the house is a live value, a trend is a chart, the weather is a spread with the live radar. For example,
+        "show me the weather": spread = [{"title": "Now", "place": "left", "size": "medium", "items": [{"t": "big",
+        "value": "74°", "label": "clear"}, {"t": "line", "text": "..."}]}, {"title": "Radar", "place": "right",
+        "size": "large", "items": [{"t": "web", "url": "windy:radar"}]}, {"title": "Hour by hour", "place": "center",
+        "size": "wide", "items": [{"t": "hours", "points": [...]}]}].
 
         One card: title, items, size, importance, label, key, place, stay (below).
         Several that belong together (a spread): spread = [card, card, ...], each with the same fields; they rise
@@ -129,6 +133,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              word must be readable from his chair: text 12 px or
                                                              more, never clipped; when a name doesn't fit inside a
                                                              short block, label it beside or under it.
+          {"t": "timeline", "events": [{"start": "9:00", "end": "9:30", "title": "Standup"}, {"start": "4:30 PM",
+                   "end": "5:15 PM", "title": "Dentist", "gold": true}]}   a day drawn as a timeline, every name
+                                                             readable (best on a "wide" card); gold marks what matters
           {"t": "value", "entity": "sensor.house_average_temp", "label": "house"}   a house value that keeps itself
                                                              current (any Home Assistant entity)
           {"t": "chart", "entity": "sensor.house_average_temp", "hours": 24, "label": "..."}   its recent history,

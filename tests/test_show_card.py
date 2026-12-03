@@ -308,3 +308,15 @@ def test_a_long_first_card_never_hides_the_others_from_the_judge():
                                           {"title": "Partly cloudy, 69 to 85°", "items": [{"t": "line", "text": "Low 69"}]}]})
     assert len(line) <= MAX_DID and '"Tomorrow, Thu Dec 3"; "Partly cloudy, 69 to 85°"' in line
 
+
+def test_a_day_as_a_timeline_and_a_worked_weather_example():
+    from aerys_v2.honesty_judge import WORDS
+
+    d = card(Desk()).description
+    assert '"timeline"' in d and "windy:radar" in d and '"show me the weather"' in d
+    desk = Desk()
+    tl = {"t": "timeline", "events": [{"start": "9:00", "end": "9:30", "title": "Standup"}, {"start": "4:30 PM", "title": "Dentist", "gold": True}]}
+    assert card(desk).invoke({"title": "Tomorrow", "size": "wide", "items": [tl]}).startswith(SHOWN)
+    assert desk.posts[0][1]["card"]["items"][0] == tl
+    assert "timeline: 9:00 Standup, 4:30 PM Dentist" in WORDS["show_card"]({"title": "Tomorrow", "items": [tl]})
+
