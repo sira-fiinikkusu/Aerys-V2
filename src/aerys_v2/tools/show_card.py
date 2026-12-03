@@ -82,6 +82,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         the live radar, the hours), today laid out, a picture of what you're talking about, a checklist he ticks.
         There's no limit on how many: each area holds what fits, and its oldest card folds to a small pill he can
         reopen when you need the room.
+        Reach for the strongest form for what it is, not a plain list: a day is a timeline (a page you write), a
+        reading from the house is a live value, a trend is a chart, the weather is a spread with the live radar.
 
         One card: title, items, size, importance, label, key, place, stay (below).
         Several that belong together (a spread): spread = [card, card, ...], each with the same fields; they rise
