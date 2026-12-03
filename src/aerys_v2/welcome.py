@@ -189,10 +189,7 @@ def unattended_text_in(facts) -> bool:
     """Whether her turn must run fenced (no house writes): the facts carry a map's place names (D92), or
     his own typed lines, which can hold text he pasted from anywhere. In a DM he is there to see what she
     does with it; here nobody is watching, so it counts like any outside read."""
-    from aerys_v2.brief import work_titles_in
-
-    # ...or work meeting titles in the brief it carries (anyone can send him an invite; 12/02)
-    return names_in(facts) or bool(getattr(facts, "told", None)) or work_titles_in(getattr(facts, "brief", None))
+    return names_in(facts) or bool(getattr(facts, "told", None))
 
 
 def names_in(facts) -> bool:

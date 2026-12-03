@@ -546,32 +546,10 @@ def test_her_spoken_rules_name_work_meetings_by_title():
         assert "never what they're about" not in p and "by its title" in p
 
 
-def test_a_work_title_marks_the_facts_as_outside_text_for_every_turn_that_carries_them():
-    # anyone can send him an invite: a title is outside text (D92), so her turn over it can't write to the house
-    from types import SimpleNamespace as NS
 
-    from aerys_v2.brief import work_titles_in
-    from aerys_v2.welcome import unattended_text_in
-
-    def get(url, headers):
-        if "calendar.work" in url:
-            return Resp([{"summary": "Standup", "start": {"dateTime": "2026-11-10T10:00:00-05:00"}}])
-        return Resp([])
-
-    def post(url, headers, body):
-        return Resp({"service_response": {"weather.home": {"forecast": []}}})
-
-    titled = gatherer_for(settings(), get=get, post=post)(IN_OFFICE, [], [])
-    assert titled.titled_work and work_titles_in(titled)
-    assert not work_titles_in(Facts(events=["9:30 AM: dentist", "10:00 AM: a work meeting"]))
-    assert not work_titles_in(None)
-    assert unattended_text_in(NS(stops=[], told=None, brief=titled))
-    assert not unattended_text_in(NS(stops=[], told=None, brief=Facts()))
-
-
-def test_the_brief_and_heads_up_turns_are_built_with_the_outside_text_check():
+def test_work_titles_never_fence_her_turn():
+    # the owner 12/02 19:23: "she shouldnt be gated by this" (Kael had counted titles as outside text)
     import aerys_v2.brief as b
 
-    src = open(b.__file__).read()
-    assert src.count("outside_of=work_titles_in") == 2
+    assert "work_titles_in" not in open(b.__file__).read() and not hasattr(b.Facts(), "titled_work")
 

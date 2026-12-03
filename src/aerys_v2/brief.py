@@ -96,13 +96,6 @@ class Facts:
     complete: bool = True                         # every source answered (else "quiet" may be a gap)
     promises: list = field(default_factory=list)  # #259: her open promises to him, newest first (<= 3)
     closed: list = field(default_factory=list)    # D101: closes he hasn't been told about: {"id", "text", "how"}
-    titled_work: bool = False                     # a work meeting's title is in events: outside text (anyone can send an invite)
-
-
-def work_titles_in(facts) -> bool:
-    """D92 applied to work meeting titles (12/02): anyone can send him an invite, so a title is outside text and
-    her turn over these facts runs as one that has read outside text (the wake fence refuses house writes)."""
-    return bool(getattr(facts, "titled_work", False))
 
 
 def _at(day: date, hour: int) -> datetime:
@@ -667,7 +660,6 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
         closed = closed_promises_for_brief(now) if day is None else []
         timed = [t for t, line, _ in found if not line.startswith("all day")]
         return Facts(weather=weather, events=[line for _, line, _ in found], held=held, quiet=quiet,
-                     titled_work=any('the work meeting "' in line for _, line, _ in found),
                      first_at=min(timed) if timed else None, personal=sum(1 for *_, mine in found if mine),
                      wet=wet, complete=not failed, promises=promised, closed=closed)
 
@@ -790,7 +782,7 @@ def evening_heads_up_for(settings, desk, *, action_graph=None) -> EveningHeadsUp
     log.info("evening heads-up armed | %s", "her own turn" if turn else "tool-free words (no wake graph)")
     return EveningHeadsUp(
         desk, read=reader_for(settings), gather=gatherer_for(settings),
-        compose=composer_for(settings, prompt=EVENING_PROMPT, text_of=evening_facts_text, turn=turn, outside_of=work_titles_in,
+        compose=composer_for(settings, prompt=EVENING_PROMPT, text_of=evening_facts_text, turn=turn,
                              kind="evening"), rooms=rooms,
         start_hour=int(getattr(settings, "evening_start_hour", 19)),
         quiet_start_hour=int(getattr(settings, "owner_quiet_start_hour", 21)))
@@ -829,7 +821,7 @@ def morning_brief_for(settings, desk, *, replied_since=None, action_graph=None) 
     log.info("morning brief armed | %s", "her own turn" if turn else "tool-free words (no wake graph)")
     return MorningBrief(
         desk, read=reader_for(settings), gather=gatherer_for(settings),
-        compose=composer_for(settings, turn=turn, kind="brief", outside_of=work_titles_in), promises_told=promises_told_for(settings),
+        compose=composer_for(settings, turn=turn, kind="brief"), promises_told=promises_told_for(settings),
         replied_since=replied_since or getattr(desk, "replied_since", None), room=room,
         start_hour=int(getattr(settings, "brief_start_hour", 5)),
         solo_hour=int(getattr(settings, "brief_solo_hour", 8)),
