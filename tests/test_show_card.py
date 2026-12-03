@@ -275,7 +275,7 @@ def test_she_can_put_up_her_own_page_and_live_house_values():
     from aerys_v2.honesty_judge import WORDS
 
     d = card(Desk()).description
-    for said in ('"html"', "--teal", '"value"', '"chart"', "keeps itself", "strongest form"):
+    for said in ('"html"', "--teal", '"value"', '"chart"', "keeps itself", "strongest form", "never clipped"):
         assert said in d
     desk = Desk()
     page = "<div id=x>hi</div><script>document.getElementById('x').textContent='ok'</script>"

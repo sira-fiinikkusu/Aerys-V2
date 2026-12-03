@@ -125,7 +125,10 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              you can draw with HTML, CSS and JavaScript; it runs live
                                                              in the card. Your colours are there as CSS variables:
                                                              --ground --panel --raise --line --teal --gold --text
-                                                             --mute. Size it to the card (wide: ~730 x 180).
+                                                             --mute. Size it to the card (wide: ~730 x 180). Every
+                                                             word must be readable from his chair: text 12 px or
+                                                             more, never clipped; when a name doesn't fit inside a
+                                                             short block, label it beside or under it.
           {"t": "value", "entity": "sensor.house_average_temp", "label": "house"}   a house value that keeps itself
                                                              current (any Home Assistant entity)
           {"t": "chart", "entity": "sensor.house_average_temp", "hours": 24, "label": "..."}   its recent history,
