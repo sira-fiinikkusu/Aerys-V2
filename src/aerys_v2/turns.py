@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -300,6 +301,10 @@ def is_repair_receipt(message, invalid_ids: set) -> bool:
     return getattr(message, "type", "") == "tool" and getattr(message, "tool_call_id", None) in invalid_ids
 
 
+#: show_card's own answer when cards went up (tools/show_card.SHOWN / WAITING): "On his screen now (2 cards): ..."
+_CARDS_UP = re.compile(r"^(On his screen now|Waiting on his office screen) \((\d+) cards?\)")
+
+
 def extract_tool_calls(messages: list) -> list[dict]:
     """Structured per-tool record from an action subgraph's message list.
 
@@ -340,6 +345,14 @@ def extract_tool_calls(messages: list) -> list[dict]:
             name = "unknown"
         error_class = classify_tool_result(content, getattr(m, "status", None))
         call = {"name": name, "ok": error_class is None, "error_class": error_class}
+        # 12/03: how many cards a show_card call put up, from its own answer (one call can carry a spread). Her
+        # nightly reflection reads only these receipts; with the name alone it judged "both cards are up" invented.
+        if name == "show_card" and error_class is None:
+            got = _CARDS_UP.match(content)
+            if got:
+                call["cards"] = int(got.group(2))
+                if got.group(1).startswith("Waiting"):
+                    call["waiting"] = True
         # G5: why a reach-out was let through (outside_guard writes it on the receipt); absent otherwise.
         basis = (getattr(m, "response_metadata", None) or {}).get("basis")
         if isinstance(basis, str) and basis:
