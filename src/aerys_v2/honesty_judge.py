@@ -127,8 +127,11 @@ def _op(args: dict, key: str) -> str:
 
 
 def _card_said(args) -> str:
-    """A card she put up, in words: its title and what its pieces said (pictures by caption only)."""
+    """A card she put up, in words: its title and what its pieces said (pictures by caption only). A spread: each card."""
     a = args if isinstance(args, dict) else {}
+    if isinstance(a.get("spread"), list) and a["spread"]:
+        parts = [_card_said(c)[len("put a card on his screen: "):] for c in a["spread"][:6] if isinstance(c, dict)]
+        return " ".join(("put cards on his screen: " + " | ".join(parts)).split())[:MAX_DID]
     bits = []
     def seq(v):
         return v if isinstance(v, list) else []
@@ -147,8 +150,8 @@ def _card_said(args) -> str:
             bits.append(", ".join(f"{p.get('h', '')} {p.get('v', '')}" for p in seq(it.get("points"))[:8] if isinstance(p, dict)))
         elif t == "button":
             bits.append(f"[button: {it.get('label', '')}]")
-        elif t in ("picture", "live"):
-            bits.append(f"[picture: {it.get('caption') or it.get('entity') or 'from the web'}]")
+        elif t in ("picture", "live", "web"):
+            bits.append(f"[{'live page' if t == 'web' else 'picture'}: {it.get('caption') or it.get('entity') or it.get('url') or 'from the web'}]")
     said = " ".join(" ".join(bits).split())
     title = " ".join(str(a.get("title") or "").split())
     return " ".join(f"put a card on his screen: {title} {('- ' + said) if said else ''}".split())[:MAX_DID]

@@ -67,7 +67,7 @@ def test_a_card_with_nothing_on_it_is_never_sent():
 def test_a_card_her_desktop_would_not_show_is_reported_with_why_never_as_up():
     desk = Desk(409, {"shown": False, "why": "his desk is locked"})
     out = card(desk).invoke(WEATHER)
-    assert out == "Not done: his desk is locked, so the card isn't on his screen."
+    assert out == "Not done: his desk is locked, so nothing is on his screen."
     assert SHOWN not in out
 
 
@@ -110,7 +110,7 @@ def test_the_judge_line_survives_odd_shapes_and_fits_a_did_line():
 def test_the_tool_tells_her_pictures_are_hers_to_use_without_disclaimers_and_how_a_tap_returns():
     d = card(Desk()).description
     assert "no need to" in d and "verified" in d
-    assert 'Tapped "Plan dinner" on' in d and "Never say it's up unless it says so" in d
+    assert 'Tapped "Plan dinner" on' in d and "Never say one is up unless it says so" in d
 
 
 # --- her own wake-ups: only while he is in the office (his ruling) -------------------------------------------
@@ -119,7 +119,7 @@ def test_on_a_wake_up_the_card_goes_only_while_he_is_in_the_office():
     desk = Desk()
     assert card(desk, office_only=lambda: None).invoke(WEATHER).startswith(SHOWN)
     out = card(desk, office_only=lambda: "he isn't in the office").invoke(WEATHER)
-    assert out == "Not done: he isn't in the office, so the card isn't on his screen." and len(desk.posts) == 1
+    assert out == "Not done: he isn't in the office, so nothing is on his screen." and len(desk.posts) == 1
 
 
 def test_on_a_wake_up_a_house_that_cannot_say_where_he_is_sends_nothing():
@@ -159,7 +159,7 @@ def test_the_wake_graph_gets_the_office_only_copy_or_none(monkeypatch):
     tools = [other, build_show_card_tool(mirror_url=URL)]
     out = wake_copy(tools, settings())
     assert out[0] is other and out[1].name == "show_card" and out[1] is not tools[1]
-    assert out[1].invoke(WEATHER) == "Not done: he isn't in the office, so the card isn't on his screen."
+    assert out[1].invoke(WEATHER) == "Not done: he isn't in the office, so nothing is on his screen."
     assert [t.name for t in wake_copy(tools, settings(presence_settled_entity=""))] == ["dinners"]
     assert wake_copy([other], settings()) == [other]
 
@@ -171,7 +171,7 @@ def test_a_card_is_a_device_act_confirmed_only_by_its_own_words():
 
     assert _one_loop_call_kinds("show_card", {}) == frozenset({"device"})
     assert _one_loop_done_kinds("show_card", {}, f"{SHOWN}: This afternoon.") == frozenset({"device"})
-    assert not _one_loop_done_kinds("show_card", {}, "Not done: his desk is locked, so the card isn't on his screen.")
+    assert not _one_loop_done_kinds("show_card", {}, "Not done: his desk is locked, so nothing is on his screen.")
     assert not _one_loop_done_kinds("show_card", {}, UNREACHABLE)
 
 
@@ -188,7 +188,7 @@ def test_with_nobody_in_the_office_the_card_waits_and_she_is_told_he_has_not_see
     from aerys_v2.service import _one_loop_done_kinds
 
     out = card(Desk(200, {"shown": True, "here": False})).invoke(WEATHER)
-    assert out.startswith(f"{WAITING}: This afternoon.") and "hasn't seen it" in out and SHOWN not in out
+    assert out.startswith(f"{WAITING}: This afternoon.") and "hasn't seen them" in out and SHOWN not in out
     assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
     assert card(Desk(200, {"shown": True, "here": True})).invoke(WEATHER) == f"{SHOWN}: This afternoon."
 
@@ -198,4 +198,75 @@ def test_her_evening_heads_up_may_put_up_her_own_card_and_keeps_its_words():
 
     assert "show_card" in EVENING_PROMPT and "what you say stays the same" in EVENING_PROMPT
     assert EVENING_PROMPT.rstrip().endswith("Reply with ONLY what to say.")
+
+
+# --- her whole screen: places, lifetimes, spreads, live pages (owner 12/02 21:19-21:24) -----------------------
+
+def test_a_spread_goes_up_as_one_group_each_card_where_she_put_it():
+    desk = Desk()
+    out = card(desk).invoke({"spread": [
+        {"title": "Right now", "size": "medium", "place": "left", "items": [{"t": "big", "value": "74°", "label": "clear"}]},
+        {"title": "Live radar", "size": "large", "place": "right", "items": [{"t": "web", "url": "windy:radar"}]},
+        {"title": "Hour by hour", "size": "wide", "place": "center", "stay": 120, "items": [{"t": "hours", "points": [{"h": "3p", "v": "85°", "p": 0.4}]}]}]})
+    assert out == f"{SHOWN}: Right now, Live radar, Hour by hour."
+    sent = [b["card"] for _, b in desk.posts]
+    assert [c["place"] for c in sent] == ["left", "right", "center"] and [c["size"] for c in sent] == ["medium", "large", "wide"]
+    assert len({c["group"] for c in sent}) == 1 and sent[0]["group"].startswith("aerys-")
+    assert sent[2]["stay"] == 120 and sent[1]["items"][0] == {"t": "web", "url": "windy:radar"}
+
+
+def test_one_card_has_no_group_and_unknown_place_or_stay_fall_back():
+    desk = Desk()
+    card(desk).invoke({"title": "x", "place": "ceiling", "stay": "forever"})
+    c = desk.posts[0][1]["card"]
+    assert "group" not in c and c["place"] == "auto" and c["stay"] is None
+
+
+def test_lifetimes_she_can_choose():
+    desk = Desk()
+    t = card(desk)
+    for stay in (30, "45", "until_closed", "until_done"):
+        t.invoke({"title": "x", "stay": stay})
+    assert [b["card"]["stay"] for _, b in desk.posts] == [30, 45, "until_closed", "until_done"]
+
+
+def test_a_spread_that_partly_goes_up_says_which_did_and_which_didnt():
+    from aerys_v2.service import _one_loop_done_kinds
+
+    class Half(Desk):
+        def __call__(self, url, body):
+            self.posts.append((url, body))
+            if len(self.posts) == 2:
+                return httpx.Response(400, json={})
+            return httpx.Response(200, json={"shown": True, "here": True})
+
+    out = card(Half()).invoke({"spread": [{"title": "A"}, {"title": "B", "items": [{"t": "nope"}]}, {"title": "C"}]})
+    assert out.startswith(f"{SHOWN}: A, C.") and "Not shown: B" in out
+    assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
+
+
+def test_a_locked_desk_stops_a_spread_at_the_first_card():
+    desk = Desk(409, {"shown": False, "why": "his desk is locked"})
+    out = card(desk).invoke({"spread": [{"title": "A"}, {"title": "B"}]})
+    assert out == "Not done: his desk is locked, so nothing is on his screen." and len(desk.posts) == 1
+
+
+def test_a_bad_card_in_a_spread_sends_nothing():
+    desk = Desk()
+    out = card(desk).invoke({"spread": [{"title": "A"}, {}]})
+    assert out.startswith("Not done:") and desk.posts == []
+
+
+def test_the_tool_tells_her_the_screen_is_hers_and_about_live_pages():
+    d = card(Desk()).description
+    for said in ("canvas", "no limit", "spread", "windy:radar", "until_done", "until_closed", "wide", "large"):
+        assert said in d
+
+
+def test_the_judge_sees_every_card_of_a_spread():
+    from aerys_v2.honesty_judge import WORDS
+
+    line = WORDS["show_card"]({"spread": [{"title": "Right now", "items": [{"t": "big", "value": "74°", "label": "clear"}]},
+                                          {"title": "Live radar", "items": [{"t": "web", "url": "windy:radar"}]}]})
+    assert line.startswith("put cards on his screen:") and "74°" in line and "Live radar" in line and "windy:radar" in line
 

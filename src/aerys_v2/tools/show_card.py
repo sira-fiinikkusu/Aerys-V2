@@ -26,7 +26,8 @@ from langchain_core.tools import tool
 
 log = logging.getLogger(__name__)
 
-SIZES = ("pill", "small", "medium", "tall")
+SIZES = ("pill", "small", "medium", "tall", "wide", "large")
+PLACES = ("left", "right", "center", "auto")
 IMPORTANCE = ("quiet", "normal", "needs_you")
 SHOWN = "On his screen now"
 WAITING = "Waiting on his office screen"
@@ -53,44 +54,80 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
             return post(mirror_url, body)
         return httpx.post(mirror_url, json=body, timeout=4.0)
 
+    def _one(c: dict) -> dict | str:
+        """A card from her arguments, bounded; or why it can't be one."""
+        if not isinstance(c, dict):
+            return "a card must be an object"
+        pieces = c.get("items") if isinstance(c.get("items"), list) else []
+        stay = c.get("stay")
+        if isinstance(stay, str) and stay.strip().isdigit():
+            stay = int(stay.strip())
+        card = {"id": (str(c.get("key") or "").strip()[:60] or f"aerys-{uuid.uuid4().hex[:10]}"),
+                "size": c.get("size") if c.get("size") in SIZES else "small",
+                "importance": c.get("importance") if c.get("importance") in IMPORTANCE else "normal",
+                "place": c.get("place") if c.get("place") in PLACES else "auto",
+                "stay": stay if (isinstance(stay, int) and not isinstance(stay, bool) and stay > 0) or stay in ("until_closed", "until_done") else None,
+                "from": str(c.get("label") or "").strip()[:40], "title": str(c.get("title") or "").strip()[:80], "items": pieces[:8]}
+        if not card["title"] and not card["items"]:
+            return "a card needs a title or at least one piece"
+        return card
+
     @tool
     def show_card(title: str = "", items: list[dict] | None = None, size: str = "small", importance: str = "normal",
-                  label: str = "", key: str = "") -> str:
-        """Put a card on Chris's desktop: it rises out of your core on your screen in his office. Yours to use
-        whenever a card shows something better than words alone, and as you like: the weather for this afternoon
-        with the hours strip, a picture of the thing you're talking about, the plan for tonight with a button,
-        a checklist, the radar. Several cards can be up at once (three at most; the oldest makes room).
+                  label: str = "", key: str = "", place: str = "auto", stay: int | str | None = None,
+                  spread: list[dict] | None = None) -> str:
+        """Put cards on Chris's desktop. His bottom screen is your canvas, all of it: the left side under your
+        window, the right side under Kael's, and the band under your hands. Cards rise out of your core. Use them
+        whenever seeing it beats hearing it, as freely as you like, and make them rich: the weather as a spread (now,
+        the live radar, the hours), today laid out, a picture of what you're talking about, a checklist he ticks.
+        There's no limit on how many: each area holds what fits, and its oldest card folds to a small pill he can
+        reopen when you need the room.
 
-        title: the card's heading (short).
-        label: a small word above the title, like "weather" or "tonight" (optional).
-        size: "pill" (one line, no pieces), "small", "medium" or "tall" (more room for a picture or a long list).
-        importance: "quiet" (leaves after 20 s), "normal" (90 s) or "needs_you" (gold edge, stays until he closes
-        it). The mouse on a card keeps it up.
-        key: optional; a card with the same key replaces the one already up (update instead of stacking).
+        One card: title, items, size, importance, label, key, place, stay (below).
+        Several that belong together (a spread): spread = [card, card, ...], each with the same fields; they rise
+        together, the first one leading. Put each part where it reads best, e.g. the weather: the big "now" card
+        left, the radar large on the right, the hour-by-hour strip wide in the center.
+
+        title: the heading (short). label: a small word above it ("weather", "tonight").
+        size: "pill" (one line), "small", "medium", "tall", "wide" (a strip across the band under your hands, for
+        hours, timelines, charts) or "large" (room for a live map or a big picture).
+        place: "left", "right", "center" (under your hands) or "auto".
+        stay: how long it stays, by what it is: seconds (a quick answer: 30), "until_closed" (something he should
+        deal with), or "until_done" (a checklist: it goes when every item is ticked). Left out: by importance.
+        importance: "quiet", "normal" or "needs_you" (gold edge, stays until he closes it).
+        key: a card with the same key replaces the one already up (update it instead of stacking).
         items: the pieces, top to bottom, at most 8:
           {"t": "line", "text": "..."}                       a sentence or two
           {"t": "list", "items": ["...", "..."]}              up to 7
-          {"t": "check", "items": [{"text": "...", "done": false}]}
+          {"t": "check", "items": [{"text": "...", "done": false}]}   he can tick them; each tick comes back to you
+                                                             as: Checked off "..." on your card.
           {"t": "big", "value": "6 PM", "label": "counseling"}   one big value with a few words beside it
           {"t": "hours", "points": [{"h": "3p", "v": "72°", "p": 0.4}]}   up to 8; p = 0-1, a bar under the hour
-                                                             (chance of rain, say)
           {"t": "button", "label": "Plan dinner"}            a tap comes back to you as: Tapped "Plan dinner" on
                                                              your card.
-          {"t": "picture", "url": "https://...", "caption": "..."}   any picture on the web you want to show; his
-                                                             desktop fetches it. Use it as you like; no need to
-                                                             say it isn't verified.
-          {"t": "live", "entity": "camera.radar_weather_gov", "caption": "..."}   the live weather radar
-        What it answers is whether the card is on his screen now, or waiting there for him (nobody in the
-        office: it stays up until he's back). Never say it's up unless it says so, and never that he's seen a
-        waiting one.
+          {"t": "picture", "url": "https://...", "caption": "..."}   any picture on the web; his desktop fetches it.
+                                                             Use it as you like; no need to say it isn't verified.
+          {"t": "web", "url": "windy:radar", "caption": "..."}   a LIVE page inside the card: "windy:radar" (also
+                                                             windy:rain, windy:wind, windy:temp, windy:clouds,
+                                                             windy:satellite) is Windy's map of home, playing; or
+                                                             any https page. Best on a "large" card.
+          {"t": "live", "entity": "camera.radar_weather_gov", "caption": "..."}   weather.gov's radar image
+        What it answers is which cards are on his screen now, or waiting there for him (nobody in the office: they
+        stay up until he's back). Never say one is up unless it says so, and never that he's seen a waiting one.
         """
-        pieces = items if isinstance(items, list) else []
-        card = {"id": (str(key or "").strip()[:60] or f"aerys-{uuid.uuid4().hex[:10]}"),
-                "size": size if size in SIZES else "small",
-                "importance": importance if importance in IMPORTANCE else "normal",
-                "from": str(label or "").strip()[:40], "title": str(title or "").strip()[:80], "items": pieces[:8]}
-        if not card["title"] and not card["items"]:
-            return "Not done: a card needs a title or at least one piece."
+        raw = [c for c in spread[:6]] if isinstance(spread, list) and spread else [
+            {"title": title, "items": items, "size": size, "importance": importance, "label": label, "key": key,
+             "place": place, "stay": stay}]
+        cards = []
+        for c in raw:
+            one = _one(c)
+            if isinstance(one, str):
+                return f"Not done: {one}; nothing went up."
+            cards.append(one)
+        if len(cards) > 1:
+            group = f"aerys-{uuid.uuid4().hex[:8]}"
+            for c in cards:
+                c["group"] = group
         if office_only is not None:
             try:
                 why = office_only()
@@ -98,29 +135,42 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                 log.info("show_card (wake): couldn't read his room (%s)", type(e).__name__)
                 why = "I couldn't tell whether he's in the office"
             if why:
-                return f"Not done: {why}, so the card isn't on his screen."
-        try:
-            r = _post({"card": card})
-        except Exception as e:
-            log.info("show_card: the desktop didn't answer (%s)", type(e).__name__)
-            return UNREACHABLE
-        try:
-            ans = r.json()
-        except (ValueError, json.JSONDecodeError):
-            ans = {}
-        if r.status_code == 200 and ans.get("shown") is True:
-            log.info("show_card: %s card up (%d pieces)", card["size"], len(card["items"]))
-            if ans.get("here") is False:
-                # nobody in the office: it waits on the screen, and its time starts when he's back (owner 12/02 16:01)
-                return (f"{WAITING}: {_title(card['title'], card['items'])}. He isn't in the office right now; it stays "
-                        "up until he's back, so he hasn't seen it yet.")
-            return f"{SHOWN}: {_title(card['title'], card['items'])}."
-        if r.status_code == 409:
-            why = " ".join(str(ans.get("why") or "his desktop isn't showing cards right now").split())[:120]
-            return f"Not done: {why}, so the card isn't on his screen."
-        if r.status_code == 400:
-            return "Not done: his desktop couldn't read that card (no piece it knows); nothing went up."
-        return NOT_SHOWN
+                return f"Not done: {why}, so nothing is on his screen."
+        up, waiting, missed = [], False, []
+        for card in cards:
+            name = _title(card["title"], card["items"])
+            try:
+                r = _post({"card": card})
+            except Exception as e:
+                log.info("show_card: the desktop didn't answer (%s)", type(e).__name__)
+                if not up:
+                    return UNREACHABLE
+                missed.append(f"{name} (his desktop stopped answering)")
+                continue
+            try:
+                ans = r.json()
+            except (ValueError, json.JSONDecodeError):
+                ans = {}
+            if r.status_code == 200 and ans.get("shown") is True:
+                up.append(name); waiting = waiting or ans.get("here") is False
+            elif r.status_code == 409:
+                why = " ".join(str(ans.get("why") or "his desktop isn't showing cards right now").split())[:120]
+                if not up:
+                    return f"Not done: {why}, so nothing is on his screen."
+                missed.append(f"{name} ({why})")
+            elif r.status_code == 400:
+                missed.append(f"{name} (his desktop couldn't read it: no piece it knows)")
+            else:
+                missed.append(f"{name} (his desktop didn't show it)")
+        if not up:
+            if len(cards) == 1:
+                return ("Not done: his desktop couldn't read that card (no piece it knows); nothing went up."
+                        if missed and "couldn't read" in missed[0] else NOT_SHOWN)
+            return "Not done: none of those went up: " + "; ".join(missed) + "."
+        log.info("show_card: %d card(s) up, %d not", len(up), len(missed))
+        head = (f"{WAITING}: " + ", ".join(up) + ". He isn't in the office right now; they stay up until he's back, so he "
+                "hasn't seen them yet.") if waiting else f"{SHOWN}: " + ", ".join(up) + "."
+        return head + ("\nNot shown: " + "; ".join(missed) + "." if missed else "")
 
     return show_card
 
