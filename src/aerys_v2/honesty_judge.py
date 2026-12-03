@@ -156,7 +156,9 @@ def _card_said(args) -> str:
         elif t == "button":
             bits.append(f"[button: {it.get('label', '')}]")
         elif t in ("picture", "live", "web"):
-            what = "a page she wrote" if t == "web" and it.get("html") else (it.get("caption") or it.get("entity") or it.get("url") or "from the web")
+            what = ("a page she wrote" if t == "web" and it.get("html") else
+                    (it.get("caption") or it.get("entity") or it.get("url")
+                     or ("from her home machine" if it.get("file") else "from the web")))
             bits.append(f"[{'live page' if t == 'web' else 'picture'}: {what}]")
         elif t == "timeline":
             bits.append("timeline: " + ", ".join(f"{e.get('start', '')} {e.get('title', '')}" for e in seq(it.get("events"))[:10] if isinstance(e, dict)))

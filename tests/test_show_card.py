@@ -328,3 +328,111 @@ def test_her_brief_may_lay_out_cards_and_lookups_show_the_page():
     d = card(Desk()).description
     assert "show him the page itself" in d and "stay 20" in d
 
+
+
+# --- a picture from her home machine (Chris 12/02 23:45: "if she completes a browser task I'd like to see it") ----
+
+JPEG = b"\xff\xd8\xff\xe0" + b"\0" * 64
+
+
+class Home:
+    def __init__(self, code=200, content=JPEG, fail=False):
+        self.code, self.content, self.fail, self.asked = code, content, fail, []
+
+    def __call__(self, url, headers):
+        if self.fail:
+            raise httpx.ConnectError("no route")
+        self.asked.append((url, headers))
+        return httpx.Response(self.code, content=self.content)
+
+
+def home_reader(home):
+    from aerys_v2.tools.show_card import home_file_reader
+    return home_file_reader(home_url="http://home:8090/", home_token="t" * 30, get=home)
+
+
+def test_a_home_picture_goes_to_his_desktop_as_its_bytes_and_never_as_a_path():
+    import base64
+    desk, home = Desk(), Home()
+    out = card(desk, home_file=home_reader(home)).invoke(
+        {"title": "Wordle, done", "size": "large",
+         "items": [{"t": "picture", "file": "/home/hands/work/.tmp/browse/end.jpg", "caption": "solved in 4"}]})
+    assert out == f'{SHOWN} (1 card): "Wordle, done".'
+    url, headers = home.asked[0]
+    assert url == "http://home:8090/files/.tmp/browse/end.jpg" and headers["Authorization"] == "Bearer " + "t" * 30
+    piece = desk.posts[0][1]["card"]["items"][0]
+    assert piece == {"t": "picture", "data": base64.b64encode(JPEG).decode(), "caption": "solved in 4"}
+
+
+def test_a_home_picture_that_cant_come_is_not_done_and_nothing_goes_up():
+    cases = [(Home(code=404), "no file at"), (Home(code=413), "too big"), (Home(content=b"<html>"), "isn't a picture"),
+             (Home(fail=True), "couldn't reach my home machine"), (Home(code=401), "refused"),
+             (Home(content=JPEG + b"\0" * (6 * 1024 * 1024)), "too big")]
+    for home, why in cases:
+        desk = Desk()
+        out = card(desk, home_file=home_reader(home)).invoke(
+            {"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
+        assert out.startswith("Not done: ") and why in out and "nothing went up" in out, out
+        assert desk.posts == []
+
+
+def test_a_home_picture_path_out_of_her_workspace_is_refused_before_asking():
+    desk, home = Desk(), Home()
+    out = card(desk, home_file=home_reader(home)).invoke({"title": "x", "items": [{"t": "picture", "file": "../../etc/passwd"}]})
+    assert out.startswith("Not done: ") and "leaves your home workspace" in out
+    assert home.asked == [] and desk.posts == []
+
+
+def test_without_a_home_machine_a_home_picture_says_so():
+    desk = Desk()
+    out = card(desk).invoke({"title": "x", "items": [{"t": "picture", "file": "end.jpg"}]})
+    assert out.startswith("Not done: ") and "home machine" in out and desk.posts == []
+
+
+def test_the_wake_copy_carries_the_home_reader_too():
+    s = SimpleNamespace(panel_mirror_url=URL, ha_token=None, presence_settled_entity="", home_url="", home_api_token=None)
+    from aerys_v2.tools.show_card import home_file_reader_for
+    assert home_file_reader_for(s) is None
+    from pydantic import SecretStr
+    s2 = SimpleNamespace(home_url="http://home:8090", home_api_token=SecretStr("t" * 30))
+    assert callable(home_file_reader_for(s2))
+
+
+def test_page_size_and_finished_browser_tasks_are_taught():
+    d = card(Desk()).description
+    assert '"page"' in d and "used the browser finishes" in " ".join(d.split())
+    desk = Desk()
+    card(desk).invoke({"title": "A listing", "size": "page", "items": [{"t": "web", "url": "https://example.org/listing"}]})
+    assert desk.posts[0][1]["card"]["size"] == "page"
+
+
+def test_the_judge_reads_a_home_picture_by_caption_or_as_from_her_home_machine():
+    from aerys_v2.honesty_judge import WORDS
+    assert "[picture: solved in 4]" in WORDS["show_card"]({"title": "W", "items": [{"t": "picture", "file": "a.jpg", "caption": "solved in 4"}]})
+    assert "[picture: from her home machine]" in WORDS["show_card"]({"title": "W", "items": [{"t": "picture", "file": "a.jpg"}]})
+
+
+def test_a_file_wins_over_a_url_given_with_it():
+    desk, home = Desk(), Home()
+    out = card(desk, home_file=home_reader(home)).invoke(
+        {"title": "x", "items": [{"t": "picture", "file": "end.jpg", "url": "https://example.org/a.png"}]})
+    assert out.startswith(SHOWN) and len(home.asked) == 1
+    piece = desk.posts[0][1]["card"]["items"][0]
+    assert "url" not in piece and piece["data"]
+
+
+def test_the_rebuilt_wake_copy_fetches_from_home_and_still_keeps_to_the_office(monkeypatch):
+    import aerys_v2.tools.show_card as sc
+    home = Home()
+    monkeypatch.setattr(sc, "home_file_reader_for", lambda s: home_reader(home))
+    where = {"room": None}
+    monkeypatch.setattr(sc, "office_reader_for", lambda s: (lambda: where["room"]))
+    posts = []
+    monkeypatch.setattr(sc.httpx, "post", lambda url, json, timeout: posts.append((url, json, timeout)) or httpx.Response(200, json={"shown": True}))
+    s = SimpleNamespace(panel_mirror_url=URL)
+    tool = [t for t in wake_copy([build_show_card_tool(mirror_url=URL)], s) if t.name == "show_card"][0]
+    out = tool.invoke({"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
+    assert out.startswith(SHOWN) and len(home.asked) == 1 and posts[0][2] == 20.0
+    where["room"] = "he isn't in the office"
+    out = tool.invoke({"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
+    assert out.startswith("Not done: he isn't in the office") and len(posts) == 1

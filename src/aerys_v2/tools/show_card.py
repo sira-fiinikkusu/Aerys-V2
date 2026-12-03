@@ -26,7 +26,7 @@ from langchain_core.tools import tool
 
 log = logging.getLogger(__name__)
 
-SIZES = ("pill", "small", "medium", "tall", "wide", "large")
+SIZES = ("pill", "small", "medium", "tall", "wide", "large", "page")
 PLACES = ("left", "right", "center", "auto")
 PIECES = ("line", "list", "check", "big", "hours", "button", "picture", "web", "value", "chart", "live", "timeline")
 IMPORTANCE = ("quiet", "normal", "needs_you")
@@ -34,6 +34,63 @@ SHOWN = "On his screen now"
 WAITING = "Waiting on his office screen"
 UNREACHABLE = "Not done: his desktop is unreachable, so the card isn't on his screen."
 NOT_SHOWN = "Not done: his desktop didn't show it, so the card isn't on his screen."
+#: A picture from her home machine, sent along as its bytes: at most this big (his desktop's own limit).
+PICTURE_BYTES = 6 * 1024 * 1024
+_PICTURE_MAGIC = (b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")
+
+
+def _is_picture(head: bytes) -> bool:
+    return head.startswith(_PICTURE_MAGIC) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+
+
+def home_file_reader(*, home_url: str, home_token: str, get: Callable | None = None) -> Callable[[str], bytes | str]:
+    """A file from her home workspace, for a picture on a card (Chris 12/02 23:45: "if she completes a browser task
+    I'd like to see it"). The same fetch send_file_to_chris uses (GET {home_url}/files/{path}, the home server's own
+    token, confined to her workspace there). Returns the bytes, or why not (a plain reason)."""
+    from urllib.parse import quote
+
+    from aerys_v2.tools.send_file import _relative
+
+    base = str(home_url).rstrip("/")
+    headers = {"Authorization": f"Bearer {home_token}"}
+    fetch = get or (lambda url, hdrs: httpx.get(url, headers=hdrs, timeout=20.0))
+
+    def read(path: str) -> bytes | str:
+        rel = _relative(path)
+        if not rel:
+            return "say which file: its path in your home workspace"
+        if rel == ".." or rel.startswith("../"):
+            return "that path leaves your home workspace"
+        try:
+            r = fetch(f"{base}/files/{quote(rel, safe='/')}", headers)
+        except Exception as e:
+            log.info("show_card: home machine unreachable (%s)", type(e).__name__)
+            return f"I couldn't reach my home machine for {rel} ({type(e).__name__})"
+        if r.status_code == 404:
+            return f"there's no file at {rel} in my home workspace"
+        if r.status_code == 413:
+            return f"{rel} is too big for a card"
+        if r.status_code in (401, 403):
+            return "my home machine refused the request"
+        if r.status_code != 200:
+            return f"my home machine answered HTTP {r.status_code} for {rel}"
+        data = bytes(r.content or b"")
+        if len(data) > PICTURE_BYTES:
+            return f"{rel} is too big for a card (over 6 MB)"
+        if not _is_picture(data[:16]):
+            return f"{rel} isn't a picture (PNG, JPEG, GIF or WebP)"
+        return data
+
+    return read
+
+
+def home_file_reader_for(settings) -> Callable[[str], bytes | str] | None:
+    """The reader when her home machine is set up (home_url and its token), else None."""
+    url = str(getattr(settings, "home_url", "") or "").strip()
+    token = getattr(settings, "home_api_token", None)
+    if not url or token is None:
+        return None
+    return home_file_reader(home_url=url, home_token=token.get_secret_value())
 
 
 def _title(title: str, items) -> str:
@@ -47,13 +104,17 @@ def _title(title: str, items) -> str:
 
 
 def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.Response] | None = None,
-                         office_only: Callable[[], str | None] | None = None):
-    """office_only: for the wake graph's copy. Returns None when he is in the office, else why the card can't go."""
+                         office_only: Callable[[], str | None] | None = None,
+                         home_file: Callable[[str], bytes | str] | None = None):
+    """office_only: for the wake graph's copy. Returns None when he is in the office, else why the card can't go.
+    home_file: reads a picture from her home workspace (home_file_reader); None when there is no home machine."""
 
     def _post(body: dict) -> httpx.Response:
         if post is not None:
             return post(mirror_url, body)
-        return httpx.post(mirror_url, json=body, timeout=4.0)
+        # a card carrying a picture's bytes (up to 6 MB, 8 as text) gets longer to arrive than a few words
+        heavy = any(isinstance(p, dict) and p.get("data") for p in (body.get("card") or {}).get("items") or [])
+        return httpx.post(mirror_url, json=body, timeout=20.0 if heavy else 4.0)
 
     def _one(c: dict) -> dict | str:
         """A card from her arguments, bounded; or why it can't be one."""
@@ -66,6 +127,20 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
             if not isinstance(it, dict) or it.get("t") not in PIECES:
                 return (f"piece {n} of \"{str(c.get('title') or 'a card')[:40]}\" isn't one I know: every piece needs \"t\", one of "
                         + ", ".join(PIECES) + " (for a timeline, write it as a page: {\"t\": \"web\", \"html\": ...})")
+        # a picture from her home machine goes along as its bytes (his desktop can't reach her home machine)
+        sent = []
+        for it in pieces[:8]:
+            # a file wins over a url given with it: the picture she named from home is the one that goes (Codex 12/02)
+            if it.get("t") == "picture" and str(it.get("file") or "").strip():
+                if home_file is None:
+                    return "a picture from your home machine needs your home machine, and it isn't set up here"
+                got = home_file(str(it["file"]))
+                if isinstance(got, str):
+                    return got
+                import base64
+                it = {"t": "picture", "data": base64.b64encode(got).decode("ascii"), "caption": str(it.get("caption") or "")[:120]}
+            sent.append(it)
+        pieces = sent
         stay = c.get("stay")
         if isinstance(stay, str) and stay.strip().isdigit():
             stay = int(stay.strip())
@@ -96,7 +171,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         "size": "large", "items": [{"t": "web", "url": "windy:radar"}]}, {"title": "Hour by hour", "place": "center",
         "size": "wide", "items": [{"t": "hours", "points": [...]}]}].
         When you look something up on a site (a price, a listing, an article), show him the page itself: a web
-        piece with that page's https address, on a "large" card; he can click and scroll it. When you start music
+        piece with that page's https address, on a "page" card; he can click and scroll it. When a home job of
+        yours that used the browser finishes, show him how it ended: its end picture (a picture piece with "file"). When you start music
         he asked for, a short card for it (stay 20) is enough.
 
         One card: title, items, size, importance, label, key, place, stay (below).
@@ -106,7 +182,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
 
         title: the heading (short). label: a small word above it ("weather", "tonight").
         size: "pill" (one line), "small", "medium", "tall", "wide" (a strip across the band under your hands, for
-        hours, timelines, charts) or "large" (room for a live map or a big picture).
+        hours, timelines, charts), "large" (room for a live map or a big picture) or "page" (twice that: a web page
+        he'll use, like a site you looked something up on, or a big picture).
         place: "left", "right", "center" (under your hands) or "auto".
         stay: how long it stays, by what it is: seconds (a quick answer: 30), "until_closed" (something he should
         deal with), or "until_done" (a checklist: it goes when every item is ticked). Left out: by importance.
@@ -123,6 +200,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                                                              your card.
           {"t": "picture", "url": "https://...", "caption": "..."}   any picture on the web; his desktop fetches it.
                                                              Use it as you like; no need to say it isn't verified.
+          {"t": "picture", "file": ".tmp/browse/....jpg", "caption": "..."}   a picture from your home machine:
+                                                             its path in your home workspace (a browser task's
+                                                             picture_file, a screenshot your job saved)
           {"t": "web", "url": "windy:radar", "caption": "..."}   a LIVE page inside the card: "windy:radar" (also
                                                              windy:rain, windy:wind, windy:temp, windy:clouds,
                                                              windy:satellite) is Windy's map of home, playing; or
@@ -244,5 +324,6 @@ def wake_copy(tools: list, settings) -> list:
         if getattr(t, "name", "") != "show_card":
             out.append(t)
         elif check is not None:
-            out.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url), office_only=check))
+            out.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url), office_only=check,
+                                            home_file=home_file_reader_for(settings)))
     return out

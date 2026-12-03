@@ -2690,9 +2690,10 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             # to the same listener her voice state uses. His turns only: guests never get it, and a household
             # member on this graph is refused (owner_only.OWNER_ONLY). Turns she starts herself (wake-ups,
             # a home job's return) get the office-only copy (tools/show_card.wake_copy).
-            from aerys_v2.tools.show_card import build_show_card_tool
+            from aerys_v2.tools.show_card import build_show_card_tool, home_file_reader_for
 
-            tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url)))
+            tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url),
+                                              home_file=home_file_reader_for(settings)))
 
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
