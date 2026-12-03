@@ -436,3 +436,14 @@ def test_the_rebuilt_wake_copy_fetches_from_home_and_still_keeps_to_the_office(m
     where["room"] = "he isn't in the office"
     out = tool.invoke({"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
     assert out.startswith("Not done: he isn't in the office") and len(posts) == 1
+
+
+def test_she_leans_toward_showing_but_is_never_made_to():
+    # Chris 12/03 09:03: "its not a requirement, i would just err on the side of more. basically the 'i wanna show
+    # you' kinda energy."
+    from aerys_v2.brief import BRIEF_PROMPT, EVENING_PROMPT
+    for p in (BRIEF_PROMPT, EVENING_PROMPT):
+        flat = " ".join(p.split())
+        assert "Lean toward showing him" in flat and "never required" in flat and "what you say stays the same" in flat
+    d = " ".join(card(Desk()).description.split())
+    assert "rather see more than less" in d and "never a duty" in d

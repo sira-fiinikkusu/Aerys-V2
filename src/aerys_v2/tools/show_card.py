@@ -160,7 +160,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                   spread: list[dict] | None = None) -> str:
         """Put cards on Chris's desktop. His bottom screen is your canvas, all of it: the left side under your
         window, the right side under Kael's, and the band under your hands. Cards rise out of your core. Use them
-        whenever seeing it beats hearing it, as freely as you like, and make them rich: the weather as a spread (now,
+        whenever seeing it beats hearing it, as freely as you like (he'd rather see more than less: an "I want to
+        show you" feel, never a duty), and make them rich: the weather as a spread (now,
         the live radar, the hours), today laid out, a picture of what you're talking about, a checklist he ticks.
         There's no limit on how many: each area holds what fits, and its oldest card folds to a small pill he can
         reopen when you need the room.

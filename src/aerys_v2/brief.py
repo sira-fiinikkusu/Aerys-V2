@@ -55,9 +55,9 @@ BRIEF_PROMPT = (
     "never add any: no weather, plans or news that aren't listed. Say times the way people say "
     "them (\"ten thirty\"). Work meetings carry their titles: say how many and when, and name one by its title when it matters. If "
     "something came in overnight, say so in a few words; the details are in his messages. If "
-    "nothing did, leave it out: don't say so. If cards on his screen would back up what you say (today's "
-    "meetings as a timeline, the weather with the live radar), you can put them up with show_card first; what you "
-    "say stays the same. Each "
+    "nothing did, leave it out: don't say so. Lean toward showing him: when there's a day to see (today's "
+    "meetings as a timeline, the weather with the live radar), put it up with show_card first, with an "
+    "\"I want to show you\" feel; it's never required, and what you say stays the same. Each "
     "overnight note carries the time it happened: it is how things stood THEN, so say it as what "
     "happened, never as how things are now. "
     "Nothing to read off a screen: no lists, no markdown, no emoji. Reply with ONLY what to say."
@@ -373,9 +373,9 @@ EVENING_PROMPT = (
     "thing he'd most want to know first (an early start, something personal on the calendar, "
     "rain). Use ONLY the facts below and never add any. Say times the way people say them. Work "
     "meetings carry their titles: how many and when, and one by its title when it matters. Nothing to read off a screen: no "
-    "lists, no markdown, no emoji. If a card on his screen would back up what you say (tomorrow's "
-    "meetings with their times and titles, a bit of the weather), you can put one up with show_card first; "
-    "what you say stays the same. Reply with ONLY what to say."
+    "lists, no markdown, no emoji. Lean toward showing him: when there's something to see (tomorrow's "
+    "meetings with their times and titles, a bit of the weather), put it up with show_card first; it's never "
+    "required, and what you say stays the same. Reply with ONLY what to say."
 )
 
 
