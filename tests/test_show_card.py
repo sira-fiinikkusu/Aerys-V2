@@ -320,3 +320,11 @@ def test_a_day_as_a_timeline_and_a_worked_weather_example():
     assert desk.posts[0][1]["card"]["items"][0] == tl
     assert "timeline: 9:00 Standup, 4:30 PM Dentist" in WORDS["show_card"]({"title": "Tomorrow", "items": [tl]})
 
+
+def test_her_brief_may_lay_out_cards_and_lookups_show_the_page():
+    from aerys_v2.brief import BRIEF_PROMPT
+
+    assert "show_card" in BRIEF_PROMPT and "what you say stays the same" in BRIEF_PROMPT
+    d = card(Desk()).description
+    assert "show him the page itself" in d and "stay 20" in d
+

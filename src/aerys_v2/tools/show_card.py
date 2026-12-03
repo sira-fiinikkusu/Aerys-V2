@@ -95,6 +95,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         "value": "74°", "label": "clear"}, {"t": "line", "text": "..."}]}, {"title": "Radar", "place": "right",
         "size": "large", "items": [{"t": "web", "url": "windy:radar"}]}, {"title": "Hour by hour", "place": "center",
         "size": "wide", "items": [{"t": "hours", "points": [...]}]}].
+        When you look something up on a site (a price, a listing, an article), show him the page itself: a web
+        piece with that page's https address, on a "large" card; he can click and scroll it. When you start music
+        he asked for, a short card for it (stay 20) is enough.
 
         One card: title, items, size, importance, label, key, place, stay (below).
         Several that belong together (a spread): spread = [card, card, ...], each with the same fields; they rise
