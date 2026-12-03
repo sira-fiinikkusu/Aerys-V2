@@ -130,8 +130,13 @@ def _card_said(args) -> str:
     """A card she put up, in words: its title and what its pieces said (pictures by caption only). A spread: each card."""
     a = args if isinstance(args, dict) else {}
     if isinstance(a.get("spread"), list) and a["spread"]:
-        parts = [_card_said(c)[len("put a card on his screen: "):] for c in a["spread"][:6] if isinstance(c, dict)]
-        return " ".join(("put cards on his screen: " + " | ".join(parts)).split())[:MAX_DID]
+        # every card's TITLE first, then the details: a long first card must never push the others out of the line
+        # (12/02 22:05: a schedule's eight meetings filled the cap, the judge never saw the weather card, flagged her
+        # for mentioning it, and the correction told him the schedule hadn't gone up)
+        cards = [c for c in a["spread"][:6] if isinstance(c, dict)]
+        titles = "; ".join('"' + " ".join(str(c.get("title") or "untitled").split())[:60] + '"' for c in cards)
+        parts = [_card_said(c)[len("put a card on his screen: "):] for c in cards]
+        return " ".join((f"put {len(cards)} cards on his screen: {titles} — " + " | ".join(parts)).split())[:MAX_DID]
     bits = []
     def seq(v):
         return v if isinstance(v, list) else []

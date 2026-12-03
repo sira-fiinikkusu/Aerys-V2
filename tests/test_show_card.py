@@ -35,7 +35,7 @@ def card(desk, **kw):
 def test_a_card_goes_to_his_desktop_as_she_composed_it_and_she_is_told_it_is_up():
     desk = Desk()
     out = card(desk).invoke(dict(WEATHER, key="weather-now"))
-    assert out == f"{SHOWN}: This afternoon."
+    assert out == f'{SHOWN} (1 card): "This afternoon".'
     url, body = desk.posts[0]
     assert url == URL and set(body) == {"card"}
     c = body["card"]
@@ -188,9 +188,9 @@ def test_with_nobody_in_the_office_the_card_waits_and_she_is_told_he_has_not_see
     from aerys_v2.service import _one_loop_done_kinds
 
     out = card(Desk(200, {"shown": True, "here": False})).invoke(WEATHER)
-    assert out.startswith(f"{WAITING}: This afternoon.") and "hasn't seen them" in out and SHOWN not in out
+    assert out.startswith(f'{WAITING} (1 card): "This afternoon".') and "hasn't seen them" in out and SHOWN not in out
     assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
-    assert card(Desk(200, {"shown": True, "here": True})).invoke(WEATHER) == f"{SHOWN}: This afternoon."
+    assert card(Desk(200, {"shown": True, "here": True})).invoke(WEATHER) == f'{SHOWN} (1 card): "This afternoon".'
 
 
 def test_her_evening_heads_up_may_put_up_her_own_card_and_keeps_its_words():
@@ -208,7 +208,7 @@ def test_a_spread_goes_up_as_one_group_each_card_where_she_put_it():
         {"title": "Right now", "size": "medium", "place": "left", "items": [{"t": "big", "value": "74°", "label": "clear"}]},
         {"title": "Live radar", "size": "large", "place": "right", "items": [{"t": "web", "url": "windy:radar"}]},
         {"title": "Hour by hour", "size": "wide", "place": "center", "stay": 120, "items": [{"t": "hours", "points": [{"h": "3p", "v": "85°", "p": 0.4}]}]}]})
-    assert out == f"{SHOWN}: Right now, Live radar, Hour by hour."
+    assert out == f'{SHOWN} (3 cards): "Right now"; "Live radar"; "Hour by hour".'
     sent = [b["card"] for _, b in desk.posts]
     assert [c["place"] for c in sent] == ["left", "right", "center"] and [c["size"] for c in sent] == ["medium", "large", "wide"]
     assert len({c["group"] for c in sent}) == 1 and sent[0]["group"].startswith("aerys-")
@@ -241,7 +241,7 @@ def test_a_spread_that_partly_goes_up_says_which_did_and_which_didnt():
             return httpx.Response(200, json={"shown": True, "here": True})
 
     out = card(Half()).invoke({"spread": [{"title": "A"}, {"title": "B", "items": [{"t": "line", "text": "x"}]}, {"title": "C"}]})
-    assert out.startswith(f"{SHOWN}: A, C.") and "Not shown: B" in out
+    assert out.startswith(f'{SHOWN} (2 cards): "A"; "C".') and 'Not shown (1): "B"' in out
     assert _one_loop_done_kinds("show_card", {}, out) == frozenset({"device"})
 
 
@@ -268,7 +268,7 @@ def test_the_judge_sees_every_card_of_a_spread():
 
     line = WORDS["show_card"]({"spread": [{"title": "Right now", "items": [{"t": "big", "value": "74°", "label": "clear"}]},
                                           {"title": "Live radar", "items": [{"t": "web", "url": "windy:radar"}]}]})
-    assert line.startswith("put cards on his screen:") and "74°" in line and "Live radar" in line and "windy:radar" in line
+    assert line.startswith('put 2 cards on his screen: "Right now"; "Live radar"') and "74°" in line and "windy:radar" in line
 
 
 def test_she_can_put_up_her_own_page_and_live_house_values():
@@ -292,4 +292,19 @@ def test_a_piece_his_desktop_doesnt_know_is_refused_so_she_can_redo_it():
     desk = Desk()
     out = card(desk).invoke({"spread": [{"title": "Tomorrow", "items": [{"time": "9:00", "text": "Standup"}]}, {"title": "Inside"}]})
     assert out.startswith("Not done:") and "piece 1" in out and '"t"' in out and "web" in out and desk.posts == []
+
+
+def test_titles_with_commas_stay_separate_cards():
+    # 12/02 22:05: "Tomorrow, Thu Dec 3, Partly cloudy, 69 to 85°" read as ONE card to her honesty check
+    out = card(Desk(200, {"shown": True, "here": False})).invoke({"spread": [{"title": "Tomorrow, Thu Dec 3"}, {"title": "Partly cloudy, 69 to 85°"}]})
+    assert out.startswith(f'{WAITING} (2 cards): "Tomorrow, Thu Dec 3"; "Partly cloudy, 69 to 85°".')
+
+
+def test_a_long_first_card_never_hides_the_others_from_the_judge():
+    from aerys_v2.honesty_judge import MAX_DID, WORDS
+
+    meetings = [f"{h}:00 AM A long work meeting title number {h}" for h in range(1, 9)]
+    line = WORDS["show_card"]({"spread": [{"title": "Tomorrow, Thu Dec 3", "items": [{"t": "list", "items": meetings}]},
+                                          {"title": "Partly cloudy, 69 to 85°", "items": [{"t": "line", "text": "Low 69"}]}]})
+    assert len(line) <= MAX_DID and '"Tomorrow, Thu Dec 3"; "Partly cloudy, 69 to 85°"' in line
 

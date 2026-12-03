@@ -938,7 +938,7 @@ _ONE_LOOP_DONE_WORDS = {
     "draft_in_his_gmail": ((r"^Drafted:", {"record"}),),
     "add_to_cart_link": ((r"^https://", {"record"}), (r"(?m)^Sent the link to his Discord DM\.", {"send"})),
     "keep_listening": ((r"^Keep listening is (?:on|off)\b", {"device"}),),
-    "show_card": ((r"^(?:On his screen now|Waiting on his office screen)\b", {"device"}),),
+    "show_card": ((r"^(?:On his screen now|Waiting on his office screen)\b", {"device"}),),   # "... (2 cards): ..." too
     "timer": ((r"^Timer set for\b", {"device"}), (r"\bI started a background\b", {"device"}),
               (r"^Done:", {"device"}), (r"^Cancelled the background timer\b", {"device"})),
     "control_alarm": ((r"^Alarm \w+ sent\b", {"device"}),),

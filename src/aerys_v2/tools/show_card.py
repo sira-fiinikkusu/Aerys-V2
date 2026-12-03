@@ -160,7 +160,7 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                 return f"Not done: {why}, so nothing is on his screen."
         up, waiting, missed = [], False, []
         for card in cards:
-            name = _title(card["title"], card["items"])
+            name = '"' + _title(card["title"], card["items"]).replace('"', "'") + '"'     # quoted: titles have commas in them
             try:
                 r = _post({"card": card})
             except Exception as e:
@@ -190,9 +190,13 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                         if missed and "couldn't read" in missed[0] else NOT_SHOWN)
             return "Not done: none of those went up: " + "; ".join(missed) + "."
         log.info("show_card: %d card(s) up, %d not", len(up), len(missed))
-        head = (f"{WAITING}: " + ", ".join(up) + ". He isn't in the office right now; they stay up until he's back, so he "
-                "hasn't seen them yet.") if waiting else f"{SHOWN}: " + ", ".join(up) + "."
-        return head + ("\nNot shown: " + "; ".join(missed) + "." if missed else "")
+        # 12/02 22:05: "Tomorrow, Thu Dec 3, Partly cloudy, 69 to 85°" read as ONE card to the honesty check, which then had her
+        # tell him the schedule never went up. So: how many, each title quoted, one per item.
+        count = f"{len(up)} card{'s' if len(up) != 1 else ''}"
+        listed = "; ".join(up)
+        head = (f"{WAITING} ({count}): {listed}. He isn't in the office right now; they stay up until he's back, so he "
+                "hasn't seen them yet.") if waiting else f"{SHOWN} ({count}): {listed}."
+        return head + (f"\nNot shown ({len(missed)}): " + "; ".join(missed) + "." if missed else "")
 
     return show_card
 
