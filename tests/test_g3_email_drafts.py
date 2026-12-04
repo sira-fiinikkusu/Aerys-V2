@@ -342,3 +342,57 @@ def test_a_mid_send_break_is_a_gap_signal_and_still_only_may_have_gone():
     assert c['ok'] is False and c['error_class'] == 'connection_broke_mid_send' and c['uncertain'] is True
     sigs = _error_signals({'tool_calls': [c], 'degraded': []})
     assert any(s.fingerprint == 'tool_error::send_email::connection_broke_mid_send' for s in sigs)
+
+
+def test_a_brain_correction_after_his_yes_is_not_his_message():
+    # The brain appends its own corrections as HumanMessages (no said-at stamp); his turns carry one.
+    from aerys_v2.services.said_when import SAID_AT_KEY
+    d = Drafts()
+    ask = HumanMessage(content='email Bob', id='h1', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:00:00-05:00'})
+    outside_guard(req([ask], 'draft_email', MAIL), draft_tool, gate=gate_with(d))
+    yes = HumanMessage(content='yes send it', id='h2', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:01:00-05:00'})
+    fix = HumanMessage(content='You said you did something but called no tool. Call the tool now.')
+    out = outside_guard(req([ask, SHOWN, yes, AIMessage(content='sent!'), fix], 'send_email', {**MAIL, 'confirmed': True}),
+                        sent_tool, gate=gate_with(d))
+    assert out.content.startswith('Sent:') and d.rows[0]['state'] == 'sent'
+
+
+# --- the real action graph, two turns on one thread (review of 278068f: hand-built requests aren't enough) ---------
+def test_draft_then_his_yes_through_the_real_action_graph():
+    pytest.importorskip("langchain.agents")
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import MemorySaver
+    from test_action_loop_agent import Rec
+    from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+    from aerys_v2.service import _human_turn
+
+    sent = []
+
+    @tool
+    def draft_email(to: str, subject: str, body: str) -> str:
+        """Draft an email."""
+        return f"DRAFT (not sent):\nTo: {to}\nSubject: {subject}\n\n{body}"
+
+    @tool
+    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+        """Send an email."""
+        sent.append((to, subject, body))
+        return f"Sent: email to {to} — subject {subject!r}."
+
+    script = [AIMessage(content="", tool_calls=[{"id": "d1", "name": "draft_email", "args": dict(MAIL)}]),
+              AIMessage(content="Here's the draft. Send it?"),
+              AIMessage(content="", tool_calls=[{"id": "s1", "name": "send_email", "args": {**MAIL, "confirmed": True}}]),
+              AIMessage(content="Sent.")]
+    log = []
+    models = AgentToolModels(*(Rec(label=n, script=script, log=log) for n in ("conv",)),
+                             (Rec(label="std", script=script, log=log), True), (Rec(label="fast", script=script, log=log), True))
+    graph = build_agent_action_graph(models, "SOUL", [draft_email, send_email], checkpointer=MemorySaver())
+    d = Drafts()
+    ed.install(d, required=True)
+    conf = {"configurable": {"thread_id": "person:u1", "identity": {"user_id": "u1", "display_name": "Chris"}},
+            "recursion_limit": 10}
+    graph.invoke({"messages": [_human_turn("email Bob that I'll see him Friday at 6", "private", "h-1")]}, conf)
+    assert [r["thread"] for r in d.rows] == ["person:u1"] and d.rows[0]["human"] == "h-1"
+    out = graph.invoke({"messages": [_human_turn("yes send it", "private", "h-2")]}, conf)
+    receipts = [m for m in out["messages"] if m.type == "tool" and m.name == "send_email"]
+    assert receipts[-1].content.startswith("Sent:") and sent and d.rows[0]["state"] == "sent"
