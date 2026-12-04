@@ -32,9 +32,9 @@ TOPICS = ("kael", "weather", "calendar", "email", "follow-ups", "appointments", 
 #: bc570ed: "ships dark" must mean byte-identical).
 ROOMS = "rooms"
 ROOMS_HINT = ('(unmute email); "stop telling me about the rooms" or "I don\'t need the temperature notes" (mute '
-              'rooms: your notes when a room stays too hot, cold, damp or dry). One room only: rooms:<room>, e.g. '
-              '"I\'m cooking, just FYI" (quiet rooms:kitchen for an hour or two) or "the sunroom gets hot, stop '
-              'telling me" (mute rooms:sunroom).')
+              'rooms: your notes when a room stays too hot, cold, damp or dry). One room only: rooms:<room>. For a '
+              'while: "I\'m cooking, just FYI" is action quiet (not mute), topic rooms:kitchen, hours 2: it ends on '
+              'its own. For good: "the sunroom gets hot, stop telling me" is mute rooms:sunroom.')
 
 
 def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None, rooms=False):
