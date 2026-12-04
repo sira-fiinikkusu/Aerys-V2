@@ -435,7 +435,9 @@ def _in_ctx(fn: Callable, *args):
     is exactly how the router/chat/action spans fell out of the turn trace.
     One copy per callable — a Context object cannot be entered by two threads.
     """
-    ctx = contextvars.copy_context()
+    # #209: a detached worker never inherits the turn's pass through the thread lock (thread_lock.detached_context).
+    from aerys_v2.thread_lock import detached_context
+    ctx = detached_context()
     return lambda: ctx.run(fn, *args)
 
 
@@ -1432,7 +1434,12 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
     """One turn on THREAD_ID, holding the thread (#209, Chris 12/04 "our code"): a background line meant for this
     thread waits until the turn is done instead of landing mid-turn and falling off. The turn itself is _ask_turn."""
     from aerys_v2.thread_lock import thread_lock
-    with thread_lock(thread_id, what="a turn"):
+    identity = kwargs.get("identity") or {}
+    # Voice and the lens answer inside HA's 15 s (VOICE_HANDOFF_S): they wait only briefly behind another turn on the
+    # same thread, then go on as before #209 (logged), never into an 'unreachable' (Codex review of 3ddd2ba).
+    hurry = is_voice_turn(identity, thread_id) or is_lens_surface(identity)
+    with thread_lock(thread_id, what="a voice turn" if hurry else "a turn",
+                     wait_s=VOICE_LOCK_WAIT_S if hurry else None):
         return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
 
 def _ask_turn(
@@ -3244,6 +3251,9 @@ VOICE_EMPTY_REPLY = "Hm — I lost that thought. Ask me again?"
 #: VOICE_HANDOFF_S says one of these now and its answer follows as a spoken follow-up. A few lines, so
 #: it doesn't sound like the same cue every time (his ear for repeated cues, 11/14).
 VOICE_HANDOFF_S = 9.0
+#: #209: how long a voice or lens turn waits behind another turn on the same thread before going on unlocked. Kept
+#: small so the wait plus VOICE_HANDOFF_S stays inside HA's 15 s window.
+VOICE_LOCK_WAIT_S = 3.0
 VOICE_HANDOFF_LINES = ("One sec, let me look.", "Give me a moment, I'm checking.", "Hang on, I'm looking that up.",
                        "Let me check on that.", "Just a second, I'm on it.")
 VOICE_HANDOFF_MARKER = "voice_handoff"

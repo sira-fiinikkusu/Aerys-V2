@@ -146,6 +146,16 @@ def thread_lock(thread_id: object, *, what: str = "", wait_s: float | None = Non
             local.release()
 
 
+def detached_context() -> contextvars.Context:
+    """A copy of the caller's context for a DETACHED worker (one the caller doesn't wait for): everything carried
+    over except the right to skip the lock. Codex review of 3ddd2ba: a background write copied the holder's pass,
+    wrote mid-turn and was lost, and the voice hand-off's answer could land before his words. LangGraph's own tool
+    executor makes its own copy, so a tool inside the turn keeps the pass (no self-deadlock)."""
+    ctx = contextvars.copy_context()
+    ctx.run(_HOLDER.set, None)
+    return ctx
+
+
 def locked_update_state(graph, config: dict, values, **kwargs):
     """graph.update_state under the thread's lock: the one form every background writer uses."""
     tid = ((config or {}).get("configurable") or {}).get("thread_id")

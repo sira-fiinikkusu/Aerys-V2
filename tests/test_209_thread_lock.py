@@ -220,3 +220,85 @@ def test_every_background_writer_takes_the_lock():
     assert "graph.update_state(" not in src and src.count("_locked_update_state(graph,") == 3
     svc = inspect.getsource(service)
     assert svc.count("_locked_update_state(") >= 4          # the helper + retag + background action + hand-off
+
+
+# --- Codex review of 3ddd2ba ------------------------------------------------------------------------------------
+
+def test_a_detached_worker_spawned_mid_turn_waits_instead_of_writing_mid_turn():
+    """Blocker 1: _in_ctx used to copy the holder's pass into detached workers (the retag, the background action,
+    the voice banter worker), so their writes skipped the lock mid-turn and were lost."""
+    from aerys_v2.service import _in_ctx
+    from aerys_v2.dj import history_recorder
+    graph, entered, release, armed = _pausing_graph()
+    conf = {"configurable": {"thread_id": "person:u9"}}
+    graph.invoke({"messages": [HumanMessage(content="earlier")]}, conf)
+    armed.set()
+    workers = []
+
+    def turn():
+        with tl.thread_lock("person:u9", what="a turn"):
+            w = threading.Thread(target=_in_ctx(lambda: history_recorder(graph, "u9")("p", "background line")))
+            workers.append(w)
+            w.start()                                     # spawned inside the turn, like _complete_action
+            graph.invoke({"messages": [HumanMessage(content="question")]}, conf)
+
+    t = threading.Thread(target=turn)
+    t.start()
+    assert entered.wait(5)
+    time.sleep(0.3)
+    assert workers and workers[0].is_alive(), "the detached worker must wait for the turn"
+    release.set()
+    t.join(10)
+    workers[0].join(10)
+    contents = [m.content for m in graph.get_state(conf).values["messages"]]
+    assert contents == ["earlier", "normal reply", "question", "normal reply", "background line"]
+
+
+def test_the_hand_off_lands_his_words_before_her_late_answer():
+    """Blocker 1, the voice hand-off: the worker's late answer waits until the caller has written his words and let go."""
+    from aerys_v2.service import _in_ctx
+    order, worker_ready = [], threading.Event()
+
+    class G:
+        def update_state(self, config, values, **k):
+            order.append(values)
+
+    def turn():
+        with tl.thread_lock("person:h", what="a voice turn"):
+            def late_answer():
+                worker_ready.set()
+                tl.locked_update_state(G(), {"configurable": {"thread_id": "person:h"}}, "her answer")
+            threading.Thread(target=_in_ctx(late_answer)).start()
+            assert worker_ready.wait(2)
+            time.sleep(0.2)                               # the worker is already trying to write
+            G().update_state({}, "his words")              # the caller writes his words at hand-off
+
+    t = threading.Thread(target=turn)
+    t.start()
+    t.join(5)
+    deadline = time.monotonic() + 5
+    while len(order) < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert order == ["his words", "her answer"]
+
+
+def test_a_voice_turn_waits_only_briefly_behind_another_turn(monkeypatch):
+    """Blocker 2: HA waits 15 s; a voice turn behind a long text turn goes on after VOICE_LOCK_WAIT_S, not 300 s."""
+    from aerys_v2 import service
+    monkeypatch.setattr(service, "VOICE_LOCK_WAIT_S", 0.2)
+    monkeypatch.setattr(service, "_ask_turn", lambda graph, text, **kw: "voice reply")
+    held, release = threading.Event(), threading.Event()
+
+    def long_text_turn():
+        with tl.thread_lock("person:v", what="a turn"):
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=long_text_turn)
+    t.start()
+    assert held.wait(2)
+    started = time.monotonic()
+    out = service.ask(object(), "hey", thread_id="person:v", identity={"user_id": "u", "voice": True})
+    assert out == "voice reply" and time.monotonic() - started < 2
+    release.set()
+    t.join(5)
