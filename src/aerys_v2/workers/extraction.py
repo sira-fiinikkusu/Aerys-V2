@@ -1333,13 +1333,27 @@ def _safe_watermark(rows: list[dict], failed_row_ids: set[str], after: str) -> s
     no stored row).
     """
     if not failed_row_ids:
-        newest = max(rows, key=lambda r: r["created_at"])
+        newest = max(rows, key=_inserted_at)
         return newest["created_at_raw"]
-    failed_ts = min(r["created_at"] for r in rows if r["id"] in failed_row_ids)
-    older = [r for r in rows if r["created_at"] < failed_ts]
+    failed_ts = min(_inserted_at(r) for r in rows if r["id"] in failed_row_ids)
+    older = [r for r in rows if _inserted_at(r) < failed_ts]
     if not older:
         return after
-    return max(older, key=lambda r: r["created_at"])["created_at_raw"]
+    return max(older, key=_inserted_at)["created_at_raw"]
+
+
+def _inserted_at(row: dict):
+    """When the row was WRITTEN (created_at_raw), which is what the watermark stores and the source query filters
+    on. A portable turn's created_at is its observation time, often hours earlier than its insert (Codex review
+    of bfcbc24: comparing created_at but saving created_at_raw let the mark jump past a held conversation)."""
+    raw = row.get("created_at_raw")
+    if isinstance(raw, str) and raw.strip():
+        text = re.sub(r"([+-]\d\d)$", r"\1:00", raw.strip())
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            pass
+    return row["created_at"]
 
 
 KNOWN_SQL = """\
@@ -1684,7 +1698,7 @@ def run_extraction(
         rows = _trim_tie_boundary(rows, batch_limit)
 
         stats = {
-            "rows": len(rows), "groups": 0, "observations": 0, "inserted": 0,
+            "rows": len(rows), "groups": 0, "observations": 0, "inserted": 0, "skipped": 0, "held": 0,
             "parse_failures": 0, "watermark": None,
             # format_retries: complete replies that ignored the JSON contract and
             # earned one corrective retry. format_empty: those that ignored it
@@ -1717,9 +1731,29 @@ def run_extraction(
             stats["observations"] += len(observations)
             observations = quoted_observations(observations, group, stats, stated)
             fallback = batch_date(group["latest"]["created_at"])
-
+            # The same password-or-code check every live writer has (Codex review of bfcbc24: staging kept words
+            # without it). Checked for the whole group BEFORE anything is staged: an unavailable check holds the
+            # group behind the watermark (fail closed, Chris 12/04 10:50); a secret drops that observation.
+            checked, held = [], False
             for obs in observations:
                 content, event_date = _compose_content(obs, fallback)
+                kind = memory_secret_kind(obs.get("key_label"), obs.get("value_text"), content, obs.get("context"),
+                                          obs.get("source_text"), event_date)
+                if kind == UNCHECKED_KIND:
+                    held = True
+                    break
+                if kind:
+                    log.warning("staging skipped: secret-shaped observation (%s)", kind)
+                    stats["skipped"] += 1
+                    continue
+                checked.append((obs, content, event_date))
+            if held:
+                log.warning("staging held: the password-or-code check is unavailable")
+                stats["held"] += 1
+                failed_row_ids.update(m["id"] for m in group["messages"])
+                continue
+
+            for obs, content, event_date in checked:
                 staging_conn.execute(
                     INSERT_STAGING_SQL,
                     {
