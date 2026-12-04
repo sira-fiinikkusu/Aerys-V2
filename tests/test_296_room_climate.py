@@ -375,3 +375,14 @@ def test_a_failed_history_read_is_retried_sooner_not_taken_as_no_history(monkeyp
     monkeypatch.setattr(httpx, "Client", C)
     with pytest.raises(RuntimeError):
         rc.ha_baseline_fetch("http://ha", "t", {"office": "sensor.a"})(NOW)
+
+
+def test_an_unknown_unit_is_neither_shown_nor_compared_end_to_end():
+    rooms = {"office": "sensor.a"}
+    readings = rc.parse_readings([["21", "56", "10", None]], rooms)
+    assert readings["office"].unit is None
+    text = rc.format_climate(readings, USUAL, "office")
+    assert "21" not in text and "°F" not in text and "below" not in text
+    assert "56% humidity, usual for it" in text
+    assert rc.out_of_range(readings, USUAL) == []
+    assert rc.parse_readings([["21", "56", "10", "K"]], rooms)["office"].unit is None

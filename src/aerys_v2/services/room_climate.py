@@ -95,7 +95,7 @@ class Reading:
     temperature: float | None
     humidity: float | None
     illuminance: float | None
-    unit: str = "°F"
+    unit: str | None = "°F"   # None = HA named no unit we know: the temperature is then neither shown nor compared
 
     def value(self, metric: str) -> float | None:
         return getattr(self, metric)
@@ -119,8 +119,9 @@ def parse_readings(raw, rooms: dict[str, str]) -> dict[str, Reading]:
     for room, row in zip(rooms, raw):
         if not isinstance(row, list) or len(row) != 4:
             continue
-        unit = row[3] if isinstance(row[3], str) and row[3].strip() in ("°F", "°C") else "°F"
-        reading = Reading(_num(row[0]), _num(row[1]), _num(row[2]), unit.strip())
+        # An unknown unit stays unknown (Codex on 71a4577: a defaulted "°F" read a 21°C room as "21°F, below its usual").
+        unit = row[3].strip() if isinstance(row[3], str) and row[3].strip() in ("°F", "°C") else None
+        reading = Reading(_num(row[0]), _num(row[1]), _num(row[2]), unit)
         if reading.temperature is not None or reading.humidity is not None or reading.illuminance is not None:
             out[room] = reading
     return out
@@ -358,7 +359,7 @@ def format_climate(readings: dict[str, Reading], baselines: dict[tuple[str, str]
         parts = []
         for metric in METRICS:
             value = reading.value(metric)
-            if value is None:
+            if value is None or (metric == "temperature" and reading.unit is None):
                 continue
             usual = band_for(baselines, room, metric, reading.unit)
             side = usual.off(value) if usual else None
