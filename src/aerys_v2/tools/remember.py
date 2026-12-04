@@ -282,12 +282,13 @@ KEPT_AFTER_READING = "kept_after_reading"
 _SOURCE_NAME = re.compile(r"[a-z_]{1,40}")
 
 
-def refusal_for(text: str) -> str | None:
+def refusal_for(text: str, *, owner_asked: bool = False) -> str | None:
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
-    can't be kept never reaches his button, and a secret never reaches a card)."""
+    can't be kept never reaches his button, and a secret never reaches a card). owner_asked (12/04): the owner's
+    own words asking to keep a code (owner_words); only Jev's said-code question is skipped, never the shapes."""
     if location_memory_blocked(text):
         return LOCATION_REFUSAL
-    if memory_secret_kind(text):
+    if memory_secret_kind(text, owner_asked=owner_asked):
         return SECRET_REFUSAL
     if not text:
         return EMPTY
@@ -391,9 +392,29 @@ def _judged(trust: str, their_words, fact: str, turn_text: str, speaker) -> str:
     return trust
 
 
-def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None):
+def owner_asked_to_keep(text: str, identity: dict, owner_person_id: str | None) -> bool:
+    """Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it". True only when the
+    caller IS the owner (owner_person_id, not a voice that was only assumed to be him) and the fact is his own
+    words from this turn (the word check, trust_for: the model can't promote its own words). Then the remember
+    write skips Jev's said-code question; the shapes (cards, keys, tokens...) still refuse."""
+    if identity.get(VOICE_OWNER_ASSUMED_KEY):
+        return False
+    return owner_words(text, identity, owner_person_id, CURRENT_TURN_TEXT.get())
+
+
+def owner_words(text: str, identity: dict, owner_person_id, turn: str) -> bool:
+    """The identity is the owner's and TEXT is his own words from TURN (the word check). The voice question is
+    the caller's: the remember tool refuses an assumed voice; the card asks "was this you?" and his tap settles it."""
+    if not owner_person_id or str(identity.get("user_id") or "") != str(owner_person_id):
+        return False
+    return bool(turn) and trust_for(text, turn, names=(identity.get("display_name"),)) == "owner"
+
+
+def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
+                        owner_person_id: str | None = None):
     """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
-    words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said."""
+    words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
+    owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep)."""
     @tool
     def remember(fact: str, config: RunnableConfig = None) -> str:
         """KEEP a fact for the future, on purpose, in your long-term memory.
@@ -416,7 +437,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
         # loses the shape that marks it) and before the key labeler (a model call).
-        kind = memory_secret_kind(text)
+        owner_asked = owner_asked_to_keep(text, identity_from_config(config) if config else {}, owner_person_id)
+        kind = memory_secret_kind(text, owner_asked=owner_asked)
         if kind:
             log.warning("remember refused: secret-shaped fact (%s)", kind)
             return SECRET_REFUSAL
@@ -461,6 +483,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
             "channel": identity.get("channel_id"),
         }
+        # Only while the trust that is written stays "owner" (a their-words veto ends the exemption too).
+        record["owner_asked"] = owner_asked and record["trust"] == "owner"
         try:
             action = writer(record)
         except Exception:

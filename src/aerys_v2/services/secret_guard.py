@@ -271,9 +271,14 @@ def _windows(text: str) -> list[str]:
     return [text[i:i + SAID_WINDOW] for i in range(0, len(text) - SAID_OVERLAP, step)]
 
 
-def memory_secret_kind(*texts: object) -> str | None:
+def memory_secret_kind(*texts: object, owner_asked: bool = False) -> str | None:
     """What a memory WRITER asks before keeping words: the shape check first, then (if installed) Jev, once,
-    on the distinct non-empty texts joined. Safe to log: a kind, never the words."""
+    on the distinct non-empty texts joined. Safe to log: a kind, never the words.
+
+    owner_asked (Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it"): the OWNER
+    asked, in his own words, for exactly these words to be kept. Only Jev's said-code question is skipped; the
+    shapes (card numbers, keys, tokens, credentials in a link, random labelled secrets) still refuse. The caller
+    decides owner_asked from code-owned facts (owner_person_id, his own turn's words), never from the model."""
     parts = []
     for t in texts:
         kind = secret_kind(t)
@@ -281,7 +286,7 @@ def memory_secret_kind(*texts: object) -> str | None:
             return kind
         if isinstance(t, str) and t.strip() and t.strip() not in parts:
             parts.append(t.strip())
-    if _said_check is None or not parts:
+    if owner_asked is True or _said_check is None or not parts:
         return None
     # EVERY word that will be kept is asked about (Codex: a 2,000-character cut let a code at the end through).
     for window in _windows(" | ".join(parts)):
