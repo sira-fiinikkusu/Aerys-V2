@@ -305,6 +305,20 @@ def is_repair_receipt(message, invalid_ids: set) -> bool:
 _CARDS_UP = re.compile(r"^(On his screen now|Waiting on his office screen) \((\d+) cards?\)")
 
 
+def _card_layout(args: dict) -> list[dict]:
+    """Each card a show_card call asked for: its title (short), size and place, as she wrote them."""
+    if not args:
+        return []
+    cards = args.get("spread") if isinstance(args.get("spread"), list) and args.get("spread") else [args]
+    out = []
+    for c in cards[:6]:
+        if not isinstance(c, dict):
+            continue
+        out.append({"title": " ".join(str(c.get("title") or "").split())[:40],
+                    "size": str(c.get("size") or "small")[:10], "place": str(c.get("place") or "auto")[:10]})
+    return out
+
+
 def extract_tool_calls(messages: list) -> list[dict]:
     """Structured per-tool record from an action subgraph's message list.
 
@@ -316,12 +330,16 @@ def extract_tool_calls(messages: list) -> list[dict]:
     message class work without importing concrete langchain types.
     """
     id_to_name: dict[str, str] = {}
+    id_to_args: dict[str, dict] = {}
     for m in messages:
         for tc in (getattr(m, "tool_calls", None) or []):
             tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
             name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
             if tid and name:
                 id_to_name[tid] = name
+                args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+                if isinstance(args, dict):
+                    id_to_args[tid] = args
 
     calls: list[dict] = []
     repairs = invalid_call_ids(messages)
@@ -353,6 +371,11 @@ def extract_tool_calls(messages: list) -> list[dict]:
                 call["cards"] = int(got.group(2))
                 if got.group(1).startswith("Waiting"):
                     call["waiting"] = True
+                # 12/03 (Chris: "it can also grade my reception of the cards and it would teach her to do it
+                # differently next time"): what she put up, so her reflection sees the layout she chose
+                layout = _card_layout(id_to_args.get(getattr(m, "tool_call_id", None)) or {})
+                if layout:
+                    call["layout"] = layout
         # G5: why a reach-out was let through (outside_guard writes it on the receipt); absent otherwise.
         basis = (getattr(m, "response_metadata", None) or {}).get("basis")
         if isinstance(basis, str) and basis:

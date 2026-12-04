@@ -635,3 +635,18 @@ def test_a_card_receipt_says_how_many_cards_went_up():
     assert "cards" not in calls[2]
     text = sl.transcript([turn(tools=calls)], [])
     assert "show_card (ok, 2 cards up)" in text and "show_card (ok, 1 card waiting on his office screen)" in text
+
+
+def test_her_reflection_sees_the_layout_she_chose():
+    # Chris 12/03 20:57: seeing place and size lets her reflection grade how he took the cards
+    from langchain_core.messages import AIMessage, ToolMessage
+    from aerys_v2.turns import extract_tool_calls
+    args = {"spread": [{"title": "Tomorrow, Thu Dec 3", "size": "tall", "place": "left"},
+                       {"title": "Radar", "size": "large", "place": "right"}]}
+    msgs = [AIMessage(content="", tool_calls=[{"id": "a", "name": "show_card", "args": args}]),
+            ToolMessage(content='On his screen now (2 cards): "Tomorrow, Thu Dec 3"; "Radar".', tool_call_id="a", name="show_card")]
+    calls = extract_tool_calls(msgs)
+    assert calls[0]["layout"] == [{"title": "Tomorrow, Thu Dec 3", "size": "tall", "place": "left"},
+                                  {"title": "Radar", "size": "large", "place": "right"}]
+    text = sl.transcript([turn(tools=calls)], [])
+    assert 'show_card (ok, 2 cards up: "Tomorrow, Thu Dec 3" tall left; "Radar" large right)' in text

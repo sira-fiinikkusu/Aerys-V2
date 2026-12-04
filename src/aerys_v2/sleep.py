@@ -714,7 +714,10 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                 f"{c.get('name', '?')} ({'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')}"
                 + (f", {c['cards']} card{'s' if c['cards'] != 1 else ''} "
                    + ("waiting on his office screen" if c.get("waiting") else "up")
-                   if isinstance(c.get("cards"), int) and not isinstance(c.get("cards"), bool) else "") + ")"
+                   if isinstance(c.get("cards"), int) and not isinstance(c.get("cards"), bool) else "")
+                + (": " + "; ".join(f'"{x.get("title", "")}" {x.get("size", "")} {x.get("place", "")}'.strip()
+                                    for x in c["layout"] if isinstance(x, dict))
+                   if isinstance(c.get("layout"), list) and c["layout"] else "") + ")"
                 for c in calls))
         if flags:
             entry.append("  Flagged by a check: " + ", ".join(flags))
