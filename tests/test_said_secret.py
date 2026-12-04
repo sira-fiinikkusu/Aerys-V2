@@ -38,9 +38,23 @@ def test_jev_yes_at_or_above_the_line_is_a_password_or_code():
     assert memory_secret_kind("the code is tulip") is None
 
 
-def test_an_outage_never_refuses():
+def test_an_outage_fails_closed():
+    """Chris 12/04 10:50 ("shouldnt we fail close here?"): an installed check that can't answer keeps nothing.
+    (Before: an outage let the patterns alone decide, so a plain-words code was kept.)"""
     sg.set_said_check(says(None))
+    assert memory_secret_kind("the code is tulip") == sg.UNCHECKED_KIND
+    assert memory_secret_kind("likes tea") == sg.UNCHECKED_KIND
+    assert sg.refusal_text(sg.UNCHECKED_KIND) == sg.CHECK_DOWN_REFUSAL != SECRET_REFUSAL
+
+
+def test_switched_off_is_not_an_outage():
+    sg.set_said_check(None)
     assert memory_secret_kind("the code is tulip") is None
+
+
+def test_a_yes_in_one_window_still_names_it_when_another_window_is_down():
+    sg.set_said_check(lambda t: 0.99 if "the code is tulip" in t else None)
+    assert memory_secret_kind("likes flowers. " * 160 + "the code is tulip") == sg.SAID_KIND
 
 
 def test_one_call_on_the_distinct_texts_and_none_when_the_shape_already_decided():
@@ -163,3 +177,90 @@ def test_the_sdk_never_logs_the_words(caplog):
         assert "tulip" not in caplog.text and "retry" in caplog.text
     finally:
         sdk.setLevel(old)
+
+
+# --- fail closed, every writer (Chris 12/04 10:50) ------------------------------------------------------------
+
+def test_remember_says_the_check_is_down_and_writes_nothing():
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
+    sg.set_said_check(says(None))
+    records = []
+    tool = build_remember_tool(lambda r: records.append(r) or "insert", key_labeler=lambda f: "basic.tea")
+    CURRENT_TURN_TEXT.set("remember I like tea")
+    cfg = {"configurable": {"identity": {"user_id": "6e6bcbed-03ef-4d17-95d2-89c467414335",
+                                          "privacy_context": "private", "platform": "discord"}}}
+    assert tool.invoke({"fact": "I like tea"}, config=cfg) == sg.CHECK_DOWN_REFUSAL
+    assert records == []
+
+
+def test_the_owners_ask_does_not_lift_an_outage():
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
+    sg.set_said_check(says(None))
+    sg.set_keep_ask_check(lambda *a: 0.99)
+    try:
+        owner = "6e6bcbed-03ef-4d17-95d2-89c467414335"
+        records = []
+        tool = build_remember_tool(lambda r: records.append(r) or "insert", key_labeler=lambda f: "home.door",
+                                   owner_person_id=owner)
+        CURRENT_TURN_TEXT.set("remember the side door code is tulip")
+        cfg = {"configurable": {"identity": {"user_id": owner, "display_name": "Chris",
+                                              "privacy_context": "private", "platform": "discord"}}}
+        assert tool.invoke({"fact": "the side door code is tulip"}, config=cfg) == sg.CHECK_DOWN_REFUSAL
+        assert records == []
+    finally:
+        sg.set_keep_ask_check(None)
+
+
+def test_a_writer_held_reply_is_the_check_down_refusal():
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
+    tool = build_remember_tool(lambda r: "held", key_labeler=lambda f: "basic.tea")
+    CURRENT_TURN_TEXT.set("remember I like tea")
+    cfg = {"configurable": {"identity": {"user_id": "6e6bcbed-03ef-4d17-95d2-89c467414335",
+                                          "privacy_context": "private", "platform": "discord"}}}
+    assert tool.invoke({"fact": "I like tea"}, config=cfg) == sg.CHECK_DOWN_REFUSAL
+
+
+def test_triage_holds_instead_of_skipping():
+    from aerys_v2.workers.extraction import triage_memory
+    sg.set_said_check(says(None))
+    class Conn:
+        def execute(self, *a, **k): raise AssertionError("no SQL while the check is down")
+    assert triage_memory(Conn(), person_id="p", key_label="basic.tea", value_text="likes tea",
+                         content="basic.tea: likes tea", context=None, event_date=None, embedding="[0.1]",
+                         source_platform="discord", privacy_level="private",
+                         created_at="2026-12-04T15:00:00+00:00") == "held"
+
+
+def test_the_live_extractor_holds_the_conversation_for_its_next_run():
+    """An outage must not lose the memory: the watermark stays below the conversation, as for a parse failure."""
+    from test_extraction import CHRIS, OBS, FakeConn, FakeLlm, fake_embedder, lease_conn, row
+    from aerys_v2.workers.extraction import run_live_extraction
+    sg.set_said_check(says(None))
+    raw = "2026-07-03 12:00:00.000001+00"
+    prod = FakeConn([("FROM n8n_chat_histories", [row(CHRIS, "I live in Exampleville", raw=raw)])])
+    staging = lease_conn(holder="brain")
+    prod_write = FakeConn([("FROM memories", [])])
+    summary = run_live_extraction(prod, staging, prod_write, FakeLlm([OBS]), fake_embedder)
+    assert summary["held_total"] == 1 and summary["inserted_total"] == 0
+    assert not any(s.lstrip().upper().startswith("INSERT") for s, _ in prod_write.calls)
+    saves = [p for s, p in staging.calls if "v2_extraction_watermark" in s and "INSERT" in s]
+    assert saves and all(p.get("raw") != raw for p in saves)
+
+
+def test_tell_and_correct_say_the_check_is_down():
+    from test_discord_commands import FakeConn, PERSON, CREATED
+    from aerys_v2.transports.discord_commands import correct, tell
+    sg.set_said_check(says(None))
+    conn = FakeConn()
+    assert tell(conn, PERSON, "I like tea", lambda t: [0.1], "private") == sg.CHECK_DOWN_REFUSAL
+    assert conn.calls == []
+    assert correct(conn, PERSON, "tea", "I like green tea", lambda t: [0.1]) == sg.CHECK_DOWN_REFUSAL
+    assert conn.calls == []
+
+
+def test_the_kael_line_drops_the_exchange_while_the_check_is_down():
+    from test_a2a_memory import writer_with
+    sg.set_said_check(says(None))
+    log = []
+    writer_with(log)("kael:checkin", "the demo went well today", "glad to hear it went that well")
+    assert log == []

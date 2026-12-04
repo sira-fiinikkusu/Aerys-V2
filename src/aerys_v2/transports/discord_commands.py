@@ -55,7 +55,8 @@ import uuid
 from typing import Any, Callable, Sequence
 
 from aerys_v2.services.location_guard import LOCATION_REFUSAL, location_memory_blocked
-from aerys_v2.services.secret_guard import SECRET_REFUSAL, memory_secret_kind, secret_kind
+from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text,
+                                            secret_kind)
 from aerys_v2.services.memory import embedding_to_pgvector
 
 Embedder = Callable[[str], Sequence[float]]
@@ -236,8 +237,9 @@ def correct(
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
-    if memory_secret_kind(value, fact, owner_asked=owner):
-        return SECRET_REFUSAL
+    kind = memory_secret_kind(value, fact, owner_asked=owner)
+    if kind:
+        return refusal_text(kind)
     if not fact or not fact.strip():
         return "Tell me which memory to correct — I need something to search for."
     row = _find_memory(conn, person_id, fact)
@@ -251,9 +253,12 @@ def correct(
     # neither the reply nor the audit repeats it.
     # Inherited words are not his ask (Codex on cd7d32d, finding 3): the old row's label/context are copied into
     # the replacement and its content is repeated, so they keep the full check, owner or not.
-    if memory_secret_kind(key_label, context):
-        return SECRET_REFUSAL
+    kind = memory_secret_kind(key_label, context)
+    if kind:
+        return refusal_text(kind)
     old_kind = memory_secret_kind(old_content)
+    if old_kind == UNCHECKED_KIND:
+        old_kind = "possible password or code (the check is down, so I don't repeat it)"   # fail closed, 12/04
     shown_old = f"[withheld: a {old_kind}]" if old_kind else old_content
     try:
         embedding = embedding_to_pgvector(embedder(value))
@@ -302,8 +307,9 @@ def tell(
     if location_memory_blocked(fact):
         return LOCATION_REFUSAL
     # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)
-    if memory_secret_kind(fact, owner_asked=owner):
-        return SECRET_REFUSAL
+    kind = memory_secret_kind(fact, owner_asked=owner)
+    if kind:
+        return refusal_text(kind)
     if not fact or not fact.strip():
         return "Tell me the thing to remember — I got an empty fact."
     try:
