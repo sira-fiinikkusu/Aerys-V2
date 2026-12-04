@@ -192,6 +192,30 @@ def secret_shaped(text: object) -> bool:
     return secret_kind(text) is not None
 
 
+#: Chris 12/04 10:47 ("she should be allowed to store long passwords"): a labelled secret whose every random-looking
+#: value is labelled a PASSWORD is his to keep when he asks. Keys, tokens, secrets, bearer values and a bare
+#: "key:" are not passwords and still refuse; so does anything an earlier shape caught (cards, private keys, JWTs,
+#: credentials in a link, API keys by prefix), since secret_kind reports those first.
+_PASSWORD_LABEL = re.compile(r"(?:password|passwd|passphrase|pwd)\Z", re.I)
+
+
+def password_only(text: object) -> bool:
+    if secret_kind(text) != "labelled secret":
+        return False
+    if any(_random_looking(v) and not _structured(v) for v in map(_whole_value, _BARE_KEY.finditer(text))):
+        return False
+    hits = [m for m in _LABELLED.finditer(text) if _random_looking(_whole_value(m))]
+    return bool(hits) and all(_PASSWORD_LABEL.match(re.match(_LABEL, m.group(0), re.I).group(0)) for m in hits)
+
+
+def owner_may_lift(kind: str | None, *texts: object) -> bool:
+    """Is KIND one the owner's own ask can lift? Jev's said-code question (12/04 10:22), or a long password
+    (12/04 10:47) when every shape-caught text is a password and nothing else."""
+    if kind == SAID_KIND:
+        return True
+    return kind == "labelled secret" and all(secret_kind(t) is None or password_only(t) for t in texts)
+
+
 # --- #257 (Chris 12/03 19:49): a password or code said in passing ------------------------------------
 # "the code is tulip" has no shape, so the patterns above can't see it. Jev (TypeSafe, System One) is asked
 # one typed question about the words a memory would keep; its probability is the input and keeping is
@@ -271,17 +295,23 @@ def _windows(text: str) -> list[str]:
     return [text[i:i + SAID_WINDOW] for i in range(0, len(text) - SAID_OVERLAP, step)]
 
 
-def memory_secret_kind(*texts: object) -> str | None:
+def memory_secret_kind(*texts: object, owner_asked: bool = False) -> str | None:
     """What a memory WRITER asks before keeping words: the shape check first, then (if installed) Jev, once,
-    on the distinct non-empty texts joined. Safe to log: a kind, never the words."""
+    on the distinct non-empty texts joined. Safe to log: a kind, never the words.
+
+    owner_asked (Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it"): the OWNER
+    asked, in his own words, for exactly these words to be kept. Jev's said-code question is skipped, and a long
+    password is kept (password_only; 12/04 10:47); the other shapes (card numbers, keys, tokens, credentials in a
+    link, other labelled secrets) still refuse. The caller decides owner_asked from code-owned facts
+    (owner_person_id, his own turn's words), never from the model."""
     parts = []
     for t in texts:
         kind = secret_kind(t)
-        if kind:
+        if kind and not (owner_asked is True and password_only(t)):
             return kind
         if isinstance(t, str) and t.strip() and t.strip() not in parts:
             parts.append(t.strip())
-    if _said_check is None or not parts:
+    if owner_asked is True or _said_check is None or not parts:
         return None
     # EVERY word that will be kept is asked about (Codex: a 2,000-character cut let a code at the end through).
     for window in _windows(" | ".join(parts)):
@@ -297,6 +327,69 @@ def install_said_check(settings) -> bool:
     key = getattr(settings, "typesafe_api_key", None)
     if not getattr(settings, "memory_secret_jev", False) or key is None or not key.get_secret_value():
         set_said_check(None)
+        set_keep_ask_check(None)
         return False
     set_said_check(jev_said_check(key.get_secret_value()))
+    set_keep_ask_check(jev_keep_ask_check(key.get_secret_value()))
     return True
+
+
+# --- Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it" ------------------------
+# The said-code question above refuses "the code is tulip". When it does, and the speaker is the owner, Jev is
+# asked a second typed question: is HE asking to keep exactly this? Codex (review of cd7d32d): a word match only
+# proves the words are his, not that he asked; "the side door code is tulip" alone, or "Alex said remember ...",
+# is not his ask. Measured 12/04 on 33 cases (pronouns, relays, refusals, changed and added facts, unrelated
+# clauses): every clear ask 0.88+, every clear no 0.07 or below; one ambiguous "should I save it somewhere?" 0.77.
+# Hence KEEP_ASK_YES 0.8. Unavailable = None = not his ask (the code is refused, as before this exemption).
+KEEP_ASK_YES = 0.8
+KEEP_ASK_LIMIT = 6000   # characters of his turn; a longer turn is not asked about (refused, as before)
+KEEP_ASK_QUESTION = {
+    "type": "noul",
+    "instructions": "Is `speaker`, who wrote `message`, himself asking the assistant to remember, keep, save or note "
+                    "`fact`, with `fact` saying only what he asked to keep (nothing added, nothing changed)? Writing "
+                    "his \"my\" or \"I\" as his name (`speaker`) is the same fact, not a change.",
+    "criteria": {
+        "true": "He asks, in his own voice, for exactly that to be kept (\"remember the side door code is tulip\" with "
+                "fact \"the side door code is tulip\"), even when the message also says other, unrelated things.",
+        "false": "He only states it and never asks to keep it; he reports that someone ELSE asked for it to be "
+                 "remembered; he asks NOT to keep it; or `fact` adds to or changes what he said."},
+}
+_keep_ask_check = None
+
+
+def set_keep_ask_check(check) -> None:
+    """Install (or, with None, remove) the process's keep-ask check: (speaker, message, fact) -> probability or None."""
+    global _keep_ask_check
+    _keep_ask_check = check
+
+
+def jev_keep_ask_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 3.0, client=None):
+    """One Jev request per ask. Any failure is None (never a yes)."""
+    import logging
+    log = logging.getLogger(__name__)
+    _quiet_sdk_bodies()
+    if client is None:
+        from typesafe_sdk import RetryPolicy, TypeSafeClient
+        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+
+    def check(speaker: str, message: str, fact: str):
+        try:
+            v = client.system_one(state={"speaker": speaker, "message": message, "fact": fact},
+                                  questions={"q": KEEP_ASK_QUESTION}, model=model).answers["q"].noul
+        except Exception:  # noqa: BLE001
+            log.warning("keep-ask check unavailable")
+            return None
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 else None
+
+    return check
+
+
+def owner_asked_to_keep_this(speaker: object, message: object, fact: object) -> bool:
+    """True only on Jev's clear yes. The CALLER has already established that the speaker is the owner (code-owned
+    identity) and that MESSAGE is his own words from this turn (CURRENT_TURN_TEXT), never model output."""
+    if _keep_ask_check is None or not all(isinstance(t, str) and t.strip() for t in (message, fact)):
+        return False
+    if len(message) > KEEP_ASK_LIMIT:
+        return False
+    p = _keep_ask_check(str(speaker or "the owner"), message.strip(), fact.strip())
+    return p is not None and p >= KEEP_ASK_YES

@@ -220,7 +220,7 @@ def forget(conn: Any, person_id: str, fact: str) -> str:
 
 
 def correct(
-    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder
+    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False
 ) -> str:
     """/aerys-correct — n8n "Correct Search" -> Override API 'correct'.
 
@@ -228,12 +228,15 @@ def correct(
     zero writes), then atomically replaces the row via the soft-delete CTE.
     The replacement keeps key_label/context/privacy_level/created_at from the
     old row — identity and history survive, only the content changes.
+
+    owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
+    owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
     """
     if location_memory_blocked(value) or location_memory_blocked(fact):
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
-    if memory_secret_kind(value, fact):
+    if memory_secret_kind(value, fact, owner_asked=owner):
         return SECRET_REFUSAL
     if not fact or not fact.strip():
         return "Tell me which memory to correct — I need something to search for."
@@ -246,6 +249,8 @@ def correct(
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
     # neither the reply nor the audit repeats it.
+    # Inherited words are not his ask (Codex on cd7d32d, finding 3): the old row's label/context are copied into
+    # the replacement and its content is repeated, so they keep the full check, owner or not.
     if memory_secret_kind(key_label, context):
         return SECRET_REFUSAL
     old_kind = memory_secret_kind(old_content)
@@ -283,7 +288,7 @@ def correct(
 
 
 def tell(
-    conn: Any, person_id: str, fact: str, embedder: Embedder, privacy_level: str
+    conn: Any, person_id: str, fact: str, embedder: Embedder, privacy_level: str, *, owner: bool = False
 ) -> str:
     """/aerys-tell — the Override API 'add', V2-style.
 
@@ -296,7 +301,8 @@ def tell(
     """
     if location_memory_blocked(fact):
         return LOCATION_REFUSAL
-    if memory_secret_kind(fact):                # #257: the same guard remember() has, before the embedder sees it
+    # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)
+    if memory_secret_kind(fact, owner_asked=owner):
         return SECRET_REFUSAL
     if not fact or not fact.strip():
         return "Tell me the thing to remember — I got an empty fact."

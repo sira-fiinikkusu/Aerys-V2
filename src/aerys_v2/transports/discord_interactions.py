@@ -181,6 +181,10 @@ def attach_interactions(
             reply = "Sorry — something broke on my end handling that. Try again in a moment?"
         await interaction.followup.send(reply[:1990], ephemeral=True)
 
+    def _is_owner(person_id) -> bool:
+        """12/04: the owner may have a code kept from his own slash command (discord_commands.tell/correct)."""
+        return bool(owner_person_id) and str(person_id) == str(owner_person_id)
+
     def _known_person_work(user_id: int, fn: Callable[[Any, str], str]) -> Callable[[], str]:
         """Wrap a pure handler that needs (conn, person_id) for a KNOWN invoker."""
 
@@ -221,7 +225,7 @@ def attach_interactions(
             interaction,
             _known_person_work(
                 interaction.user.id,
-                lambda conn, pid: cmds.correct(conn, pid, fact, value, embedder),
+                lambda conn, pid: cmds.correct(conn, pid, fact, value, embedder, owner=_is_owner(pid)),
             ),
         )
 
@@ -240,7 +244,7 @@ def attach_interactions(
             interaction,
             _known_person_work(
                 interaction.user.id,
-                lambda conn, pid: cmds.tell(conn, pid, fact, embedder, privacy),
+                lambda conn, pid: cmds.tell(conn, pid, fact, embedder, privacy, owner=_is_owner(pid)),
             ),
         )
 

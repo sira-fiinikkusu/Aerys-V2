@@ -1329,6 +1329,7 @@ def remember_writer_for(settings: Settings):
                 # D105: what she read before keeping it travels with the fact (recall marks it).
                 category=[f"trust:{record['trust']}", "remember"]
                 + [f"from:{name}" for name in record.get("read") or ()],
+                owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
             )
             conn.commit()
         return action
@@ -2872,7 +2873,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
             from aerys_v2.their_words import their_words_for
             tools.append(build_remember_tool(remember_writer, key_labeler=memory_key_labeler_for(settings),
-                                             their_words=their_words_for(settings)))
+                                             their_words=their_words_for(settings),
+                                             owner_person_id=settings.owner_person_id))
         # SEARCH (D95-A, Chris 11/24): she looks past the recalled handful, at her long-term facts
         # and her past conversations, scoped by the caller's identity and room
         # (services/recall_search.py). Household graph only for now; read-only connections.

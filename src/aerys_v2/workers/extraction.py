@@ -709,8 +709,13 @@ def triage_memory(
     append: bool = False,
     replace_id: str | None = None,
     outcome: dict | None = None,
+    owner_asked: bool = False,
 ) -> str:
     """The "Insert Memory" node's real dedup branch, ported to prod `memories`.
+
+    owner_asked: only the remember tool's writer passes it, when the owner asked in his own words to keep this
+    (secret_guard.memory_secret_kind: Jev's said-code question skipped, the shapes still refuse). The extractor
+    never does: a code mined from a turn is still refused.
 
     Returns 'insert' | 'update' | 'replace' | 'skipped' — the action actually
     taken, for the caller's per-source stats. embedding must already be a
@@ -732,7 +737,8 @@ def triage_memory(
         return "skipped"
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
-    kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date)
+    kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date,
+                              owner_asked=owner_asked is True)
     if kind:
         log.warning("memory skipped: secret-shaped observation (%s)", kind)
         return "skipped"
