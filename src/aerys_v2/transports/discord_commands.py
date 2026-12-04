@@ -55,7 +55,7 @@ import uuid
 from typing import Any, Callable, Sequence
 
 from aerys_v2.services.location_guard import LOCATION_REFUSAL, location_memory_blocked
-from aerys_v2.services.secret_guard import SECRET_REFUSAL, secret_kind
+from aerys_v2.services.secret_guard import SECRET_REFUSAL, memory_secret_kind, secret_kind
 from aerys_v2.services.memory import embedding_to_pgvector
 
 Embedder = Callable[[str], Sequence[float]]
@@ -233,7 +233,7 @@ def correct(
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
-    if secret_kind(value) or secret_kind(fact):
+    if memory_secret_kind(value, fact):
         return SECRET_REFUSAL
     if not fact or not fact.strip():
         return "Tell me which memory to correct — I need something to search for."
@@ -296,7 +296,7 @@ def tell(
     """
     if location_memory_blocked(fact):
         return LOCATION_REFUSAL
-    if secret_kind(fact):                       # #257: the same guard remember() has, before the embedder sees it
+    if memory_secret_kind(fact):                # #257: the same guard remember() has, before the embedder sees it
         return SECRET_REFUSAL
     if not fact or not fact.strip():
         return "Tell me the thing to remember — I got an empty fact."

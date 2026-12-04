@@ -761,6 +761,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     settings = Settings()
+    from ..services.secret_guard import install_said_check
+    if install_said_check(settings):
+        log.info("said-secret check armed (Jev)")
 
     if args.worker == "extraction":
         global _stall_alarm

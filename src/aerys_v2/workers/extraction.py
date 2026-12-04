@@ -93,7 +93,7 @@ from typing import Any, Callable, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
 from ..services.location_guard import address_shaped, location_shaped
-from ..services.secret_guard import secret_kind
+from ..services.secret_guard import memory_secret_kind, secret_kind
 from ..test_bodies import DEFAULT_PATTERNS as DEFAULT_TEST_BODY_PATTERNS
 from ..services.memory import Embedder, embedding_to_pgvector
 
@@ -731,8 +731,8 @@ def triage_memory(
     if any(location_shaped(v) or address_shaped(v) for v in (key_label, value_text, content, context, source_text, event_date)):
         return "skipped"
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
-    kind = next(filter(None, map(secret_kind, (key_label, value_text, content, context, source_text,
-                                               event_date))), None)
+    # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
+    kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date)
     if kind:
         log.warning("memory skipped: secret-shaped observation (%s)", kind)
         return "skipped"

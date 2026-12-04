@@ -18,8 +18,9 @@ What it refuses, each by its shape, never by guessing:
     label, read whole (punctuation and all). A bare "key" counts only as an assignment
     ("key: ...") and never for a dashed word identifier ("part-number-2026-revision-2").
 
-A short human password ("the wifi password is bluefish") is NOT caught: it has no
-shape to tell it from an ordinary word. Whether she may keep those is Chris's call.
+A short human password ("the wifi password is bluefish") has no shape to tell it from an
+ordinary word, so the patterns miss it. Chris ruled 12/03 19:49 (#257) that she should not keep
+those either: memory_secret_kind (below) adds Jev's "is this a password or code?" for writers.
 Log the kind, never the value.
 """
 from __future__ import annotations
@@ -189,3 +190,79 @@ def secret_kind(text: object) -> str | None:
 
 def secret_shaped(text: object) -> bool:
     return secret_kind(text) is not None
+
+
+# --- #257 (Chris 12/03 19:49): a password or code said in passing ------------------------------------
+# "the code is tulip" has no shape, so the patterns above can't see it. Jev (TypeSafe, System One) is asked
+# one typed question about the words a memory would keep; its probability is the input and keeping is
+# decided here (the TypeSafe rule), at SAID_YES. Measured 12/03 on 36 generic cases (18 held out, values
+# never seen in the criteria): all right at 0.7; lowest yes 0.78, highest no 0.42. Off until a process
+# calls set_said_check (cli.py does, when typesafe_api_key is set and memory_secret_jev is on).
+# Jev unavailable = None = the patterns alone decide, as before (never a refusal by outage).
+SAID_YES = 0.7
+SAID_MODEL = "jev-1.14.0"
+SAID_KIND = "password or code"
+SAID_QUESTION = {
+    "type": "noul",
+    "instructions": "Does `fact` contain the actual value of a password, passcode, PIN, door/gate/garage/alarm code, "
+                    "lock combination, Wi-Fi password, or another secret that unlocks or signs in to something?",
+    "criteria": {
+        "true": "The secret value itself is written in it, even as an ordinary word (\"the code is tulip\", "
+                "\"gate code 4417\", \"wifi password: bluebird\").",
+        "false": "It only mentions that such a secret exists, changed, or where it is kept, without the value "
+                 "(\"the garage code changed\", \"the password is on the fridge\"); or it is not about a secret "
+                 "at all (a favourite word, a phone number he gave to share, a plain number like an age or a price)."},
+}
+_said_check = None
+
+
+def set_said_check(check) -> None:
+    """Install (or, with None, remove) the process's said-secret check: (text) -> probability or None."""
+    global _said_check
+    _said_check = check
+
+
+def jev_said_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 2.0, client=None):
+    """One Jev request per text. Any failure is None (never a yes, never a no)."""
+    import logging
+    log = logging.getLogger(__name__)
+    if client is None:
+        from typesafe_sdk import RetryPolicy, TypeSafeClient
+        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+
+    def check(text: str):
+        try:
+            v = client.system_one(state={"fact": text}, questions={"q": SAID_QUESTION}, model=model).answers["q"].noul
+        except Exception:  # noqa: BLE001
+            log.warning("said-secret check unavailable")
+            return None
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 else None
+
+    return check
+
+
+def memory_secret_kind(*texts: object) -> str | None:
+    """What a memory WRITER asks before keeping words: the shape check first, then (if installed) Jev, once,
+    on the distinct non-empty texts joined. Safe to log: a kind, never the words."""
+    parts = []
+    for t in texts:
+        kind = secret_kind(t)
+        if kind:
+            return kind
+        if isinstance(t, str) and t.strip() and t.strip() not in parts:
+            parts.append(t.strip())
+    if _said_check is None or not parts:
+        return None
+    p = _said_check(" | ".join(parts)[:2000])
+    return SAID_KIND if p is not None and p >= SAID_YES else None
+
+
+def install_said_check(settings) -> bool:
+    """Called once at process start (cli.main, workers main): on when memory_secret_jev is on and a TypeSafe key
+    is set. Returns whether it is on (for the start-up log)."""
+    key = getattr(settings, "typesafe_api_key", None)
+    if not getattr(settings, "memory_secret_jev", False) or key is None or not key.get_secret_value():
+        set_said_check(None)
+        return False
+    set_said_check(jev_said_check(key.get_secret_value()))
+    return True

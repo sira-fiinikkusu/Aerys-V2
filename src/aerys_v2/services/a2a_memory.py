@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Callable
 
 from aerys_v2.services.location_guard import location_shaped
-from aerys_v2.services.secret_guard import secret_kind
+from aerys_v2.services.secret_guard import memory_secret_kind
 from aerys_v2.services.memory import embedding_to_pgvector, openrouter_embedder
 from aerys_v2.workers.extraction import test_shaped
 
@@ -128,7 +128,7 @@ def a2a_memory_writer_for(
         # #257 (Chris 12/03 19:49): a key or card number on either side of the exchange, or in the
         # thread id (it lands in the memory's context), is not kept.
         # Only the kind is logged, never the words.
-        kind = next((k for k in map(secret_kind, (thread_id, kael_text, reply_text)) if k), None)
+        kind = memory_secret_kind(thread_id, kael_text, reply_text)
         if kind:
             log.info("a2a memory not written: the exchange carried a %s", kind)
             return

@@ -86,6 +86,11 @@ def main() -> None:
         print("ok")
         sys.exit(0)  # exit with success
 
+    # #257: every memory writer in this process asks Jev "is this a password or code?" (off without a key).
+    from aerys_v2.services.secret_guard import install_said_check
+    if install_said_check(settings):
+        log.info("said-secret check armed (Jev)")
+
     if "--ask" in sys.argv:  # one-shot turn: aerys-v2 --ask "hello" — the first REAL call path
         from aerys_v2.factory import build_graph, build_model, load_soul
         from aerys_v2.service import ask, text_one_loop_flag

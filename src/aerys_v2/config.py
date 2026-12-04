@@ -883,6 +883,9 @@ class Settings(BaseSettings):
     # M1 (2026-11-25, #259): a fact he states inside a question is kept when Jev says he states it
     # as true (>= 0.7). Off = the old rule (nothing from a question-shaped line). Needs TYPESAFE_API_KEY.
     extraction_facts_in_questions: bool = True
+    # #257 (Chris 12/03 19:49): Jev asks, of the words any memory writer would keep, "is this a password or
+    # code?" ("the code is tulip" has no shape for the patterns). Off = the patterns alone. Needs TYPESAFE_API_KEY.
+    memory_secret_jev: bool = True
     extraction_backend: str = "anthropic"
     extraction_anthropic_model: str = "claude-haiku-5-5"
     extraction_model: str = "anthropic/claude-haiku-5.5"  # v1's extractor, via OpenRouter
