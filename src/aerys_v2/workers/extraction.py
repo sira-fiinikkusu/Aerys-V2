@@ -1305,9 +1305,11 @@ def _trim_tie_boundary(rows: list[dict], limit: int) -> list[dict]:
     """
     if len(rows) <= limit:
         return rows
-    boundary_ts = rows[-1]["created_at"]
+    # Insert time, which the query orders by and the watermark stores; a portable turn's created_at is its
+    # observation time (Codex review of 4eafe5c: an insert-time tie split here was skipped for good).
+    boundary_ts = _inserted_at(rows[-1])
     cutoff = len(rows)
-    while cutoff > 0 and rows[cutoff - 1]["created_at"] == boundary_ts:
+    while cutoff > 0 and _inserted_at(rows[cutoff - 1]) == boundary_ts:
         cutoff -= 1
     return rows[:cutoff] if cutoff else rows
 
