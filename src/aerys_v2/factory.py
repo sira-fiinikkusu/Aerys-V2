@@ -3146,6 +3146,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     # the graph before the outside guard, and again at the approval replay.
     from aerys_v2.owner_only import owner_only_middleware, refusal_for
     owner = settings.owner_person_id
+    if outside_gate is not None and settings.email_draft_gate and settings.database_url:
+        # G3 (#257): on a clean turn an email goes only as the draft he was shown, after his plain yes.
+        from aerys_v2.email_drafts import EmailDrafts
+        outside_gate.email_drafts = EmailDrafts(settings.database_url)
     if outside_gate is not None:
         outside_gate.executors[OUTSIDE_ACTION] = action_executor(
             tools, skill_middleware=skill_layers,

@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+log = logging.getLogger(__name__)
 
 READERS = frozenset({'search_web', 'read_web_page', 'analyze_image', 'read_document',
                      'youtube_summary', 'search_email', 'read_email', 'search_his_email', 'read_his_email',
@@ -370,7 +373,114 @@ def outside_guard(request, handler, *, gate=None):
     refused, basis = _checked(request, gate)
     if refused is not None:
         return refused
-    return _after(request, handler(request), basis)
+    g3 = _g3_before(request, gate, basis)
+    if g3 is None:
+        return _after(request, handler(request), basis)
+    if g3[0] == 'refuse':
+        return g3[1]
+    try:
+        result = handler(request)
+    except BaseException:
+        _g3_after(g3, None)
+        raise
+    return _after(request, result, _g3_after(g3, result) or basis)
+
+
+# --- G3 (#257, Chris 12/03 19:49; email_drafts.py): an email goes only as the draft he was shown, after his yes ---
+
+def _g3_text(message) -> str:
+    content = getattr(message, 'content', '')
+    if isinstance(content, list):
+        return ' '.join(str(p.get('text', '')) if isinstance(p, dict) else str(p) for p in content)
+    return str(content or '')
+
+
+def _g3_result_text(request, result) -> str:
+    if isinstance(result, ToolMessage):
+        return _g3_text(result)
+    try:
+        from langgraph.types import Command
+        if isinstance(result, Command) and isinstance(result.update, dict):
+            for m in result.update.get('messages') or ():
+                if isinstance(m, ToolMessage) and m.tool_call_id == request.tool_call.get('id'):
+                    return _g3_text(m)
+    except Exception:
+        pass
+    return ''
+
+
+def _g3_before(request, gate, basis):
+    """None: not G3's call (the guard goes on as before). ('refuse', ToolMessage): not sent. Otherwise a token
+    _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send."""
+    drafts = getattr(gate, 'email_drafts', None) if gate is not None else None
+    name = request.tool_call.get('name')
+    if drafts is None or name not in ('draft_email', 'send_email'):
+        return None
+    from aerys_v2 import email_drafts as ed
+    conf = request.runtime.config.get('configurable') or {}
+    thread = str(conf.get('thread_id') or '')
+    args = dict(request.tool_call.get('args') or {})
+    mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
+    human = next((m for m in reversed(request.state['messages']) if isinstance(m, HumanMessage)), None)
+    human_id = str(getattr(human, 'id', '') or '')
+    if name == 'draft_email':
+        return ('draft', drafts, thread, mail, human_id, basis)
+    if basis != CLEAN_TURN:
+        return None                                 # after outside text his button decides (D28), not this
+    try:
+        row = drafts.newest(thread)
+    except Exception:
+        log.warning('G3: the drafts table could not be read; nothing sent', exc_info=True)
+        return ('refuse', _refusal(request, ed.DOWN))
+    if not row or row[1] != mail:
+        return ('refuse', _refusal(request, ed.NOT_SHOWN))
+    draft_id, _, shown_before, state, fresh = row
+    if not fresh:
+        return ('refuse', _refusal(request, ed.TOO_OLD))
+    if state != 'shown':
+        return ('refuse', _refusal(request, ed.ALREADY))
+    if not human_id or human_id == shown_before or not ed.plain_yes(_g3_text(human)):
+        return ('refuse', _refusal(request, ed.NO_YES))
+    try:
+        claimed = drafts.claim(draft_id)
+    except Exception:
+        log.warning('G3: the draft could not be claimed; nothing sent', exc_info=True)
+        return ('refuse', _refusal(request, ed.DOWN))
+    if not claimed:
+        return ('refuse', _refusal(request, ed.ALREADY))
+    return ('send', drafts, draft_id, request, basis)
+
+
+def _g3_after(token, result):
+    """Record what happened; returns the basis for the receipt (or None to keep the guard's). Never raises."""
+    from aerys_v2 import email_drafts as ed
+    try:
+        if token[0] == 'draft':
+            _, drafts, thread, mail, human_id, basis = token
+            if result is not None and token and _g3_result_text_any(result).startswith('DRAFT (not sent)'):
+                drafts.record(thread, mail, human_id)
+            return None
+        if token[0] == 'send':
+            _, drafts, draft_id, request, basis = token
+            text = _g3_result_text(request, result) if result is not None else ''
+            state = 'sent' if text.startswith('Sent:') else 'shown' if text.startswith('NOT SENT') else 'failed'
+            drafts.finish(draft_id, state)
+            return f'{basis}+{ed.CONFIRMED_DRAFT}' if basis else ed.CONFIRMED_DRAFT
+    except Exception:
+        log.warning('G3: could not record the draft or the send', exc_info=True)
+    return None
+
+
+def _g3_result_text_any(result) -> str:
+    if isinstance(result, ToolMessage):
+        return _g3_text(result)
+    try:
+        from langgraph.types import Command
+        if isinstance(result, Command) and isinstance(result.update, dict):
+            return ' '.join(_g3_text(m) for m in result.update.get('messages') or () if isinstance(m, ToolMessage))
+    except Exception:
+        pass
+    return ''
 
 
 def outside_middleware(gate=None):
@@ -385,7 +495,17 @@ def outside_middleware(gate=None):
             refused, basis = await asyncio.to_thread(_checked, request, gate)
             if refused is not None:
                 return refused
-            return _after(request, await handler(request), basis)
+            g3 = await asyncio.to_thread(_g3_before, request, gate, basis)
+            if g3 is None:
+                return _after(request, await handler(request), basis)
+            if g3[0] == 'refuse':
+                return g3[1]
+            try:
+                result = await handler(request)
+            except BaseException:
+                await asyncio.to_thread(_g3_after, g3, None)
+                raise
+            return _after(request, result, (await asyncio.to_thread(_g3_after, g3, result)) or basis)
 
     return OutsideTextGuard()
 

@@ -886,6 +886,9 @@ class Settings(BaseSettings):
     # #257 (Chris 12/03 19:49): Jev asks, of the words any memory writer would keep, "is this a password or
     # code?" ("the code is tulip" has no shape for the patterns). Off = the patterns alone. Needs TYPESAFE_API_KEY.
     memory_secret_jev: bool = True
+    # G3 (#257, Chris 12/03 19:49): on a turn with no outside text, send_email goes only as the newest draft she
+    # showed in the thread, after his plain yes, claimed once (email_drafts.py; migration 035). Off = confirmed=true.
+    email_draft_gate: bool = True
     extraction_backend: str = "anthropic"
     extraction_anthropic_model: str = "claude-haiku-5-5"
     extraction_model: str = "anthropic/claude-haiku-5.5"  # v1's extractor, via OpenRouter
