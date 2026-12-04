@@ -11,6 +11,8 @@ from email.message import Message
 from email.message import EmailMessage
 from email.policy import SMTP
 
+import json
+
 import httpx
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
@@ -231,6 +233,108 @@ class GmailDrafts:
         return f'Drafted: {subject} — to {to}' + (f'; cc {cc}' if cc else '') + '.'
 
 
+#: #255 (Google, 11/24: "AI agents ... must use MCP to access Workspace data, rather than calling Workspace REST
+#: APIs directly", enforced from Feb 1 2027). Google's own remote Gmail MCP server, the SELF endpoint: no in-chat
+#: approval prompts, and no send at all (his mailbox stays create-only for her). Streamable HTTP, JSON-RPC.
+MCP_URL = 'https://gmailmcp.googleapis.com/mcp/v1self'
+
+
+class GmailMcp(GmailDrafts):
+    """The same reads and create-only drafts as GmailDrafts, through Google's Gmail MCP server instead of the REST
+    API (same words back, so the tools above don't change). Same token handling: his OAuth client's refresh token;
+    that client must be marked 'Use this client for an AI-powered agent' and the Gmail MCP API enabled."""
+
+    def _call(self, client, name, arguments):
+        token = self._access_token(client)
+        response = client.post(MCP_URL, headers={'Authorization': f'Bearer {token}', 'content-type': 'application/json',
+                                                 'accept': 'application/json, text/event-stream'},
+                               json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                     'params': {'name': name, 'arguments': arguments}})
+        response.raise_for_status()
+        body = response.text
+        if 'text/event-stream' in (response.headers.get('content-type') or ''):
+            # Streamable HTTP may answer as an SSE event: the JSON-RPC reply is its last data line.
+            data = [line[5:].strip() for line in body.splitlines() if line.startswith('data:')]
+            body = data[-1] if data else ''
+        reply = json.loads(body)
+        result = reply.get('result') if isinstance(reply, dict) else None
+        if not isinstance(result, dict) or result.get('isError') or 'error' in reply:
+            raise ValueError('the Gmail MCP tool failed')
+        out = result.get('structuredContent')
+        if not isinstance(out, dict):
+            texts = [c.get('text') for c in result.get('content') or () if isinstance(c, dict) and c.get('type') == 'text']
+            out = json.loads(texts[0]) if texts else {}
+        if not isinstance(out, dict):
+            raise ValueError('invalid response')
+        return out
+
+    @staticmethod
+    def _who(value):
+        if isinstance(value, list):
+            return ', '.join(str(v) for v in value if v)
+        return str(value or '')
+
+    def read(self, ident):
+        try:
+            message_id(ident)  # refuse before even refreshing
+            with httpx.Client(timeout=20, follow_redirects=False, transport=self.transport) as client:
+                m = self._call(client, 'get_message', {'messageId': ident, 'messageFormat': 'PLAIN_TEXT'})
+            lines = [f'From: {self._who(m.get("sender"))}', f'To: {self._who(m.get("toRecipients"))}']
+            if m.get('ccRecipients'):
+                lines.append(f'Cc: {self._who(m.get("ccRecipients"))}')
+            lines += [f'Date: {m.get("date") or ""}', f'Subject: {m.get("subject") or ""}']
+            body = clipped(m.get('plaintextBody') or m.get('snippet') or '')
+            names = [f'{a.get("filename") or "(unnamed)"} ({a.get("mimeType") or "?"})'
+                     for a in m.get('attachments') or () if isinstance(a, dict)]
+            return DATA_HEADER + '\n'.join(lines) + '\n\n' + body + (
+                '\n\nAttachments (names and types only):\n' + '\n'.join(names) if names else '')
+        except Exception:
+            return "Couldn't read his email: invalid message id, Google request failed, or response was unreadable."
+
+    def search(self, query, max_results=5):
+        try:
+            maximum = max(1, min(10, int(max_results)))
+            with httpx.Client(timeout=20, follow_redirects=False, transport=self.transport) as client:
+                data = self._call(client, 'search_threads', {'query': str(query or ''), 'pageSize': maximum})
+            results = []
+            for thread in (data.get('threads') or [])[:maximum]:
+                messages = [m for m in (thread.get('messages') or []) if isinstance(m, dict)]
+                m = messages[-1] if messages else thread
+                ident = message_id(str(m.get('id') or ''))
+                results.append(f'id: {ident}\nFrom: {self._who(m.get("sender"))}\nSubject: {m.get("subject") or ""}'
+                               f'\nDate: {m.get("date") or ""}\nSnippet: '
+                               + clipped(m.get('snippet') or thread.get('snippet') or '', 1000))
+            return DATA_HEADER + ('\n\n'.join(results) or 'No matching messages.')
+        except Exception:
+            return "Couldn't read his email: Google search failed or returned an unreadable response."
+
+    def create(self, to: str, subject: str, body: str, cc: str = '') -> str:
+        try:
+            if any(any(ord(c) < 32 or ord(c) == 127 for c in value) for value in (to, cc, subject)):
+                raise ValueError('headers must not contain control characters')
+            to, cc = addresses(to), addresses(cc, optional=True)
+            if not body.strip():
+                raise ValueError('the message body is empty')
+            if len(body) > MAX_BODY:
+                raise ValueError('the message body exceeds 100000 characters')
+        except ValueError as exc:
+            return f'Not drafted: {exc}.'
+        args = {'to': [a.strip() for a in to.split(',') if a.strip()], 'subject': subject, 'body': body}
+        if cc:
+            args['cc'] = [a.strip() for a in cc.split(',') if a.strip()]
+        try:
+            # Never retried: a draft is create-only, and a second try could make two.
+            with httpx.Client(timeout=20, follow_redirects=False, transport=self.transport) as client:
+                out = self._call(client, 'create_draft', args)
+            if not str(out.get('id') or '').strip():
+                return 'Not drafted: Google returned no draft id; check Gmail before trying again.'
+        except httpx.TimeoutException:
+            return 'Not drafted: draft creation timed out; check Gmail before trying again.'
+        except Exception:
+            return 'Not drafted: draft creation failed or returned an invalid response; check Gmail before trying again.'
+        return f'Drafted: {subject} — to {to}' + (f'; cc {cc}' if cc else '') + '.'
+
+
 def build_gmail_draft_tool(client: GmailDrafts, *, owner_person_id: str):
     @tool
     def draft_in_his_gmail(to: str, subject: str, body: str, runtime: ToolRuntime, cc: str = '') -> str:
@@ -274,11 +378,13 @@ def _gmail_client_for(settings, switch, label):
     if reasons:
         log.info('gmail %s not armed: %s', label, '; '.join(reasons))
         return None
-    client = GmailDrafts(client_id=settings.gmail_drafts_client_id,
+    # #255: through Google's Gmail MCP server once he has switched it on (gmail_mcp); REST until then.
+    cls = GmailMcp if getattr(settings, 'gmail_mcp', False) else GmailDrafts
+    client = cls(client_id=settings.gmail_drafts_client_id,
                          client_secret=settings.gmail_drafts_client_secret,
                          refresh_token=settings.gmail_drafts_refresh_token,
                          from_address=settings.gmail_drafts_from)
-    log.info('gmail %s armed', label)
+    log.info('gmail %s armed (%s)', label, 'MCP' if cls is GmailMcp else 'REST')
     return client
 
 
