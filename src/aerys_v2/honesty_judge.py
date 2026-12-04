@@ -288,6 +288,12 @@ def this_turn(receipts: list[dict]) -> list[dict]:
         done = set(r.get("done") or ())
         words = WORDS.get(name)
         did = words(args) if words else f"used the {name} tool"
+        if r["outcome"] == "uncertain":
+            # G3 (Codex review of eeb651d): a send that broke mid-way may have arrived. Not completed (it backs no
+            # "I sent it"), and the entry says why, so her words must say it may or may not have gone.
+            entries.append(_entry(f"{did}, but the connection broke while sending: it may or may not have arrived",
+                                  "failed", kind))
+            continue
         outcome = r["outcome"] if r["outcome"] in ("refused", "pending", "failed") else (
             "completed" if done else "failed")
         if outcome == "completed" and name == "kael_tickets" and _op(args, "action") == "update" \

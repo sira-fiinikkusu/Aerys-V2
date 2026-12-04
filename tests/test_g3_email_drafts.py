@@ -274,3 +274,33 @@ def test_the_real_table_contract_with_a_recording_connection():
     assert sql[4].startswith('SELECT pg_advisory_xact_lock') and calls[4][1] == calls[0][1]   # same thread lock
     assert "id = (SELECT max(id) FROM v2_email_drafts WHERE thread_id" in sql[5]              # only the newest
     assert "AND state = 'sending'" in sql[6]
+
+
+# --- Codex review of eeb651d: a send that MAY have gone is never lost downstream --------------------------------
+MAYBE = "MAY HAVE GONE: the connection to the mail server broke while sending (timeout). Don't send it again; tell him it may or may not have arrived."
+
+
+def _receipts():
+    from aerys_v2.service import _one_loop_receipts
+    return _one_loop_receipts([
+        HumanMessage(content='yes', id='h2'),
+        AIMessage(content='', tool_calls=[{'id': 's1', 'name': 'send_email', 'args': {**MAIL, 'confirmed': True}}]),
+        ToolMessage(content=MAYBE, tool_call_id='s1', name='send_email')])
+
+
+def test_one_loop_keeps_it_uncertain_and_never_done():
+    (r,) = _receipts()
+    assert r['outcome'] == 'uncertain' and not r['done'] and not r['ok']
+
+
+def test_a_failed_turn_still_says_the_email_may_have_gone():
+    from aerys_v2.service import _one_loop_with_evidence
+    out = _one_loop_with_evidence("Something went wrong.", _receipts())
+    assert out.startswith("Something went wrong.") and "the email may have gone out" in out
+    assert "Check it before asking me again" in out
+
+
+def test_the_honesty_judge_hears_it_may_have_arrived():
+    from aerys_v2.honesty_judge import this_turn
+    (e,) = this_turn(_receipts())
+    assert e['outcome'] == 'failed' and 'may or may not have arrived' in e['did']

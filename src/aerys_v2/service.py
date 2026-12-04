@@ -2662,6 +2662,9 @@ def _one_loop_call_kinds(name: str, args: dict) -> frozenset:
     return frozenset(rule["default"])
 
 
+MAY_HAVE_GONE = "MAY HAVE GONE:"
+
+
 def _one_loop_outcome(content: str, status: object = None) -> str:
     """The execution-outcome contract (Codex re-check #2): completed, refused, pending or failed. Only a
     completed call backs a claim. classify_tool_result measures infrastructure failure and counts a policy
@@ -2669,6 +2672,10 @@ def _one_loop_outcome(content: str, status: object = None) -> str:
     from aerys_v2.turns import classify_tool_result
 
     first = next((line for line in str(content or "").splitlines() if line.strip()), "")
+    if first.startswith(MAY_HAVE_GONE):
+        # G3 (Codex review of eeb651d): a send that broke mid-way may have arrived. Not done, not failed: unknown,
+        # and he must be told so (it is never sent again unasked).
+        return "uncertain"
     if classify_tool_result(str(content or ""), status) is not None:
         return "failed"
     if _ONE_LOOP_PENDING_RE.search(first):
@@ -2809,16 +2816,24 @@ def _one_loop_done_note(receipts: list[dict]) -> str:
 def _one_loop_with_evidence(line: str, receipts: list[dict]) -> str:
     """A failed turn's line, plus what already went through (Codex re-check #4: always, also after a
     recognised failure like a rate limit), so he doesn't ask again and have it happen twice."""
-    ran = []
+    ran, maybe = [], []
     for r in receipts:
+        words = ONE_LOOP_ACT_WORDS.get(r["name"], r["name"])
         if set(r["done"]) - {"read"}:
-            words = ONE_LOOP_ACT_WORDS.get(r["name"], r["name"])
             if words not in ran:
                 ran.append(words)
-    if not ran:
+        elif r.get("outcome") == "uncertain" and words not in maybe:
+            maybe.append(words)
+    out = line
+    if ran:
+        out += f" Before that, this went through: {', '.join(ran)}."
+    if maybe:
+        # G3: always told, even when the rest of the turn failed, so he checks before asking for it again.
+        out += (f" {'Also' if ran else 'Before that'}, {', '.join(maybe)} may have gone out: the connection broke "
+                "while sending, so it may or may not have arrived.")
+    if not (ran or maybe):
         return line
-    return (f"{line} Before that, this went through: {', '.join(ran)}. "
-            "Check it before asking me again, so nothing happens twice.")
+    return out + " Check it before asking me again, so nothing happens twice."
 
 
 def _text_one_loop_turn(
