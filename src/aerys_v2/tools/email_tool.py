@@ -52,6 +52,7 @@ Contracts every tool here obeys (same as tools/home_control.py, tools/web_search
 import email
 import email.policy
 import logging
+import smtplib
 import time
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -482,8 +483,14 @@ def build_email_tools(
             return f"NOT SENT: the mail server is unreachable right now ({e})."
         try:
             smtp.send_message(msg)
-        except Exception as e:
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPResponseException) as e:
+            # The server answered with a refusal: it did not take the message.
             return f"NOT SENT: the mail server refused the message ({e})."
+        except Exception as e:
+            # G3 (Codex review of 8a765bd): a break mid-send (a timeout after DATA, a dropped connection) may
+            # come after the server took it. Never call that "not sent", and never send it again unasked.
+            return (f"MAY HAVE GONE: the connection to the mail server broke while sending ({e}). Don't send it "
+                    "again; tell him it may or may not have arrived.")
         finally:
             _close_quietly(smtp, ("quit", "close"))
         # No WRITE_OK_PREFIX here on purpose: an email send has no visible device

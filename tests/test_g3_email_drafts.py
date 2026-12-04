@@ -29,9 +29,10 @@ class Drafts:
         r = rows[-1]
         return (r['id'], r['digest'], r['human'], r['state'], self.fresh)
 
-    def claim(self, draft_id):
+    def claim(self, draft_id, thread):
         r = next(r for r in self.rows if r['id'] == draft_id)
-        if r['state'] != 'shown':
+        newest = max(x['id'] for x in self.rows if x['thread'] == thread)
+        if r['state'] != 'shown' or r['id'] != newest:
             return False
         r['state'] = 'sending'
         return True
@@ -43,7 +44,9 @@ class Drafts:
 
 
 def gate_with(drafts):
-    return SimpleNamespace(email_drafts=drafts)
+    """G3 is per process: install the store (or none: off) and hand the guard no approval gate."""
+    ed.install(drafts, required=drafts is not None)
+    return None
 
 
 def req(messages, name, args, thread='discord:1'):
@@ -169,6 +172,56 @@ def test_without_a_draft_store_nothing_changes():
     assert out.content.startswith('Sent:')
 
 
+def test_switched_on_but_no_table_refuses_a_clean_send():
+    ed.install(None, required=True)
+    msgs = [ASK, SHOWN, HumanMessage(content='yes', id='h2')]
+    out = outside_guard(req(msgs, 'send_email', {**MAIL, 'confirmed': True}), lambda r: pytest.fail('sent'), gate=None)
+    assert out.content == ed.DOWN
+
+
+@pytest.mark.parametrize('words', ['thanks', 'please', 'now', 'thank you', 'goodgood', 'looks good', 'perfect',
+                                   'great thanks', 'nice', 'ok but change it', 'yes and cc Robin', 'yesterday'])
+def test_courtesy_or_praise_alone_is_not_a_yes(words):
+    assert not ed.plain_yes(words)
+
+
+@pytest.mark.parametrize('words', ['yes', 'Yes!', 'send it', 'go ahead', 'looks good, send it', 'yes please',
+                                   'perfect, send it please', 'ok', 'yep go ahead thanks', 'do it now'])
+def test_a_yes_is_a_yes(words):
+    assert ed.plain_yes(words)
+
+
+def test_a_break_mid_send_fails_the_draft_and_it_never_goes_again():
+    d = Drafts()
+    drafted(d)
+    send(d, tool=lambda r: ToolMessage(content='MAY HAVE GONE: the connection to the mail server broke while sending (timeout).',
+                                       tool_call_id='c1', name='send_email'))
+    assert d.rows[0]['state'] == 'failed'
+    assert send(d, human_id='h3', tool=lambda r: pytest.fail('sent twice')).content == ed.ALREADY
+
+
+def test_a_server_refusal_reopens_only_when_certain():
+    for words, state in (('NOT SENT: the mail server refused the message (550 no).', 'shown'),
+                         ('NOT SENT: something new nobody listed', 'failed')):
+        d = Drafts()
+        drafted(d)
+        send(d, tool=lambda r, w=words: ToolMessage(content=w, tool_call_id='c1', name='send_email'))
+        assert d.rows[0]['state'] == state
+
+
+def test_a_draft_recorded_between_the_read_and_the_claim_wins():
+    d = Drafts()
+    drafted(d)
+    real_newest = d.newest
+
+    def newest_then_new_draft(thread):
+        row = real_newest(thread)
+        d.record(thread, 'another', 'h2')                    # a newer draft lands before the claim
+        return row
+    d.newest = newest_then_new_draft
+    assert send(d, tool=lambda r: pytest.fail('sent the older draft')).content == ed.ALREADY
+
+
 def test_the_async_path_is_the_same_gate():
     d = Drafts()
     drafted(d)
@@ -213,7 +266,11 @@ def test_the_real_table_contract_with_a_recording_connection():
     store = ed.EmailDrafts("postgresql://x/y", connect=lambda url, connect_timeout: Conn())
     store.record('t', 'd', 'h1')
     assert store.newest('t') == (1, 'd', 'h1', 'shown', True)
-    assert store.claim(1) is True
+    assert store.claim(1, 't') is True
     store.finish(1, 'sent')
-    assert calls[0][0].startswith('INSERT INTO v2_email_drafts') and "state = 'shown' RETURNING id" in calls[2][0]
-    assert "AND state = 'sending'" in calls[3][0]
+    sql = [c[0] for c in calls]
+    assert sql[0].startswith('SELECT pg_advisory_xact_lock') and sql[1].startswith('INSERT INTO v2_email_drafts')
+    assert "state = 'failed'" in sql[2] and "state = 'sending' AND state_at <" in sql[2]      # stale claims fail
+    assert sql[4].startswith('SELECT pg_advisory_xact_lock') and calls[4][1] == calls[0][1]   # same thread lock
+    assert "id = (SELECT max(id) FROM v2_email_drafts WHERE thread_id" in sql[5]              # only the newest
+    assert "AND state = 'sending'" in sql[6]

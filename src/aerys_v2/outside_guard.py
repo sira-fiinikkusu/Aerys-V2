@@ -412,11 +412,11 @@ def _g3_result_text(request, result) -> str:
 def _g3_before(request, gate, basis):
     """None: not G3's call (the guard goes on as before). ('refuse', ToolMessage): not sent. Otherwise a token
     _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send."""
-    drafts = getattr(gate, 'email_drafts', None) if gate is not None else None
-    name = request.tool_call.get('name')
-    if drafts is None or name not in ('draft_email', 'send_email'):
-        return None
     from aerys_v2 import email_drafts as ed
+    name = request.tool_call.get('name')
+    drafts, required = ed.current()
+    if name not in ('draft_email', 'send_email') or (drafts is None and not required):
+        return None
     conf = request.runtime.config.get('configurable') or {}
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
@@ -424,9 +424,11 @@ def _g3_before(request, gate, basis):
     human = next((m for m in reversed(request.state['messages']) if isinstance(m, HumanMessage)), None)
     human_id = str(getattr(human, 'id', '') or '')
     if name == 'draft_email':
-        return ('draft', drafts, thread, mail, human_id, basis)
+        return ('draft', drafts, thread, mail, human_id, basis) if drafts is not None else None
     if basis != CLEAN_TURN:
         return None                                 # after outside text his button decides (D28), not this
+    if drafts is None:                              # switched on, but its table isn't reachable: refuse
+        return ('refuse', _refusal(request, ed.DOWN))
     try:
         row = drafts.newest(thread)
     except Exception:
@@ -442,7 +444,7 @@ def _g3_before(request, gate, basis):
     if not human_id or human_id == shown_before or not ed.plain_yes(_g3_text(human)):
         return ('refuse', _refusal(request, ed.NO_YES))
     try:
-        claimed = drafts.claim(draft_id)
+        claimed = drafts.claim(draft_id, thread)
     except Exception:
         log.warning('G3: the draft could not be claimed; nothing sent', exc_info=True)
         return ('refuse', _refusal(request, ed.DOWN))
@@ -463,7 +465,7 @@ def _g3_after(token, result):
         if token[0] == 'send':
             _, drafts, draft_id, request, basis = token
             text = _g3_result_text(request, result) if result is not None else ''
-            state = 'sent' if text.startswith('Sent:') else 'shown' if text.startswith('NOT SENT') else 'failed'
+            state = 'sent' if text.startswith('Sent:') else 'shown' if ed.definitely_not_sent(text) else 'failed'
             drafts.finish(draft_id, state)
             return f'{basis}+{ed.CONFIRMED_DRAFT}' if basis else ed.CONFIRMED_DRAFT
     except Exception:

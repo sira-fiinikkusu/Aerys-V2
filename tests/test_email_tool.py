@@ -102,7 +102,10 @@ class FakeSMTP:
 
     def send_message(self, msg):
         if self.fail:
-            raise Exception("550 relaying denied")
+            # What smtplib really raises when the server answers with a refusal (G3: a refusal is "not sent";
+            # a break mid-send is "may have gone", below).
+            import smtplib
+            raise smtplib.SMTPDataError(550, b"relaying denied")
         self.sent.append(msg)
 
     def quit(self):
@@ -413,6 +416,15 @@ def test_send_smtp_failure_is_honest_string_not_exception():
         "to": "real.person@company.io", "subject": "s", "body": "b", "confirmed": True,
     })
     assert out.startswith("NOT SENT:") and "550" in out
+
+
+def test_a_break_mid_send_is_may_have_gone_never_not_sent():
+    class Breaks(FakeSMTP):
+        def send_message(self, msg):
+            raise TimeoutError("timed out after DATA")
+    _, _, _, send, _, _ = make_tools(smtp=Breaks())
+    out = send.invoke({"to": "real.person@company.io", "subject": "s", "body": "b", "confirmed": True})
+    assert out.startswith("MAY HAVE GONE:") and "NOT SENT" not in out
 
 
 def test_send_dead_smtp_factory_is_honest_string():
