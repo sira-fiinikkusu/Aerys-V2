@@ -325,3 +325,16 @@ def test_his_own_tell_is_his_ask_so_an_outage_of_the_code_check_does_not_refuse_
     assert conn.writes()
     conn = FakeConn()
     assert tell(conn, PERSON, "card 4111 1111 1111 1111", lambda t: [0.1], "private", owner=True) == SECRET_REFUSAL
+
+
+def test_the_batch_cut_never_splits_an_insert_time_tie_between_portable_rows():
+    """Codex review of 4eafe5c: inserted [11:00, 12:00, 12:00], observed [00:00, 01:00, 02:00], limit 2. Trimming on
+    observation time kept the first 12:00 row, the mark saved 12:00, and the second 12:00 row was gone for good."""
+    from datetime import datetime, timezone
+    from aerys_v2.workers.extraction import _safe_watermark, _trim_tie_boundary
+    rows = [{"id": str(i), "created_at": datetime(2026, 12, 4, i, tzinfo=timezone.utc),
+             "created_at_raw": raw} for i, raw in enumerate(["2026-12-04 11:00:00+00", "2026-12-04 12:00:00+00",
+                                                             "2026-12-04 12:00:00+00"])]
+    kept = _trim_tie_boundary(rows, 2)
+    assert [r["id"] for r in kept] == ["0"]
+    assert _safe_watermark(kept, set(), "x") == "2026-12-04 11:00:00+00"
