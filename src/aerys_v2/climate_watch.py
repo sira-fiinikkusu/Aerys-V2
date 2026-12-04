@@ -1,0 +1,161 @@
+"""#296 B — she speaks up, rarely, when a room is clearly off for a while (Chris 2026-12-04 14:42 "both A and B
+sounds great"; the option he picked: "She also mentions it when a room stays clearly off for a while, under the same
+rare-and-helpful rules as the rain heads-up").
+
+The rain heads-up's rules (HA automation kael_rain_heads_up, read 12/04) and their mirror here:
+- it fires on an EDGE, once per event          -> once per room, reading and direction a day (the desk's dedupe key);
+- waking hours only, 07:00-22:00               -> the same window, Eastern; outside it nothing is raised;
+- one short line that says what's coming       -> one short line naming the room, the reading and its usual range.
+Nothing else is added: it goes through the reach-out desk as ROUTINE, so his own daily budget, mutes and night hold
+apply as to every other unasked note. No phone leg and no direct-DM fallback: a room note may be lost, a storm may not.
+
+"Clearly off for a while" is computed STATELESSLY each tick from the last hour of history (so a redeploy can neither
+reset nor repeat it): every 5-minute step of the last 60 minutes outside the room's usual range, on the same side.
+"Usual" is room_climate's: the room's own last week, 1st-99th percentile, widened by 2F / 5 points. The backtest over
+the retained ten days fired twice in 7.3 judged days. One daemon thread, in --serve only.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Callable
+from zoneinfo import ZoneInfo
+
+from aerys_v2.services import room_climate as rc
+
+log = logging.getLogger(__name__)
+
+EASTERN = ZoneInfo("America/New_York")
+TICK_S = 600.0
+DWELL = timedelta(minutes=60)
+HOURS = (7, 22)          # the rain heads-up's window: from 07:00, before 22:00
+
+
+def _base_room(room: str) -> str:
+    """'sunroom (second sensor)' -> 'sunroom': one note per room, whichever sensor saw it first."""
+    return room.split(" (")[0]
+
+
+def sustained(points: list, usual: rc.Usual, now: datetime, dwell: timedelta = DWELL) -> tuple[str, float] | None:
+    """(side, latest value) when every 5-minute step of the last `dwell` is outside `usual` on the same side."""
+    grid = rc.resample(points, now - dwell, now)
+    if not grid or any(v is None for v in grid):
+        return None
+    sides = {usual.off(v) for v in grid}
+    if len(sides) != 1 or None in sides:
+        return None
+    return sides.pop(), grid[-1]
+
+
+def headline(room: str, metric: str, side: str, value: float, usual: rc.Usual) -> str:
+    """What may be spoken aloud: words, not symbols."""
+    where = _base_room(room)
+    if metric == "temperature":
+        now_, span = f"{value:.0f} degrees", f"{usual.lo:.0f} to {usual.hi:.0f}"
+    else:
+        now_, span = f"{value:.0f} percent humidity", f"{usual.lo:.0f} to {usual.hi:.0f} percent"
+    return f"The {where} has been at {now_} for the past hour, {'above' if side == 'high' else 'below'} its usual {span}."
+
+
+class ClimateWatcher:
+    def __init__(self, *, rooms: dict[str, str], baselines: rc.Baselines,
+                 history: Callable[[list[str], datetime, datetime], dict[str, list]],
+                 reach: Callable[..., str], clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 sleep_fn: Callable[[float], None] = time.sleep, tick_s: float = TICK_S) -> None:
+        self._rooms = rooms
+        self._baselines = baselines
+        self._history = history
+        self._reach = reach
+        self._clock = clock
+        self._sleep = sleep_fn
+        self._tick_s = tick_s
+        self._raised: set[str] = set()   # keys handed to the desk this process (it dedupes across restarts)
+
+    def tick(self) -> list[str]:
+        """One look. Returns the dedupe keys raised (tests read them)."""
+        now = self._clock()
+        local = now.astimezone(EASTERN)
+        if not (HOURS[0] <= local.hour < HOURS[1]):
+            return []
+        usual = self._baselines.get()
+        if not usual:
+            return []
+        entities = [f"{self._rooms[room]}_{metric}" for room, metric in usual if room in self._rooms]
+        if not entities:
+            return []
+        history = self._history(entities, now - DWELL - rc.STEP, now)
+        raised = []
+        for (room, metric), band in usual.items():
+            if room not in self._rooms:
+                continue
+            seen = sustained(history.get(f"{self._rooms[room]}_{metric}", []), band, now)
+            if seen is None:
+                continue
+            side, value = seen
+            key = f"climate:{_base_room(room)}:{metric}:{side}:{local.date().isoformat()}"
+            if key in self._raised:
+                continue
+            self._raised.add(key)
+            unit = band.unit
+            detail = (f"Room sensors: the {_base_room(room)} {metric} has stayed "
+                      f"{'above' if side == 'high' else 'below'} its usual range "
+                      f"({rc._range(band, metric, unit)}, from its own last 7 days) for the past hour; "
+                      f"now {rc._fmt(value, metric, unit)}.")
+            try:
+                outcome = self._reach(headline(room, metric, side, value, band), detail, key)
+                log.info("room climate %s: %s by the desk", key, outcome)
+            except Exception:
+                log.warning("room climate %s: the desk didn't take it (a room note may be lost)", key, exc_info=True)
+            raised.append(key)
+        return raised
+
+    def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
+        log.info("room climate watcher up | every %d min, %02d:00-%02d:00", self._tick_s // 60, *HOURS)
+        while True:
+            try:
+                self.tick()
+            except Exception:
+                log.warning("room climate tick failed", exc_info=True)
+            self._sleep(self._tick_s)
+
+
+def desk_reach(desk) -> Callable[[str, str, str], str]:
+    from aerys_v2.reach import ReachEvent
+
+    def reach(spoken: str, detail: str, key: str) -> str:
+        return desk.reach_out(ReachEvent(source="room_climate", topic="home", headline=spoken, detail=detail,
+                                         urgency="routine", dedupe_key=key))
+
+    return reach
+
+
+def ha_history(base: str, token: str, timeout: float = 20.0):
+    import httpx
+
+    def history(entities: list[str], start: datetime, end: datetime) -> dict[str, list]:
+        with httpx.Client(timeout=timeout) as http:
+            r = http.get(rc.history_url(base, entities, start, end), headers={"Authorization": f"Bearer {token}"})
+        if r.status_code != 200:
+            return {}
+        return rc.parse_history(json.loads(r.text), set(entities))
+
+    return history
+
+
+def start_climate_watch(settings, desk=None) -> threading.Thread | None:
+    """None unless the nudges are on, Home Assistant is reachable by token, and the desk is wired (it is the only
+    path: no desk, no notes)."""
+    if not getattr(settings, "room_climate_nudges", False) or settings.ha_token is None or desk is None:
+        return None
+    base = settings.ha_base_url.rstrip("/")
+    token = settings.ha_token.get_secret_value()
+    rooms = rc.parse_climate_rooms(settings.room_climate_rooms)
+    watcher = ClimateWatcher(rooms=rooms, baselines=rc.shared_baselines(base, token, rooms),
+                             history=ha_history(base, token), reach=desk_reach(desk))
+    thread = threading.Thread(target=watcher.run_forever, daemon=True, name="room-climate-watch")
+    thread.start()
+    return thread
