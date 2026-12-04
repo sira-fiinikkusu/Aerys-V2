@@ -3151,6 +3151,8 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     from aerys_v2 import email_drafts as _ed
     _ed.install(_ed.EmailDrafts(settings.database_url) if settings.email_draft_gate and settings.database_url else None,
                 required=settings.email_draft_gate)
+    if settings.email_draft_gate:
+        log.info("G3 email draft gate armed | table %s", "reachable by url" if settings.database_url else "MISSING: clean sends refused")
     if outside_gate is not None:
         outside_gate.executors[OUTSIDE_ACTION] = action_executor(
             tools, skill_middleware=skill_layers,

@@ -363,6 +363,10 @@ def extract_tool_calls(messages: list) -> list[dict]:
             name = "unknown"
         error_class = classify_tool_result(content, getattr(m, "status", None))
         call = {"name": name, "ok": error_class is None, "error_class": error_class}
+        # G3 (Codex review of 10a3191): a send that broke mid-way may have arrived. Kept apart from the
+        # infrastructure classification, so her reflection reads "may have gone", never "ok".
+        if content.lstrip().startswith("MAY HAVE GONE:"):
+            call["uncertain"] = True
         # 12/03: how many cards a show_card call put up, from its own answer (one call can carry a spread). Her
         # nightly reflection reads only these receipts; with the name alone it judged "both cards are up" invented.
         if name == "show_card" and error_class is None:

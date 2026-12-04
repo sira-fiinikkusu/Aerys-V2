@@ -711,7 +711,7 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                       else f"  Your full answer was written but NOT spoken ({two[1]}): {two[0]}")]
         if calls:
             entry.append("  Tools: " + ", ".join(
-                f"{c.get('name', '?')} ({'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')}"
+                f"{c.get('name', '?')} ({'may have gone: the connection broke while sending' if c.get('uncertain') else 'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')}"
                 + (f", {c['cards']} card{'s' if c['cards'] != 1 else ''} "
                    + ("waiting on his office screen" if c.get("waiting") else "up")
                    if isinstance(c.get("cards"), int) and not isinstance(c.get("cards"), bool) else "")

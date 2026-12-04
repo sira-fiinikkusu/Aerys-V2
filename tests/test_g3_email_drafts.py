@@ -304,3 +304,30 @@ def test_the_honesty_judge_hears_it_may_have_arrived():
     from aerys_v2.honesty_judge import this_turn
     (e,) = this_turn(_receipts())
     assert e['outcome'] == 'failed' and 'may or may not have arrived' in e['did']
+
+
+def test_a_long_subject_never_cuts_the_judges_warning_off():
+    from aerys_v2.honesty_judge import this_turn
+    from aerys_v2.service import _one_loop_receipts
+    rs = _one_loop_receipts([
+        HumanMessage(content='yes', id='h2'),
+        AIMessage(content='', tool_calls=[{'id': 's1', 'name': 'send_email',
+                                           'args': {'to': 'sam@example.com', 'subject': 'x' * 300, 'body': 'b'}}]),
+        ToolMessage(content=MAYBE, tool_call_id='s1', name='send_email')])
+    (e,) = this_turn(rs)
+    assert 'may or may not have arrived' in e['did']
+
+
+def test_the_turn_record_and_her_reflection_say_it_may_have_gone():
+    from aerys_v2.turns import extract_tool_calls
+    calls = extract_tool_calls([
+        AIMessage(content='', tool_calls=[{'id': 's1', 'name': 'send_email', 'args': {}}]),
+        ToolMessage(content=MAYBE, tool_call_id='s1', name='send_email')])
+    (c,) = calls
+    assert c.get('uncertain') is True
+    from datetime import datetime, timezone
+    from aerys_v2.sleep import transcript
+    turn = {"said_at": datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc), "channel": "discord",
+            "input_text": "yes send it", "emitted_reply": "It may have gone.", "tool_calls": calls}
+    out = transcript([turn], [])
+    assert "send_email (may have gone: the connection broke while sending)" in out and "send_email (ok)" not in out

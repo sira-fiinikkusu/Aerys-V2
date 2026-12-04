@@ -291,7 +291,8 @@ def this_turn(receipts: list[dict]) -> list[dict]:
         if r["outcome"] == "uncertain":
             # G3 (Codex review of eeb651d): a send that broke mid-way may have arrived. Not completed (it backs no
             # "I sent it"), and the entry says why, so her words must say it may or may not have gone.
-            entries.append(_entry(f"{did}, but the connection broke while sending: it may or may not have arrived",
+            # The warning goes FIRST: _entry cuts at MAX_DID, and a long subject must never cut it off (Codex, 10a3191).
+            entries.append(_entry(f"the connection broke while sending, so it may or may not have arrived: {did}",
                                   "failed", kind))
             continue
         outcome = r["outcome"] if r["outcome"] in ("refused", "pending", "failed") else (
