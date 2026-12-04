@@ -423,7 +423,8 @@ class HomeNotices:
                  tell_member: Callable[[str, str, bool], None] | None = None,
                  quiet: Callable[[datetime], bool] | None = None,
                  close_record: Callable[[Notice, datetime], str] | None = None,
-                 returns: Returns | None = None):
+                 returns: Returns | None = None, progress=None,
+                 progress_owner: Callable[[str], str | None] | None = None):
         self.desk, self.store, self.fetch, self.compose = desk, store, fetch, compose
         self.asked_on = asked_on
         # D19 rule 4: whose job a notice is about. Unset (no household members): every notice is his,
@@ -444,11 +445,19 @@ class HomeNotices:
         # for a notice is kept while it is open, so a desk that didn't take it is offered the same
         # words again and her turn is never run twice for one report.
         self.returns = returns
+        # #276 A (Chris 12/04 11:50): a running job's progress is kept quietly (home_progress), never told.
+        self.progress, self.progress_owner = progress, progress_owner
         self._plans: dict = {}              # notice id -> (headline, detail)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.wake = threading.Event()
 
     def receive(self, payload) -> str:
+        if isinstance(payload, dict) and payload.get("status") == "progress":
+            # #276 A: not a notice (those are one per run and status, and get told); kept as the job's latest line.
+            from aerys_v2.home_progress import receive_progress
+            if self.progress is None:
+                return "ignored"
+            return receive_progress(payload, self.progress, self.progress_owner, self.clock())
         fields = parse(payload)
         new = self.store.add(fields, self.clock())
         log.info("home notice: run %s %s (%s)", fields["run_id"], fields["status"], "new" if new else "duplicate")
@@ -1238,9 +1247,13 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
 
         close = record_closer_for(PostgresHomeTaskLedger(settings.database_url))
     returns = returns_for(settings, graph=graph, action_graph=action_graph)
-    log.info("home notices | a finished job reports back to her: %s | her record closes on its notice: %s",
-             "her own turn" if returns else "no (the old line)", "yes" if close else "no")
+    from aerys_v2.home_jobs import PostgresHomeTaskLedger as _Ledger
+    from aerys_v2.home_progress import PostgresProgressStore
+    progress, owner_of = PostgresProgressStore(settings.database_url), _Ledger(settings.database_url).owner_of
+    log.info("home notices | a finished job reports back to her: %s | her record closes on its notice: %s"
+             " | progress kept quietly: yes", "her own turn" if returns else "no (the old line)", "yes" if close else "no")
     return HomeNotices(desk, PostgresNoticeStore(settings.database_url), fetch=fetcher_for(settings),
                        compose=composer_for(settings), asked_on=asked_on_for(settings),
                        whose=whose_for(settings), owner=str(getattr(settings, "owner_person_id", None) or ""),
-                       tell_member=tell_member_for(settings), close_record=close, returns=returns)
+                       tell_member=tell_member_for(settings), close_record=close, returns=returns,
+                       progress=progress, progress_owner=owner_of)

@@ -221,6 +221,7 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         shared_surface_ids=kw.get("shared_surface_ids"),
         context_trailing=kw.get("context_trailing", False),
         conversational_context_fn=kw.get("conversational_context_fn"),
+        home_progress_fn=kw.get("home_progress_fn"),
     )
     if isinstance(models, SurfaceSplitAgentModels):
         default = models.text.conversational

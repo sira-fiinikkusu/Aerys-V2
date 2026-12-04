@@ -60,6 +60,8 @@ STALE_AFTER = timedelta(hours=26)
 PAUSED_FOR = timedelta(days=7)
 
 WORKING = ("pending", "running")
+#: #276 part 3: a progress line older than this isn't shown (home_progress.FRESH).
+PROGRESS_FRESH = timedelta(hours=3)
 OVER = ("success", "error", "cancelled", "timeout")
 #: What her record calls a job that has ended (the official task statuses that never change).
 FINISHED = ("success", "error", "cancelled", "timeout", "interrupted")
@@ -89,9 +91,15 @@ class NoticeRow:
 class Signals:
     jobs: int = 0
     attn: int = 0
+    #: #276 part 3: each of his running jobs' latest progress, short, for the line under the job chip. Sent only
+    #: when there is one, so the desktop's message is unchanged otherwise.
+    lines: tuple = ()
 
     def body(self) -> dict:
-        return {"signals": {"jobs": self.jobs, "attn": self.attn}}
+        body = {"jobs": self.jobs, "attn": self.attn}
+        if self.lines:
+            body["lines"] = list(self.lines)
+        return {"signals": body}
 
 
 def job_state(job: JobRow, notices: Iterable[NoticeRow], now: datetime) -> str:
@@ -125,13 +133,29 @@ def ended_by(job: JobRow, notice: NoticeRow) -> bool:
     return notice.received_at >= job.since or job.status not in (*WORKING, *ASKING)
 
 
+#: #276 part 3: how much of each running job's line the desktop gets, and for how many jobs.
+CHIP_LINE_CHARS = 110
+CHIP_LINES = MAX_JOBS
+
+
+def chip_line(line: str, done: int, total: int) -> str:
+    text = " ".join(str(line or "").split())
+    if len(text) > CHIP_LINE_CHARS:
+        text = text[:CHIP_LINE_CHARS - 1].rstrip() + "…"
+    return f"{done}/{total} · {text}" if total else text
+
+
 def count(jobs: Iterable[JobRow], notices: Iterable[NoticeRow], wakeups_running: int,
-          approvals_waiting: int, now: datetime) -> Signals:
-    notices = list(notices)
+          approvals_waiting: int, now: datetime, progress: dict | None = None) -> Signals:
+    """progress: thread id -> (line, done, total) for jobs that sent one (#276 part 3); only his working jobs'
+    lines go to the desktop."""
+    jobs, notices = list(jobs), list(notices)
     states = [(job_state(j, notices, now), j.his) for j in jobs]
     working = sum(1 for state, _ in states if state == "working") + max(0, int(wakeups_running))
     waiting = sum(1 for state, his in states if state == "paused" and his) + max(0, int(approvals_waiting))
-    return Signals(jobs=min(MAX_JOBS, working), attn=waiting)
+    lines = tuple(chip_line(*progress[j.thread_id]) for j, (state, his) in zip(jobs, states)
+                  if state == "working" and his and j.thread_id in (progress or {}))[:CHIP_LINES]
+    return Signals(jobs=min(MAX_JOBS, working), attn=waiting, lines=lines)
 
 
 def _stamp(value) -> datetime | None:
@@ -201,7 +225,20 @@ class PostgresSignalSource:
             approvals = conn.execute(
                 "SELECT count(*) FROM v2_approvals WHERE status = 'pending' AND expires_at > %s "
                 "AND (approvers IS NULL OR %s = ANY(approvers))", (now, approver)).fetchone()[0]
-        return count(jobs, notices, wakeups, approvals, now)
+            progress = {}
+            if jobs:
+                # #276 part 3, read last and on its own: a missing table (before migration 036) or a slow read never
+                # costs the counts.
+                try:
+                    with conn.transaction():        # a savepoint: its failure rolls back only itself
+                        found = conn.execute(
+                            "SELECT thread_id, line, done, total FROM v2_home_progress WHERE thread_id = ANY(%s) "
+                            "AND updated_at > %s",
+                            (sorted({j.thread_id for j in jobs}), now - PROGRESS_FRESH)).fetchall()
+                    progress = {str(r[0]): (str(r[1]), int(r[2] or 0), int(r[3] or 0)) for r in found}
+                except Exception as e:  # noqa: BLE001
+                    log.debug("desk signals: no progress lines (%s)", type(e).__name__)
+        return count(jobs, notices, wakeups, approvals, now, progress)
 
 
 class DeskSignals:
@@ -246,7 +283,7 @@ class DeskSignals:
             self._sent, self._sent_at = None, None
             return "failed"
         if signals != self._sent:
-            log.info("desk signals: jobs=%d attn=%d", signals.jobs, signals.attn)
+            log.info("desk signals: jobs=%d attn=%d lines=%d", signals.jobs, signals.attn, len(signals.lines))
         self._sent, self._sent_at = signals, now
         return "sent"
 

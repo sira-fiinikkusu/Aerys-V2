@@ -2238,6 +2238,24 @@ def one_loop_note(configurable: dict) -> str:
     return "\n".join(parts)
 
 
+def _home_progress(identity: dict, rows_fn) -> str:
+    """#276 A's block for one turn: '' unless the caller has a running job with progress (and on private turns
+    only, inside home_progress_block). Fails open to '' (a slow read costs the block, never the reply)."""
+    if rows_fn is None or (identity or {}).get("privacy_context") != "private" or not identity.get("user_id"):
+        return ""
+    from aerys_v2.home_progress import home_progress_block
+    try:
+        return home_progress_block(identity, rows_fn(str(identity.get("user_id"))))
+    except Exception:  # noqa: BLE001
+        log.warning("home progress block failed; left out", exc_info=True)
+        return ""
+
+
+def _home_progress_fn_for(settings):
+    from aerys_v2.home_progress import home_progress_fn_for
+    return home_progress_fn_for(settings)
+
+
 def _action_prompt_builder(
     soul: str,
     *,
@@ -2252,6 +2270,7 @@ def _action_prompt_builder(
     shared_surface_ids: dict | None,
     context_trailing: bool,
     conversational_context_fn: ContextFn | None = None,
+    home_progress_fn=None,
 ):
     """The action mind's prompt for one create_agent model pass. Returns
     fn(messages, config) -> (prompt, specialist, fast).
@@ -2375,6 +2394,9 @@ def _action_prompt_builder(
         # Her other bodies, on her hands too: a job asked here may continue one begun
         # on the stick, and "do the thing I asked you about last night" has to resolve.
         portable = portable_block(identity, memoized(portable_context_fn, memo))
+        # #276 A (Chris 12/04 11:50): his own running home jobs' latest progress, private turns only. Empty (and the
+        # prompt byte-identical to before) unless a job of the caller's is running and has reported progress.
+        jobs = _home_progress(identity, memoized(home_progress_fn, memo))
         # Ambient house presence (her gap #101, passive half). The helper owns the
         # owner-and-private fence — presence disclosure is a gated surface.
         presence = presence_block(identity, memoized(
@@ -2399,13 +2421,13 @@ def _action_prompt_builder(
         if context_trailing:
             prompt = prompt_with_context(
                 f"{persona}\n\n{turn_overlay}{static_ack}", messages,
-                f"{dynamic_ack}{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}{shared}",
+                f"{dynamic_ack}{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{jobs}{family}{shared}",
             )
         else:
             # The pre-2026-09-19 layout, byte for byte: every block in the
             # system prompt, ahead of the history.
             system = SystemMessage(
-                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}{shared}"
+                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{jobs}{family}{shared}"
             )
             prompt = [system, *messages]
         # The current turn's image, for her tool-using side too (board #28, 2026-09-29):
@@ -2454,6 +2476,7 @@ def build_action_graph(
     extra_middleware=(),
     outer_middleware=(),
     conversational_context_fn: ContextFn | None = None,
+    home_progress_fn=None,
 ) -> object:
     """Build the sole action engine, retaining the public builder's call signature."""
     from aerys_v2.action_loop import build_agent_action_graph
@@ -2463,7 +2486,7 @@ def build_action_graph(
         conversational_context_fn=conversational_context_fn,
         family_notes_fn=family_notes_fn, room_context_fn=room_context_fn,
         portable_context_fn=portable_context_fn, presence_fn=presence_fn,
-        voice_room_fn=voice_room_fn, shared_surface_ids=shared_surface_ids,
+        voice_room_fn=voice_room_fn, shared_surface_ids=shared_surface_ids, home_progress_fn=home_progress_fn,
         charter=charter, checkpointer=checkpointer, context_trailing=context_trailing,
         outside_gate=outside_gate, guard_owner=guard_owner, extra_middleware=extra_middleware,
         outer_middleware=outer_middleware,
@@ -3186,6 +3209,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         presence_fn=presence_fn_for(settings),   # off unless presence_context + ha_token
         voice_room_fn=voice_room_fn_for(settings),
         portable_context_fn=portable_context_fn,
+        home_progress_fn=_home_progress_fn_for(settings),     # #276 A
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )
