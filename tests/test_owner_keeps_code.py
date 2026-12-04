@@ -358,3 +358,53 @@ def test_a_generated_label_carrying_a_code_never_rides_on_his_ask():
                          context="the alarm code is bluebird", event_date=None, embedding="[0.1]",
                          source_platform="discord", privacy_level="private",
                          created_at="2026-12-04T15:00:00+00:00", owner_asked=True) == "skipped"
+
+
+# --- through the real ask() and the real action graph (advisor 12/04: the keep-ask tests set the turn by hand) ---------
+
+def _through_ask(turns, owner):
+    """turns: [(his text, [scripted model steps])]. Returns (records written, what Jev's keep-ask was handed)."""
+    pytest.importorskip("langchain.agents")
+    from langchain_core.messages import AIMessage  # noqa: F401
+    from test_action_loop_agent import Rec
+    from test_d79_text_one_loop import NoCalls, run
+    from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+    from aerys_v2.factory import build_graph
+    records, script, log = [], [], []
+    for _, steps in turns:
+        script.extend(steps)
+    remember = build_remember_tool(lambda r: records.append(r) or "insert", key_labeler=lambda f: "home.side_door",
+                                   owner_person_id=owner)
+    rec = lambda n: Rec(label=n, script=script, log=log)  # noqa: E731
+    action = build_agent_action_graph(AgentToolModels(rec("conv"), (rec("std"), True), (rec("fast"), True)), "SOUL",
+                                      [remember])
+    chat = build_graph(NoCalls(), soul="s")
+    for text, _ in turns:
+        run(text, graph=chat, action=action)
+    return records, list(ASKS)
+
+
+def _keep(fact):
+    from langchain_core.messages import AIMessage
+    return [AIMessage(content="", tool_calls=[{"id": "r1", "name": "remember", "args": {"fact": fact}}]),
+            AIMessage(content="Kept it.")]
+
+
+def test_through_ask_his_own_ask_reaches_jev_as_his_turn_and_is_kept():
+    from test_d79_text_one_loop import OWNER as D79_OWNER
+    records, asks = _through_ask([(SAID, _keep(FACT))], D79_OWNER)
+    assert asks and asks[-1][1].endswith(SAID) and asks[-1][2] == FACT
+    assert records and records[0]["owner_asked"] is True and records[0]["fact"] == FACT
+
+
+def test_through_ask_a_code_he_only_mentioned_is_refused_even_if_she_tries_to_keep_it():
+    from test_d79_text_one_loop import OWNER as D79_OWNER
+    records, asks = _through_ask([(FACT, _keep(FACT))], D79_OWNER)
+    assert records == [] and asks and asks[-1][1].endswith(FACT)
+
+
+def test_through_ask_someone_elses_ask_never_asks_jev_and_is_refused():
+    from test_d79_text_one_loop import OWNER as D79_OWNER
+    records, asks = _through_ask([(SAID, _keep(FACT))], OTHER)        # the owner is someone else
+    assert records == [] and asks == []
+    assert D79_OWNER != OTHER
