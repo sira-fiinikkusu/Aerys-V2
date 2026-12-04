@@ -335,6 +335,35 @@ def portable_reaches_house(*, newest_portable_id, visible_ids) -> Signal:
                   f'the house cannot see portable turn {newest_portable_id}', 1)
 
 
+#: Her memory pass runs hourly (extraction_interval_minutes). A turn it would take that is still
+#: waiting after this long means the pass is held or down, not merely between runs.
+MEMORY_PASS_GRACE_HOURS = 3
+
+
+def _memory_pass_sql():
+    from .extraction import V2_TURNS_SQL, WATERMARK_GET_SQL
+    waiting = ("SELECT count(*), min(x.created_at_raw::timestamptz) FROM (\n" + V2_TURNS_SQL + ") x\n"
+               "WHERE x.created_at_raw::timestamptz < now() - make_interval(hours => %(grace)s)")
+    return WATERMARK_GET_SQL, waiting
+
+
+def memory_pass_not_stuck(*, watermark, waiting, oldest=None) -> Signal:
+    """Chris 12/04 10:50 chose fail closed for the password-or-code check: while Jev can't answer, her
+    memory pass HOLDS each conversation for its next run instead of keeping it. A long outage (an expired
+    key, a lapsed account) would then freeze her memory with nothing but a log line; this is how that
+    shows up in the daily loop within a day. Also catches a pass stuck on repeated parse failures."""
+    if watermark is None:
+        return Signal('memory_pass_not_stuck', SKIP, 'her memory pass has no mark yet', 0)
+    if waiting:
+        return Signal('memory_pass_not_stuck', FAIL,
+                      f'{waiting} turn(s) older than {MEMORY_PASS_GRACE_HOURS} h still wait for her memory pass '
+                      f"(held or down: look for 'memory held' = the password-or-code check unavailable, or parse "
+                      f'failures, in the aerys-extractor log)' + newest_when([{'created_at': oldest}] if oldest else []),
+                      1)
+    return Signal('memory_pass_not_stuck', PASS,
+                  f'her memory pass is caught up (nothing older than {MEMORY_PASS_GRACE_HOURS} h waiting)', 1)
+
+
 # ── the run ────────────────────────────────────────────────────────────────
 
 def should_speak(results) -> bool:
@@ -413,7 +442,7 @@ def note_followups_held(rows) -> Signal:
 
 
 def run_signals(*, turns_conn, memories_conn=None, person_id=None, aliases=(),
-                window='24 hours', portable_limit=100, retired_openings=()):
+                window='24 hours', portable_limit=100, retired_openings=(), test_bodies=None):
     """Every signal, over one window. Returns the results; never writes anything.
 
     memories_conn is separate because the memories live in the prod database while
@@ -436,6 +465,18 @@ def run_signals(*, turns_conn, memories_conn=None, person_id=None, aliases=(),
         answers_not_relays(turns),
         note_followups_held(turns_conn.execute(HELD_FOLLOWUPS_SQL, {'window': window}).fetchall()),
     ]
+
+    mark_sql, waiting_sql = _memory_pass_sql()
+    mark = turns_conn.execute(mark_sql, {'source': 'v2_turns'}).fetchone()
+    if mark is None:
+        results.append(memory_pass_not_stuck(watermark=None, waiting=0))
+    else:
+        if test_bodies is None:
+            from .extraction import DEFAULT_TEST_BODY_PATTERNS as test_bodies
+        count, oldest = turns_conn.execute(waiting_sql, {
+            'after': mark[0], 'limit': 500, 'test_bodies': list(test_bodies),
+            'grace': MEMORY_PASS_GRACE_HOURS}).fetchone()
+        results.append(memory_pass_not_stuck(watermark=mark[0], waiting=int(count or 0), oldest=oldest))
 
     if memories_conn is not None:
         memories = [dict(zip(('id', 'length'), row))

@@ -135,7 +135,12 @@ class FakeConn:
 
     def execute(self, sql, params=None):
         self.statements.append(sql)
-        if 'FROM v2_turns' in sql and 'room_context' in sql:
+        if 'v2_extraction_watermark' in sql:
+            rows = [(self.mark,)] if getattr(self, 'mark', None) is not None else []
+        elif 'created_at_raw::timestamptz < now()' in sql:
+            self.waiting_params = params
+            rows = [getattr(self, 'waiting', (0, None))]
+        elif 'FROM v2_turns' in sql and 'room_context' in sql:
             rows = [(t['id'], t['channel'], t.get('display_name'),
                      t.get('emitted_reply'), t.get('room_context'),
                      t.get('created_at')) for t in self.turns]
@@ -429,3 +434,33 @@ def test_a_held_follow_up_after_a_kael_note_is_reported_with_its_words():
     assert not quiet.failed
     run = signals.run_signals(turns_conn=conn, memories_conn=conn, person_id='p1', aliases=['Sira'])
     assert any(r.name == 'note_followups_held' and r.failed for r in run)
+
+
+# --- memory_pass_not_stuck (Chris 12/04 10:50: the password-or-code check fails closed) -------------------
+
+def test_a_held_memory_pass_lights_up_within_a_day():
+    from datetime import datetime, timezone
+    conn = FakeConn()
+    conn.mark, conn.waiting = '2026-12-04 10:00:00+00', (7, datetime(2026, 12, 4, 10, 5, tzinfo=timezone.utc))
+    results = signals.run_signals(turns_conn=conn, person_id=None, test_bodies=['kael-gate%'])
+    stuck = next(r for r in results if r.name == 'memory_pass_not_stuck')
+    assert stuck.failed and '7 turn(s)' in stuck.detail and 'memory held' in stuck.detail
+    assert conn.waiting_params['after'] == conn.mark and conn.waiting_params['test_bodies'] == ['kael-gate%']
+    assert conn.waiting_params['grace'] == signals.MEMORY_PASS_GRACE_HOURS
+    assert signals.should_speak(results)
+
+
+def test_a_caught_up_memory_pass_passes_and_no_mark_skips():
+    conn = FakeConn()
+    conn.mark = '2026-12-04 10:00:00+00'
+    ok = next(r for r in signals.run_signals(turns_conn=conn) if r.name == 'memory_pass_not_stuck')
+    assert ok.status == signals.PASS
+    skip = next(r for r in signals.run_signals(turns_conn=FakeConn()) if r.name == 'memory_pass_not_stuck')
+    assert skip.status == signals.SKIP
+
+
+def test_the_waiting_query_is_the_extractors_own_and_measures_insert_time():
+    from aerys_v2.workers.extraction import V2_TURNS_SQL
+    _, waiting = signals._memory_pass_sql()
+    assert V2_TURNS_SQL in waiting and 'x.created_at_raw::timestamptz' in waiting
+    assert waiting.lstrip().upper().startswith('SELECT')

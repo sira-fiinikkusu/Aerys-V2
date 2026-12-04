@@ -584,7 +584,8 @@ def _signals_main(settings: Settings, args: argparse.Namespace) -> int:
                 person_id=settings.owner_person_id, aliases=aliases, window=args.window,
                 retired_openings=[r.strip() for r
                                   in (settings.signal_retired_openings or "").split(",")
-                                  if r.strip()])
+                                  if r.strip()],
+                test_bodies=test_body_patterns(settings))
         finally:
             if memories_conn is not None:
                 memories_conn.close()
