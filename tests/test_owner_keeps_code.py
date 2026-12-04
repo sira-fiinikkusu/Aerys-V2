@@ -22,6 +22,8 @@ SAID = "remember the side door code is tulip"
 FACT = "the side door code is tulip"
 CARD = "my card is 4111 1111 1111 1111"
 KEY = "my api key is sk-ant-api03-" + "A" * 40
+LONG = "Xk9mP2qR7vT4wZ8nL3bY"
+PASSWORD = "the wifi password is " + LONG
 ASKS = []
 
 
@@ -62,7 +64,8 @@ def test_owner_asked_skips_only_jevs_said_code_question():
     assert memory_secret_kind(FACT, owner_asked=True) is None
     assert memory_secret_kind(CARD, owner_asked=True) == "card number"
     assert memory_secret_kind(KEY, owner_asked=True) == "API key"
-    assert memory_secret_kind("wifi password: Xk9mP2qR7vT4wZ8nL3bY", owner_asked=True) == "labelled secret"
+    assert memory_secret_kind("wifi password: Xk9mP2qR7vT4wZ8nL3bY", owner_asked=True) is None      # 12/04 10:47
+    assert memory_secret_kind("my token is " + LONG, owner_asked=True) == "labelled secret"
     assert memory_secret_kind(FACT, owner_asked="yes") == sg.SAID_KIND      # only a real True counts
 
 
@@ -287,3 +290,49 @@ def test_a_code_he_only_mentioned_or_she_read_never_reaches_his_card():
     for ident, said, msgs in ((TEXT, "what does that page say?", [page]), (UNTAGGED, FACT, [])):
         records, row, _ = _card_and_tap(ident, FACT, said, msgs)
         assert row is None and records == []
+
+
+# --- Chris 12/04 10:47: "she should be allowed to store long passwords" -------------------------------------------
+
+@pytest.mark.parametrize("text,want", [
+    (PASSWORD, True), ("passphrase: " + LONG, True), ("pwd=" + LONG, True), ("my password is " + LONG + ".", True),
+    ("my token is " + LONG, False), ("api key: " + LONG, False), ("client_secret = '" + LONG + "'", False),
+    ("Bearer " + LONG, False), ("key: " + LONG, False), ("SOME_SERVICE_KEY=" + LONG, False),
+    (PASSWORD + " and my token is " + LONG, False), ("password " + LONG + " card 4111 1111 1111 1111", False),
+    ("the password is tulip", False), ("likes tea", False),
+])
+def test_password_only_is_a_password_and_nothing_else(text, want):
+    assert sg.password_only(text) is want
+
+
+def test_his_ask_keeps_a_long_password():
+    records = []
+    CURRENT_TURN_TEXT.set("remember " + PASSWORD)
+    assert tool_with(records).invoke({"fact": PASSWORD}, config=cfg()).startswith(KEPT_PREFIX)
+    assert records[0]["owner_asked"] is True and ASKS == [("Chris", "remember " + PASSWORD, PASSWORD)]
+    with pytest.raises(_Reached):
+        _triage(PASSWORD, owner_asked=True)
+
+
+@pytest.mark.parametrize("turn,ident,fact", [
+    (PASSWORD, None, PASSWORD),                              # he only said it
+    ("remember " + PASSWORD, OTHER, PASSWORD),               # someone else asks
+    ("remember my token is " + LONG, None, "my token is " + LONG),   # a token is not a password
+])
+def test_a_long_password_stays_refused_otherwise(turn, ident, fact):
+    records = []
+    CURRENT_TURN_TEXT.set(turn)
+    assert tool_with(records).invoke({"fact": fact}, config=cfg(ident or OWNER)) == SECRET_REFUSAL
+    assert records == []
+    assert _triage(fact) == "skipped"
+
+
+def test_tell_keeps_his_long_password_but_never_a_token():
+    from test_discord_commands import FakeConn, PERSON
+    from aerys_v2.transports.discord_commands import tell
+    conn = FakeConn()
+    assert tell(conn, PERSON, PASSWORD, lambda t: [0.1], "private") == SECRET_REFUSAL and conn.calls == []
+    assert tell(conn, PERSON, PASSWORD, lambda t: [0.1], "private", owner=True) != SECRET_REFUSAL and conn.writes()
+    conn = FakeConn()
+    assert tell(conn, PERSON, "my token is " + LONG, lambda t: [0.1], "private", owner=True) == SECRET_REFUSAL
+    assert conn.calls == []

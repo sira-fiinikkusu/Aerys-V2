@@ -35,7 +35,8 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
-from aerys_v2.services.secret_guard import SAID_KIND, SECRET_REFUSAL, memory_secret_kind, owner_asked_to_keep_this
+from aerys_v2.services.secret_guard import (SECRET_REFUSAL, memory_secret_kind, owner_asked_to_keep_this,
+                                            owner_may_lift)
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
 from aerys_v2.workers.extraction import KEY_LABEL_PATTERN, question_shaped
 
@@ -300,10 +301,11 @@ def refusal_for(text: str, *, owner_ask=None) -> str | None:
 
 
 def _secret_refusal(text: str, owner_ask=None) -> tuple[str | None, bool]:
-    """(kind or None, owner_asked). The owner's ask is consulted only when the ONE refusal it can lift is the one
-    refusing (Jev's said-code question), so no extra call for ordinary facts and none for shapes."""
+    """(kind or None, owner_asked). The owner's ask is consulted only when a refusal it can lift is the one refusing
+    (Jev's said-code question, or a long password: secret_guard.owner_may_lift), so no extra call for ordinary
+    facts and none for cards, keys or tokens."""
     kind = memory_secret_kind(text)
-    if kind == SAID_KIND and owner_ask is not None and owner_ask():
+    if owner_may_lift(kind, text) and owner_ask is not None and owner_ask():
         return None, True
     return kind, False
 

@@ -192,6 +192,30 @@ def secret_shaped(text: object) -> bool:
     return secret_kind(text) is not None
 
 
+#: Chris 12/04 10:47 ("she should be allowed to store long passwords"): a labelled secret whose every random-looking
+#: value is labelled a PASSWORD is his to keep when he asks. Keys, tokens, secrets, bearer values and a bare
+#: "key:" are not passwords and still refuse; so does anything an earlier shape caught (cards, private keys, JWTs,
+#: credentials in a link, API keys by prefix), since secret_kind reports those first.
+_PASSWORD_LABEL = re.compile(r"(?:password|passwd|passphrase|pwd)\Z", re.I)
+
+
+def password_only(text: object) -> bool:
+    if secret_kind(text) != "labelled secret":
+        return False
+    if any(_random_looking(v) and not _structured(v) for v in map(_whole_value, _BARE_KEY.finditer(text))):
+        return False
+    hits = [m for m in _LABELLED.finditer(text) if _random_looking(_whole_value(m))]
+    return bool(hits) and all(_PASSWORD_LABEL.match(re.match(_LABEL, m.group(0), re.I).group(0)) for m in hits)
+
+
+def owner_may_lift(kind: str | None, *texts: object) -> bool:
+    """Is KIND one the owner's own ask can lift? Jev's said-code question (12/04 10:22), or a long password
+    (12/04 10:47) when every shape-caught text is a password and nothing else."""
+    if kind == SAID_KIND:
+        return True
+    return kind == "labelled secret" and all(secret_kind(t) is None or password_only(t) for t in texts)
+
+
 # --- #257 (Chris 12/03 19:49): a password or code said in passing ------------------------------------
 # "the code is tulip" has no shape, so the patterns above can't see it. Jev (TypeSafe, System One) is asked
 # one typed question about the words a memory would keep; its probability is the input and keeping is
@@ -276,13 +300,14 @@ def memory_secret_kind(*texts: object, owner_asked: bool = False) -> str | None:
     on the distinct non-empty texts joined. Safe to log: a kind, never the words.
 
     owner_asked (Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it"): the OWNER
-    asked, in his own words, for exactly these words to be kept. Only Jev's said-code question is skipped; the
-    shapes (card numbers, keys, tokens, credentials in a link, random labelled secrets) still refuse. The caller
-    decides owner_asked from code-owned facts (owner_person_id, his own turn's words), never from the model."""
+    asked, in his own words, for exactly these words to be kept. Jev's said-code question is skipped, and a long
+    password is kept (password_only; 12/04 10:47); the other shapes (card numbers, keys, tokens, credentials in a
+    link, other labelled secrets) still refuse. The caller decides owner_asked from code-owned facts
+    (owner_person_id, his own turn's words), never from the model."""
     parts = []
     for t in texts:
         kind = secret_kind(t)
-        if kind:
+        if kind and not (owner_asked is True and password_only(t)):
             return kind
         if isinstance(t, str) and t.strip() and t.strip() not in parts:
             parts.append(t.strip())
