@@ -483,6 +483,11 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         except Exception:
             log.warning("remember: key labeling failed; using stable hash key")
             label = key_label_for(text)
+        if owner_asked and memory_secret_kind(label):
+            # His ask covers his words, not the labeler's: a label carrying a code (his or another) is replaced by
+            # the stable hash key, which carries no words, so his ask is still kept (Codex on b52ed4a).
+            log.warning("remember: generated key label carried a secret; using stable hash key")
+            label = key_label_for(text)
         record = {
             "person_id": person_id,
             "fact": text,

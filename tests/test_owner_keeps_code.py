@@ -76,7 +76,7 @@ def test_the_keep_ask_line_and_its_outages():
     sg.set_keep_ask_check(None)
     assert sg.owner_asked_to_keep_this("Chris", SAID, FACT) is False         # not installed: not his ask
     sg.set_keep_ask_check(lambda s, m, f: 0.99)
-    assert sg.owner_asked_to_keep_this("Chris", "x" * (sg.KEEP_ASK_LIMIT + 1), FACT) is False
+    assert sg.owner_asked_to_keep_this("Chris", SAID + ". " + "x" * 9000, FACT) is True    # no length cut (Codex r2)
     assert sg.owner_asked_to_keep_this("Chris", "", FACT) is False
 
 
@@ -336,3 +336,25 @@ def test_tell_keeps_his_long_password_but_never_a_token():
     conn = FakeConn()
     assert tell(conn, PERSON, "my token is " + LONG, lambda t: [0.1], "private", owner=True) == SECRET_REFUSAL
     assert conn.calls == []
+
+
+# --- Codex on b52ed4a: his ask covers his words, never the generated label ---------------------------------------
+
+def test_a_generated_label_carrying_a_code_never_rides_on_his_ask():
+    """The labeler is a model: a label like basic.alarm_code_is_bluebird is not what he approved."""
+    sg.set_said_check(lambda t: 0.99 if "tulip" in t or "bluebird" in t else 0.0)
+    records = []
+    tool = build_remember_tool(lambda r: records.append(r) or "insert",
+                               key_labeler=lambda f: "basic.alarm_code_is_bluebird", owner_person_id=OWNER)
+    CURRENT_TURN_TEXT.set(SAID)
+    assert tool.invoke({"fact": FACT}, config=cfg()).startswith(KEPT_PREFIX)
+    assert records[0]["key_label"].startswith("remember.") and "bluebird" not in records[0]["key_label"]
+    from aerys_v2.workers.extraction import triage_memory
+    assert triage_memory(_NoSql(), person_id=OWNER, key_label="basic.alarm_code_is_bluebird", value_text=FACT,
+                         content=FACT, context=None, event_date=None, embedding="[0.1]", source_platform="discord",
+                         privacy_level="private", created_at="2026-12-04T15:00:00+00:00",
+                         owner_asked=True) == "skipped"
+    assert triage_memory(_NoSql(), person_id=OWNER, key_label="home.side_door", value_text=FACT, content=FACT,
+                         context="the alarm code is bluebird", event_date=None, embedding="[0.1]",
+                         source_platform="discord", privacy_level="private",
+                         created_at="2026-12-04T15:00:00+00:00", owner_asked=True) == "skipped"

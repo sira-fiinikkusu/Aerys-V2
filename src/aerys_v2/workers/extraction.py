@@ -737,8 +737,13 @@ def triage_memory(
         return "skipped"
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
-    kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date,
-                              owner_asked=owner_asked is True)
+    if owner_asked is True:
+        # 12/04: the owner's ask covers only the words he approved (value_text/content, the remember tool's fact).
+        # Generated metadata (the model's key_label) and anything else keep the full check (Codex on b52ed4a).
+        kind = (memory_secret_kind(key_label, context, source_text, event_date)
+                or memory_secret_kind(value_text, content, owner_asked=True))
+    else:
+        kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date)
     if kind:
         log.warning("memory skipped: secret-shaped observation (%s)", kind)
         return "skipped"

@@ -341,8 +341,7 @@ def install_said_check(settings) -> bool:
 # is not his ask. Measured 12/04 on 33 cases (pronouns, relays, refusals, changed and added facts, unrelated
 # clauses): every clear ask 0.88+, every clear no 0.07 or below; one ambiguous "should I save it somewhere?" 0.77.
 # Hence KEEP_ASK_YES 0.8. Unavailable = None = not his ask (the code is refused, as before this exemption).
-KEEP_ASK_YES = 0.8
-KEEP_ASK_LIMIT = 6000   # characters of his turn; a longer turn is not asked about (refused, as before)
+KEEP_ASK_YES = 0.8      # no length cut on his turn (Codex on b52ed4a: that was a limit he never set); a failed call is a no
 KEEP_ASK_QUESTION = {
     "type": "noul",
     "instructions": "Is `speaker`, who wrote `message`, himself asking the assistant to remember, keep, save or note "
@@ -388,8 +387,6 @@ def owner_asked_to_keep_this(speaker: object, message: object, fact: object) -> 
     """True only on Jev's clear yes. The CALLER has already established that the speaker is the owner (code-owned
     identity) and that MESSAGE is his own words from this turn (CURRENT_TURN_TEXT), never model output."""
     if _keep_ask_check is None or not all(isinstance(t, str) and t.strip() for t in (message, fact)):
-        return False
-    if len(message) > KEEP_ASK_LIMIT:
         return False
     p = _keep_ask_check(str(speaker or "the owner"), message.strip(), fact.strip())
     return p is not None and p >= KEEP_ASK_YES
