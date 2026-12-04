@@ -158,3 +158,19 @@ def test_a_missing_progress_table_never_costs_the_counts():
 
     source = PostgresSignalSource("unused", OWNER, connect=lambda: Conn())
     assert source.read(NOW) == Signals(jobs=1, attn=0)
+
+
+# --- #132 brain piece: triage_memory names the row it wrote -------------------------------------------------------
+
+@pytest.mark.parametrize("existing,expected_action", [([], "insert"), ([("row-9", "basic.tea: likes tea")], "update")])
+def test_triage_memory_reports_the_row_it_wrote(existing, expected_action):
+    from test_extraction import FakeConn, CHRIS
+    from aerys_v2.workers.extraction import triage_memory
+    conn = FakeConn([("FROM memories", existing), ("RETURNING id", [("row-new",)])])
+    outcome = {}
+    action = triage_memory(conn, person_id=CHRIS, key_label="basic.tea", value_text="likes tea",
+                           content="basic.tea: likes tea", context=None, event_date=None, embedding="[0.1]",
+                           source_platform="portable", privacy_level="private", created_at="2026-12-04 12:00:00+00",
+                           outcome=outcome)
+    assert action == expected_action
+    assert outcome.get("id") == ("row-new" if expected_action == "insert" else "row-9")

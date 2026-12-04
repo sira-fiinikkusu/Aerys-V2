@@ -786,6 +786,10 @@ def triage_memory(
     }
 
     def finish(action, row_id=None, kept_text=False):
+        # #132 (Chris's fix: "the rack keeps the body's id"): the row this write landed on, so the door can link
+        # the rack's row to the body's own memory id and its feed never echoes a twin back.
+        if outcome is not None and row_id is not None:
+            outcome["id"] = str(row_id)
         # Optional portable provenance is committed in the SAME transaction as
         # insert/update/replace. Existing callers retain their exact behavior.
         # An append key's write names its own row: its siblings are other memories.
