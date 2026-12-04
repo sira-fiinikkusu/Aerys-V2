@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 #: Topics the desk knows. Safety warnings and answers he asked for can't be muted.
 TOPICS = ("kael", "weather", "calendar", "email", "follow-ups", "appointments", "to-dos", "brief", "evening",
-          "welcome", "messages")
+          "welcome", "messages", "rooms")
 
 
 def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
@@ -42,7 +42,9 @@ def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
         "ease up", "chill out", "you're pinging me a lot" mean less; "keep me posted more",
         "annoy me more", "check in more" mean more. And when he asks to stop or restart
         hearing about one kind of thing: "stop telling me about the weather" (mute weather),
-        "you can tell me about email again" (unmute email). Also when he asks what you'll
+        "you can tell me about email again" (unmute email); "stop telling me about the rooms" or
+        "I don't need the temperature notes" (mute rooms: your notes when a room stays too hot, cold,
+        damp or dry). Also when he asks what you'll
         bring him on your own (show). When he says he's taking a nap or lying down for a bit
         (nap): nothing you'd say aloud goes until he talks to you again or the time is up;
         when he says he's up (awake). Your unasked check-ins (about his appointments and things

@@ -317,7 +317,7 @@ def test_the_desk_gets_a_routine_note_from_room_climate():
     assert reach("spoken", "detail", "climate:k") == "queued"
     e = got[0]
     assert (e.source, e.topic, e.urgency, e.dedupe_key, e.owed, e.brief) == (
-        "room_climate", "home", "routine", "climate:k", False, False)
+        "room_climate", "rooms", "routine", "climate:k", False, False)
 
 
 def test_the_watcher_is_off_unless_armed():
@@ -325,3 +325,9 @@ def test_the_watcher_is_off_unless_armed():
     assert cw.start_climate_watch(settings(room_climate_nudges=True), desk=None) is None
     assert cw.start_climate_watch(Settings(_env_file=None, anthropic_api_key="x", room_climate_nudges=True),
                                   desk=object()) is None
+
+
+def test_he_can_mute_the_room_notes_by_name():
+    from aerys_v2.tools.reach_prefs import TOPICS, build_reach_prefs_tool
+    assert "rooms" in TOPICS
+    assert "mute rooms" in build_reach_prefs_tool(None).description

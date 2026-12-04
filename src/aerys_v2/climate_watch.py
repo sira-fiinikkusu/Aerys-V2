@@ -127,7 +127,7 @@ def desk_reach(desk) -> Callable[[str, str, str], str]:
     from aerys_v2.reach import ReachEvent
 
     def reach(spoken: str, detail: str, key: str) -> str:
-        return desk.reach_out(ReachEvent(source="room_climate", topic="home", headline=spoken, detail=detail,
+        return desk.reach_out(ReachEvent(source="room_climate", topic="rooms", headline=spoken, detail=detail,
                                          urgency="routine", dedupe_key=key))
 
     return reach
