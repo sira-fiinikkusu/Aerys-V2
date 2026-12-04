@@ -1,0 +1,222 @@
+"""#209 (Chris 12/04 11:50, "our code"): one writer at a time per conversation thread (aerys_v2.thread_lock).
+
+The library-level repro (test_209_background_write_race.py) stays a strict xfail: LangGraph OSS itself has no
+per-thread control. These prove her code closes it: a background line waits for the running turn and lands."""
+import contextvars
+import threading
+import time
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+
+from aerys_v2 import thread_lock as tl
+
+
+@pytest.fixture(autouse=True)
+def _no_db():
+    tl.set_lock_database(None)
+    yield
+    tl.set_lock_database(None)
+
+
+def _pausing_graph():
+    entered, release, armed = threading.Event(), threading.Event(), threading.Event()
+
+    def chat(state):
+        if armed.is_set():
+            entered.set()
+            release.wait(5)
+        return {"messages": [AIMessage(content="normal reply")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("chat", chat)
+    builder.add_edge(START, "chat")
+    return builder.compile(checkpointer=MemorySaver()), entered, release, armed
+
+
+def test_a_dj_line_mid_turn_waits_for_the_turn_and_stays_in_his_thread():
+    """Codex 11/15's case through her code: the turn holds the thread; the real DJ recorder waits, then lands."""
+    from aerys_v2.dj import history_recorder
+    graph, entered, release, armed = _pausing_graph()
+    conf = {"configurable": {"thread_id": "person:u1"}}
+    graph.invoke({"messages": [HumanMessage(content="earlier")]}, conf)
+    armed.set()
+
+    def turn():
+        with tl.thread_lock("person:u1", what="a turn"):
+            graph.invoke({"messages": [HumanMessage(content="question")]}, conf)
+
+    t = threading.Thread(target=turn)
+    t.start()
+    assert entered.wait(5)
+    dj = threading.Thread(target=lambda: history_recorder(graph, "u1")("spotify", "DJ line"))
+    dj.start()
+    time.sleep(0.3)
+    assert dj.is_alive(), "the DJ line must wait while the turn holds his thread"
+    release.set()
+    t.join(10)
+    dj.join(10)
+    contents = [m.content for m in graph.get_state(conf).values["messages"]]
+    assert contents == ["earlier", "normal reply", "question", "normal reply", "DJ line"]
+
+
+def test_ask_holds_the_thread_for_the_whole_turn(monkeypatch):
+    from aerys_v2 import service
+    inside, release = threading.Event(), threading.Event()
+
+    def slow_turn(graph, text, **kw):
+        inside.set()
+        release.wait(5)
+        return "reply"
+
+    monkeypatch.setattr(service, "_ask_turn", slow_turn)
+    t = threading.Thread(target=lambda: service.ask(object(), "hi", thread_id="person:u2", identity={}))
+    t.start()
+    assert inside.wait(5)
+    wrote = threading.Event()
+
+    class G:
+        def update_state(self, *a, **k):
+            wrote.set()
+
+    w = threading.Thread(target=lambda: tl.locked_update_state(G(), {"configurable": {"thread_id": "person:u2"}}, {}))
+    w.start()
+    time.sleep(0.3)
+    assert not wrote.is_set()
+    release.set()
+    t.join(5)
+    w.join(5)
+    assert wrote.is_set()
+
+
+def test_other_threads_never_wait_on_each_other():
+    with tl.thread_lock("person:a"):
+        done = threading.Event()
+        threading.Thread(target=lambda: tl.thread_lock("person:b").__enter__() and None or done.set()).start()
+        assert done.wait(2)
+
+
+def test_re_entrant_on_the_same_os_thread():
+    with tl.thread_lock("person:r"):
+        with tl.thread_lock("person:r"):
+            with tl.thread_lock("person:r"):
+                pass
+    t = threading.Thread(target=lambda: tl.thread_lock("person:r").__enter__())
+    t.start()
+    t.join(2)
+    assert not t.is_alive(), "released after the outermost exit"
+
+
+def test_the_turns_own_work_on_another_thread_never_waits_on_the_turn():
+    """A tool LangGraph runs on its executor carries the turn's context: no deadlock against its own turn."""
+    done = threading.Event()
+    with tl.thread_lock("person:t"):
+        ctx = contextvars.copy_context()
+        threading.Thread(target=lambda: ctx.run(lambda: tl.thread_lock("person:t").__enter__() and None
+                                                 or done.set())).start()
+        assert done.wait(2), "a tool inside the turn must not wait for the turn"
+
+
+def test_a_thread_the_turn_spawned_waits_once_the_turn_let_go_and_another_holds():
+    spawned_ctx = {}
+    with tl.thread_lock("person:s"):
+        spawned_ctx["ctx"] = contextvars.copy_context()       # e.g. the background action, started mid-turn
+    other_in, other_release = threading.Event(), threading.Event()
+
+    def next_turn():
+        with tl.thread_lock("person:s"):
+            other_in.set()
+            other_release.wait(5)
+
+    n = threading.Thread(target=next_turn)
+    n.start()
+    assert other_in.wait(2)
+    wrote = threading.Event()
+    late = threading.Thread(target=lambda: spawned_ctx["ctx"].run(
+        lambda: tl.thread_lock("person:s").__enter__() and None or wrote.set()))
+    late.start()
+    time.sleep(0.3)
+    assert not wrote.is_set(), "after its turn ended, the spawned writer waits for the next turn"
+    other_release.set()
+    n.join(5)
+    late.join(5)
+    assert wrote.is_set()
+
+
+def test_a_stuck_holder_never_silences_her_the_writer_goes_on_after_the_wait(caplog):
+    held, release = threading.Event(), threading.Event()
+
+    def stuck():
+        with tl.thread_lock("person:x"):
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=stuck)
+    t.start()
+    assert held.wait(2)
+    started = time.monotonic()
+    with tl.thread_lock("person:x", wait_s=0.2):
+        pass
+    assert time.monotonic() - started < 2
+    assert "going on unlocked" in caplog.text
+    release.set()
+    t.join(5)
+
+
+def test_no_thread_id_is_no_lock():
+    with tl.thread_lock(None):
+        with tl.thread_lock(""):
+            pass
+
+
+# --- the Postgres layer -----------------------------------------------------------------------------------------
+
+class _Conn:
+    def __init__(self, log, fail_on=None):
+        self.log, self.fail_on, self.closed = log, fail_on, False
+
+    def execute(self, sql, params=None):
+        self.log.append((sql, params))
+        if self.fail_on and self.fail_on in sql:
+            raise RuntimeError("lock timeout")
+
+    def close(self):
+        self.closed = True
+
+
+def test_across_processes_the_advisory_lock_is_taken_and_released(monkeypatch):
+    import psycopg
+    log, conns = [], []
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: conns.append(_Conn(log)) or conns[-1])
+    tl.set_lock_database("postgresql://x/y")
+    with tl.thread_lock("person:pg", wait_s=7):
+        assert any("pg_advisory_lock" in s and p == (tl._LOCK_CLASS, "person:pg") for s, p in log)
+        assert any("lock_timeout" in s for s, _ in log)
+    assert any("pg_advisory_unlock" in s for s, _ in log) and conns[0].closed
+
+
+@pytest.mark.parametrize("failure", ["connect", "lock"])
+def test_a_database_problem_never_stops_the_turn(monkeypatch, failure):
+    import psycopg
+    log = []
+    if failure == "connect":
+        monkeypatch.setattr(psycopg, "connect", lambda *a, **k: (_ for _ in ()).throw(OSError("down")))
+    else:
+        monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Conn(log, fail_on="pg_advisory_lock"))
+    tl.set_lock_database("postgresql://x/y")
+    ran = False
+    with tl.thread_lock("person:pgfail", wait_s=1):
+        ran = True
+    assert ran
+
+
+def test_every_background_writer_takes_the_lock():
+    import inspect
+    from aerys_v2 import dj, kael_line, service
+    assert "locked_update_state(graph" in inspect.getsource(dj.history_recorder)
+    src = inspect.getsource(kael_line)
+    assert "graph.update_state(" not in src and src.count("_locked_update_state(graph,") == 3
+    svc = inspect.getsource(service)
+    assert svc.count("_locked_update_state(") >= 4          # the helper + retag + background action + hand-off

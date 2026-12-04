@@ -90,6 +90,10 @@ def main() -> None:
     from aerys_v2.services.secret_guard import install_said_check
     if install_said_check(settings):
         log.info("said-secret check armed (Jev)")
+    # #209: one writer at a time per conversation thread, across her containers (the brain's own database).
+    from aerys_v2.thread_lock import set_lock_database
+    set_lock_database(getattr(settings, "database_url", None))
+    log.info("thread lock armed | across processes: %s", "yes" if getattr(settings, "database_url", None) else "no")
 
     if "--ask" in sys.argv:  # one-shot turn: aerys-v2 --ask "hello" — the first REAL call path
         from aerys_v2.factory import build_graph, build_model, load_soul

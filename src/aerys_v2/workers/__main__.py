@@ -765,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     from ..services.secret_guard import install_said_check
     if install_said_check(settings):
         log.info("said-secret check armed (Jev)")
+    from ..thread_lock import set_lock_database      # #209
+    set_lock_database(getattr(settings, "database_url", None))
 
     if args.worker == "extraction":
         global _stall_alarm

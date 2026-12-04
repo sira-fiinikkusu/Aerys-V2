@@ -294,7 +294,8 @@ def history_recorder(graph, owner):
     from aerys_v2.services.said_when import SAID_AT_KEY, said_at_now
 
     def record(player, text):
-        graph.update_state({"configurable": {"thread_id": f"person:{owner}"}},
+        from aerys_v2.thread_lock import locked_update_state      # #209: a DJ line waits for a running turn
+        locked_update_state(graph, {"configurable": {"thread_id": f"person:{owner}"}},
                            {"messages": [AIMessage(content=text, additional_kwargs={
                                "content_privacy": "private", SAID_AT_KEY: said_at_now(),
                                "dj_player": player})]}, as_node="chat")

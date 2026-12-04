@@ -30,6 +30,8 @@ import contextlib
 import logging
 import re
 import threading
+
+from aerys_v2.thread_lock import locked_update_state as _locked_update_state   # #209
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -465,7 +467,7 @@ def kael_note_for(
             # She said it — so the thread must remember she said it (the same
             # continuity rule the voice paths follow: a message the next turn's
             # model can't see is a hole in her).
-            graph.update_state(
+            _locked_update_state(graph, 
                 {"configurable": {"thread_id": owner_thread}},
                 {"messages": [AIMessage(content=text)]},
             )
@@ -505,7 +507,7 @@ def kael_note_for(
             id=msg_id,
             additional_kwargs={CONTENT_PRIVACY_KEY: "private", SAID_AT_KEY: said_at_now()},
         )
-        graph.update_state(
+        _locked_update_state(graph, 
             {"configurable": {"thread_id": thread_id}}, {"messages": [msg]}
         )
         log.info(
@@ -789,7 +791,7 @@ def _said_to_owner(graph, settings, text: str, row=None) -> None:
         if str(text or "").startswith(DELIVERY_MARK):
             text = DELIVERY_LABEL + str(text)[len(DELIVERY_MARK):]
             extra = {**extra, "delivery_notice": True}
-        graph.update_state(
+        _locked_update_state(graph, 
             {"configurable": {"thread_id": f"person:{settings.owner_person_id}"}},
             {"messages": [AIMessage(content=text, additional_kwargs=extra)]},
         )

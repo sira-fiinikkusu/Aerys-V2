@@ -423,6 +423,11 @@ def _turn_span(thread_id: str, text: str):
     )
 
 
+def _locked_update_state(graph, config, values, **kwargs):
+    from aerys_v2.thread_lock import locked_update_state
+    return locked_update_state(graph, config, values, **kwargs)
+
+
 def _in_ctx(fn: Callable, *args):
     """Bind fn to a COPY of the caller's contextvars (OTel context included).
 
@@ -510,7 +515,8 @@ def _reclassify_content_privacy(
             configurable = config["configurable"]
             # Retry-with-verify against the concurrent-turn race (see the constants note).
             for _ in range(_RETAG_MAX_ATTEMPTS):
-                graph.update_state(
+                _locked_update_state(       # #209: a daemon thread; waits for the turn that started it
+                    graph,
                     {"configurable": configurable},
                     {"messages": [_human_turn(text, PUBLIC, msg_id, sealed_room=_sealed_room(config),
                                               owner_assumed=_owner_assumed(config))]},
@@ -1421,7 +1427,15 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
     return rate_limit_reply(str(exc) or type(exc).__name__)
 
 
-def ask(
+
+def ask(graph: object, text: str, *, thread_id: str, **kwargs):
+    """One turn on THREAD_ID, holding the thread (#209, Chris 12/04 "our code"): a background line meant for this
+    thread waits until the turn is done instead of landing mid-turn and falling off. The turn itself is _ask_turn."""
+    from aerys_v2.thread_lock import thread_lock
+    with thread_lock(thread_id, what="a turn"):
+        return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
+
+def _ask_turn(
     graph: object,
     text: str,
     *,
@@ -3554,7 +3568,8 @@ def _voice_parallel_start(
             # History write happens EITHER WAY (silent record) — the next turn's
             # model must see what actually happened, spoken aloud or not. The
             # human turn already landed at ack time; only the outcome appends.
-            graph.update_state(
+            _locked_update_state(       # #209: the background action's outcome, after ask() returned
+                graph,
                 {"configurable": real_configurable},
                 {"messages": [_action_reply(final, action_config, result_messages)]},
                 as_node="chat",
@@ -3721,7 +3736,8 @@ def _voice_parallel_start(
             final = _quiet_music_reply(final, result_messages)
         _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
         followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
-        graph.update_state(
+        _locked_update_state(           # #209: after the hand-off, a background write on his thread
+            graph,
             {"configurable": real_configurable},
             {"messages": [_action_reply(final, config, result_messages)]},
             as_node="chat",
