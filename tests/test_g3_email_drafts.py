@@ -331,3 +331,14 @@ def test_the_turn_record_and_her_reflection_say_it_may_have_gone():
             "input_text": "yes send it", "emitted_reply": "It may have gone.", "tool_calls": calls}
     out = transcript([turn], [])
     assert "send_email (may have gone: the connection broke while sending)" in out and "send_email (ok)" not in out
+
+
+def test_a_mid_send_break_is_a_gap_signal_and_still_only_may_have_gone():
+    from aerys_v2.turns import extract_tool_calls
+    from aerys_v2.workers.capability_requests import _error_signals
+    (c,) = extract_tool_calls([
+        AIMessage(content='', tool_calls=[{'id': 's1', 'name': 'send_email', 'args': {}}]),
+        ToolMessage(content=MAYBE, tool_call_id='s1', name='send_email')])
+    assert c['ok'] is False and c['error_class'] == 'connection_broke_mid_send' and c['uncertain'] is True
+    sigs = _error_signals({'tool_calls': [c], 'degraded': []})
+    assert any(s.fingerprint == 'tool_error::send_email::connection_broke_mid_send' for s in sigs)

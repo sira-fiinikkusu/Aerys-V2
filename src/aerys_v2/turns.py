@@ -196,6 +196,9 @@ def channel_enum(platform: object, channel_kind: object) -> str:
 # results ("returned no results") are NOT failures: the tool did its job, so they
 # stay ok=True and surface (if at all) via the complaint/reply-phrase detector.
 _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
+    # G3 (Codex review of 4243f47): a send that broke mid-way is an infrastructure failure for gaps mining, while
+    # the receipt's uncertain flag keeps its delivery unknown (never "not sent").
+    ("may have gone: the connection", "connection_broke_mid_send"),
     ("failed — home assistant", "ha_write_failed"),  # home_control write POST failed
     ("home assistant has no entity named", "no_entity"),  # home_control write can't-fulfil
     ("home assistant is unreachable", "unreachable"),     # home_control / search read
