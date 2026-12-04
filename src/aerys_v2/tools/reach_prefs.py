@@ -27,11 +27,18 @@ log = logging.getLogger(__name__)
 
 #: Topics the desk knows. Safety warnings and answers he asked for can't be muted.
 TOPICS = ("kael", "weather", "calendar", "email", "follow-ups", "appointments", "to-dos", "brief", "evening",
-          "welcome", "messages", "rooms")
+          "welcome", "messages")
+#: #296's room notes: a topic only when they're on, so with the notes off her tool reads exactly as before (Codex on
+#: bc570ed: "ships dark" must mean byte-identical).
+ROOMS = "rooms"
+ROOMS_HINT = ('(unmute email); "stop telling me about the rooms" or "I don\'t need the temperature notes" (mute '
+              'rooms: your notes when a room stays too hot, cold, damp or dry).')
 
 
-def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
+def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None, rooms: bool = False):
     from langchain_core.tools import tool
+
+    topics = TOPICS + ((ROOMS,) if rooms else ())
 
     now = clock or (lambda: datetime.now(timezone.utc))
 
@@ -42,9 +49,7 @@ def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
         "ease up", "chill out", "you're pinging me a lot" mean less; "keep me posted more",
         "annoy me more", "check in more" mean more. And when he asks to stop or restart
         hearing about one kind of thing: "stop telling me about the weather" (mute weather),
-        "you can tell me about email again" (unmute email); "stop telling me about the rooms" or
-        "I don't need the temperature notes" (mute rooms: your notes when a room stays too hot, cold,
-        damp or dry). Also when he asks what you'll
+        "you can tell me about email again" (unmute email). Also when he asks what you'll
         bring him on your own (show). When he says he's taking a nap or lying down for a bit
         (nap): nothing you'd say aloud goes until he talks to you again or the time is up;
         when he says he's up (awake). Your unasked check-ins (about his appointments and things
@@ -116,8 +121,8 @@ def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
                 return "The nap hold is off; you can speak to him again."
             if act in ("quiet", "mute", "unmute"):
                 key = (topic or "").strip().lower()
-                if key not in TOPICS:
-                    return f"NOT DONE: topic must be one of {', '.join(TOPICS)}."
+                if key not in topics:
+                    return f"NOT DONE: topic must be one of {', '.join(topics)}."
                 muted = [m for m in prefs.muted if mute_entry(m)[0] != key]
                 if act == "quiet":
                     start = now()
@@ -163,4 +168,6 @@ def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None):
             log.warning("reach_prefs %s failed", act, exc_info=True)
             return "NOT DONE: the reach settings couldn't be reached; nothing changed."
 
+    if rooms:
+        reach_prefs.description = reach_prefs.description.replace("(unmute email).", ROOMS_HINT, 1)
     return reach_prefs

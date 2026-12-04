@@ -2949,7 +2949,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
         from aerys_v2.tools.reach_prefs import build_reach_prefs_tool
 
         tools.append(build_reach_prefs_tool(PostgresReachStore(settings.database_url),
-                                            default_budget=settings.reach_daily_budget))
+                                            default_budget=settings.reach_daily_budget,
+                                            rooms=settings.room_climate_nudges))   # #296: the topic exists only when on
         if settings.followups:
             # CHECK BACK (board #176, Stage 2; the owner's C, 11/08): when he says yes to her
             # offer, or asks her to check on him, she writes it down here and the follow-ups

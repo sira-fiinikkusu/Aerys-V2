@@ -143,9 +143,10 @@ def test_a_failed_or_empty_refresh_keeps_what_it_had_and_retries_soon():
     assert cache.refresh_now()
     clock[0] += rc.REFRESH
     assert cache.refresh_now() == {("office", "temperature"): rc.Usual(70, 80)}     # an empty answer keeps it
-    assert cache._next_at == clock[0] + rc.RETRY
-    clock[0] += rc.RETRY
+    assert cache._next_at == clock[0] + rc.REFRESH                                   # and waits the full 6 hours
+    clock[0] += rc.REFRESH
     assert cache.refresh_now() == {("office", "temperature"): rc.Usual(70, 80)}     # so does a failure
+    assert cache._next_at == clock[0] + rc.RETRY                                     # which is tried sooner
 
 
 # --- A: her turn ----------------------------------------------------------------------------------------------------
@@ -256,7 +257,8 @@ def watcher(points, usual=None, now=NOW, desk=None):
     desk = desk or Desk()
     w = cw.ClimateWatcher(rooms={"kitchen": "sensor.k", "sunroom (second sensor)": "sensor.s2"},
                           baselines=SimpleNamespace(get=lambda: usual),
-                          history=lambda entities, start, end: points, reach=desk, clock=lambda: now)
+                          history=lambda entities, start, end: points, reach=desk, clock=lambda: now,
+                          units=lambda: {"kitchen": "°F", "sunroom (second sensor)": "°F"})
     return w, desk
 
 
@@ -327,7 +329,49 @@ def test_the_watcher_is_off_unless_armed():
                                   desk=object()) is None
 
 
-def test_he_can_mute_the_room_notes_by_name():
+def test_he_can_mute_the_room_notes_by_name_and_off_her_tool_reads_as_before():
     from aerys_v2.tools.reach_prefs import TOPICS, build_reach_prefs_tool
-    assert "rooms" in TOPICS
-    assert "mute rooms" in build_reach_prefs_tool(None).description
+    off, on = build_reach_prefs_tool(None), build_reach_prefs_tool(None, rooms=True)
+    assert "rooms" not in TOPICS and "rooms" not in off.description and "(unmute email)." in off.description
+    from aerys_v2.tools.reach_prefs import ROOMS_HINT
+    assert "mute rooms" in on.description
+    assert on.description == off.description.replace("(unmute email).", ROOMS_HINT, 1)   # the only difference
+
+
+# --- Codex on bc570ed: units -------------------------------------------------------------------------------------------
+
+def test_a_range_is_only_read_in_the_unit_it_was_learned_in():
+    celsius = {"office": rc.Reading(21.0, 56.0, 10.0, "°C")}
+    text = rc.format_climate(celsius, USUAL, "office")
+    assert "21°C;" in text and "68-76" not in text and "below" not in text
+    assert "56% humidity, usual for it" in text                    # humidity has no unit to mismatch
+    assert rc.out_of_range(celsius, USUAL) == []
+
+
+def test_no_known_unit_no_temperature_range():
+    pts = series(NOW - timedelta(days=7), 7 * 288, lambda i: 70.0 + (i % 288) / 288 * 10)
+    hist = {"sensor.a_temperature": pts, "sensor.a_humidity": pts}
+    assert set(rc.compute_baselines(hist, {"office": "sensor.a"}, NOW, {})) == {("office", "humidity")}
+    got = rc.compute_baselines(hist, {"office": "sensor.a"}, NOW, {"office": "°C"})
+    assert got[("office", "temperature")].unit == "°C"
+    assert got[("office", "temperature")].hi - 80 < 2.0             # the Celsius margin (1.1), not 2F
+
+
+def test_the_watcher_says_nothing_about_temperature_in_the_wrong_or_an_unknown_unit():
+    for units in ({"kitchen": "°C"}, {}):
+        w, desk = watcher(hot_for(70))
+        w._units = lambda units=units: units
+        assert w.tick() == [] and desk.sent == []
+
+
+def test_a_failed_history_read_is_retried_sooner_not_taken_as_no_history(monkeypatch):
+    class R:
+        status_code, text = 503, ""
+    class C:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def get(self, *a, **k): return R()
+    monkeypatch.setattr(httpx, "Client", C)
+    with pytest.raises(RuntimeError):
+        rc.ha_baseline_fetch("http://ha", "t", {"office": "sensor.a"})(NOW)

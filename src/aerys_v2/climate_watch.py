@@ -64,12 +64,14 @@ def headline(room: str, metric: str, side: str, value: float, usual: rc.Usual) -
 class ClimateWatcher:
     def __init__(self, *, rooms: dict[str, str], baselines: rc.Baselines,
                  history: Callable[[list[str], datetime, datetime], dict[str, list]],
-                 reach: Callable[..., str], clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+                 reach: Callable[..., str], units: Callable[[], dict[str, str]] = dict,
+                 clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                  sleep_fn: Callable[[float], None] = time.sleep, tick_s: float = TICK_S) -> None:
         self._rooms = rooms
         self._baselines = baselines
         self._history = history
         self._reach = reach
+        self._units = units
         self._clock = clock
         self._sleep = sleep_fn
         self._tick_s = tick_s
@@ -88,10 +90,13 @@ class ClimateWatcher:
         if not entities:
             return []
         history = self._history(entities, now - DWELL - rc.STEP, now)
+        units = self._units() if any(m == "temperature" for _, m in usual) else {}
         raised = []
         for (room, metric), band in usual.items():
             if room not in self._rooms:
                 continue
+            if metric == "temperature" and units.get(room) != band.unit:
+                continue    # the room's unit now isn't the one its range was learned in, or can't be read: no claim
             seen = sustained(history.get(f"{self._rooms[room]}_{metric}", []), band, now)
             if seen is None:
                 continue
@@ -155,7 +160,8 @@ def start_climate_watch(settings, desk=None) -> threading.Thread | None:
     token = settings.ha_token.get_secret_value()
     rooms = rc.parse_climate_rooms(settings.room_climate_rooms)
     watcher = ClimateWatcher(rooms=rooms, baselines=rc.shared_baselines(base, token, rooms),
-                             history=ha_history(base, token), reach=desk_reach(desk))
+                             history=ha_history(base, token), reach=desk_reach(desk),
+                             units=lambda: rc._units(base, token, rooms))
     thread = threading.Thread(target=watcher.run_forever, daemon=True, name="room-climate-watch")
     thread.start()
     return thread

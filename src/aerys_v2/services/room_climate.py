@@ -19,7 +19,8 @@ fixed comfort band: the garage running at 80F is normal for the garage. The back
   87F, the sunroom at 82.6F, both the hot afternoon of 12/02). The p2-p98 band showed 4.6% and fired five times.
 Light has NO usual range (a light switch is not an anomaly): it is described, never flagged.
 
-Baselines are computed in a background thread, at most every 6 hours per process, and NEVER on a turn: a turn reads
+Baselines are computed in a background thread, every 6 hours per process (30 minutes after a read that failed
+outright), and NEVER on a turn: a turn reads
 whatever the cache holds (nothing at first: then she just gets the readings, without "usual" words). Everything is
 fail-open: a dark Home Assistant costs the block, never the turn.
 """
@@ -58,7 +59,7 @@ WINDOW = timedelta(days=7)
 MIN_SPAN = timedelta(days=3)                    # under three days of history, no "usual" is claimed
 STEP = timedelta(minutes=5)
 REFRESH = timedelta(hours=6)
-RETRY = timedelta(minutes=30)                   # a failed refresh is tried again this soon, not after 6 hours
+RETRY = timedelta(minutes=30)                   # a FAILED read (HA dark, a timeout) is tried again this soon
 _BAD = ("", "unknown", "unavailable", "none")
 
 
@@ -207,10 +208,15 @@ def history_url(base: str, entities: list[str], start: datetime, end: datetime) 
 
 def compute_baselines(history: dict[str, list], rooms: dict[str, str], now: datetime,
                       units: dict[str, str] | None = None) -> dict[tuple[str, str], Usual]:
+    """Every room's usual range. A temperature range only for a room whose unit is known (Codex on bc570ed: a band
+    learned in one unit must never be read against another, nor take the other unit's margin)."""
     out: dict[tuple[str, str], Usual] = {}
     for room, prefix in rooms.items():
         for metric in METRICS:
-            usual = usual_from(history.get(f"{prefix}_{metric}", []), metric, now, (units or {}).get(room, "°F"))
+            unit = (units or {}).get(room)
+            if metric == "temperature" and unit not in ("°F", "°C"):
+                continue
+            usual = usual_from(history.get(f"{prefix}_{metric}", []), metric, now, unit or "°F")
             if usual is not None:
                 out[(room, metric)] = usual
     return out
@@ -253,7 +259,9 @@ class Baselines:
             with self._lock:
                 if value:
                     self._value = value
-                self._next_at = now + (REFRESH if value else RETRY)
+                # An answer, even an empty one (not enough history yet), waits the full 6 hours; only a failed
+                # read (HA dark, a timeout) is tried again sooner (Codex on bc570ed).
+                self._next_at = now + REFRESH
         except Exception:
             log.warning("room climate: baseline refresh failed; trying again in %s", RETRY, exc_info=True)
             with self._lock:
@@ -265,7 +273,7 @@ class Baselines:
 
 def ha_baseline_fetch(base: str, token: str, rooms: dict[str, str], timeout: float = 60.0):
     """The real fetch: ONE history call for every room's temperature and humidity over the window (~850 KB for 16
-    entities over 10 days; at most every 6 hours, off the turn path)."""
+    entities over 10 days; every 6 hours, off the turn path)."""
     import httpx
 
     entities = [f"{prefix}_{metric}" for prefix in rooms.values() for metric in METRICS]
@@ -274,8 +282,7 @@ def ha_baseline_fetch(base: str, token: str, rooms: dict[str, str], timeout: flo
         with httpx.Client(timeout=timeout) as http:
             r = http.get(history_url(base, entities, now - WINDOW, now), headers={"Authorization": f"Bearer {token}"})
         if r.status_code != 200:
-            log.warning("room climate: history answered %s", r.status_code)
-            return {}
+            raise RuntimeError(f"history answered {r.status_code}")      # a failed read: tried again sooner
         units = _units(base, token, rooms)
         return compute_baselines(parse_history(json.loads(r.text), set(entities)), rooms, now, units)
 
@@ -283,7 +290,8 @@ def ha_baseline_fetch(base: str, token: str, rooms: dict[str, str], timeout: flo
 
 
 def _units(base: str, token: str, rooms: dict[str, str]) -> dict[str, str]:
-    """Each room's temperature unit (one small template call). Fail-open to Fahrenheit, the house's unit."""
+    """Each room's temperature unit (one small template call). Unknown is left out, never guessed: that room then
+    gets no temperature range."""
     try:
         import httpx
 
@@ -293,7 +301,7 @@ def _units(base: str, token: str, rooms: dict[str, str]) -> dict[str, str]:
             r = http.post(f"{base.rstrip('/')}/api/template", headers={"Authorization": f"Bearer {token}"},
                           json={"template": tmpl})
         units = json.loads(r.text) if r.status_code == 200 else []
-        return {room: (u if u in ("°F", "°C") else "°F") for room, u in zip(rooms, units)}
+        return {room: u for room, u in zip(rooms, units) if u in ("°F", "°C")}
     except Exception:
         return {}
 
@@ -315,13 +323,22 @@ def _range(usual: Usual, metric: str, unit: str) -> str:
     return f"{usual.lo:.0f}-{usual.hi:.0f}{unit}" if metric == "temperature" else f"{usual.lo:.0f}-{usual.hi:.0f}%"
 
 
+def band_for(baselines: dict[tuple[str, str], Usual], room: str, metric: str, unit: str) -> Usual | None:
+    """The room's usual range for this reading, or None. A temperature band counts only in the unit it was learned
+    in."""
+    usual = baselines.get((room, metric))
+    if usual is not None and metric == "temperature" and usual.unit != unit:
+        return None
+    return usual
+
+
 def out_of_range(readings: dict[str, Reading], baselines: dict[tuple[str, str], Usual]
                  ) -> list[tuple[str, str, str, float, Usual, str]]:
     """[(room, metric, 'high'|'low', value, usual, unit)] for every reading outside its own usual range."""
     out = []
     for room, reading in readings.items():
         for metric in METRICS:
-            usual = baselines.get((room, metric))
+            usual = band_for(baselines, room, metric, reading.unit)
             value = reading.value(metric)
             side = usual.off(value) if usual else None
             if side:
@@ -343,7 +360,7 @@ def format_climate(readings: dict[str, Reading], baselines: dict[tuple[str, str]
             value = reading.value(metric)
             if value is None:
                 continue
-            usual = baselines.get((room, metric))
+            usual = band_for(baselines, room, metric, reading.unit)
             side = usual.off(value) if usual else None
             note = "" if usual is None else (f", {'above' if side == 'high' else 'below'} its usual "
                                              f"{_range(usual, metric, reading.unit)}" if side else ", usual for it")
