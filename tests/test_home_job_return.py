@@ -99,7 +99,8 @@ def run_one(calls):
     said = {m.tool_call_id: str(m.content) for m in result["messages"] if isinstance(m, ToolMessage)}
     out, rows = {}, len(box.approvals.rows) - before
     for cid, name, _ in calls:
-        text = said.get(cid, "")
+        from aerys_v2.outside_guard import unwrap_outside
+        text = unwrap_outside(said.get(cid, ""))          # G4: a reader's answer arrives wrapped as outside text
         out[cid] = ("ran" if text.endswith("done") or text.startswith("Sent") else
                     "waits for his tap" if "Waiting" in text or "waiting" in text else text)
     return out, rows, ran, sent, result
@@ -152,6 +153,15 @@ def test_after_she_reads_outside_text_in_the_turn_a_house_change_waits_for_him()
                                  ("remember", "remember", {"value": "x"})])
     assert out["read"] == "ran" and out["light"] == AFTER_OUTSIDE and out["look"] == "ran"
     assert out["remember"] == "waits for his tap"            # a web read is not her own job's result
+
+
+def test_a_web_read_in_a_job_return_turn_reaches_her_as_outside_text():
+    """G4 on a path written after G4 (#276's job return): the reader's answer is wrapped the one way."""
+    from aerys_v2.outside_guard import OUTSIDE_NOTICE
+    *_, result = run_one([("read", "search_web", {"value": "prices"})])
+    from langchain_core.messages import ToolMessage
+    read = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "read")
+    assert str(read.content).startswith(OUTSIDE_NOTICE) and str(read.content).endswith("</outside_text>")
 
 
 def test_a_message_to_someone_else_waits_for_his_tap():
