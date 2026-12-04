@@ -72,13 +72,13 @@ def _pg_acquire(thread_id: str, deadline: float):
     if not _database_url:
         return None
     remaining = deadline - time.monotonic()
-    if remaining < 1.0:                 # libpq's connect timeout is whole seconds; not enough left to try
+    if remaining < 2.0:                 # libpq treats a connect timeout under 2 s as 2 s (Gemini, 12/04): no overrun
         log.warning("thread lock: no time left for the database lock; going on with the in-process lock only")
         return None
     try:
         import psycopg
 
-        conn = psycopg.connect(_database_url, connect_timeout=max(1, min(5, int(remaining))), autocommit=True)
+        conn = psycopg.connect(_database_url, connect_timeout=min(5, int(remaining)), autocommit=True)
     except Exception:  # noqa: BLE001
         log.warning("thread lock: database unreachable; going on with the in-process lock only")
         return None
@@ -90,7 +90,7 @@ def _pg_acquire(thread_id: str, deadline: float):
         conn.execute("SELECT pg_advisory_lock(%s, hashtext(%s))", (_LOCK_CLASS, thread_id))
         return conn
     except Exception:  # noqa: BLE001
-        log.warning("thread lock: the thread stayed busy until the deadline; going on unlocked")
+        log.warning("thread lock: the database lock wasn't had by the deadline; going on with the in-process lock only")
         try:
             conn.close()
         except Exception:  # noqa: BLE001
