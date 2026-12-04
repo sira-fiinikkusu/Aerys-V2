@@ -1439,7 +1439,7 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
     # same thread, then go on as before #209 (logged), never into an 'unreachable' (Codex review of 3ddd2ba).
     hurry = is_voice_turn(identity, thread_id) or is_lens_surface(identity)
     with thread_lock(thread_id, what="a voice turn" if hurry else "a turn",
-                     wait_s=VOICE_LOCK_WAIT_S if hurry else None):
+                     wait_s=VOICE_LOCK_WAIT_S if hurry else TURN_LOCK_WAIT_S):
         return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
 
 def _ask_turn(
@@ -3254,6 +3254,10 @@ VOICE_HANDOFF_S = 9.0
 #: #209: how long a voice or lens turn waits behind another turn on the same thread before going on unlocked. Kept
 #: small so the wait plus VOICE_HANDOFF_S stays inside HA's 15 s window.
 VOICE_LOCK_WAIT_S = 3.0
+#: #209 (Chris 12/04 12:39: "a short delay makes sense, long ones not so much"): how long one of his typed turns
+#: waits behind her reply in progress on the same thread before going ahead as it did before #209. Background
+#: writes (DJ lines, Kael's notes, a late answer) keep thread_lock.LOCK_WAIT_S: nobody waits on those.
+TURN_LOCK_WAIT_S = 30.0
 VOICE_HANDOFF_LINES = ("One sec, let me look.", "Give me a moment, I'm checking.", "Hang on, I'm looking that up.",
                        "Let me check on that.", "Just a second, I'm on it.")
 VOICE_HANDOFF_MARKER = "voice_handoff"

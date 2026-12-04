@@ -354,3 +354,27 @@ def test_a_voice_turn_behind_a_busy_thread_never_touches_the_database(monkeypatc
     assert time.monotonic() - started < 1.0
     release.set()
     t.join(5)
+
+
+def test_a_typed_turn_waits_a_short_while_then_goes_ahead(monkeypatch):
+    """Chris 12/04 12:39: a short delay for his own typed message, not a long one (TURN_LOCK_WAIT_S)."""
+    from aerys_v2 import service
+    assert service.TURN_LOCK_WAIT_S == 30.0
+    monkeypatch.setattr(service, "TURN_LOCK_WAIT_S", 0.2)
+    monkeypatch.setattr(service, "_ask_turn", lambda graph, text, **kw: "typed reply")
+    held, release = threading.Event(), threading.Event()
+
+    def her_reply_in_progress():
+        with tl.thread_lock("person:typed", what="a turn"):
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=her_reply_in_progress)
+    t.start()
+    assert held.wait(2)
+    started = time.monotonic()
+    out = service.ask(object(), "and another thing", thread_id="person:typed",
+                      identity={"user_id": "u", "platform": "discord"})
+    assert out == "typed reply" and 0.15 < time.monotonic() - started < 2
+    release.set()
+    t.join(5)
