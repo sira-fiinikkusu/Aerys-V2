@@ -855,6 +855,9 @@ class Settings(BaseSettings):
     gmail_drafts_client_secret: SecretStr | None = None
     gmail_drafts_refresh_token: SecretStr | None = None
     gmail_drafts_from: str | None = None
+    # #255: his mailbox through Google's Gmail MCP server (gmailmcp.googleapis.com/mcp/v1self) instead of the REST API.
+    # Off until the Gmail MCP API is on in his Google project and his OAuth client is marked as an AI agent.
+    gmail_mcp: bool = False
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
