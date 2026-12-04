@@ -207,9 +207,11 @@ def test_a_database_problem_never_stops_the_turn(monkeypatch, failure):
         monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Conn(log, fail_on="pg_advisory_lock"))
     tl.set_lock_database("postgresql://x/y")
     ran = False
-    with tl.thread_lock("person:pgfail", wait_s=1):
+    with tl.thread_lock("person:pgfail", wait_s=3):
         ran = True
     assert ran
+    if failure == "lock":
+        assert any("pg_advisory_lock" in q for q, _ in log), "the failure path really ran"
 
 
 def test_every_background_writer_takes_the_lock():
@@ -300,5 +302,55 @@ def test_a_voice_turn_waits_only_briefly_behind_another_turn(monkeypatch):
     started = time.monotonic()
     out = service.ask(object(), "hey", thread_id="person:v", identity={"user_id": "u", "voice": True})
     assert out == "voice reply" and time.monotonic() - started < 2
+    release.set()
+    t.join(5)
+
+
+# --- Codex review of 927ca4f: one deadline for the in-process wait, the connect and the database wait ----------
+
+def test_the_connect_and_the_database_wait_fit_inside_the_callers_budget(monkeypatch):
+    import psycopg
+    seen, log = {}, []
+
+    def connect(*a, **k):
+        seen.update(k)
+        return _Conn(log)
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    tl.set_lock_database("postgresql://x/y")
+    with tl.thread_lock("person:budget", wait_s=3):
+        pass
+    assert seen["connect_timeout"] <= 3
+    ms = next(int(q.split("'")[1].rstrip("ms")) for q, _ in log if "lock_timeout" in q)
+    assert 0 < ms <= 3000
+
+
+def test_a_budget_under_a_second_never_tries_the_database(monkeypatch):
+    import psycopg
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("no time to connect"))
+    tl.set_lock_database("postgresql://x/y")
+    with tl.thread_lock("person:tiny", wait_s=0.5):
+        pass
+
+
+def test_a_voice_turn_behind_a_busy_thread_never_touches_the_database(monkeypatch):
+    """The in-process wait used the whole budget: no connect after it (that was 5 s more on a voice turn)."""
+    import psycopg
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("the budget is spent"))
+    held, release = threading.Event(), threading.Event()
+
+    def busy():
+        with tl.thread_lock("person:vb", wait_s=0.1):     # the holder's own budget makes it skip the db too
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=busy)
+    t.start()
+    assert held.wait(2)
+    tl.set_lock_database("postgresql://x/y")
+    started = time.monotonic()
+    with tl.thread_lock("person:vb", wait_s=0.3):
+        pass
+    assert time.monotonic() - started < 1.0
     release.set()
     t.join(5)

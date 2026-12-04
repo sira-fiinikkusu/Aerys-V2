@@ -65,24 +65,32 @@ def _local_lock(thread_id: str) -> threading.Lock:
         return lock
 
 
-def _pg_acquire(thread_id: str, wait_s: float):
+def _pg_acquire(thread_id: str, deadline: float):
     """A connection holding the session advisory lock for THREAD_ID, or None (no database, unreachable, or the
-    wait ran out). Never raises."""
+    time ran out). Connecting and waiting both come out of the ONE deadline the caller set (Codex review of 927ca4f:
+    a slow connect could add 5 s to a voice turn's 3 s). Never raises."""
     if not _database_url:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining < 1.0:                 # libpq's connect timeout is whole seconds; not enough left to try
+        log.warning("thread lock: no time left for the database lock; going on with the in-process lock only")
         return None
     try:
         import psycopg
 
-        conn = psycopg.connect(_database_url, connect_timeout=5, autocommit=True)
+        conn = psycopg.connect(_database_url, connect_timeout=max(1, min(5, int(remaining))), autocommit=True)
     except Exception:  # noqa: BLE001
         log.warning("thread lock: database unreachable; going on with the in-process lock only")
         return None
     try:
-        conn.execute(f"SET lock_timeout = '{int(max(wait_s, 1) * 1000)}ms'")
+        left_ms = int((deadline - time.monotonic()) * 1000)
+        if left_ms < 50:
+            raise TimeoutError("no time left")
+        conn.execute(f"SET lock_timeout = '{left_ms}ms'")
         conn.execute("SELECT pg_advisory_lock(%s, hashtext(%s))", (_LOCK_CLASS, thread_id))
         return conn
     except Exception:  # noqa: BLE001
-        log.warning("thread lock: the thread stayed busy past %.0fs; going on unlocked", wait_s)
+        log.warning("thread lock: the thread stayed busy until the deadline; going on unlocked")
         try:
             conn.close()
         except Exception:  # noqa: BLE001
@@ -122,12 +130,13 @@ def thread_lock(thread_id: object, *, what: str = "", wait_s: float | None = Non
         return
     wait = LOCK_WAIT_S if wait_s is None else wait_s
     started = time.monotonic()
+    deadline = started + wait            # ONE budget for the in-process wait, the connect and the database wait
     local = _local_lock(tid)
     got_local = local.acquire(timeout=wait)
     if not got_local:
         log.warning("thread lock: %s waited %.0fs in-process for a busy thread; going on unlocked", what or "a writer",
                     wait)
-    conn = _pg_acquire(tid, max(wait - (time.monotonic() - started), 1.0))
+    conn = _pg_acquire(tid, deadline) if got_local else None
     waited = time.monotonic() - started
     if waited > 1.0:
         log.info("thread lock: %s waited %.1fs for its thread", what or "a writer", waited)
