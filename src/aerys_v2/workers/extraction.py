@@ -93,7 +93,7 @@ from typing import Any, Callable, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
 from ..services.location_guard import address_shaped, location_shaped
-from ..services.secret_guard import memory_secret_kind, secret_kind
+from ..services.secret_guard import UNCHECKED_KIND, memory_secret_kind, secret_kind
 from ..test_bodies import DEFAULT_PATTERNS as DEFAULT_TEST_BODY_PATTERNS
 from ..services.memory import Embedder, embedding_to_pgvector
 
@@ -717,7 +717,7 @@ def triage_memory(
     (secret_guard.memory_secret_kind: Jev's said-code question skipped, the shapes still refuse). The extractor
     never does: a code mined from a turn is still refused.
 
-    Returns 'insert' | 'update' | 'replace' | 'skipped' — the action actually
+    Returns 'insert' | 'update' | 'replace' | 'skipped' | 'held' — the action actually
     taken, for the caller's per-source stats. embedding must already be a
     FRESH pgvector string (embedding_to_pgvector(embedder(content))) — live
     mode never reuses an embedding across writes, unlike a cache would.
@@ -737,8 +737,18 @@ def triage_memory(
         return "skipped"
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
-    kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date,
-                              owner_asked=owner_asked is True)
+    if owner_asked is True:
+        # 12/04: the owner's ask covers only the words he approved (value_text/content, the remember tool's fact).
+        # Generated metadata (the model's key_label) and anything else keep the full check (Codex on b52ed4a).
+        kind = (memory_secret_kind(key_label, context, source_text, event_date)
+                or memory_secret_kind(value_text, content, owner_asked=True))
+    else:
+        kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date)
+    if kind == UNCHECKED_KIND:
+        # Chris 12/04 10:50: fail closed. Not 'skipped' (gone for good): 'held', so the extractor keeps this
+        # conversation behind its watermark and asks again on the next run (the parse-failure hold).
+        log.warning("memory held: the password-or-code check is unavailable")
+        return "held"
     if kind:
         log.warning("memory skipped: secret-shaped observation (%s)", kind)
         return "skipped"
@@ -1737,7 +1747,7 @@ def run_extraction(
 
 
 _TRIAGE_STAT_KEYS = {
-    "insert": "inserted", "update": "updated", "replace": "replaced", "skipped": "skipped",
+    "insert": "inserted", "update": "updated", "replace": "replaced", "skipped": "skipped", "held": "held",
 }
 
 
@@ -1833,6 +1843,7 @@ def run_live_extraction(
         "updated_total": 0,
         "replaced_total": 0,
         "skipped_total": 0,
+        "held_total": 0,
     }
 
     for name, conn, sql in sources:
@@ -1844,7 +1855,7 @@ def run_live_extraction(
         quarantine_hook = portable_quarantine_hook()
         stats = {
             "rows": len(rows), "groups": 0, "observations": 0,
-            "inserted": 0, "updated": 0, "replaced": 0, "skipped": 0,
+            "inserted": 0, "updated": 0, "replaced": 0, "skipped": 0, "held": 0,
             "parse_failures": 0, "watermark": None,
             # format_retries: complete replies that ignored the JSON contract and
             # earned one corrective retry. format_empty: those that ignored it
@@ -1937,6 +1948,9 @@ def run_live_extraction(
                 stat_key = _TRIAGE_STAT_KEYS[action]
                 stats[stat_key] += 1
                 summary[f"{stat_key}_total"] += 1
+                if action == "held":
+                    # the code check was down: retry this whole conversation next run (Chris 12/04 10:50)
+                    failed_row_ids.update(m["id"] for m in group["messages"])
 
         watermark_raw = _safe_watermark(rows, failed_row_ids, after)
         save_watermark(staging_conn, name, watermark_raw)

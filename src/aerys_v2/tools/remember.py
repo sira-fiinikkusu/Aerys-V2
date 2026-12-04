@@ -35,8 +35,8 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
-from aerys_v2.services.secret_guard import (SECRET_REFUSAL, memory_secret_kind, owner_asked_to_keep_this,
-                                            owner_may_lift)
+from aerys_v2.services.secret_guard import (CHECK_DOWN_REFUSAL, SECRET_REFUSAL, memory_secret_kind,
+                                            owner_asked_to_keep_this, owner_may_lift, refusal_text)
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
 from aerys_v2.workers.extraction import KEY_LABEL_PATTERN, question_shaped
 
@@ -289,8 +289,9 @@ def refusal_for(text: str, *, owner_ask=None) -> str | None:
     check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes."""
     if location_memory_blocked(text):
         return LOCATION_REFUSAL
-    if _secret_refusal(text, owner_ask)[0]:
-        return SECRET_REFUSAL
+    kind = _secret_refusal(text, owner_ask)[0]
+    if kind:
+        return refusal_text(kind)
     if not text:
         return EMPTY
     if len(text) > FACT_LIMIT:
@@ -454,7 +455,7 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         kind, owner_asked = _secret_refusal(text, lambda: owner_asked_to_keep(text, caller, owner_person_id))
         if kind:
             log.warning("remember refused: secret-shaped fact (%s)", kind)
-            return SECRET_REFUSAL
+            return refusal_text(kind)
         if not text:
             return EMPTY
         if len(text) > FACT_LIMIT:
@@ -483,6 +484,11 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         except Exception:
             log.warning("remember: key labeling failed; using stable hash key")
             label = key_label_for(text)
+        if owner_asked and memory_secret_kind(label):
+            # His ask covers his words, not the labeler's: a label carrying a code (his or another) is replaced by
+            # the stable hash key, which carries no words, so his ask is still kept (Codex on b52ed4a).
+            log.warning("remember: generated key label carried a secret; using stable hash key")
+            label = key_label_for(text)
         record = {
             "person_id": person_id,
             "fact": text,
@@ -508,6 +514,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             return LOCATION_REFUSAL
         if action == "duplicate":
             return f"{ALREADY_PREFIX} {text}"
+        if action == "held":
+            return CHECK_DOWN_REFUSAL         # the password-or-code check was down at the write (fail closed)
         if action == "skipped":
             return "Nothing was kept: the fact did not pass memory checks. State a specific fact."
         if action in ("insert", "update", "replace"):

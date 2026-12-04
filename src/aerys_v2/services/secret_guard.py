@@ -30,6 +30,17 @@ import unicodedata
 
 SECRET_REFUSAL = ("Nothing was kept: I don't keep secrets or card numbers in my memory "
                   "(passwords, keys, tokens, card numbers), so none of it was saved.")
+#: Chris 12/04 10:50 ("shouldnt we fail close here?"): when the installed said-code check can't answer (an outage,
+#: a timeout, a key problem), nothing is kept. Writers that talk to someone refuse with CHECK_DOWN_REFUSAL; the
+#: extractor holds the conversation for its next run (triage_memory returns 'held'); the Kael line drops it.
+UNCHECKED_KIND = "unchecked (the password-or-code check is unavailable)"
+CHECK_DOWN_REFUSAL = ("Nothing was kept: I couldn't check this for a password or code just now. "
+                      "Ask me again in a minute.")
+
+
+def refusal_text(kind: str | None) -> str:
+    """What a writer that talks to someone says for a refused KIND."""
+    return CHECK_DOWN_REFUSAL if kind == UNCHECKED_KIND else SECRET_REFUSAL
 
 
 # --- card numbers (mirrors home_wall.py) -----------------------------------------------
@@ -222,7 +233,8 @@ def owner_may_lift(kind: str | None, *texts: object) -> bool:
 # decided here (the TypeSafe rule), at SAID_YES. Measured 12/03 on 36 generic cases (18 held out, values
 # never seen in the criteria): all right at 0.7; lowest yes 0.78, highest no 0.42. Off until a process
 # calls set_said_check (cli.py does, when typesafe_api_key is set and memory_secret_jev is on).
-# Jev unavailable = None = the patterns alone decide, as before (never a refusal by outage).
+# Jev unavailable = None = UNCHECKED_KIND: nothing is kept (Chris 12/04 10:50, "shouldnt we fail close here?").
+# A process with the check switched OFF (not installed) keeps the patterns-alone behaviour.
 SAID_YES = 0.7
 SAID_MODEL = "jev-1.14.0"
 SAID_KIND = "password or code"
@@ -314,11 +326,14 @@ def memory_secret_kind(*texts: object, owner_asked: bool = False) -> str | None:
     if owner_asked is True or _said_check is None or not parts:
         return None
     # EVERY word that will be kept is asked about (Codex: a 2,000-character cut let a code at the end through).
+    down = False
     for window in _windows(" | ".join(parts)):
         p = _said_check(window)
-        if p is not None and p >= SAID_YES:
+        if p is None:
+            down = True             # fail closed (Chris 12/04 10:50), but a yes in another window still names it
+        elif p >= SAID_YES:
             return SAID_KIND
-    return None
+    return UNCHECKED_KIND if down else None
 
 
 def install_said_check(settings) -> bool:
@@ -341,8 +356,7 @@ def install_said_check(settings) -> bool:
 # is not his ask. Measured 12/04 on 33 cases (pronouns, relays, refusals, changed and added facts, unrelated
 # clauses): every clear ask 0.88+, every clear no 0.07 or below; one ambiguous "should I save it somewhere?" 0.77.
 # Hence KEEP_ASK_YES 0.8. Unavailable = None = not his ask (the code is refused, as before this exemption).
-KEEP_ASK_YES = 0.8
-KEEP_ASK_LIMIT = 6000   # characters of his turn; a longer turn is not asked about (refused, as before)
+KEEP_ASK_YES = 0.8      # no length cut on his turn (Codex on b52ed4a: that was a limit he never set); a failed call is a no
 KEEP_ASK_QUESTION = {
     "type": "noul",
     "instructions": "Is `speaker`, who wrote `message`, himself asking the assistant to remember, keep, save or note "
@@ -388,8 +402,6 @@ def owner_asked_to_keep_this(speaker: object, message: object, fact: object) -> 
     """True only on Jev's clear yes. The CALLER has already established that the speaker is the owner (code-owned
     identity) and that MESSAGE is his own words from this turn (CURRENT_TURN_TEXT), never model output."""
     if _keep_ask_check is None or not all(isinstance(t, str) and t.strip() for t in (message, fact)):
-        return False
-    if len(message) > KEEP_ASK_LIMIT:
         return False
     p = _keep_ask_check(str(speaker or "the owner"), message.strip(), fact.strip())
     return p is not None and p >= KEEP_ASK_YES
