@@ -107,3 +107,59 @@ def test_the_kael_line_skips_a_said_password():
     log = []
     writer_with(log)("kael:checkin", "the storage unit opens with tulip", "got it, I will hold that for you")
     assert log == []
+
+
+# --- Codex review of 9348a76 (NOT READY, four must-fixes) -------------------------------------------------
+
+def test_every_word_kept_is_asked_about_not_only_the_first_2000():
+    seen = []
+    sg.set_said_check(lambda t: seen.append(t) or (0.99 if "the code is tulip" in t else 0.0))
+    long = "likes flowers. " * 160 + "the code is tulip"
+    assert memory_secret_kind(long) == sg.SAID_KIND
+    assert len(seen) > 1 and all(len(w) <= sg.SAID_WINDOW for w in seen)
+
+
+def test_correct_never_copies_or_repeats_a_said_secret_from_the_old_row():
+    from test_discord_commands import FakeConn, PERSON, CREATED
+    from aerys_v2.transports.discord_commands import correct
+    sg.set_said_check(lambda t: 0.99 if "tulip" in t else 0.0)
+    old = ("mem-1", "likes flowers", "basic.note", "the code is tulip", "private", CREATED)
+    conn = FakeConn([("ILIKE", [old])])
+    assert correct(conn, PERSON, "flowers", "Likes roses", lambda t: [0.1]) == SECRET_REFUSAL
+    assert conn.writes() == []
+    old = ("mem-1", "the code is tulip", "basic.note", "chat", "private", CREATED)
+    conn = FakeConn([("ILIKE", [old])])
+    reply = correct(conn, PERSON, "code", "Likes roses", lambda t: [0.1])
+    (action, details), = conn.audit_entries()
+    assert "tulip" not in reply and "tulip" not in json.dumps(details)
+
+
+def test_ordinary_threads_never_reach_jev_and_kael_words_are_asked_in_the_writer():
+    from test_a2a_memory import writer_with
+    seen = []
+    sg.set_said_check(lambda t: seen.append(t) or 0.0)
+    log = []
+    w = writer_with(log)
+    w("http:default", "ordinary user turn", "ordinary assistant response here")
+    assert seen == [] and log == []
+    w("kael:checkin", "the demo went well today", "glad to hear it went that well")
+    assert len(seen) == 1 and "the demo went well today" in seen[0] and log
+
+
+def test_the_sdk_never_logs_the_words(caplog):
+    import logging
+    sg._quiet_sdk_bodies()
+    try:
+        from typesafe_sdk._core.logging import LOGGER_NAME
+    except Exception:
+        LOGGER_NAME = "typesafe_sdk"
+    sdk = logging.getLogger(LOGGER_NAME)
+    old = sdk.level
+    sdk.setLevel(logging.DEBUG)
+    try:
+        with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
+            sdk.debug("%(method)s %(url)s body=%(body)r", {"method": "POST", "url": "u", "body": b'{"state":{"fact":"the code is tulip"}}'})
+            sdk.info("POST u retry 1")
+        assert "tulip" not in caplog.text and "retry" in caplog.text
+    finally:
+        sdk.setLevel(old)

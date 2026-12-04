@@ -226,6 +226,7 @@ def jev_said_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 
     """One Jev request per text. Any failure is None (never a yes, never a no)."""
     import logging
     log = logging.getLogger(__name__)
+    _quiet_sdk_bodies()
     if client is None:
         from typesafe_sdk import RetryPolicy, TypeSafeClient
         client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
@@ -241,6 +242,35 @@ def jev_said_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 
     return check
 
 
+SAID_WINDOW = 1800      # characters per Jev question; windows overlap so a code is never cut in two
+SAID_OVERLAP = 200
+
+
+class _NoBodies:
+    """Drops the TypeSafe SDK's wire log lines (its debug log prints the whole request body, which here is the
+    words a memory would keep; Codex review of 9348a76). Header redaction alone does not cover the body."""
+    def filter(self, record):
+        return "body=" not in str(getattr(record, "msg", ""))
+
+
+def _quiet_sdk_bodies() -> None:
+    import logging
+    try:
+        from typesafe_sdk._core.logging import LOGGER_NAME
+    except Exception:  # noqa: BLE001
+        LOGGER_NAME = "typesafe_sdk"
+    sdk = logging.getLogger(LOGGER_NAME)
+    if not any(isinstance(f, _NoBodies) for f in sdk.filters):
+        sdk.addFilter(_NoBodies())
+
+
+def _windows(text: str) -> list[str]:
+    if len(text) <= SAID_WINDOW:
+        return [text]
+    step = SAID_WINDOW - SAID_OVERLAP
+    return [text[i:i + SAID_WINDOW] for i in range(0, len(text) - SAID_OVERLAP, step)]
+
+
 def memory_secret_kind(*texts: object) -> str | None:
     """What a memory WRITER asks before keeping words: the shape check first, then (if installed) Jev, once,
     on the distinct non-empty texts joined. Safe to log: a kind, never the words."""
@@ -253,8 +283,12 @@ def memory_secret_kind(*texts: object) -> str | None:
             parts.append(t.strip())
     if _said_check is None or not parts:
         return None
-    p = _said_check(" | ".join(parts)[:2000])
-    return SAID_KIND if p is not None and p >= SAID_YES else None
+    # EVERY word that will be kept is asked about (Codex: a 2,000-character cut let a code at the end through).
+    for window in _windows(" | ".join(parts)):
+        p = _said_check(window)
+        if p is not None and p >= SAID_YES:
+            return SAID_KIND
+    return None
 
 
 def install_said_check(settings) -> bool:

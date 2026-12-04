@@ -246,9 +246,9 @@ def correct(
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
     # neither the reply nor the audit repeats it.
-    if secret_kind(key_label) or secret_kind(context):
+    if memory_secret_kind(key_label, context):
         return SECRET_REFUSAL
-    old_kind = secret_kind(old_content)
+    old_kind = memory_secret_kind(old_content)
     shown_old = f"[withheld: a {old_kind}]" if old_kind else old_content
     try:
         embedding = embedding_to_pgvector(embedder(value))

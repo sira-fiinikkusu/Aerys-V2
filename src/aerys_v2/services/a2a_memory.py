@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Callable
 
 from aerys_v2.services.location_guard import location_shaped
-from aerys_v2.services.secret_guard import memory_secret_kind
+from aerys_v2.services.secret_guard import memory_secret_kind, secret_kind
 from aerys_v2.services.memory import embedding_to_pgvector, openrouter_embedder
 from aerys_v2.workers.extraction import test_shaped
 
@@ -103,6 +103,11 @@ def a2a_memory_writer_for(
                 f"Talked with Kael on his line ({now:%Y-%m-%d %H:%M}): "
                 f'Kael said: "{_clip(kael_text)}" — I replied: "{_clip(reply_text)}"'
             )
+            context = f"A2A exchange on {thread_id}"
+            kind = memory_secret_kind(content, context)        # the exact words kept, before the embedder sees them
+            if kind:
+                log.info("a2a memory not written: the exchange carried a %s", kind)
+                return
             vector = embedding_to_pgvector(embed(content))
             with connect(database_url, connect_timeout=5) as conn:
                 conn.execute(
@@ -111,7 +116,7 @@ def a2a_memory_writer_for(
                         "person_id": owner,
                         "content": content,
                         "key_label": now.strftime(_KEY_FMT),
-                        "context": f"A2A exchange on {thread_id}",
+                        "context": context,
                         "event_date": now.date(),
                         "embedding": vector,
                     },
@@ -125,18 +130,18 @@ def a2a_memory_writer_for(
     def write(thread_id: str, kael_text: str, reply_text: str) -> None:
         if any(location_shaped(v) for v in (thread_id, kael_text, reply_text)):
             return
-        # #257 (Chris 12/03 19:49): a key or card number on either side of the exchange, or in the
-        # thread id (it lands in the memory's context), is not kept.
-        # Only the kind is logged, never the words.
-        kind = memory_secret_kind(thread_id, kael_text, reply_text)
-        if kind:
-            log.info("a2a memory not written: the exchange carried a %s", kind)
-            return
         if not str(thread_id).startswith("kael:"):
             return
         if not str(kael_text).strip() or not str(reply_text).strip():
             return
         if test_shaped(kael_text) or len(str(reply_text).split()) <= 3:
+            return
+        # #257 (Chris 12/03 19:49): a key or card number on either side, or in the thread id (it lands in the
+        # memory's context), is not kept. Only eligible Kael exchanges get here, and only the local shape check
+        # runs on the reply path; Jev asks about the exact words kept, in the background (Codex on 9348a76).
+        kind = secret_kind(thread_id) or secret_kind(kael_text) or secret_kind(reply_text)
+        if kind:
+            log.info("a2a memory not written: the exchange carried a %s", kind)
             return
         if synchronous:
             _write_now(thread_id, kael_text, reply_text)
