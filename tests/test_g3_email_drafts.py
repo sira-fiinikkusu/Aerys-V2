@@ -66,11 +66,18 @@ def sent_tool(r):
     return ToolMessage(content="Sent: email to bob@example.com — subject 'Friday plans'.", tool_call_id='c1', name='send_email')
 
 
+def turn(turn_id, words):
+    """What ask() sets before the graph runs (email_drafts.CURRENT_TURN): his turn's id and his words."""
+    ed.CURRENT_TURN.set((turn_id, words))
+
+
 def drafted(drafts, mail=MAIL, thread='discord:1'):
+    turn('h1', ASK.content)
     outside_guard(req([ASK], 'draft_email', mail, thread), draft_tool, gate=gate_with(drafts))
 
 
 def send(drafts, yes='yes send it', mail=MAIL, thread='discord:1', tool=sent_tool, human_id='h2'):
+    turn(human_id, yes)
     msgs = [ASK, SHOWN, HumanMessage(content=yes, id=human_id)]
     return outside_guard(req(msgs, 'send_email', {**mail, 'confirmed': True}, thread), tool, gate=gate_with(drafts))
 
@@ -227,6 +234,7 @@ def test_the_async_path_is_the_same_gate():
     drafted(d)
     mw = outside_middleware(gate_with(d))
     msgs = [ASK, SHOWN, HumanMessage(content='go ahead', id='h2')]
+    turn('h2', 'go ahead')                      # contextvars reach asyncio.run and to_thread as copies
 
     async def handler(r):
         return sent_tool(r)
@@ -345,16 +353,56 @@ def test_a_mid_send_break_is_a_gap_signal_and_still_only_may_have_gone():
 
 
 def test_a_brain_correction_after_his_yes_is_not_his_message():
-    # The brain appends its own corrections as HumanMessages (no said-at stamp); his turns carry one.
+    # The brain appends its own corrections as HumanMessages; the gate reads his turn from the service, not them.
+    d = Drafts()
+    drafted(d)
+    turn('h2', 'yes send it')
+    fix = HumanMessage(content='You said you did something but called no tool. Call the tool now.')
+    out = outside_guard(req([ASK, SHOWN, HumanMessage(content='yes send it'), AIMessage(content='sent!'), fix], 'send_email',
+                            {**MAIL, 'confirmed': True}), sent_tool, gate=gate_with(d))
+    assert out.content.startswith('Sent:') and d.rows[0]['state'] == 'sent'
+
+
+def test_not_yet_after_an_earlier_yes_never_sends():
+    # Codex on 4257b35: history holds his earlier stamped "yes send it", the draft is still shown, and his CURRENT
+    # turn says "not yet". Nothing goes.
     from aerys_v2.services.said_when import SAID_AT_KEY
     d = Drafts()
-    ask = HumanMessage(content='email Bob', id='h1', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:00:00-05:00'})
-    outside_guard(req([ask], 'draft_email', MAIL), draft_tool, gate=gate_with(d))
-    yes = HumanMessage(content='yes send it', id='h2', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:01:00-05:00'})
-    fix = HumanMessage(content='You said you did something but called no tool. Call the tool now.')
-    out = outside_guard(req([ask, SHOWN, yes, AIMessage(content='sent!'), fix], 'send_email', {**MAIL, 'confirmed': True}),
-                        sent_tool, gate=gate_with(d))
-    assert out.content.startswith('Sent:') and d.rows[0]['state'] == 'sent'
+    drafted(d)
+    old_yes = HumanMessage(content='yes send it', id='h2', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:01:00-05:00'})
+    turn('h3', 'not yet')
+    out = outside_guard(req([ASK, SHOWN, old_yes, AIMessage(content='hm'), HumanMessage(content='not yet')], 'send_email',
+                            {**MAIL, 'confirmed': True}), lambda r: pytest.fail('sent'), gate=gate_with(d))
+    assert out.content == ed.NO_YES and d.rows[0]['state'] == 'shown'
+
+
+def test_his_yes_counts_even_when_older_stamped_turns_are_in_the_history():
+    # Codex on 4257b35: the current request reaches the action graph unstamped; stamped history is OLDER turns.
+    from aerys_v2.services.said_when import SAID_AT_KEY
+    d = Drafts()
+    stamped_ask = HumanMessage(content='email Bob', id='h1', additional_kwargs={SAID_AT_KEY: '2026-12-04T09:00:00-05:00'})
+    turn('h1', 'email Bob')
+    outside_guard(req([stamped_ask], 'draft_email', MAIL), draft_tool, gate=gate_with(d))
+    turn('h2', 'yes send it')
+    out = outside_guard(req([stamped_ask, SHOWN, HumanMessage(content='yes send it')], 'send_email',
+                            {**MAIL, 'confirmed': True}), sent_tool, gate=gate_with(d))
+    assert out.content.startswith('Sent:')
+
+
+def test_no_turn_of_his_means_no_send():
+    d = Drafts()
+    drafted(d)
+    ed.CURRENT_TURN.set(None)                   # a wake-up or a home-job return: none of his words
+    out = outside_guard(req([ASK, SHOWN, HumanMessage(content='yes')], 'send_email', {**MAIL, 'confirmed': True}),
+                        lambda r: pytest.fail('sent'), gate=gate_with(d))
+    assert out.content == ed.NO_YES
+
+
+def test_ask_sets_his_turn_and_her_wakeups_clear_it():
+    import inspect
+    from aerys_v2 import home_notices, service, wakeups
+    assert "_ed.CURRENT_TURN.set((turn_msg_id, str(text or \"\")))" in inspect.getsource(service.ask)
+    assert "_ed.CURRENT_TURN.set(None)" in inspect.getsource(wakeups) and "_ed.CURRENT_TURN.set(None)" in inspect.getsource(home_notices)
 
 
 # --- the real action graph, two turns on one thread (review of 278068f: hand-built requests aren't enough) ---------
@@ -391,8 +439,77 @@ def test_draft_then_his_yes_through_the_real_action_graph():
     ed.install(d, required=True)
     conf = {"configurable": {"thread_id": "person:u1", "identity": {"user_id": "u1", "display_name": "Chris"}},
             "recursion_limit": 10}
+    turn("h-1", "email Bob that I'll see him Friday at 6")
     graph.invoke({"messages": [_human_turn("email Bob that I'll see him Friday at 6", "private", "h-1")]}, conf)
     assert [r["thread"] for r in d.rows] == ["person:u1"] and d.rows[0]["human"] == "h-1"
-    out = graph.invoke({"messages": [_human_turn("yes send it", "private", "h-2")]}, conf)
+    turn("h-2", "yes send it")
+    out = graph.invoke({"messages": [HumanMessage(content="yes send it")]}, conf)      # unstamped, as production seeds it
     receipts = [m for m in out["messages"] if m.type == "tool" and m.name == "send_email"]
     assert receipts[-1].content.startswith("Sent:") and sent and d.rows[0]["state"] == "sent"
+
+
+# --- through ask() itself, with the production seeding (Codex on 4257b35: the graph test bypassed it) -------------
+def _real_action_graph(script):
+    from langchain_core.tools import tool
+    from test_action_loop_agent import Rec
+    from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+
+    sent = []
+
+    @tool
+    def draft_email(to: str, subject: str, body: str) -> str:
+        """Draft an email."""
+        return f"DRAFT (not sent):\nTo: {to}\nSubject: {subject}\n\n{body}"
+
+    @tool
+    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+        """Send an email."""
+        sent.append(to)
+        return f"Sent: email to {to} — subject {subject!r}."
+
+    log = []
+    rec = lambda n: Rec(label=n, script=script, log=log)
+    graph = build_agent_action_graph(AgentToolModels(rec("conv"), (rec("std"), True), (rec("fast"), True)), "SOUL",
+                                     [draft_email, send_email])
+    return graph, sent
+
+
+def _ask_turns(*texts_and_scripts):
+    pytest.importorskip("langchain.agents")
+    from test_d79_text_one_loop import run, NoCalls
+    from aerys_v2.factory import build_graph
+    script = []
+    for _, steps in texts_and_scripts:
+        script.extend(steps)
+    action, sent = _real_action_graph(script)
+    chat = build_graph(NoCalls(), soul="s")
+    d = Drafts()
+    ed.install(d, required=True)
+    for text, _ in texts_and_scripts:
+        run(text, graph=chat, action=action)
+    return d, sent
+
+
+DRAFT_STEPS = [AIMessage(content="", tool_calls=[{"id": "d1", "name": "draft_email", "args": dict(MAIL)}]),
+               AIMessage(content="Here's the draft. Send it?")]
+SEND_STEPS = [AIMessage(content="", tool_calls=[{"id": "s1", "name": "send_email", "args": {**MAIL, "confirmed": True}}]),
+              AIMessage(content="Done.")]
+
+
+def test_through_ask_his_yes_sends_the_draft_once():
+    d, sent = _ask_turns(("email Bob that I'll see him Friday at 6", DRAFT_STEPS), ("yes send it", SEND_STEPS))
+    assert sent == ["bob@example.com"] and [r["state"] for r in d.rows] == ["sent"]
+
+
+def test_through_ask_not_yet_after_a_draft_sends_nothing():
+    d, sent = _ask_turns(("email Bob that I'll see him Friday at 6", DRAFT_STEPS), ("not yet", SEND_STEPS))
+    assert sent == [] and [r["state"] for r in d.rows] == ["shown"]
+
+
+def test_through_ask_an_earlier_unused_yes_never_authorizes_a_later_turn():
+    # Codex's exact case on 4257b35: draft; "yes send it" (she didn't send that turn); then "not yet", and the model
+    # tries to send anyway. Nothing goes: only his CURRENT turn's words count.
+    d, sent = _ask_turns(("email Bob that I'll see him Friday at 6", DRAFT_STEPS),
+                         ("yes send it", [AIMessage(content="Okay, one moment.")]),
+                         ("not yet", SEND_STEPS))
+    assert sent == [] and [r["state"] for r in d.rows] == ["shown"]

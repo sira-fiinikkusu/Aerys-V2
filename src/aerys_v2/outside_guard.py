@@ -409,16 +409,6 @@ def _g3_result_text(request, result) -> str:
     return ''
 
 
-def _g3_his_latest(messages):
-    """His latest message: one his turn put there (_human_turn stamps when it was said). The brain's own corrections
-    (a retry after no tool, an audio or record claim correction) are HumanMessages too, but carry no stamp, and are
-    never his yes (review of 278068f). With no stamped message at all (a bare graph), the latest HumanMessage."""
-    from aerys_v2.services.said_when import SAID_AT_KEY
-    humans = [m for m in messages if isinstance(m, HumanMessage)]
-    stamped = [m for m in humans if SAID_AT_KEY in (getattr(m, 'additional_kwargs', None) or {})]
-    return (stamped or humans or [None])[-1]
-
-
 def _g3_before(request, gate, basis):
     """None: not G3's call (the guard goes on as before). ('refuse', ToolMessage): not sent. Otherwise a token
     _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send."""
@@ -431,8 +421,8 @@ def _g3_before(request, gate, basis):
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
     mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
-    human = _g3_his_latest(request.state['messages'])
-    human_id = str(getattr(human, 'id', '') or '')
+    turn = ed.CURRENT_TURN.get()                    # (his turn's id, his words), set by the service
+    human_id = str(turn[0]) if turn else ''
     if name == 'draft_email':
         return ('draft', drafts, thread, mail, human_id, basis) if drafts is not None else None
     if basis != CLEAN_TURN:
@@ -451,7 +441,7 @@ def _g3_before(request, gate, basis):
         return ('refuse', _refusal(request, ed.TOO_OLD))
     if state != 'shown':
         return ('refuse', _refusal(request, ed.ALREADY))
-    if not human_id or human_id == shown_before or not ed.plain_yes(_g3_text(human)):
+    if not turn or not human_id or human_id == shown_before or not ed.plain_yes(str(turn[1] or '')):
         return ('refuse', _refusal(request, ed.NO_YES))
     try:
         claimed = drafts.claim(draft_id, thread)

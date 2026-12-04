@@ -1531,6 +1531,9 @@ def ask(
     # The remember tool grades trust by comparing a kept fact against what the
     # owner said THIS turn; every ask() sets it, so a stale value never survives.
     CURRENT_TURN_TEXT.set(text)
+    # G3 (#257): which turn is his and what he said in it, for the email draft gate (email_drafts.CURRENT_TURN).
+    from aerys_v2 import email_drafts as _ed
+    _ed.CURRENT_TURN.set((turn_msg_id, str(text or "")))
     LOCATION_TURN.set(set())
     TRAVEL_ZONE.set({})
 

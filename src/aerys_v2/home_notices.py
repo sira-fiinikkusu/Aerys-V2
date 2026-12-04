@@ -1026,6 +1026,8 @@ def return_turn_for(settings, chat_graph, action_graph, ledger=None) -> Callable
                 from aerys_v2.tools.remember import CURRENT_TURN_TEXT
 
                 CURRENT_TURN_TEXT.set("")           # none of his words are in this turn
+                from aerys_v2 import email_drafts as _ed
+                _ed.CURRENT_TURN.set(None)          # G3: no turn of his here
                 LOCATION_TURN.set(set())
                 TRAVEL_ZONE.set({})
                 config = return_config(str(owner), thread=thread, steps=steps)

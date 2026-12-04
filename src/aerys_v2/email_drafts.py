@@ -126,6 +126,13 @@ class EmailDrafts:
                       (state, draft_id))
 
 
+# His turn, as ask() sees it before the graph runs: (that turn's own id, his original words). Set by the service for
+# every turn, cleared ("none of his words") on her own wake-ups and home-job returns. G3 reads ONLY this: the graph's
+# messages can't say which one is his current turn (the current request reaches the action graph unstamped, the
+# brain appends its own corrections as HumanMessages, and a stamped history message is an OLDER turn). Codex, 4257b35.
+import contextvars as _cv
+CURRENT_TURN: _cv.ContextVar = _cv.ContextVar("aerys_g3_current_turn", default=None)
+
 # Per process (the factory installs it). required: G3 is switched on, so a missing store refuses a clean send.
 _store = None
 _required = False
