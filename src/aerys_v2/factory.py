@@ -2950,7 +2950,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
         tools.append(build_reach_prefs_tool(PostgresReachStore(settings.database_url),
                                             default_budget=settings.reach_daily_budget,
-                                            rooms=settings.room_climate_nudges))   # #296: the topic exists only when on
+                                            rooms=_climate_room_names(settings)))   # #296: the topics exist only when on
         if settings.followups:
             # CHECK BACK (board #176, Stage 2; the owner's C, 11/08): when he says yes to her
             # offer, or asks her to check on him, she writes it down here and the follow-ups
@@ -3486,6 +3486,15 @@ def _untag_own_replies(messages):
                 continue
         out.append(message)
     return out if changed else messages
+
+
+def _climate_room_names(settings) -> tuple:
+    """The rooms his mute tool may name (rooms:<room>), or () when the room notes are off (#296 follow-up)."""
+    if not getattr(settings, "room_climate_nudges", False):
+        return ()
+    from aerys_v2.services.room_climate import parse_climate_rooms
+
+    return tuple(dict.fromkeys(r.split(" (")[0] for r in parse_climate_rooms(settings.room_climate_rooms)))
 
 
 def presence_fn_for(settings: Settings):

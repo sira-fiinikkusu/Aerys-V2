@@ -246,6 +246,13 @@ def muted_topics(prefs: "Prefs", now: datetime | None = None) -> set:
     return muted
 
 
+def topic_muted(topic: str, muted: set) -> bool:
+    """A topic is muted when it, or its family before a ':', is (#296: 'rooms' covers 'rooms:kitchen'; he can
+    also quiet just 'rooms:kitchen')."""
+    key = (topic or "").strip().lower()
+    return key in muted or (":" in key and key.split(":", 1)[0] in muted)
+
+
 def _utc(dt: datetime | None) -> datetime | None:
     return dt.astimezone(timezone.utc) if dt is not None else None
 
@@ -298,7 +305,7 @@ def _decide_checks(event: ReachEvent, now: datetime, *, prefs: Prefs, sent_today
         if quiet and not safety_voice_at_night:
             return Decision("send", "safety at night: as text that buzzes", voice="reroute", breaks_through=True)
         return Decision("send", "safety", breaks_through=True)
-    if not event.owed and event.topic.strip().lower() in muted_topics(prefs, now):
+    if not event.owed and topic_muted(event.topic, muted_topics(prefs, now)):
         return Decision("drop", f"you muted {event.topic}")
     if quiet and not event.brief:      # a brief exists only once he's up and in its room
         if event.owed or event.urgency == "timely":
@@ -1003,7 +1010,7 @@ class ReachDesk:
             muted = muted_topics(self.store.prefs(self.budget_default), now)
             out = []
             for r in self.store.foldable(since, until, now):
-                if self._delivered(r.id) or r.topic.strip().lower() in muted or r.topic in skip_topics:
+                if self._delivered(r.id) or topic_muted(r.topic, muted) or r.topic in skip_topics:
                     continue
                 if r.expires_at is not None and now >= _utc(r.expires_at):
                     continue

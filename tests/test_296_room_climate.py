@@ -245,10 +245,11 @@ class Desk:
     def __init__(self, fail=False):
         self.sent, self.fail = [], fail
 
-    def __call__(self, spoken, detail, key):
+    def __call__(self, spoken, detail, key, topic="rooms"):
         if self.fail:
             raise RuntimeError("nas blink")
         self.sent.append((spoken, detail, key))
+        self.topics = getattr(self, "topics", []) + [topic]
         return "sent"
 
 
@@ -386,3 +387,68 @@ def test_an_unknown_unit_is_neither_shown_nor_compared_end_to_end():
     assert "56% humidity, usual for it" in text
     assert rc.out_of_range(readings, USUAL) == []
     assert rc.parse_readings([["21", "56", "10", "K"]], rooms)["office"].unit is None
+
+
+
+# --- #296 follow-up (Chris 12/04 16:04 "individual rooms would be nice") ------------------------------------------
+
+def test_each_rooms_note_carries_its_own_topic():
+    w, desk = watcher(hot_for(70))
+    w.tick()
+    assert desk.topics == ["rooms:kitchen"]
+    usual = {("sunroom (second sensor)", "humidity"): rc.Usual(50, 80)}
+    w2, desk2 = watcher({"sensor.s2_humidity": [(NOW - timedelta(minutes=90), 30.0)]}, usual=usual)
+    w2.tick()
+    assert desk2.topics == ["rooms:sunroom"]                 # the second sensor is still the sunroom
+
+
+def test_a_note_his_quiet_dropped_stays_dropped_that_day_even_after_a_restart():
+    seen = []
+    w, desk = watcher(hot_for(70))
+    w._decided = lambda key, since: seen.append((key, since)) or True
+    assert w.tick() == [] and desk.sent == []
+    key, since = seen[0]
+    assert key == "climate:kitchen:temperature:high:2026-12-04"
+    assert since == datetime(2026, 12, 4, 5, 0, tzinfo=timezone.utc)          # local midnight, Eastern
+    w2, desk2 = watcher(hot_for(70))
+    w2._decided = lambda key, since: (_ for _ in ()).throw(RuntimeError("nas"))
+    assert w2.tick() == [] and desk2.sent == []                                 # can't read the record: no note
+
+
+def test_topic_muted_covers_one_room_or_all():
+    from aerys_v2.reach import topic_muted
+    assert topic_muted("rooms:kitchen", {"rooms"}) and topic_muted("rooms:kitchen", {"rooms:kitchen"})
+    assert not topic_muted("rooms:kitchen", {"rooms:sunroom"}) and not topic_muted("rooms", {"rooms:kitchen"})
+    assert topic_muted("Weather", {"weather"}) and not topic_muted("weather", {"email"})
+
+
+def test_the_desk_drops_a_quieted_rooms_note_and_lets_the_others_through():
+    from aerys_v2.reach import MemoryReachStore, Prefs, ReachEvent
+    from test_reach_desk import World, desk_for
+    store = MemoryReachStore()
+    store._prefs = Prefs(budget=3, muted=["rooms:kitchen@" + (NOW + timedelta(hours=2)).isoformat()])
+    desk = desk_for(World(), now=NOW, store=store)[0]
+    kitchen = desk.reach_out(ReachEvent(source="room_climate", topic="rooms:kitchen", headline="hot kitchen",
+                                        urgency="routine", dedupe_key="k1"))
+    assert kitchen == "dropped"
+    assert store.decided("k1", NOW - timedelta(hours=1))                      # the watcher's day-long memory of it
+    sunroom = desk.reach_out(ReachEvent(source="room_climate", topic="rooms:sunroom", headline="hot sunroom",
+                                        urgency="routine", dedupe_key="s1"))
+    assert sunroom != "dropped"
+
+
+def test_her_mute_tool_names_single_rooms_only_when_the_notes_are_on():
+    from aerys_v2.tools.reach_prefs import build_reach_prefs_tool
+    off = build_reach_prefs_tool(None)
+    on = build_reach_prefs_tool(None, rooms=("kitchen", "sunroom"))
+    assert "rooms:" not in off.description and "I'm cooking" in on.description
+    assert on.description == off.description.replace("(unmute email).", __import__(
+        "aerys_v2.tools.reach_prefs", fromlist=["ROOMS_HINT"]).ROOMS_HINT, 1)
+
+
+def test_the_room_names_come_from_the_rooms_and_only_when_notes_are_on():
+    from aerys_v2.factory import _climate_room_names
+    assert _climate_room_names(settings()) == ()
+    names = _climate_room_names(settings(room_climate_nudges=True))
+    assert "kitchen" in names and "sunroom" in names and not any("(" in n for n in names)
+    assert len(names) == len(set(names))

@@ -65,6 +65,7 @@ class ClimateWatcher:
     def __init__(self, *, rooms: dict[str, str], baselines: rc.Baselines,
                  history: Callable[[list[str], datetime, datetime], dict[str, list]],
                  reach: Callable[..., str], units: Callable[[], dict[str, str]] = dict,
+                 decided: Callable[[str, datetime], bool] | None = None,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                  sleep_fn: Callable[[float], None] = time.sleep, tick_s: float = TICK_S) -> None:
         self._rooms = rooms
@@ -72,6 +73,7 @@ class ClimateWatcher:
         self._history = history
         self._reach = reach
         self._units = units
+        self._decided = decided
         self._clock = clock
         self._sleep = sleep_fn
         self._tick_s = tick_s
@@ -104,6 +106,14 @@ class ClimateWatcher:
             key = f"climate:{_base_room(room)}:{metric}:{side}:{local.date().isoformat()}"
             if key in self._raised:
                 continue
+            midnight = datetime.combine(local.date(), datetime.min.time(), tzinfo=EASTERN).astimezone(timezone.utc)
+            try:
+                if self._decided is not None and self._decided(key, midnight):
+                    self._raised.add(key)
+                    continue                # the desk already had it today (sent, queued, or quieted by him)
+            except Exception:
+                log.warning("room climate %s: the desk's record couldn't be read; not raising", key, exc_info=True)
+                continue
             self._raised.add(key)
             unit = band.unit
             detail = (f"Room sensors: the {_base_room(room)} {metric} has stayed "
@@ -111,7 +121,7 @@ class ClimateWatcher:
                       f"({rc._range(band, metric, unit)}, from its own last 7 days) for the past hour; "
                       f"now {rc._fmt(value, metric, unit)}.")
             try:
-                outcome = self._reach(headline(room, metric, side, value, band), detail, key)
+                outcome = self._reach(headline(room, metric, side, value, band), detail, key, room_topic(room))
                 log.info("room climate %s: %s by the desk", key, outcome)
             except Exception:
                 log.warning("room climate %s: the desk didn't take it (a room note may be lost)", key, exc_info=True)
@@ -128,14 +138,28 @@ class ClimateWatcher:
             self._sleep(self._tick_s)
 
 
-def desk_reach(desk) -> Callable[[str, str, str], str]:
+def room_topic(room: str) -> str:
+    """'rooms:kitchen': he can quiet one room ("I'm cooking") or every room ('rooms' covers them all)."""
+    return f"rooms:{_base_room(room)}"
+
+
+def desk_reach(desk) -> Callable[..., str]:
     from aerys_v2.reach import ReachEvent
 
-    def reach(spoken: str, detail: str, key: str) -> str:
-        return desk.reach_out(ReachEvent(source="room_climate", topic="rooms", headline=spoken, detail=detail,
+    def reach(spoken: str, detail: str, key: str, topic: str = "rooms") -> str:
+        return desk.reach_out(ReachEvent(source="room_climate", topic=topic, headline=spoken, detail=detail,
                                          urgency="routine", dedupe_key=key))
 
     return reach
+
+
+def desk_decided(desk) -> Callable[[str, datetime], bool]:
+    """Whether the desk holds ANY record of this key since `since` (sent, queued, or dropped by his quiet): a note
+    his quiet dropped stays dropped that day, across restarts (the desk's own dedupe counts only sent/queued)."""
+    def decided(key: str, since: datetime) -> bool:
+        return bool(desk.store.decided(key, since))
+
+    return decided
 
 
 def ha_history(base: str, token: str, timeout: float = 20.0):
@@ -160,7 +184,7 @@ def start_climate_watch(settings, desk=None) -> threading.Thread | None:
     token = settings.ha_token.get_secret_value()
     rooms = rc.parse_climate_rooms(settings.room_climate_rooms)
     watcher = ClimateWatcher(rooms=rooms, baselines=rc.shared_baselines(base, token, rooms),
-                             history=ha_history(base, token), reach=desk_reach(desk),
+                             history=ha_history(base, token), reach=desk_reach(desk), decided=desk_decided(desk),
                              units=lambda: rc._units(base, token, rooms))
     thread = threading.Thread(target=watcher.run_forever, daemon=True, name="room-climate-watch")
     thread.start()
