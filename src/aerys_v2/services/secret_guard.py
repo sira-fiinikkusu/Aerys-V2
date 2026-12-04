@@ -302,6 +302,69 @@ def install_said_check(settings) -> bool:
     key = getattr(settings, "typesafe_api_key", None)
     if not getattr(settings, "memory_secret_jev", False) or key is None or not key.get_secret_value():
         set_said_check(None)
+        set_keep_ask_check(None)
         return False
     set_said_check(jev_said_check(key.get_secret_value()))
+    set_keep_ask_check(jev_keep_ask_check(key.get_secret_value()))
     return True
+
+
+# --- Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it" ------------------------
+# The said-code question above refuses "the code is tulip". When it does, and the speaker is the owner, Jev is
+# asked a second typed question: is HE asking to keep exactly this? Codex (review of cd7d32d): a word match only
+# proves the words are his, not that he asked; "the side door code is tulip" alone, or "Alex said remember ...",
+# is not his ask. Measured 12/04 on 33 cases (pronouns, relays, refusals, changed and added facts, unrelated
+# clauses): every clear ask 0.88+, every clear no 0.07 or below; one ambiguous "should I save it somewhere?" 0.77.
+# Hence KEEP_ASK_YES 0.8. Unavailable = None = not his ask (the code is refused, as before this exemption).
+KEEP_ASK_YES = 0.8
+KEEP_ASK_LIMIT = 6000   # characters of his turn; a longer turn is not asked about (refused, as before)
+KEEP_ASK_QUESTION = {
+    "type": "noul",
+    "instructions": "Is `speaker`, who wrote `message`, himself asking the assistant to remember, keep, save or note "
+                    "`fact`, with `fact` saying only what he asked to keep (nothing added, nothing changed)? Writing "
+                    "his \"my\" or \"I\" as his name (`speaker`) is the same fact, not a change.",
+    "criteria": {
+        "true": "He asks, in his own voice, for exactly that to be kept (\"remember the side door code is tulip\" with "
+                "fact \"the side door code is tulip\"), even when the message also says other, unrelated things.",
+        "false": "He only states it and never asks to keep it; he reports that someone ELSE asked for it to be "
+                 "remembered; he asks NOT to keep it; or `fact` adds to or changes what he said."},
+}
+_keep_ask_check = None
+
+
+def set_keep_ask_check(check) -> None:
+    """Install (or, with None, remove) the process's keep-ask check: (speaker, message, fact) -> probability or None."""
+    global _keep_ask_check
+    _keep_ask_check = check
+
+
+def jev_keep_ask_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 3.0, client=None):
+    """One Jev request per ask. Any failure is None (never a yes)."""
+    import logging
+    log = logging.getLogger(__name__)
+    _quiet_sdk_bodies()
+    if client is None:
+        from typesafe_sdk import RetryPolicy, TypeSafeClient
+        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+
+    def check(speaker: str, message: str, fact: str):
+        try:
+            v = client.system_one(state={"speaker": speaker, "message": message, "fact": fact},
+                                  questions={"q": KEEP_ASK_QUESTION}, model=model).answers["q"].noul
+        except Exception:  # noqa: BLE001
+            log.warning("keep-ask check unavailable")
+            return None
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 else None
+
+    return check
+
+
+def owner_asked_to_keep_this(speaker: object, message: object, fact: object) -> bool:
+    """True only on Jev's clear yes. The CALLER has already established that the speaker is the owner (code-owned
+    identity) and that MESSAGE is his own words from this turn (CURRENT_TURN_TEXT), never model output."""
+    if _keep_ask_check is None or not all(isinstance(t, str) and t.strip() for t in (message, fact)):
+        return False
+    if len(message) > KEEP_ASK_LIMIT:
+        return False
+    p = _keep_ask_check(str(speaker or "the owner"), message.strip(), fact.strip())
+    return p is not None and p >= KEEP_ASK_YES

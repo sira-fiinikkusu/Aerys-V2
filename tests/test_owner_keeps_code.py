@@ -1,10 +1,13 @@
 """Chris 12/04 10:22: "password check: if i ask her to keep a code she should be allowed to keep it".
 
 Scope (said to him the same morning, on #257): his OWN explicit ask, i.e. the remember tool when he is the caller
-(owner_person_id, not a voice only assumed to be him) and the fact is his own words this turn, his /aerys-tell, and
-his /aerys-correct. Only Jev's said-code question is skipped. The shapes (card numbers, keys, tokens, credentials in
-a link, random labelled secrets) still refuse, and anything mined or overheard (the extractor, the Kael line) still
-goes through Jev."""
+(owner_person_id, not a voice only assumed to be him) and his own words this turn ask to keep exactly this fact
+(Jev's keep-ask question, asked only when the said-code question would refuse), his /aerys-tell, and the new value
+in his /aerys-correct. Card numbers, keys, tokens, URL credentials and random labelled secrets still refuse; anything
+mined, overheard or inherited still goes through Jev. Codex on cd7d32d (NOT READY): a word match proved the words
+were his, not that he asked; an unrelated negation refused his real ask; /correct exempted the old row's words."""
+from types import SimpleNamespace
+
 import pytest
 
 from aerys_v2.services import secret_guard as sg
@@ -19,15 +22,27 @@ SAID = "remember the side door code is tulip"
 FACT = "the side door code is tulip"
 CARD = "my card is 4111 1111 1111 1111"
 KEY = "my api key is sk-ant-api03-" + "A" * 40
+ASKS = []
+
+
+def fake_keep_ask(speaker, message, fact):
+    """Stands in for Jev: yes only for 'remember <fact>' said in the speaker's own voice, nothing added."""
+    ASKS.append((speaker, message, fact))
+    m = message.lower()
+    own = not any(w in m for w in ("said remember", "told me", "don't save", "do not save"))
+    return 0.95 if own and ("remember " + fact.lower()) in m else 0.02
 
 
 @pytest.fixture(autouse=True)
-def _jev_says_code():
+def _jev():
+    ASKS.clear()
     sg.set_said_check(lambda t: 0.99 if "tulip" in t or "4417" in t else 0.0)
+    sg.set_keep_ask_check(fake_keep_ask)
     token = CURRENT_TURN_TEXT.set("")
     yield
     CURRENT_TURN_TEXT.reset(token)
     sg.set_said_check(None)
+    sg.set_keep_ask_check(None)
 
 
 def cfg(user_id=OWNER, **extra):
@@ -42,17 +57,46 @@ def tool_with(records, owner=OWNER):
 
 # --- the guard itself ------------------------------------------------------------------------------------
 
-def test_owner_asked_skips_only_jevs_question():
+def test_owner_asked_skips_only_jevs_said_code_question():
     assert memory_secret_kind(FACT) == sg.SAID_KIND
     assert memory_secret_kind(FACT, owner_asked=True) is None
     assert memory_secret_kind(CARD, owner_asked=True) == "card number"
     assert memory_secret_kind(KEY, owner_asked=True) == "API key"
     assert memory_secret_kind("wifi password: Xk9mP2qR7vT4wZ8nL3bY", owner_asked=True) == "labelled secret"
+    assert memory_secret_kind(FACT, owner_asked="yes") == sg.SAID_KIND      # only a real True counts
 
 
-def test_only_a_real_true_counts():
-    assert memory_secret_kind(FACT, owner_asked="yes") == sg.SAID_KIND
-    assert memory_secret_kind(FACT, owner_asked=1) == sg.SAID_KIND
+def test_the_keep_ask_line_and_its_outages():
+    for p, want in ((0.8, True), (0.79, False), (None, False)):
+        sg.set_keep_ask_check(lambda s, m, f, p=p: p)
+        assert sg.owner_asked_to_keep_this("Chris", SAID, FACT) is want
+    sg.set_keep_ask_check(None)
+    assert sg.owner_asked_to_keep_this("Chris", SAID, FACT) is False         # not installed: not his ask
+    sg.set_keep_ask_check(lambda s, m, f: 0.99)
+    assert sg.owner_asked_to_keep_this("Chris", "x" * (sg.KEEP_ASK_LIMIT + 1), FACT) is False
+    assert sg.owner_asked_to_keep_this("Chris", "", FACT) is False
+
+
+def test_the_jev_keep_ask_client():
+    class Ok:
+        def __init__(self, v): self.v = v
+        def system_one(self, **kw):
+            assert kw["state"] == {"speaker": "Chris", "message": SAID, "fact": FACT}
+            assert kw["questions"]["q"]["type"] == "noul"
+            return SimpleNamespace(answers={"q": SimpleNamespace(noul=self.v)})
+    class Boom:
+        def system_one(self, **kw): raise RuntimeError("down")
+    assert sg.jev_keep_ask_check("k", client=Ok(0.91))("Chris", SAID, FACT) == 0.91
+    assert sg.jev_keep_ask_check("k", client=Ok(True))("Chris", SAID, FACT) is None
+    assert sg.jev_keep_ask_check("k", client=Boom())("Chris", SAID, FACT) is None
+
+
+def test_install_sets_and_clears_both_checks():
+    key = SimpleNamespace(get_secret_value=lambda: "k")
+    assert sg.install_said_check(SimpleNamespace(memory_secret_jev=True, typesafe_api_key=key)) is True
+    assert sg._said_check is not None and sg._keep_ask_check is not None
+    assert sg.install_said_check(SimpleNamespace(memory_secret_jev=False, typesafe_api_key=key)) is False
+    assert sg._said_check is None and sg._keep_ask_check is None
 
 
 # --- the remember tool ------------------------------------------------------------------------------------
@@ -61,26 +105,45 @@ def test_his_own_ask_keeps_the_code_and_the_writer_is_told():
     records = []
     CURRENT_TURN_TEXT.set(SAID)
     assert tool_with(records).invoke({"fact": FACT}, config=cfg()).startswith(KEPT_PREFIX)
-    assert records[0]["owner_asked"] is True and records[0]["trust"] == "owner"
+    assert records[0]["owner_asked"] is True
+    assert ASKS == [("Chris", SAID, FACT)]
 
 
-@pytest.mark.parametrize("why", ["someone else", "assumed voice", "not his words", "no turn", "no owner configured"])
-def test_everyone_and_everything_else_is_still_refused(why):
+def test_an_unrelated_negation_in_his_turn_does_not_refuse_his_ask():
+    """Codex finding 2: the word check compared negations across the whole turn and refused this."""
+    records = []
+    CURRENT_TURN_TEXT.set(SAID + ". I do not need the lights changed")
+    assert tool_with(records).invoke({"fact": FACT}, config=cfg()).startswith(KEPT_PREFIX)
+    assert records[0]["owner_asked"] is True
+
+
+@pytest.mark.parametrize("turn", [
+    FACT,                                                   # Codex finding 1: he only said it, never asked to keep
+    "Alex said remember the side door code is tulip",      # someone else's request, relayed
+    "the side door code is tulip, don't save that",
+    "what do you know about the side door?",
+    "",
+])
+def test_words_that_are_not_his_ask_are_refused(turn):
+    records = []
+    CURRENT_TURN_TEXT.set(turn)
+    assert tool_with(records).invoke({"fact": FACT}, config=cfg()) == SECRET_REFUSAL
+    assert records == []
+
+
+@pytest.mark.parametrize("who", ["someone else", "assumed voice", "no owner configured"])
+def test_nobody_but_the_owner_and_never_on_an_assumed_voice(who):
     records = []
     owner, config = OWNER, cfg()
     CURRENT_TURN_TEXT.set(SAID)
-    if why == "someone else":
+    if who == "someone else":
         config = cfg(OTHER)
-    elif why == "assumed voice":
+    elif who == "assumed voice":
         config = cfg(**{VOICE_OWNER_ASSUMED_KEY: True})
-    elif why == "not his words":
-        CURRENT_TURN_TEXT.set("what do you know about the side door?")
-    elif why == "no turn":
-        CURRENT_TURN_TEXT.set("")
-    elif why == "no owner configured":
+    else:
         owner = None
     assert tool_with(records, owner).invoke({"fact": FACT}, config=config) == SECRET_REFUSAL
-    assert records == []
+    assert records == [] and ASKS == []                     # Jev is never even asked
 
 
 @pytest.mark.parametrize("fact", [CARD, KEY])
@@ -88,20 +151,14 @@ def test_his_own_ask_never_keeps_a_card_or_a_key(fact):
     records = []
     CURRENT_TURN_TEXT.set("remember " + fact)
     assert tool_with(records).invoke({"fact": fact}, config=cfg()) == SECRET_REFUSAL
-    assert records == []
+    assert records == [] and ASKS == []
 
 
-def test_a_their_words_veto_ends_the_exemption():
-    """trust_for says his words, but the Jev their-words check vetoes (same words, meaning changed): the record
-    goes out as assistant trust WITHOUT owner_asked, so the writer's own check refuses it."""
-    from types import SimpleNamespace
+def test_no_extra_jev_call_for_an_ordinary_fact():
     records = []
-    veto = lambda *a, **k: SimpleNamespace(veto=True, theirs=False)  # noqa: E731
-    tool = build_remember_tool(lambda r: records.append(r) or "insert", key_labeler=lambda f: "home.side_door",
-                               their_words=veto, owner_person_id=OWNER)
-    CURRENT_TURN_TEXT.set(SAID)
-    tool.invoke({"fact": FACT}, config=cfg())
-    assert all(r["owner_asked"] is False for r in records)
+    CURRENT_TURN_TEXT.set("remember the pool guy comes on Tuesdays")
+    assert tool_with(records).invoke({"fact": "the pool guy comes on Tuesdays"}, config=cfg()).startswith(KEPT_PREFIX)
+    assert ASKS == [] and records[0]["owner_asked"] is False
 
 
 def test_owner_asked_to_keep_reads_code_owned_facts_only():
@@ -109,7 +166,7 @@ def test_owner_asked_to_keep_reads_code_owned_facts_only():
     ident = cfg()["configurable"]["identity"]
     assert owner_asked_to_keep(FACT, ident, OWNER) is True
     assert owner_asked_to_keep(FACT, dict(ident, user_id=OTHER), OWNER) is False
-    assert owner_asked_to_keep("the side door code is tulip and the alarm is 4417", ident, OWNER) is False
+    assert owner_asked_to_keep(FACT + " and the alarm is 4417", ident, OWNER) is False   # added to what he said
 
 
 # --- the writer funnel ------------------------------------------------------------------------------------
@@ -123,9 +180,9 @@ class _Reached(Exception):
     pass
 
 
-def _triage(**kw):
+def _triage(value=FACT, **kw):
     from aerys_v2.workers.extraction import triage_memory
-    return triage_memory(_NoSql(), person_id=OWNER, key_label="home.side_door", value_text=FACT, content=FACT,
+    return triage_memory(_NoSql(), person_id=OWNER, key_label="home.side_door", value_text=value, content=value,
                          context=None, event_date=None, embedding="[0.1]", source_platform="discord",
                          privacy_level="private", created_at="2026-12-04T15:00:00+00:00", **kw)
 
@@ -135,22 +192,13 @@ def test_triage_keeps_it_only_when_the_tool_says_he_asked():
     with pytest.raises(_Reached):
         _triage(owner_asked=True)                                  # past the guard, on to the dedup SQL
     assert _triage(owner_asked="true") == "skipped"
+    assert _triage(CARD, owner_asked=True) == "skipped"
 
 
-def test_triage_still_refuses_a_card_he_asked_for():
-    from aerys_v2.workers.extraction import triage_memory
-    assert triage_memory(_NoSql(), person_id=OWNER, key_label="money.card", value_text=CARD, content=CARD,
-                         context=None, event_date=None, embedding="[0.1]", source_platform="discord",
-                         privacy_level="private", created_at="2026-12-04T15:00:00+00:00",
-                         owner_asked=True) == "skipped"
-
-
-def test_the_house_writer_passes_the_flag_through(monkeypatch):
-    """factory.remember_writer_for hands record['owner_asked'] to triage_memory (and nothing else sets it)."""
+def test_the_house_writer_passes_the_flag_through():
     import inspect
     from aerys_v2 import factory
-    src = inspect.getsource(factory.remember_writer_for)
-    assert 'owner_asked=record.get("owner_asked") is True' in src
+    assert 'owner_asked=record.get("owner_asked") is True' in inspect.getsource(factory.remember_writer_for)
 
 
 # --- /aerys-tell and /aerys-correct -----------------------------------------------------------------------
@@ -160,21 +208,29 @@ def test_tell_keeps_his_code_and_refuses_everyone_elses():
     from aerys_v2.transports.discord_commands import tell
     conn = FakeConn()
     assert tell(conn, PERSON, FACT, lambda t: [0.1], "private") == SECRET_REFUSAL and conn.calls == []
-    reply = tell(conn, PERSON, FACT, lambda t: [0.1], "private", owner=True)
-    assert reply != SECRET_REFUSAL and conn.writes()
+    assert tell(conn, PERSON, FACT, lambda t: [0.1], "private", owner=True) != SECRET_REFUSAL and conn.writes()
     conn = FakeConn()
     assert tell(conn, PERSON, CARD, lambda t: [0.1], "private", owner=True) == SECRET_REFUSAL and conn.calls == []
 
 
-def test_correct_lets_him_set_a_code_and_shows_him_his_old_one():
+def test_correct_exempts_only_his_new_value_never_the_old_rows_words():
     from test_discord_commands import FakeConn, PERSON, CREATED
     from aerys_v2.transports.discord_commands import correct
+    old = ("mem-1", "likes flowers", "basic.note", "chat", "private", CREATED)
+    conn = FakeConn([("ILIKE", [old])])
+    assert correct(conn, PERSON, "flowers", "the side door code is 4417", lambda t: [0.1]) == SECRET_REFUSAL
+    conn = FakeConn([("ILIKE", [old])])
+    reply = correct(conn, PERSON, "flowers", "the side door code is 4417", lambda t: [0.1], owner=True)
+    assert "4417" in reply and conn.writes()
+    # Codex finding 3: a mined code in the old row's context would be copied into the replacement.
+    old = ("mem-1", "likes flowers", "basic.note", "the side door code is tulip", "private", CREATED)
+    conn = FakeConn([("ILIKE", [old])])
+    assert correct(conn, PERSON, "flowers", "likes roses", lambda t: [0.1], owner=True) == SECRET_REFUSAL
+    assert conn.writes() == []
     old = ("mem-1", "the side door code is tulip", "home.side_door", None, "private", CREATED)
     conn = FakeConn([("ILIKE", [old])])
-    assert correct(conn, PERSON, "side door", "the side door code is 4417", lambda t: [0.1]) == SECRET_REFUSAL
-    conn = FakeConn([("ILIKE", [old])])
     reply = correct(conn, PERSON, "side door", "the side door code is 4417", lambda t: [0.1], owner=True)
-    assert "4417" in reply and "tulip" in reply and conn.writes()
+    assert "tulip" not in reply and conn.writes()
 
 
 def test_the_slash_commands_decide_owner_from_owner_person_id_only():
@@ -186,10 +242,13 @@ def test_the_slash_commands_decide_owner_from_owner_person_id_only():
 
 # --- the card path -----------------------------------------------------------------------------------------
 
-def test_the_card_precheck_follows_the_same_rule():
+def test_the_card_precheck_asks_only_when_the_code_check_refuses():
+    calls = []
     assert refusal_for(FACT) == SECRET_REFUSAL
-    assert refusal_for(FACT, owner_asked=True) is None
-    assert refusal_for(CARD, owner_asked=True) == SECRET_REFUSAL
+    assert refusal_for(FACT, owner_ask=lambda: calls.append(1) or True) is None and calls == [1]
+    assert refusal_for(FACT, owner_ask=lambda: False) == SECRET_REFUSAL
+    assert refusal_for(CARD, owner_ask=lambda: calls.append(2) or True) == SECRET_REFUSAL and calls == [1]
+    assert refusal_for("likes tea", owner_ask=lambda: calls.append(3) or True) is None and calls == [1]
 
 
 def _card_and_tap(identity, fact, said, messages=()):
@@ -213,17 +272,18 @@ def _card_and_tap(identity, fact, said, messages=()):
     return records, row, out
 
 
-def test_an_unsure_voice_card_carries_his_code_and_his_tap_keeps_it():
-    """The card asks "was this you?" (an unsure voice); his tap settles it, and then it is his own ask."""
+def test_an_unsure_voice_card_carries_his_ask_and_his_tap_keeps_it():
+    """The card asks "was this you?" (an unsure voice); his tap settles who spoke, and his words were the ask."""
     from test_hands_gate import UNTAGGED
     records, row, _ = _card_and_tap(UNTAGGED, FACT, SAID)
     assert row is not None and row.summary.startswith("Was this you?")
     assert records and records[0]["owner_asked"] is True
 
 
-def test_a_code_she_read_on_a_page_never_reaches_his_card():
+def test_a_code_he_only_mentioned_or_she_read_never_reaches_his_card():
     from langchain_core.messages import ToolMessage
-    from test_hands_gate import TEXT
+    from test_hands_gate import TEXT, UNTAGGED
     page = ToolMessage(content=FACT, name="read_web_page", tool_call_id="r")
-    records, row, out = _card_and_tap(TEXT, FACT, "what does that page say?", [page])
-    assert row is None and records == []
+    for ident, said, msgs in ((TEXT, "what does that page say?", [page]), (UNTAGGED, FACT, [])):
+        records, row, _ = _card_and_tap(ident, FACT, said, msgs)
+        assert row is None and records == []

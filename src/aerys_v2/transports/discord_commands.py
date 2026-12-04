@@ -249,9 +249,11 @@ def correct(
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
     # neither the reply nor the audit repeats it.
-    if memory_secret_kind(key_label, context, owner_asked=owner):
+    # Inherited words are not his ask (Codex on cd7d32d, finding 3): the old row's label/context are copied into
+    # the replacement and its content is repeated, so they keep the full check, owner or not.
+    if memory_secret_kind(key_label, context):
         return SECRET_REFUSAL
-    old_kind = memory_secret_kind(old_content, owner_asked=owner)
+    old_kind = memory_secret_kind(old_content)
     shown_old = f"[withheld: a {old_kind}]" if old_kind else old_content
     try:
         embedding = embedding_to_pgvector(embedder(value))

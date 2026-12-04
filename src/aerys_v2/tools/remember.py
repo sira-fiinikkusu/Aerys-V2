@@ -35,7 +35,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
-from aerys_v2.services.secret_guard import SECRET_REFUSAL, memory_secret_kind
+from aerys_v2.services.secret_guard import SAID_KIND, SECRET_REFUSAL, memory_secret_kind, owner_asked_to_keep_this
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
 from aerys_v2.workers.extraction import KEY_LABEL_PATTERN, question_shaped
 
@@ -282,13 +282,13 @@ KEPT_AFTER_READING = "kept_after_reading"
 _SOURCE_NAME = re.compile(r"[a-z_]{1,40}")
 
 
-def refusal_for(text: str, *, owner_asked: bool = False) -> str | None:
+def refusal_for(text: str, *, owner_ask=None) -> str | None:
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
-    can't be kept never reaches his button, and a secret never reaches a card). owner_asked (12/04): the owner's
-    own words asking to keep a code (owner_words); only Jev's said-code question is skipped, never the shapes."""
+    can't be kept never reaches his button, and a secret never reaches a card). owner_ask (12/04): a no-argument
+    check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes."""
     if location_memory_blocked(text):
         return LOCATION_REFUSAL
-    if memory_secret_kind(text, owner_asked=owner_asked):
+    if _secret_refusal(text, owner_ask)[0]:
         return SECRET_REFUSAL
     if not text:
         return EMPTY
@@ -297,6 +297,15 @@ def refusal_for(text: str, *, owner_asked: bool = False) -> str | None:
     if question_shaped(text):
         return QUESTION_REFUSAL
     return None
+
+
+def _secret_refusal(text: str, owner_ask=None) -> tuple[str | None, bool]:
+    """(kind or None, owner_asked). The owner's ask is consulted only when the ONE refusal it can lift is the one
+    refusing (Jev's said-code question), so no extra call for ordinary facts and none for shapes."""
+    kind = memory_secret_kind(text)
+    if kind == SAID_KIND and owner_ask is not None and owner_ask():
+        return None, True
+    return kind, False
 
 
 QUESTION_REFUSAL = "Nothing was kept: questions are not facts. State the fact to remember."
@@ -394,20 +403,22 @@ def _judged(trust: str, their_words, fact: str, turn_text: str, speaker) -> str:
 
 def owner_asked_to_keep(text: str, identity: dict, owner_person_id: str | None) -> bool:
     """Chris 12/04 10:22: "if i ask her to keep a code she should be allowed to keep it". True only when the
-    caller IS the owner (owner_person_id, not a voice that was only assumed to be him) and the fact is his own
-    words from this turn (the word check, trust_for: the model can't promote its own words). Then the remember
-    write skips Jev's said-code question; the shapes (cards, keys, tokens...) still refuse."""
+    caller IS the owner (owner_person_id, not a voice that was only assumed to be him) and his own words this turn
+    ask to keep exactly this (owner_keep_ask). Then the write skips Jev's said-code question; the shapes (cards,
+    keys, tokens...) still refuse."""
     if identity.get(VOICE_OWNER_ASSUMED_KEY):
         return False
-    return owner_words(text, identity, owner_person_id, CURRENT_TURN_TEXT.get())
+    return owner_keep_ask(text, identity, owner_person_id, CURRENT_TURN_TEXT.get())
 
 
-def owner_words(text: str, identity: dict, owner_person_id, turn: str) -> bool:
-    """The identity is the owner's and TEXT is his own words from TURN (the word check). The voice question is
-    the caller's: the remember tool refuses an assumed voice; the card asks "was this you?" and his tap settles it."""
+def owner_keep_ask(text: str, identity: dict, owner_person_id, turn: str) -> bool:
+    """The identity is the owner's and TURN (code-captured: what he actually said) asks to keep exactly TEXT
+    (secret_guard.owner_asked_to_keep_this, Jev's typed question; Codex on cd7d32d: a word match proves the words
+    are his, not that he asked). The voice question is the caller's: the remember tool refuses an assumed voice;
+    the card asks "was this you?" and his tap settles it. Ask only when the said-code check would refuse."""
     if not owner_person_id or str(identity.get("user_id") or "") != str(owner_person_id):
         return False
-    return bool(turn) and trust_for(text, turn, names=(identity.get("display_name"),)) == "owner"
+    return owner_asked_to_keep_this(identity.get("display_name") or "the owner", turn, text)
 
 
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
@@ -437,8 +448,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
         # loses the shape that marks it) and before the key labeler (a model call).
-        owner_asked = owner_asked_to_keep(text, identity_from_config(config) if config else {}, owner_person_id)
-        kind = memory_secret_kind(text, owner_asked=owner_asked)
+        caller = identity_from_config(config) if config else {}
+        kind, owner_asked = _secret_refusal(text, lambda: owner_asked_to_keep(text, caller, owner_person_id))
         if kind:
             log.warning("remember refused: secret-shaped fact (%s)", kind)
             return SECRET_REFUSAL
@@ -483,8 +494,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
             "channel": identity.get("channel_id"),
         }
-        # Only while the trust that is written stays "owner" (a their-words veto ends the exemption too).
-        record["owner_asked"] = owner_asked and record["trust"] == "owner"
+        # Jev's keep-ask yes above (his own words asking to keep exactly this); not tied to the word-match trust,
+        # which an unrelated negation in his turn can lower (Codex on cd7d32d, finding 2).
+        record["owner_asked"] = owner_asked is True
         try:
             action = writer(record)
         except Exception:
