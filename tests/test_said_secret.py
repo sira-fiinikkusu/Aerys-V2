@@ -264,3 +264,64 @@ def test_the_kael_line_drops_the_exchange_while_the_check_is_down():
     log = []
     writer_with(log)("kael:checkin", "the demo went well today", "glad to hear it went that well")
     assert log == []
+
+
+# --- Codex review of bfcbc24 -----------------------------------------------------------------------------------
+
+def test_the_watermark_never_jumps_past_a_held_turn_by_a_portable_observation_time():
+    """Codex blocker 1: a held turn inserted 11:00, a portable turn observed 08:00 but inserted 12:00. Comparing
+    created_at (observation) while saving created_at_raw (insert) put the mark at 12:00, past the held turn."""
+    from datetime import datetime, timezone
+    from aerys_v2.workers.extraction import _safe_watermark
+    held = {"id": "a", "created_at": datetime(2026, 12, 4, 11, tzinfo=timezone.utc),
+            "created_at_raw": "2026-12-04 11:00:00.000001+00"}
+    portable = {"id": "b", "created_at": datetime(2026, 12, 4, 8, tzinfo=timezone.utc),
+                "created_at_raw": "2026-12-04 12:00:00.000001+00"}
+    assert _safe_watermark([held, portable], {"a"}, "2026-12-04 10:00:00+00") == "2026-12-04 10:00:00+00"
+    assert _safe_watermark([held, portable], set(), "x") == "2026-12-04 12:00:00.000001+00"   # newest INSERT
+
+
+def test_shadow_staging_holds_while_the_check_is_down():
+    """Codex blocker 2: shadow extraction staged words with no said-code check, and moved the shared watermark."""
+    from test_extraction import CHRIS, OBS, FakeConn, FakeLlm, fake_embedder, row
+    from aerys_v2.workers.extraction import run_extraction
+    sg.set_said_check(says(None))
+    existing = "2026-07-03 11:00:00+00"
+    prod = FakeConn([("FROM n8n_chat_histories", [row(CHRIS, "I live in Exampleville", id="a",
+                                                         raw="2026-07-03 12:00:00.000001+00")])])
+    staging = FakeConn([("last_processed_at", [(existing,)])])
+    summary = run_extraction(prod, staging, FakeLlm([OBS]), fake_embedder)
+    assert not any("v2_memories_staging" in s for s, _ in staging.calls)
+    saves = [p for s, p in staging.calls if "v2_extraction_watermark" in s and "INSERT" in s]
+    assert saves and saves[0]["raw"] == existing
+    assert summary["sources"]["prod_chat"]["held"] == 1
+
+
+def test_shadow_staging_drops_a_said_code():
+    from test_extraction import CHRIS, FakeConn, FakeLlm, fake_embedder, row
+    from aerys_v2.workers.extraction import run_extraction
+    sg.set_said_check(lambda t: 0.99 if "tulip" in t else 0.0)
+    obs = json.dumps([{"key_label": "home.side_door", "value_text": "side door code is tulip", "context": None,
+                       "event_date": None, "privacy_level": "private", "asserted_by": "self", "confidence": 0.9,
+                       "source_text": "the side door code is tulip"}])
+    prod = FakeConn([("FROM n8n_chat_histories", [row(CHRIS, "the side door code is tulip")])])
+    staging = FakeConn([("last_processed_at", [("2026-07-03 11:00:00+00",)])])
+    summary = run_extraction(prod, staging, FakeLlm([obs]), fake_embedder)
+    assert not any("v2_memories_staging" in s for s, _ in staging.calls)
+    assert summary["sources"]["prod_chat"]["skipped"] == 1
+
+
+def test_his_own_tell_is_his_ask_so_an_outage_of_the_code_check_does_not_refuse_it():
+    """Deliberate (Codex raised it, Kael kept it): /aerys-tell from the owner IS his explicit ask (code-owned:
+    owner_person_id + the command he typed), and his ruling lets his ask keep a code, so the said-code verdict
+    cannot refuse it and its outage changes nothing. Shapes (cards, keys, tokens) still refuse him; anyone else's
+    /aerys-tell during an outage is refused (test_tell_and_correct_say_the_check_is_down)."""
+    from test_discord_commands import FakeConn, PERSON
+    from aerys_v2.transports.discord_commands import tell
+    sg.set_said_check(says(None))
+    conn = FakeConn()
+    assert tell(conn, PERSON, "the side door code is tulip", lambda t: [0.1], "private", owner=True) not in (
+        SECRET_REFUSAL, sg.CHECK_DOWN_REFUSAL)
+    assert conn.writes()
+    conn = FakeConn()
+    assert tell(conn, PERSON, "card 4111 1111 1111 1111", lambda t: [0.1], "private", owner=True) == SECRET_REFUSAL
