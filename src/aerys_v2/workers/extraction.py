@@ -1348,7 +1348,13 @@ def known_memories(conn: Any, group: dict, embedder: Embedder | None, *, limit: 
     if conn is None or embedder is None:
         return []
     try:
-        text = build_transcript(transcript_turns(group))[:4000]
+        whole = build_transcript(transcript_turns(group))
+        if secret_kind(whole):
+            # Never send a key or card number to the embedder for a lookup (Codex review of 295f313):
+            # a batch that carries one goes without the KNOWN list, as before D95-B.
+            log.info("known-memories lookup skipped: the batch carries a %s", secret_kind(whole))
+            return []
+        text = whole[:4000]
         levels = ["public", "private"] if group.get("privacy_level") == PRIVATE_LEVEL or group.get("sealed") else ["public"]
         rows = conn.execute(KNOWN_SQL, {"person_id": group["person_id"], "levels": levels,
                                         "embedding": embedding_to_pgvector(embedder(text)),

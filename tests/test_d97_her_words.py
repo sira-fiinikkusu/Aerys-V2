@@ -431,3 +431,12 @@ def test_the_claims_note_follows_her_rows_never_text_that_mentions_the_label():
     assert her is False
     mine = [{"content": "aerys.told.x: Aerys told him x", "created_at": T0, "source_platform": None}]
     assert format_memory_context_flagged(mine, now=T0)[1] is True
+
+
+def test_a_batch_carrying_a_secret_is_never_sent_to_the_embedder():
+    # Codex review of 295f313 (should-fix 3): the KNOWN lookup embedded the raw transcript before
+    # anything guarded it. A secret-shaped batch skips the lookup (seeing less is the old behaviour).
+    seen = []
+    conn = FakeConn([("FROM memories m", [])])
+    out = known_memories(conn, group(msg("my card is 4111 1111 1111 1111")), lambda t: seen.append(t) or [0.5])
+    assert out == [] and seen == []

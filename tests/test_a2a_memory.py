@@ -204,3 +204,11 @@ def test_a_plain_exchange_is_still_kept():
     write = writer_with(log)
     write("kael:checkin", "the password prompt is drawn", "nice, I want to see it")
     assert log and log[-1] == ("commit", None)
+
+
+def test_a_secret_in_the_thread_id_writes_nothing():
+    # Codex review of 295f313 (must-fix 2): the caller's thread id lands in the memory's context.
+    log: list = []
+    write = writer_with(log)
+    write("kael:card 4111 1111 1111 1111", "the demo went well", "glad to hear it, truly")
+    assert log == []

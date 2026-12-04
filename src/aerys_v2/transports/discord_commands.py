@@ -243,6 +243,13 @@ def correct(
     old_id, old_content, key_label, context, privacy_level, created_at = row
     if any(location_memory_blocked(v) for v in (old_content, key_label, context)):
         return LOCATION_REFUSAL
+    # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
+    # into the replacement, so refuse; its content is what this correction removes, so go on, but
+    # neither the reply nor the audit repeats it.
+    if secret_kind(key_label) or secret_kind(context):
+        return SECRET_REFUSAL
+    old_kind = secret_kind(old_content)
+    shown_old = f"[withheld: a {old_kind}]" if old_kind else old_content
     try:
         embedding = embedding_to_pgvector(embedder(value))
     except Exception:
@@ -266,10 +273,12 @@ def correct(
         {
             "person_id": person_id,
             "memory_id": str(old_id),
-            "old_content": old_content,
+            "old_content": shown_old,
             "new_content": value,
         },
     )
+    if old_kind:
+        return f"Updated — that memory (it held a {old_kind}, which I don't repeat) is now **{value}**."
     return f"Updated — **{old_content}** is now **{value}**."
 
 

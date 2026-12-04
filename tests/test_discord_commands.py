@@ -407,3 +407,28 @@ def test_plain_tell_still_kept():
     conn = FakeConn()
     tell(conn, PERSON, "the router password lives on the sticker", embedder, "private")
     assert conn.calls_containing("INSERT INTO memories")
+
+
+# Codex review of 295f313 (NOT READY, must-fix 1): a secret already in the OLD row must not travel either.
+_TEST_CARD = "4111 1111 1111 1111"                     # the standard test card number (Luhn-valid, never real)
+
+
+def test_correct_over_an_old_secret_replaces_it_without_echoing_or_auditing_it():
+    old = ("mem-1", "card " + _TEST_CARD, "payment.card", "guild chat", "private", CREATED)
+    conn = FakeConn([("ILIKE", [old])])
+    reply = correct(conn, PERSON, "card", "Use the sticker", embedder)
+    assert _TEST_CARD not in reply and "Use the sticker" in reply
+    (sql, params), = conn.calls_containing("WITH soft_del AS")      # the secret row IS replaced (that is the point)
+    assert params["content"] == "Use the sticker"
+    (action, details), = conn.audit_entries()
+    assert _TEST_CARD not in json.dumps(details)
+    assert "withheld" in details["old_content"]
+
+
+def test_correct_refuses_when_the_old_rows_label_or_context_carry_a_secret():
+    from aerys_v2.services.secret_guard import SECRET_REFUSAL
+    for old in (("mem-1", "plain", "card " + _TEST_CARD, "chat", "private", CREATED),
+                ("mem-1", "plain", "basic.note", "card " + _TEST_CARD, "private", CREATED)):
+        conn = FakeConn([("ILIKE", [old])])
+        assert correct(conn, PERSON, "plain", "Use the sticker", embedder) == SECRET_REFUSAL
+        assert conn.writes() == []
