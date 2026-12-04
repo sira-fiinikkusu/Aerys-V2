@@ -286,7 +286,7 @@ def test_voice_activity_is_recorded_before_guest_graph_swap(monkeypatch):
         _t.sleep(0.01)
     assert s.get("voice:device") is not None
     import inspect
-    source = inspect.getsource(service.ask)
+    source = inspect.getsource(service._ask_turn)   # #209: the turn body behind ask()'s thread lock
     assert source.index("note_voice(") < source.index("action_graph = guest_action_graph")
 
 

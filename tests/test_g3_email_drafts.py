@@ -401,7 +401,7 @@ def test_no_turn_of_his_means_no_send():
 def test_ask_sets_his_turn_and_her_wakeups_clear_it():
     import inspect
     from aerys_v2 import home_notices, service, wakeups
-    assert "_ed.CURRENT_TURN.set((turn_msg_id, str(text or \"\")))" in inspect.getsource(service.ask)
+    assert "_ed.CURRENT_TURN.set((turn_msg_id, str(text or \"\")))" in inspect.getsource(service._ask_turn)
     assert "_ed.CURRENT_TURN.set(None)" in inspect.getsource(wakeups) and "_ed.CURRENT_TURN.set(None)" in inspect.getsource(home_notices)
 
 

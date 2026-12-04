@@ -462,7 +462,7 @@ def test_service_ai_writer_inventory():
     visit(ast.parse(Path(service.__file__).read_text()))
     assert found == Counter({
         ('_direct_device_seed', 'AIMessage'): 1,  # synthetic home-control call, no outside reader
-        ('ask', 'AIMessage'): 2,  # fixed refusal when chat has no action graph
+        ('_ask_turn', 'AIMessage'): 2,  # #209: ask()'s body;  # fixed refusal when chat has no action graph
         ('_chat_turn', 'AIMessage'): 2,  # chat-only audio/record-claim corrections
         ('_mark_earlier_belief', 'AIMessage'): 1,  # rebuild preserves all kwargs
         ('_action_reply', 'AIMessage'): 1,  # shared provenance constructor
