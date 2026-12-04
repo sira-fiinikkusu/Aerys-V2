@@ -1,0 +1,327 @@
+"""#296 (Chris 2026-12-04 14:42 "both A and B sounds great"): her rooms' temperature, humidity and light.
+A: a short block on his private turns (his settled room + anything outside its own usual range).
+B: one desk note when a room stays clearly off for an hour, under the rain heads-up's rules."""
+import json
+import threading
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from aerys_v2 import climate_watch as cw
+from aerys_v2.config import Settings
+from aerys_v2.factory import PresenceSnapshot, presence_block, presence_fn_for, set_owner_id
+from aerys_v2.services import room_climate as rc
+from aerys_v2.services.presence import format_presence
+
+OWNER = "6e6bcbed-0000-0000-0000-000000000000"
+PRIVATE = {"user_id": OWNER, "privacy_context": "private"}
+NOW = datetime(2026, 12, 4, 19, 0, tzinfo=timezone.utc)          # 14:00 Eastern
+
+
+@pytest.fixture(autouse=True)
+def _owner():
+    set_owner_id(OWNER)
+    yield
+    set_owner_id(None)
+
+
+def settings(**kw):
+    return Settings(_env_file=None, anthropic_api_key="x", ha_token="ha-tok", **kw)
+
+
+# --- the rooms and the one call ------------------------------------------------------------------------------------
+
+def test_rooms_parse_and_survive_typos():
+    assert rc.parse_climate_rooms("") == rc.DEFAULT_CLIMATE_ROOMS
+    assert rc.parse_climate_rooms(" Den = sensor.den_air , junk, x=binary_sensor.y ") == {"den": "sensor.den_air"}
+    assert rc.parse_climate_rooms("junk,=x") == rc.DEFAULT_CLIMATE_ROOMS        # never an empty map
+    assert "sunroom (second sensor)" in rc.DEFAULT_CLIMATE_ROOMS              # two sensors in the sunroom
+
+
+def test_the_template_carries_every_room_by_position_and_no_room_name():
+    rooms = {"office": "sensor.a", "living room": "sensor.b"}
+    expr = rc.template_expr(rooms)
+    assert "states('sensor.a_temperature')" in expr and "states('sensor.b_illuminance')" in expr
+    assert "office" not in expr and "living" not in expr
+
+
+def test_readings_parse_and_unavailable_is_nothing():
+    rooms = {"office": "sensor.a", "garage": "sensor.b", "den": "sensor.c"}
+    got = rc.parse_readings([["80.42", "56.1", "10", "°F"], ["unavailable", "unknown", None, None],
+                             ["71", "nan", "x", "°C"]], rooms)
+    assert got["office"] == rc.Reading(80.42, 56.1, 10.0, "°F")
+    assert "garage" not in got                                   # nothing known: no room
+    assert got["den"] == rc.Reading(71.0, None, None, "°C")
+    assert rc.parse_readings([["1", "2", "3", "°F"]], rooms) == {}          # wrong length: nothing
+    assert rc.parse_readings("garbage", rooms) == {}
+
+
+# --- the usual range ------------------------------------------------------------------------------------------------
+
+def series(start, steps, value_at, step=timedelta(minutes=5)):
+    return [(start + i * step, value_at(i)) for i in range(steps)]
+
+
+def test_usual_is_time_weighted_not_event_weighted():
+    """A quiet sensor sat at 70 for a week; in the last 40 minutes it chattered at 90 every minute. Counting rows, 90
+    would be the median; counting time, it is under 1% of the week and not 'usual' at all."""
+    quiet = [(NOW - timedelta(days=7), 70.0)]
+    chatty = series(NOW - timedelta(minutes=40), 40, lambda i: 90.0 + (i % 2) * 0.1, timedelta(minutes=1))
+    rows_say = sorted(v for _, v in quiet + chatty)[len(quiet + chatty) // 2]
+    usual = rc.usual_from(quiet + chatty, "temperature", NOW)
+    assert rows_say >= 90
+    assert usual == rc.Usual(68.0, 72.0) and usual.off(90.0) == "high"
+
+
+def test_under_three_days_or_mostly_unavailable_claims_no_usual():
+    assert rc.usual_from([(NOW - timedelta(days=2), 70.0)], "temperature", NOW) is None
+    assert rc.usual_from([(NOW - timedelta(days=6), None)], "temperature", NOW) is None
+    assert rc.usual_from([], "humidity", NOW) is None
+
+
+def test_the_band_is_the_rooms_own_percentiles_widened():
+    pts = series(NOW - timedelta(days=7), 7 * 288, lambda i: 70.0 + (i % 288) / 288 * 10)   # 70..80 every day
+    usual = rc.usual_from(pts, "temperature", NOW)
+    assert 67.5 <= usual.lo <= 68.5 and 81.5 <= usual.hi <= 82.5
+    assert usual.off(83) == "high" and usual.off(67) == "low" and usual.off(75) is None
+    hum = rc.usual_from([(p[0], 60 + (p[1] - 70)) for p in pts], "humidity", NOW)
+    assert hum.lo < 56 and hum.hi > 74                              # the 5-point margin
+
+
+def test_history_url_always_carries_end_time():
+    url = rc.history_url("http://ha:8123/", ["sensor.a_temperature"], NOW - timedelta(days=7), NOW)
+    assert url.startswith("http://ha:8123/api/history/period/") and "end_time=" in url
+    assert "minimal_response" in url and "no_attributes" in url
+
+
+def test_history_parses_change_events():
+    payload = [[{"entity_id": "sensor.a_temperature", "state": "70.1", "last_changed": "2026-12-01T00:00:00+00:00"},
+                {"state": "unavailable", "last_changed": "2026-12-01T01:00:00+00:00"}],
+               [{"entity_id": "sensor.not_asked", "state": "1", "last_changed": "2026-12-01T00:00:00+00:00"}]]
+    got = rc.parse_history(payload, {"sensor.a_temperature"})
+    assert list(got) == ["sensor.a_temperature"] and got["sensor.a_temperature"][1][1] is None
+
+
+# --- the cache: never a fetch on the turn ---------------------------------------------------------------------------
+
+def test_baselines_answer_at_once_and_refresh_in_the_background():
+    gate, calls = threading.Event(), []
+
+    def fetch(now):
+        calls.append(now)
+        gate.wait(5)
+        return {("office", "temperature"): rc.Usual(70, 80)}
+
+    clock = [NOW]
+    cache = rc.Baselines(fetch, clock=lambda: clock[0])
+    assert cache.get() == {}                       # answered without waiting for the slow fetch
+    assert cache.get() == {}                       # and only ONE refresh runs at a time
+    gate.set()
+    for _ in range(100):
+        if cache.get():
+            break
+        threading.Event().wait(0.02)
+    assert cache.get() == {("office", "temperature"): rc.Usual(70, 80)} and len(calls) == 1
+    clock[0] = NOW + rc.REFRESH - timedelta(minutes=1)
+    cache.get()
+    assert len(calls) == 1                         # not stale yet
+
+
+def test_a_failed_or_empty_refresh_keeps_what_it_had_and_retries_soon():
+    answers = [{("office", "temperature"): rc.Usual(70, 80)}, {}, RuntimeError("ha down")]
+
+    def fetch(now):
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    clock = [NOW]
+    cache = rc.Baselines(fetch, clock=lambda: clock[0])
+    assert cache.refresh_now()
+    clock[0] += rc.REFRESH
+    assert cache.refresh_now() == {("office", "temperature"): rc.Usual(70, 80)}     # an empty answer keeps it
+    assert cache._next_at == clock[0] + rc.RETRY
+    clock[0] += rc.RETRY
+    assert cache.refresh_now() == {("office", "temperature"): rc.Usual(70, 80)}     # so does a failure
+
+
+# --- A: her turn ----------------------------------------------------------------------------------------------------
+
+READINGS = {"office": rc.Reading(80.4, 56.1, 10.0), "kitchen": rc.Reading(87.1, 63.0, 120.0),
+            "bedroom": rc.Reading(73.8, 65.5, 0.0)}
+USUAL = {("office", "temperature"): rc.Usual(73.4, 86.4), ("office", "humidity"): rc.Usual(44.5, 81.6),
+         ("kitchen", "temperature"): rc.Usual(67.3, 82.6), ("kitchen", "humidity"): rc.Usual(49, 90),
+         ("bedroom", "temperature"): rc.Usual(68, 81)}
+
+
+def test_his_room_and_anything_off():
+    text = rc.format_climate(READINGS, USUAL, "Office")
+    assert "The office, where his phone has settled: 80°F, usual for it; 56% humidity, usual for it; light dim" in text
+    assert "The kitchen is at 87°F, above its usual 67-83°F." in text
+    assert "bedroom" not in text                   # in range and not his room: not mentioned
+    assert "Background only" in text and "never as a report" in text
+
+
+def test_nothing_to_say_is_silence():
+    calm = {"bedroom": rc.Reading(73.8, 65.5, 0.0)}
+    assert rc.format_climate(calm, USUAL, None) == ""
+    assert rc.format_climate({}, USUAL, "office") == ""
+    # no usual range yet: his room's readings, without any "usual" claim
+    text = rc.format_climate(READINGS, {}, "office")
+    assert "80°F; 56% humidity; light dim (10 lx)" in text and "usual" not in text.split("\n", 1)[1]
+
+
+def snapshot(home="home", room="Office", climate=(READINGS, USUAL)):
+    return PresenceSnapshot(["office"], whereabouts=(home, room), climate=climate)
+
+
+def test_the_block_rides_presence_inside_its_fence():
+    text = presence_block(PRIVATE, lambda: snapshot())
+    assert "[House presence]" in text and "The office, where his phone has settled" in text
+    assert "The kitchen is at 87°F" in text
+    assert presence_block({**PRIVATE, "privacy_context": "public"}, lambda: snapshot()) == ""
+    assert presence_block({"user_id": "guest", "privacy_context": "private"}, lambda: snapshot()) == ""
+    assert presence_block({"user_id": OWNER}, lambda: snapshot()) == ""
+
+
+def test_voice_and_away_name_no_room_of_his_but_still_say_what_is_off():
+    voice = presence_block({**PRIVATE, "voice": True}, lambda: snapshot())
+    assert "where his phone has settled" not in voice and "The kitchen is at 87°F" in voice
+    away = presence_block(PRIVATE, lambda: snapshot(home="not_home"))
+    assert "where his phone has settled" not in away and "The kitchen is at 87°F" in away
+
+
+def test_without_climate_the_block_is_byte_identical_to_before():
+    plain = PresenceSnapshot(["office"], whereabouts=("home", "Office"))
+    before = format_presence(plain, None, whereabouts=("home", "Office"), city={}, local_zone=None)
+    assert presence_block(PRIVATE, lambda: plain) == before
+    assert presence_block(PRIVATE, lambda: snapshot(climate=None)) == before
+    assert presence_block(PRIVATE, lambda: snapshot(climate="garbage")) == before     # a bad value costs nothing
+
+
+_REAL_CLIENT = httpx.Client
+
+
+def _capture(monkeypatch, body):
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content)["template"])
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: _REAL_CLIENT(transport=httpx.MockTransport(handler), **kw))
+    return sent
+
+
+def test_off_leaves_the_one_call_untouched_and_on_adds_the_rooms(monkeypatch):
+    body = {"rooms": ["office"], "person": "home", "room": "Office", "city": {}, "local_zone": {}, "geocoded_state": ""}
+    sent = _capture(monkeypatch, body)
+    off = presence_fn_for(settings(presence_context=True))()
+    assert "_temperature" not in sent[-1] and "'climate'" not in sent[-1] and off.climate is None
+    rooms = {"office": "sensor.a"}
+    monkeypatch.setattr(rc, "shared_baselines", lambda base, token, r: SimpleNamespace(get=lambda: USUAL))
+    sent = _capture(monkeypatch, {**body, "climate": [["80.4", "56.1", "10", "°F"]]})
+    on = presence_fn_for(settings(presence_context=True, room_climate=True, room_climate_rooms="office=sensor.a"))()
+    assert "'climate': [[states('sensor.a_temperature')" in sent[-1] and sent[-1].endswith("} | to_json }}")
+    assert on.climate[0] == {"office": rc.Reading(80.4, 56.1, 10.0)} and on.climate[1] is USUAL
+    assert rooms                                    # the spec's own room, not the defaults
+    # HA answers without the climate list (or garbage): presence still works, without climate
+    _capture(monkeypatch, body)
+    still = presence_fn_for(settings(presence_context=True, room_climate=True))()
+    assert list(still) == ["office"] and still.climate is None
+
+
+def test_room_climate_needs_presence():
+    assert presence_fn_for(settings(room_climate=True)) is None
+
+
+# --- B: the watcher -------------------------------------------------------------------------------------------------
+
+class Desk:
+    def __init__(self, fail=False):
+        self.sent, self.fail = [], fail
+
+    def __call__(self, spoken, detail, key):
+        if self.fail:
+            raise RuntimeError("nas blink")
+        self.sent.append((spoken, detail, key))
+        return "sent"
+
+
+def watcher(points, usual=None, now=NOW, desk=None):
+    usual = usual if usual is not None else {("kitchen", "temperature"): rc.Usual(67.3, 82.6)}
+    desk = desk or Desk()
+    w = cw.ClimateWatcher(rooms={"kitchen": "sensor.k", "sunroom (second sensor)": "sensor.s2"},
+                          baselines=SimpleNamespace(get=lambda: usual),
+                          history=lambda entities, start, end: points, reach=desk, clock=lambda: now)
+    return w, desk
+
+
+def hot_for(minutes, value=87.1, now=NOW):
+    return {"sensor.k_temperature": [(now - timedelta(minutes=minutes), value)] if minutes else []}
+
+
+def test_an_hour_clearly_off_raises_one_note_through_the_desk():
+    w, desk = watcher(hot_for(70))
+    keys = w.tick()
+    assert keys == ["climate:kitchen:temperature:high:2026-12-04"]
+    spoken, detail, key = desk.sent[0]
+    assert spoken == "The kitchen has been at 87 degrees for the past hour, above its usual 67 to 83."
+    assert "°" not in spoken and "67-83°F" in detail and "own last 7 days" in detail
+    assert w.tick() == [] and len(desk.sent) == 1              # once per room, reading, direction and day
+
+
+def test_a_short_excursion_or_a_gap_says_nothing():
+    assert watcher(hot_for(40))[0].tick() == []                # 40 minutes is not "a while"
+    gap = {"sensor.k_temperature": [(NOW - timedelta(minutes=70), 87.0), (NOW - timedelta(minutes=30), None),
+                                    (NOW - timedelta(minutes=20), 87.0)]}
+    assert watcher(gap)[0].tick() == []                        # unavailable inside the hour: not proven
+    dip = {"sensor.k_temperature": [(NOW - timedelta(minutes=70), 87.0), (NOW - timedelta(minutes=30), 75.0),
+                                    (NOW - timedelta(minutes=25), 87.0)]}
+    assert watcher(dip)[0].tick() == []                        # back in range inside the hour: not sustained
+
+
+def test_the_rain_heads_up_window():
+    late = datetime(2026, 12, 5, 3, 30, tzinfo=timezone.utc)              # 22:30 Eastern
+    early = datetime(2026, 12, 4, 11, 55, tzinfo=timezone.utc)            # 06:55 Eastern
+    seven = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)             # 07:00 Eastern
+    assert watcher(hot_for(70, now=late), now=late)[0].tick() == []
+    assert watcher(hot_for(70, now=early), now=early)[0].tick() == []
+    assert watcher(hot_for(70, now=seven), now=seven)[0].tick() == ["climate:kitchen:temperature:high:2026-12-04"]
+
+
+def test_no_usual_range_yet_means_no_notes():
+    assert watcher(hot_for(70), usual={})[0].tick() == []
+
+
+def test_the_second_sunroom_sensor_speaks_as_the_sunroom():
+    usual = {("sunroom (second sensor)", "humidity"): rc.Usual(50, 80)}
+    points = {"sensor.s2_humidity": [(NOW - timedelta(minutes=90), 30.0)]}
+    w, desk = watcher(points, usual=usual)
+    assert w.tick() == ["climate:sunroom:humidity:low:2026-12-04"]
+    assert desk.sent[0][0] == "The sunroom has been at 30 percent humidity for the past hour, below its usual 50 to 80 percent."
+
+
+def test_a_desk_failure_is_logged_not_raised_and_not_retried_every_tick():
+    w, desk = watcher(hot_for(70), desk=Desk(fail=True))
+    assert w.tick() == ["climate:kitchen:temperature:high:2026-12-04"]
+    assert w.tick() == []
+
+
+def test_the_desk_gets_a_routine_note_from_room_climate():
+    got = []
+    reach = cw.desk_reach(SimpleNamespace(reach_out=lambda event: got.append(event) or "queued"))
+    assert reach("spoken", "detail", "climate:k") == "queued"
+    e = got[0]
+    assert (e.source, e.topic, e.urgency, e.dedupe_key, e.owed, e.brief) == (
+        "room_climate", "home", "routine", "climate:k", False, False)
+
+
+def test_the_watcher_is_off_unless_armed():
+    assert cw.start_climate_watch(settings(), desk=object()) is None
+    assert cw.start_climate_watch(settings(room_climate_nudges=True), desk=None) is None
+    assert cw.start_climate_watch(Settings(_env_file=None, anthropic_api_key="x", room_climate_nudges=True),
+                                  desk=object()) is None

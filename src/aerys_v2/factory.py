@@ -2405,7 +2405,8 @@ def _action_prompt_builder(
             # Failed HA reads have neither rooms nor these fields; retry those.
             cache_if=lambda value: bool(value or getattr(value, "whereabouts", None)
                                        or getattr(value, "city", None)
-                                       or getattr(value, "local_zone", None)),
+                                       or getattr(value, "local_zone", None)
+                                       or getattr(value, "climate", None)),
         ))
         # What this satellite has heard lately — owner's voice turns only; the helper
         # owns that fence (Chris asked for it and asked that guests not get it).
@@ -3531,6 +3532,16 @@ def presence_fn_for(settings: Settings):
     ) + "] | select | list, 'person': " + (f"states('{person}')" if person else "''") + ", 'room': " + (
         f"states('{settled}')" if settled else "''") + ", 'city': " + city_expr + ", 'local_zone': " + zone_expr + ", 'geocoded_state': " + (
         f"states({geocoded!r})" if geocoded else "''") + "} | to_json }}"
+    # #296 A: the rooms' temperature, humidity and light ride this SAME call (a list in the rooms' order, so no room
+    # name enters the template). Off = the template byte-identical to before.
+    climate_rooms, baselines = None, None
+    if settings.room_climate:
+        from aerys_v2.services import room_climate
+
+        climate_rooms = room_climate.parse_climate_rooms(settings.room_climate_rooms)
+        baselines = room_climate.shared_baselines(base, token, climate_rooms)
+        template = template[:-len("} | to_json }}")] + ", 'climate': " + room_climate.template_expr(
+            climate_rooms) + "} | to_json }}"
 
     def occupied() -> PresenceSnapshot:
         try:
@@ -3559,8 +3570,18 @@ def presence_fn_for(settings: Settings):
             if (tz_entity and person and home not in ("", "home", "unknown", "unavailable")
                     and isinstance(zone_data, dict)):
                 local_zone = parse_local_zone(zone_data.get("utc_offset"), zone_data.get("name"))
+            climate = None
+            if climate_rooms is not None:
+                try:
+                    from aerys_v2.services.room_climate import parse_readings
+
+                    readings = parse_readings(data.get("climate"), climate_rooms)
+                    # The cache never fetches here: a stale one starts a background refresh and answers as it is.
+                    climate = (readings, baselines.get()) if readings else None
+                except Exception:
+                    log.debug("room climate read failed — presence goes on without it", exc_info=True)
             return PresenceSnapshot(occupied, whereabouts=(home, room) if person else None,
-                                    city=city, local_zone=local_zone)
+                                    city=city, local_zone=local_zone, climate=climate)
         except Exception:
             log.debug("presence read failed — no presence block this turn")
             return PresenceSnapshot([])
@@ -3572,11 +3593,12 @@ class PresenceSnapshot(list):
     """The occupied rooms (still a list, for every existing caller), plus Chris's
     whereabouts (person state, settled phone room) and filtered city when configured."""
 
-    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None):
+    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None, climate=None):
         super().__init__(rooms)
         self.whereabouts = whereabouts
         self.city = city or {}
         self.local_zone = local_zone
+        self.climate = climate          # #296: (readings, usual ranges) or None
 
 
 def voice_room_fn_for(settings: Settings):
@@ -3681,11 +3703,32 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None) 
             holder = TRAVEL_ZONE.get()
             if holder is not None:
                 holder["zone"] = local_zone
-        return format_presence(snapshot, spoken_from, whereabouts=whereabouts,
-                               city=None if identity.get("voice") else getattr(snapshot, "city", None),
-                               local_zone=local_zone)
+        block = format_presence(snapshot, spoken_from, whereabouts=whereabouts,
+                                city=None if identity.get("voice") else getattr(snapshot, "city", None),
+                                local_zone=local_zone)
+        climate = _climate_lines(getattr(snapshot, "climate", None), whereabouts)
+        return "\n".join(part for part in (block, climate) if part)
     except Exception:
         log.debug("presence block failed — omitted", exc_info=True)
+        return ""
+
+
+def _climate_lines(climate, whereabouts) -> str:
+    """#296 A, inside presence_block's owner-and-private fence. "His room" is his phone's settled room, and only
+    while he is home (away, the settled sensor keeps the last room he was in). On a voice turn presence drops that
+    room (the satellite is where he is), so he gets only the rooms that are out of their usual range."""
+    if not climate:
+        return ""
+    try:
+        from aerys_v2.services.room_climate import format_climate
+
+        readings, baselines = climate
+        his_room = None
+        if whereabouts and whereabouts[0] == "home" and isinstance(whereabouts[1], str):
+            his_room = whereabouts[1]
+        return format_climate(readings, baselines or {}, his_room)
+    except Exception:
+        log.debug("room climate block failed — omitted", exc_info=True)
         return ""
 
 

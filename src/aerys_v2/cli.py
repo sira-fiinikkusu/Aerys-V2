@@ -411,6 +411,12 @@ def main() -> None:
 
             if start_storm_watch(settings, desk=reach_desk) is not None:
                 log.info("storm watch armed | alerts=10m outlook=6h")
+            # #296 B (Chris 12/04 14:42): a room clearly off for an hour -> one desk note, 07:00-22:00. Same
+            # one-daemon, --serve-only doctrine; None unless ROOM_CLIMATE_NUDGES and the desk are both there.
+            from aerys_v2.climate_watch import start_climate_watch
+
+            if start_climate_watch(settings, desk=reach_desk) is not None:
+                log.info("room climate watch armed | every 10m, 07-22")
             # Kael check-ins (owner ask 2026-10-12): the recurring jobs that tap Kael.
             # Same one-daemon, --serve-only doctrine: the transports must not each tap.
             from aerys_v2.checkins import start_checkins

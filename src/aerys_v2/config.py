@@ -376,6 +376,13 @@ class Settings(BaseSettings):
     # says whether the block exists at all.
     presence_context: bool = False
     presence_rooms: str = ""  # 'office=binary_sensor.x,...'; empty = presence.DEFAULT_ROOMS
+    # #296 (Chris 2026-12-04 14:42 "both A and B"): her rooms' temperature, humidity and light. A = a short block on
+    # the owner's private turns (his settled room + any room outside its own usual range), carried in presence's one
+    # HA call and inside presence_block's fence, so it needs presence_context too. B = the watcher: one desk note when
+    # a room stays clearly off for an hour, 07:00-22:00. Both ship dark; the go line turns them on.
+    room_climate: bool = False
+    room_climate_nudges: bool = False
+    room_climate_rooms: str = ""  # 'office=sensor.emotion_air_office,...' (entity PREFIXES); empty = the defaults
     # Chris's whereabouts (approved 2026-10-03 after the BLE soak): his HA person and his
     # phone's settled room. Empty = no whereabouts line; read in presence's one HA call.
     presence_person_entity: str = "person.chris"
