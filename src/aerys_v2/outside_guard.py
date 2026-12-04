@@ -421,8 +421,8 @@ def _g3_before(request, gate, basis):
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
     mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
-    human = next((m for m in reversed(request.state['messages']) if isinstance(m, HumanMessage)), None)
-    human_id = str(getattr(human, 'id', '') or '')
+    turn = ed.CURRENT_TURN.get()                    # (his turn's id, his words), set by the service
+    human_id = str(turn[0]) if turn else ''
     if name == 'draft_email':
         return ('draft', drafts, thread, mail, human_id, basis) if drafts is not None else None
     if basis != CLEAN_TURN:
@@ -441,7 +441,7 @@ def _g3_before(request, gate, basis):
         return ('refuse', _refusal(request, ed.TOO_OLD))
     if state != 'shown':
         return ('refuse', _refusal(request, ed.ALREADY))
-    if not human_id or human_id == shown_before or not ed.plain_yes(_g3_text(human)):
+    if not turn or not human_id or human_id == shown_before or not ed.plain_yes(str(turn[1] or '')):
         return ('refuse', _refusal(request, ed.NO_YES))
     try:
         claimed = drafts.claim(draft_id, thread)

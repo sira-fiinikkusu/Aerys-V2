@@ -1351,6 +1351,8 @@ def _one_turn(graph, config: dict, seed: str) -> TurnResult:
 
     # The per-turn markers ask() sets: none of his words in this turn, a fresh location fence.
     CURRENT_TURN_TEXT.set("")
+    from aerys_v2 import email_drafts as _ed
+    _ed.CURRENT_TURN.set(None)                     # G3: no turn of his here
     LOCATION_TURN.set(set())
     TRAVEL_ZONE.set({})
     result, _ = _run_action_gated(graph, [HumanMessage(content=seed)], config)
