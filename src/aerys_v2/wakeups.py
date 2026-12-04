@@ -770,7 +770,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
           like "*/15 20-23 * * *" (every 15 minutes, 8 to 11:59 PM). At least 5 minutes between runs.
         until: when it ends at the latest (Eastern ISO); default 7 days from now, at most 90.
         id: which wake-up, for every action but add and list (list shows the ids).
-        message_to, message: for add, when HE asks you to message someone at that time ("remind Megan at
+        message_to, message: for add, when HE asks you to message someone at that time ("remind Sam at
           2"): who (as for send_message) and the exact words. His ask is the approval, so at its time
           those words go to that person without his tap. Only for his own ask; anything you decide to
           send from a wake-up on your own still waits for his tap.

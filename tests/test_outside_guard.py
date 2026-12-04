@@ -463,7 +463,7 @@ def test_strong_voice_readonly_shortcut_needs_tap_after_outside_text():
 
 
 def test_a_household_members_own_request_is_not_outside_text():
-    # D19 vs D28 (Kael's review): Megan's own typed or clear-voice request is hers, not outside text;
+    # D19 vs D28 (Kael's review): a household member's own typed or clear-voice request is hers, not outside text;
     # a voice the recognizer wasn't sure of still is.
     from aerys_v2.outside_guard import origin_sources
     owner, member = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"

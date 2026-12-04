@@ -3,7 +3,7 @@
 The week before: 3 of 9 clips answered as a guest came 16-30 s after him on the same satellite ("Hold off
 on the diagram.", "Stop.", "Thank you."), and all three were him. A clip the recognizer calls unknown, on a
 device that heard him within voice_owner_carry_s, is his turn by default only (the unsure band: answered as
-his, memory never takes it, the hands gate treats it as an unsure voice). A named voice (Megan's print) is
+his, memory never takes it, the hands gate treats it as an unsure voice). A named voice (another member's print) is
 never carried onto him, and a carried clip never extends the window. Placeholder ids and text only."""
 
 from __future__ import annotations
