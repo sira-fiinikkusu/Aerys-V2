@@ -174,3 +174,60 @@ def test_triage_memory_reports_the_row_it_wrote(existing, expected_action):
                            outcome=outcome)
     assert action == expected_action
     assert outcome.get("id") == ("row-new" if expected_action == "insert" else "row-9")
+
+
+# --- Codex on 15bd1f1: an ended run never replaces or shows the current line ------------------------------------
+
+def test_a_late_note_from_an_ended_run_never_replaces_the_current_line():
+    store = hp.MemoryProgressStore()
+    store.put(hp.parse_progress(note(run="run-2", line="the run now on this thread")), OWNER, NOW)
+    store.ended.add("run-1")
+    store.put(hp.parse_progress(note(run="run-1", line="late, from the old run")), OWNER, NOW + timedelta(seconds=5))
+    assert [r.line for r in store.running_for(OWNER, NOW)] == ["the run now on this thread"]
+
+
+def test_the_postgres_put_is_gated_on_the_runs_own_end_notice():
+    asked = []
+
+    class Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None):
+            asked.append((sql, params))
+        def commit(self): pass
+
+    store = hp.PostgresProgressStore("unused")
+    store._connect = lambda: Conn()
+    store.put(hp.parse_progress(note()), OWNER, NOW)
+    sql, params = asked[-1]
+    assert "WHERE NOT EXISTS (SELECT 1 FROM v2_home_notices n WHERE n.run_id = %(run_id)s" in sql
+    assert set(params["ended"]) == set(hp.RUN_ENDED) and "progress" not in params["ended"]
+
+
+def test_the_desktop_never_shows_an_ended_runs_line():
+    asked = []
+
+    class Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def transaction(self):
+            class T:
+                def __enter__(s): return s
+                def __exit__(s, *a): return False
+            return T()
+        def execute(self, sql, args=()):
+            asked.append((sql, args))
+            if "v2_home_tasks" in sql:
+                rows = [("t1", "running", (NOW - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"), None, NOW,
+                         OWNER)]
+            elif "FROM v2_home_notices" in sql and "v2_home_progress" not in sql:
+                rows = []
+            elif "v2_home_progress" in sql:
+                rows = []
+            else:
+                rows = 0
+            return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: (rows,))
+
+    PostgresSignalSource("unused", OWNER, connect=lambda: Conn()).read(NOW)
+    sql, args = next(a for a in asked if "v2_home_progress" in a[0])
+    assert "NOT EXISTS" in sql and "n.run_id = p.run_id" in sql and set(args[2]) == set(hp.RUN_ENDED)

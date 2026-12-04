@@ -73,6 +73,8 @@ class MemoryProgressStore:
 
     def put(self, fields: dict, person_id: str, now: datetime) -> None:
         with self._lock:
+            if fields["run_id"] in self.ended:
+                return                      # an ended run never replaces the line (as the Postgres store)
             self.rows[fields["thread_id"]] = Progress(person_id=person_id, updated_at=now, **fields)
 
     def running_for(self, person_id: str, now: datetime) -> list[Progress]:
@@ -87,9 +89,13 @@ class MemoryProgressStore:
         return sorted(rows, key=lambda r: r.updated_at, reverse=True)
 
 
+# A run that has already ended (its terminal notice is in) never writes: a delayed progress note from it must not
+# replace the line of the run now on that thread (Codex on 15bd1f1). Her task record carries no run id, so the run's
+# own end notice is the authority; the same NOT EXISTS gates both the insert and the update.
 _PUT_SQL = """\
 INSERT INTO v2_home_progress (thread_id, run_id, person_id, line, done, total, blocked, updated_at)
-VALUES (%(thread_id)s, %(run_id)s, %(person_id)s, %(line)s, %(done)s, %(total)s, %(blocked)s, %(now)s)
+SELECT %(thread_id)s, %(run_id)s, %(person_id)s, %(line)s, %(done)s, %(total)s, %(blocked)s, %(now)s
+WHERE NOT EXISTS (SELECT 1 FROM v2_home_notices n WHERE n.run_id = %(run_id)s AND n.status = ANY(%(ended)s))
 ON CONFLICT (thread_id) DO UPDATE SET run_id = EXCLUDED.run_id, person_id = EXCLUDED.person_id, line = EXCLUDED.line,
   done = EXCLUDED.done, total = EXCLUDED.total, blocked = EXCLUDED.blocked, updated_at = EXCLUDED.updated_at
 """
@@ -117,7 +123,7 @@ class PostgresProgressStore:
 
     def put(self, fields: dict, person_id: str, now: datetime) -> None:
         with self._connect() as conn:
-            conn.execute(_PUT_SQL, {**fields, "person_id": person_id, "now": now})
+            conn.execute(_PUT_SQL, {**fields, "person_id": person_id, "now": now, "ended": list(RUN_ENDED)})
             conn.commit()
 
     def _read(self, person_id: str | None, now: datetime, limit: int) -> list[Progress]:

@@ -230,11 +230,15 @@ class PostgresSignalSource:
                 # #276 part 3, read last and on its own: a missing table (before migration 036) or a slow read never
                 # costs the counts.
                 try:
+                    from aerys_v2.home_progress import RUN_ENDED
+
                     with conn.transaction():        # a savepoint: its failure rolls back only itself
                         found = conn.execute(
-                            "SELECT thread_id, line, done, total FROM v2_home_progress WHERE thread_id = ANY(%s) "
-                            "AND updated_at > %s",
-                            (sorted({j.thread_id for j in jobs}), now - PROGRESS_FRESH)).fetchall()
+                            "SELECT p.thread_id, p.line, p.done, p.total FROM v2_home_progress p "
+                            "WHERE p.thread_id = ANY(%s) AND p.updated_at > %s AND NOT EXISTS (SELECT 1 FROM "
+                            "v2_home_notices n WHERE n.run_id = p.run_id AND n.status = ANY(%s))",
+                            # an ended run's line never shows under a resumed job (Codex on 15bd1f1)
+                            (sorted({j.thread_id for j in jobs}), now - PROGRESS_FRESH, list(RUN_ENDED))).fetchall()
                     progress = {str(r[0]): (str(r[1]), int(r[2] or 0), int(r[3] or 0)) for r in found}
                 except Exception as e:  # noqa: BLE001
                     log.debug("desk signals: no progress lines (%s)", type(e).__name__)
