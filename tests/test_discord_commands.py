@@ -364,3 +364,46 @@ def test_set_profile_name_never_interpolates_the_name():
     set_profile_name(conn, PERSON, name)
     for sql, _params in conn.calls:
         assert name not in sql
+
+
+# --- the secret guard on Kael's and Chris's own doors (#257, ruled 12/03 19:49) -------------------
+# /aerys-tell and /aerys-correct wrote straight to memory, past the guard remember() has. A key or a
+# card number said here must leave NO row and NO audit entry (the audit keeps the words too).
+
+_KEYISH = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"           # 36 mixed characters, no meaning (as test_secret_guard)
+_SECRET_FACT = "my api password is " + _KEYISH
+
+
+def test_the_sample_is_one_the_guard_sees():
+    from aerys_v2.services.secret_guard import secret_kind
+    assert secret_kind(_SECRET_FACT)
+
+
+def test_tell_refuses_a_secret_and_writes_nothing():
+    from aerys_v2.services.secret_guard import SECRET_REFUSAL
+    conn = FakeConn()
+    seen = []
+    reply = tell(conn, PERSON, _SECRET_FACT, lambda t: seen.append(t) or [0.1], "private")
+    assert reply == SECRET_REFUSAL
+    assert conn.calls == [] and seen == []          # not even embedded: the words never leave
+
+
+def test_correct_refuses_a_secret_value_and_writes_nothing():
+    from aerys_v2.services.secret_guard import SECRET_REFUSAL
+    conn = FakeConn()
+    reply = correct(conn, PERSON, "wifi", _SECRET_FACT, embedder)
+    assert reply == SECRET_REFUSAL
+    assert conn.calls == []
+
+
+def test_correct_refuses_a_secret_in_the_search_too():
+    from aerys_v2.services.secret_guard import SECRET_REFUSAL
+    conn = FakeConn()
+    assert correct(conn, PERSON, _SECRET_FACT, "something plain", embedder) == SECRET_REFUSAL
+    assert conn.calls == []
+
+
+def test_plain_tell_still_kept():
+    conn = FakeConn()
+    tell(conn, PERSON, "the router password lives on the sticker", embedder, "private")
+    assert conn.calls_containing("INSERT INTO memories")

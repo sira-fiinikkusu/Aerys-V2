@@ -178,3 +178,29 @@ def test_ask_route_unarmed_is_unchanged():
         headers={"Authorization": "Bearer sekrit"},
     )
     assert r.status_code == 200 and r.json()["reply"] == "ok"
+
+
+# --- the secret guard (#257, ruled 12/03 19:49): a key in either side of a Kael exchange is not kept ---
+
+_KEYISH = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+
+
+def test_a_secret_on_kaels_side_writes_nothing():
+    log: list = []
+    write = writer_with(log)
+    write("kael:checkin", "the bridge token is " + _KEYISH + ", keep it handy", "got it, holding onto that")
+    assert log == []
+
+
+def test_a_secret_in_her_reply_writes_nothing():
+    log: list = []
+    write = writer_with(log)
+    write("kael:checkin", "what was that key again?", "it was api_key=" + _KEYISH + " last I saw")
+    assert log == []
+
+
+def test_a_plain_exchange_is_still_kept():
+    log: list = []
+    write = writer_with(log)
+    write("kael:checkin", "the password prompt is drawn", "nice, I want to see it")
+    assert log and log[-1] == ("commit", None)
