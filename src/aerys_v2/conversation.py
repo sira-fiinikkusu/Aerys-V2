@@ -121,8 +121,16 @@ def parse_cue(text) -> str | None:
     # "CUE: QUIET" (or none / nothing) is her saying there is no cue, not a cue to show (12/05 replay)
     if cue.strip(" .!-—*\"'").lower() in {"quiet", "none", "nothing", "no cue", "n/a", ""}:
         return None
-    if len(cue) > CUE_MAX:  # cut on a word, marked, never mid-word (12/05 replay)
-        cue = cue[:CUE_MAX - 1].rsplit(" ", 1)[0].rstrip(" ,;:(") + "…"
+    if len(cue) > CUE_MAX:  # whole words only, marked; never mid-word (12/05 replay; Codex r6)
+        kept = ""
+        for word in cue.split(" "):
+            nxt = f"{kept} {word}" if kept else word
+            if len(nxt) > CUE_MAX - 1:
+                break
+            kept = nxt
+        if not kept:
+            return None                               # not one whole word fits: no cue rather than a broken one
+        cue = kept.rstrip(" ,;:(") + "…"
     return cue or None
 
 

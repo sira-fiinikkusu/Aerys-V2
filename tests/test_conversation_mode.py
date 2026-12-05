@@ -29,11 +29,24 @@ def test_only_a_last_line_cue_counts():
         assert parse_cue("I looked.\n" + quiet) is None, quiet
     assert parse_cue("CUE: early\nthen more words") is None
     assert parse_cue("") is None
-    assert len(parse_cue("CUE: " + "x" * 400)) <= 160
+    assert parse_cue("CUE: " + "x" * 400) is None            # no whole word fits: no cue (Codex 12/05 r6)
     long = parse_cue("CUE: Vault (W39): HA moved from the Green to the M720q on Wed 9/23, down 19:33 to 21:49. "
                      "Zigbee restored from backup. (Green had a USB SSD boot issue in August, never fixed.)")
     assert len(long) <= 160 and long.endswith("…") and not long.endswith(" …")
     assert long[:-1] == long[:-1].rstrip() and "(Green had a USB SSD boot issue in" not in long[-5:]
+    # whatever the cut, every word kept is a whole word of the cue
+    import random
+    rng = random.Random(5)
+    for _ in range(300):
+        words = ["".join(rng.choice("abcdefg") for _ in range(rng.randint(1, 30))) for _ in range(rng.randint(1, 30))]
+        text = " ".join(words)
+        got = parse_cue("CUE: " + text)
+        if got is None:
+            assert all(len(w) > 159 for w in words[:1]) or not text
+            continue
+        assert len(got) <= 160
+        kept = got.rstrip("…").split()
+        assert kept == words[:len(kept)], (text, got)
 
 
 def _app(fn):
