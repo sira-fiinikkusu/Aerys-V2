@@ -118,7 +118,12 @@ def parse_cue(text) -> str | None:
     if not m:
         return None
     cue = " ".join(m.group(1).split())
-    return cue[:CUE_MAX] or None
+    # "CUE: QUIET" (or none / nothing) is her saying there is no cue, not a cue to show (12/05 replay)
+    if cue.strip(" .!-—*\"'").lower() in {"quiet", "none", "nothing", "no cue", "n/a", ""}:
+        return None
+    if len(cue) > CUE_MAX:  # cut on a word, marked, never mid-word (12/05 replay)
+        cue = cue[:CUE_MAX - 1].rsplit(" ", 1)[0].rstrip(" ,;:(") + "…"
+    return cue or None
 
 
 def cue_thread(session: str) -> str:

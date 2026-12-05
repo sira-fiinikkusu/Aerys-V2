@@ -25,9 +25,15 @@ def test_the_transcript_is_fenced_and_cannot_close_its_tag():
 def test_only_a_last_line_cue_counts():
     assert parse_cue("I looked.\nCUE: Garden notes: tomatoes went in Sunday") == "Garden notes: tomatoes went in Sunday"
     assert parse_cue("thinking\nQUIET") is None
+    for quiet in ("CUE: QUIET", "CUE: none", "CUE: Nothing.", "CUE: **QUIET**"):   # 12/05 replay: shown as a cue
+        assert parse_cue("I looked.\n" + quiet) is None, quiet
     assert parse_cue("CUE: early\nthen more words") is None
     assert parse_cue("") is None
-    assert len(parse_cue("CUE: " + "x" * 400)) == 160
+    assert len(parse_cue("CUE: " + "x" * 400)) <= 160
+    long = parse_cue("CUE: Vault (W39): HA moved from the Green to the M720q on Wed 9/23, down 19:33 to 21:49. "
+                     "Zigbee restored from backup. (Green had a USB SSD boot issue in August, never fixed.)")
+    assert len(long) <= 160 and long.endswith("…") and not long.endswith(" …")
+    assert long[:-1] == long[:-1].rstrip() and "(Green had a USB SSD boot issue in" not in long[-5:]
 
 
 def _app(fn):
