@@ -376,6 +376,8 @@ def main() -> None:
                 # D84 (#293): glasses conversation mode's cue door (None = off, the route answers 404).
                 conversation_cue_fn=__import__("aerys_v2.conversation", fromlist=["conversation_cue_for"])
                 .conversation_cue_for(settings, action_graph),
+                conversation_summary_fn=__import__("aerys_v2.conversation", fromlist=["conversation_summary_for"])
+                .conversation_summary_for(settings, action_graph),
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),

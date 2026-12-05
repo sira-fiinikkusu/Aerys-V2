@@ -864,6 +864,9 @@ class Settings(BaseSettings):
     vault_query_token: SecretStr | None = None
     # D84 (#293): glasses conversation mode (a read-only graph + /conversation/cue for the bridge). Off by default.
     conversation_mode: bool = False
+    # D84 widened (owner 12/05 18:25/18:31): the surfaces where search_vault joins her MAIN graph, for him only
+    # (vault_reach.py), e.g. "discord_dm,telegram_dm,voice". Empty = off. Needs vault_query_url + token too.
+    vault_search_channels: str = ""
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the

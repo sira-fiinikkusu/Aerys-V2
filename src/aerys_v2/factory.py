@@ -3145,7 +3145,19 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
 
     from aerys_v2.kael_line import family_notes_fn_for
 
-    models, build = _action_engine(settings, tools)
+    # D84 widened (owner 12/05): his vault on the MAIN graph only, on the surfaces he named and for him only
+    # (vault_reach.py). The wake, return and guest graphs keep `tools` as they were.
+    main_tools, vault_reach = tools, None
+    from aerys_v2.vault_reach import vault_channels_for, vault_reach_middleware
+    vault_channels = vault_channels_for(settings)
+    if vault_channels and settings.owner_person_id is not None:
+        from aerys_v2.tools.vault_search import vault_search_for
+        vault_tool = vault_search_for(settings)
+        if vault_tool is not None:
+            main_tools = [*tools, vault_tool]
+            vault_reach = vault_reach_middleware(vault_channels, settings.owner_person_id)
+            log.info("vault search on her main graph | surfaces: %s | him only", ", ".join(sorted(vault_channels)))
+    models, build = _action_engine(settings, main_tools)
     # Her long jobs at home (home_jobs.py, s3-02): on the new loop only, behind the D10 gate.
     # None (the usual case) changes nothing: same overlay, same middleware, same graph.
     home_jobs = None
@@ -3215,10 +3227,12 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )
+    if vault_reach is not None:
+        main_build["extra_middleware"] = [*(main_build.get("extra_middleware") or ()), vault_reach]
     action_graph = build(
         models,
         soul,  # used by voice banter turns; action routes swap in the charter per call
-        tools,
+        main_tools,
         **main_build,
     )
     # A HOME JOB REPORTING BACK TO HER (board #276; home_job_her_turn): the turn she takes on a returned

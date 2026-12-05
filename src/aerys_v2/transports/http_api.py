@@ -256,7 +256,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               gaps_fn=None, health_probe=None, kael_note_fn=None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
-              guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None) -> FastAPI:
+              guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None,
+              conversation_summary_fn=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -594,6 +595,27 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             log.warning("conversation cue failed", exc_info=True)
             cue = None
         return {"cue": cue or ""}
+
+    @app.post("/conversation/summary")
+    def conversation_summary(body: dict, _: None = Depends(require_token)) -> dict:
+        """D84 (#293, owner 12/05 18:34): the note's title and summary in her own words, when he stops a
+        conversation. Read-only graph; 404 when the mode isn't armed; no summary on failure (the bridge saves the
+        transcript anyway)."""
+        if conversation_summary_fn is None:
+            raise HTTPException(status_code=404, detail="conversation mode is off")
+        session, transcript = body.get("session"), body.get("transcript")
+        started = body.get("started") or ""
+        if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session)
+                or not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 420_000
+                or not isinstance(started, str) or len(started) > 32):
+            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional)")
+        try:
+            got = conversation_summary_fn(session, transcript, started)
+        except Exception:
+            log.warning("conversation summary failed", exc_info=True)
+            got = None
+        title, summary = got if got else ("", "")
+        return {"title": title, "summary": summary}
 
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
