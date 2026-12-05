@@ -294,7 +294,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
     members = home_job_member_map(settings) if settings is not None else {}
 
-    def resolve_speaker(speaker_id: str, confidence: float) -> tuple[str, str] | None:
+    def resolve_speaker(speaker_id: str, confidence: float, scores=None) -> tuple[str, str] | None:
         """(user_id, display_name) for a tagged voice turn, or None = leave it the owner's.
 
         Enrolled name -> that person (the owner's own name -> unchanged). "unknown", an
@@ -311,6 +311,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if person in members:
                 return person, f"{name.capitalize()} (Voice)"
             name = "unknown"
+        if said_unknown and confidence >= settings.voice_guest_demote_below:
+            # 12/05 (a household member asked for the weather and was answered with HIS calendar): the confidence
+            # of an "unknown" verdict is the TOP score, whoever it belongs to. That morning it was theirs (0.35 vs
+            # his 0.09), and this branch handed their turn to him. An unsure clip that clearly leans another
+            # enrolled voice (his 11/30 rule, the same test leans_owner uses) is that person's turn.
+            other = leans_other(scores)
+            if other is not None:
+                return other
         if said_unknown and confidence >= settings.voice_guest_demote_below:
             # Not a match, but not a stranger either — too close to call. The owner
             # keeps his own turn rather than being answered as a guest in his house.
@@ -365,6 +373,37 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             return False
         # (a hair of slack: 0.35 - 0.25 is 0.0999... in floating point, and that is the margin)
         return max(his) - max(others) >= settings.voice_owner_lean_margin - 1e-9
+
+    def leans_other(scores) -> tuple[str, str] | None:
+        """(person, "Name (Voice)") when an unsure clip clearly leans an enrolled voice that is NOT the owner's: the
+        mirror of leans_owner (his 11/30 rule, both directions). That voice's print scores highest, at or above the
+        unsure band, and ahead of every other scored print (his included) by the same margin. None otherwise: no or
+        malformed scores, a tie inside the margin, the owner on top, or everyone down where a stranger scores."""
+        import math
+
+        if settings is None or not isinstance(scores, dict) or len(scores) < 2:
+            return None
+        values = {}
+        for name, score in scores.items():
+            if isinstance(score, bool):
+                return None
+            try:
+                value = float(score)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(value):
+                return None
+            values[str(name).strip().lower()] = value
+        top = max(values, key=values.get)
+        person = speaker_persons.get(top)
+        if person is None or person == owner_person_id:
+            return None
+        if values[top] < settings.voice_guest_demote_below:
+            return None
+        runner_up = max(v for n, v in values.items() if n != top)
+        if values[top] - runner_up < settings.voice_owner_lean_margin - 1e-9:
+            return None
+        return person, f"{top.capitalize()} (Voice)"
 
     clock = guest_clock or time.monotonic
     guest_sessions: dict[str, tuple[float, str]] = {}
@@ -564,7 +603,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             else:
                 # Who spoke decides WHOSE turn this is. The Bearer proved the owner's
                 # infrastructure is calling; the voice decides the person.
-                who = resolve_speaker(body.speaker.id, body.speaker.confidence)
+                who = resolve_speaker(body.speaker.id, body.speaker.confidence, body.speaker.scores)
+                leaned = (who is not None and who[0] != GUEST_VOICE_ID
+                          and (body.speaker.id or "unknown").strip().lower() == "unknown")
                 # D43 (11/13): the recognizer named no one, and this speaker heard him moments ago ("Thank
                 # you." after his ask is too short to score): his turn by default only, never a named voice.
                 carried = None
@@ -591,6 +632,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     owner_turn = True
                 if who is not None and who[0] in members and body.speaker.confidence < settings.voice_speaker_min_confidence:
                     identity["speaker"]["unsure"] = True
+                if leaned:
+                    # 12/05: an unsure clip that clearly leans another enrolled voice is that person's turn, but
+                    # still unsure (not a named match): the same "by default only" marking as the owner's band.
+                    identity["speaker"]["unsure"] = True
+                    log.info("voice: an unknown clip on %s leans %s; answered as theirs (unsure)",
+                             body.device_id, who[1])
                 if who is not None:
                     identity["user_id"], identity["display_name"] = who
                     thread_id = (guest_thread(body.device_id) if who[0] == GUEST_VOICE_ID

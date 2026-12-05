@@ -244,6 +244,36 @@ def test_an_uncertain_match_does_not_demote_the_owner_to_a_guest():
     assert _ask(strict, {"id": "unknown", "confidence": 0.31})["thread_id"].startswith("person:voice-guest:")
 
 
+HIS = "person:11111111-1111-1111-1111-111111111111"
+HERS = "person:22222222-2222-2222-2222-222222222222"
+
+
+def test_an_unsure_clip_that_leans_another_enrolled_voice_is_theirs():
+    """12/05 09:02: a household member asked for the weather and was answered as Chris, with his calendar. The
+    recognizer said unknown 0.35, and that 0.35 was HER score (his was 0.09); the unsure band handed it to him
+    because it never asked whose score it was. Three real verdicts from the house, all leaning her."""
+    c = _speaker_app()
+    for scores in ({"chris": 0.0858, "robin": 0.3473},       # 12/05 09:02, the weather
+                   {"chris": 0.152, "robin": 0.3695},        # 12/03 17:43
+                   {"chris": 0.1114, "robin": 0.3472}):      # 12/02 20:32
+        r = _ask(c, {"id": "unknown", "confidence": max(scores.values()), "scores": scores})
+        assert r["thread_id"] == HERS and "|Robin (Voice)|" in r["reply"], scores
+
+
+def test_an_unsure_clip_still_falls_to_him_when_it_leans_him_or_leans_nobody():
+    c = _speaker_app()
+    assert _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "robin": 0.10}})["thread_id"] == HIS
+    # a tie inside the margin leans nobody: his by default only, as before 12/05
+    assert _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.28, "robin": 0.31}})["thread_id"] == HIS
+    # no scores sent (an older caller): unchanged
+    assert _ask(c, {"id": "unknown", "confidence": 0.31})["thread_id"] == HIS
+    # malformed scores never move a turn
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"chris": 0.05, "robin": "x"}})["thread_id"] == HIS
+    # everyone down where a stranger scores: still a guest
+    assert _ask(c, {"id": "unknown", "confidence": 0.12, "scores": {"chris": 0.02, "robin": 0.12}})[
+        "thread_id"].startswith("person:voice-guest:")
+
+
 def test_the_gate_reads_the_doors_demotion_flag_not_the_raw_id():
     """The stricter guest floor in the engage gate must not fire on a turn the door
     already decided was only uncertain — one decision, two consumers."""
