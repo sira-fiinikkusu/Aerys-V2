@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from aerys_v2.conversation import CONVERSATION_TOOLS, conversation_tools, cue_seed, parse_cue
+from aerys_v2.conversation import CONVERSATION_TOOLS, conversation_tools, cue_seed, cue_thread, parse_cue
 from aerys_v2.outside_guard import REACH_OUT
 from aerys_v2.transports.http_api import build_app
 
@@ -40,13 +40,25 @@ def test_the_cue_route_needs_the_token_and_the_mode():
     off = TestClient(build_app(lambda t, i, th: "x", "sekrit"))
     assert off.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"}).status_code == 404
     seen = []
-    c = _app(lambda s, tr, st: seen.append((s, tr, st)) or "Garden notes: Sunday")
+    c = _app(lambda s, tr, st, sh: seen.append((s, tr, st, sh)) or "Garden notes: Sunday")
     assert c.post("/conversation/cue", json=ok).status_code == 401
     r = c.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"})
-    assert r.json() == {"cue": "Garden notes: Sunday"} and seen == [("s1", "A: we planted tomatoes", "2026-12-05 13:00")]
-    for bad in ({**ok, "session": "../x"}, {**ok, "transcript": " "}, {**ok, "transcript": "x" * 50_001}):
+    assert r.json() == {"cue": "Garden notes: Sunday"} and seen == [("s1", "A: we planted tomatoes", "2026-12-05 13:00", [])]
+    c.post("/conversation/cue", json={**ok, "shown": ["Garden notes: Sunday"]}, headers={"Authorization": "Bearer sekrit"})
+    assert seen[-1][3] == ["Garden notes: Sunday"]
+    for bad in ({**ok, "session": "../x"}, {**ok, "transcript": " "}, {**ok, "transcript": "x" * 50_001},
+                {**ok, "shown": "one"}, {**ok, "shown": ["x"] * 11}, {**ok, "shown": ["x" * 201]}, {**ok, "shown": [3]}):
         assert c.post("/conversation/cue", json=bad, headers={"Authorization": "Bearer sekrit"}).status_code == 422
-    quiet = _app(lambda s, tr, st: None)
+    quiet = _app(lambda s, tr, st, sh: None)
     assert quiet.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"}).json() == {"cue": ""}
-    broken = _app(lambda s, tr, st: (_ for _ in ()).throw(RuntimeError("model down")))
+    broken = _app(lambda s, tr, st, sh: (_ for _ in ()).throw(RuntimeError("model down")))
     assert broken.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"}).json() == {"cue": ""}
+
+
+def test_each_cue_turn_gets_a_fresh_thread_and_knows_what_is_already_shown():
+    a, b = cue_thread("s1"), cue_thread("s1")
+    assert a != b and a.startswith("conversation:s1:") and b.startswith("conversation:s1:")
+    seed = cue_seed("A: hi", "2026-12-05 13:00", ["Garden notes: <Sunday>", "  "])
+    assert "do not repeat" in seed and "- Garden notes: ‹Sunday›" in seed
+    assert seed.index("do not repeat") < seed.index("<conversation_transcript")   # outside the fence
+    assert "do not repeat" not in cue_seed("A: hi")

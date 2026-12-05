@@ -39,10 +39,16 @@ def _inert(text) -> str:
     return str(text or "").replace("<", "‹").replace(">", "›")
 
 
-def cue_seed(transcript: str, started: str = "") -> str:
-    """One cue turn's instruction, with the transcript fenced as outside text (it can't close its own tag)."""
-    when = f" (started {started})" if started else ""
-    return (CUE_CONTRACT + f"\n\n<conversation_transcript{when}>\n{_inert(transcript)[-12000:]}\n"
+def cue_seed(transcript: str, started: str = "", shown=()) -> str:
+    """One cue turn's instruction, with the transcript fenced as outside text (it can't close its own tag).
+
+    Each cue turn starts on a fresh thread (the bridge resends the recent window), so what is already on his
+    lens comes in here: the earlier cues of this conversation, which she should not repeat."""
+    when = f" (started {_inert(started)})" if started else ""
+    earlier = [" ".join(_inert(s).split())[:CUE_MAX] for s in shown if str(s or "").strip()][-10:]
+    already = ("\n\nAlready on his lens earlier in this conversation (do not repeat these):\n"
+               + "\n".join(f"- {s}" for s in earlier)) if earlier else ""
+    return (CUE_CONTRACT + already + f"\n\n<conversation_transcript{when}>\n{_inert(transcript)[-12000:]}\n"
             "</conversation_transcript>")
 
 
@@ -61,8 +67,16 @@ def parse_cue(text) -> str | None:
     return cue[:CUE_MAX] or None
 
 
-def conversation_cue_for(settings, action_graph=None) -> Callable[[str, str, str], str | None] | None:
-    """run(session, transcript, started) -> a cue or None, on the conversation graph; None when the mode is off."""
+def cue_thread(session: str) -> str:
+    """A FRESH thread for every cue turn: the bridge resends a rolling transcript window each time, so a thread
+    kept across turns would pile the same lines up in her context again and again."""
+    import uuid
+
+    return f"conversation:{session}:{uuid.uuid4().hex[:12]}"
+
+
+def conversation_cue_for(settings, action_graph=None) -> Callable[..., str | None] | None:
+    """run(session, transcript, started, shown) -> a cue or None, on the conversation graph; None when off."""
     graph = getattr(action_graph, "conversation_graph", None)
     owner = getattr(settings, "owner_person_id", None)
     if graph is None or owner is None:
@@ -71,10 +85,10 @@ def conversation_cue_for(settings, action_graph=None) -> Callable[[str, str, str
 
     steps = WakeRails.from_settings(settings).steps
 
-    def run(session: str, transcript: str, started: str = "") -> str | None:
-        thread = f"conversation:{session}"
+    def run(session: str, transcript: str, started: str = "", shown=()) -> str | None:
+        thread = cue_thread(session)
         result = _one_turn(graph, wake_config(0, str(owner), steps=steps, thread=thread, house_key=thread,
-                                              seeded_outside=True), cue_seed(transcript, started))
+                                              seeded_outside=True), cue_seed(transcript, started, shown))
         return parse_cue(getattr(result, "text", result))
 
     return run

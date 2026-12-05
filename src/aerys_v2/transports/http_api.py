@@ -580,12 +580,16 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             raise HTTPException(status_code=404, detail="conversation mode is off")
         session, transcript = body.get("session"), body.get("transcript")
         started = body.get("started") or ""
+        shown = body.get("shown") or []
         if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session)
                 or not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 50_000
-                or not isinstance(started, str) or len(started) > 32):
-            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional)")
+                or not isinstance(started, str) or len(started) > 32
+                or not isinstance(shown, list) or len(shown) > 10
+                or not all(isinstance(s, str) and len(s) <= 200 for s in shown)):
+            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional), "
+                                                        "shown (up to 10 earlier cues, optional)")
         try:
-            cue = conversation_cue_fn(session, transcript, started)
+            cue = conversation_cue_fn(session, transcript, started, shown)
         except Exception:
             log.warning("conversation cue failed", exc_info=True)
             cue = None
