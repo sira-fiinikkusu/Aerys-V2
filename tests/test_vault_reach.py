@@ -23,17 +23,51 @@ def test_the_switch_is_off_unless_he_names_surfaces():
     assert vault_channels_for(SimpleNamespace(vault_search_channels=" discord_dm, Voice ,")) == {"discord_dm", "voice"}
 
 
+def _voice(**extra):
+    return {"user_id": OWNER, "voice": True, "speaker": {"id": "chris", "confidence": 0.8, "demoted": False}, **extra}
+
+
 def test_open_only_on_the_named_surfaces_and_only_to_him():
     assert allowed(_dm(), f"person:{OWNER}", CH, OWNER)
-    assert allowed({"user_id": OWNER, "voice": True}, "voice:beta", CH, OWNER)
+    assert allowed(_voice(), f"person:{OWNER}", CH, OWNER)
     assert allowed({"user_id": OWNER, "platform": "telegram", "channel_kind": "dm"}, f"person:{OWNER}", CH, OWNER)
     assert not allowed({"user_id": OWNER, "platform": "discord", "channel_kind": "guild"}, f"person:{OWNER}", CH, OWNER)
     assert not allowed({"user_id": OWNER, "surface": "desk"}, "desk", CH, OWNER)               # not named
     assert not allowed({"user_id": OWNER}, "wake:12", CH, OWNER)                                # a wake-up
     assert not allowed(_dm(OTHER), f"person:{OTHER}", CH, OWNER)                                # someone else's DM
-    assert not allowed({"user_id": "guest-voice", "voice": True}, "voice:guest", CH, OWNER)     # a guest's voice
+    assert not allowed({"user_id": "guest-voice", "voice": True, "speaker": {}}, "voice:x", CH, OWNER)
     assert not allowed({}, "", CH, OWNER)
     assert not allowed(_dm(), f"person:{OWNER}", frozenset(), OWNER)                            # off
+
+
+def test_a_thread_name_a_caller_chose_opens_nothing():
+    """Codex 12/05: an /ask caller naming a "discord:dm:..." thread got the vault."""
+    assert not allowed({"user_id": OWNER}, "discord:dm:fake", CH, OWNER)
+    assert not allowed({"user_id": OWNER}, "voice:beta", CH, OWNER)                             # no voice flag
+    assert not allowed({"user_id": OWNER, "voice": True}, "voice:beta", CH, OWNER)              # no speaker verdict
+
+
+def test_his_glasses_and_desk_are_not_voice():
+    """Codex 12/05: a lens turn carries the voice flag; he named DMs and Voice, not the glasses."""
+    assert not allowed(_voice(surface="lens"), f"person:{OWNER}", CH, OWNER)
+    assert not allowed({"user_id": OWNER, "voice": True, "surface": "lens"}, f"person:{OWNER}", CH, OWNER)
+    assert not allowed(_voice(surface="desk"), "desk", CH, OWNER)
+
+
+def test_his_voice_only_shown_and_run_even_with_no_second_person():
+    """Codex 12/05: an unsure clip was still shown the tool; 'my voice only' holds without a second person too."""
+    unsure = _voice(**{VOICE_OWNER_ASSUMED_KEY: True})
+    unsure["speaker"] = {"id": "unknown", "confidence": 0.3, "demoted": False}
+    assert not allowed(unsure, f"person:{OWNER}", CH, OWNER)
+    leans = dict(unsure, speaker={**unsure["speaker"], SPEAKER_LEANS_OWNER: True})
+    assert allowed(leans, f"person:{OWNER}", CH, OWNER)
+    fence = vault_reach_middleware(CH, OWNER)
+    names = lambda r: [t.name for t in r.tools]
+    offered = [SimpleNamespace(name="search_vault")]
+    assert fence.wrap_model_call(_Req(unsure, f"person:{OWNER}", offered), names) == []
+    ran = []
+    out = fence.wrap_tool_call(_Req(unsure, f"person:{OWNER}", call={"name": "search_vault", "id": "v"}), ran.append)
+    assert out.content == NOT_HERE and ran == []
 
 
 class _Req:

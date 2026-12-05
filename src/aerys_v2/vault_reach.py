@@ -43,15 +43,47 @@ def _turn(request=None):
     return conf.get("identity") or {}, str(conf.get("thread_id") or "")
 
 
-def allowed(identity: dict, thread_id: str, channels: frozenset[str], owner) -> bool:
-    """Is his vault open to this turn: one of the named surfaces, and the caller is him."""
-    from aerys_v2.turns import surface_channel
+def surface_of(identity: dict) -> str:
+    """The surface a turn is on, from what the transports RESOLVED, never from a thread name a caller chose
+    (Codex 12/05: an /ask caller could name a "discord:dm:..." thread). '' = not one this module knows.
 
-    if not channels or not owner:
+    - 'discord_dm' / 'telegram_dm': only the Discord and Telegram gateways set platform + channel_kind;
+    - 'voice': the voice flag WITH a speaker verdict from the voice door; his glasses (surface lens) and his
+      desk are never 'voice', whatever else the turn carries (Codex 12/05: lens turns read as voice)."""
+    from aerys_v2.state import VOICE_KEY, is_desk_surface, is_lens_surface
+
+    ident = identity if isinstance(identity, dict) else {}
+    if is_lens_surface(ident) or is_desk_surface(ident) or ident.get("surface"):
+        return ""                                  # glasses, desk, or any other named surface: not named by him
+    if ident.get(VOICE_KEY):
+        return "voice" if isinstance(ident.get("speaker"), dict) else ""
+    platform = str(ident.get("platform") or "").lower()
+    if platform in ("discord", "telegram") and str(ident.get("channel_kind") or "").lower() == "dm":
+        return f"{platform}_dm"
+    return ""
+
+
+def his_voice(identity: dict) -> bool:
+    """'my voice only' (owner 12/05 18:31): a voice turn named as him, or an unsure clip that clearly leans him.
+    Applied for showing AND running, whether or not a second person is configured (Codex 12/05)."""
+    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+
+    if not identity.get(VOICE_OWNER_ASSUMED_KEY):
+        return True                                # a named match to his own print
+    speaker = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+    return bool(speaker.get(SPEAKER_LEANS_OWNER))
+
+
+def allowed(identity: dict, thread_id: str, channels: frozenset[str], owner) -> bool:
+    """Is his vault open to this turn: a surface he named, the caller is him, and in voice his own voice.
+    thread_id is not consulted (a caller can choose it)."""
+    ident = identity if isinstance(identity, dict) else {}
+    if not channels or not owner or str(ident.get("user_id") or "") != str(owner):
         return False
-    if str((identity or {}).get("user_id") or "") != str(owner):
+    where = surface_of(ident)
+    if not where or where not in channels:
         return False
-    return surface_channel(identity, thread_id) in channels
+    return where != "voice" or his_voice(ident)
 
 
 def vault_reach_middleware(channels: frozenset[str], owner):

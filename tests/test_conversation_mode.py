@@ -142,3 +142,18 @@ def test_her_summary_route_and_its_reading():
                                   conversation_summary_fn=lambda s, tr, st: (_ for _ in ()).throw(RuntimeError("x"))))
     assert broken.post("/conversation/summary", json=ok,
                        headers={"Authorization": "Bearer sekrit"}).json() == {"title": "", "summary": ""}
+
+
+
+def test_the_conversation_routes_never_log_the_words(caplog):
+    """Codex 12/05: exc_info could write an exception's text (the transcript, her answer) into the log."""
+    import logging
+
+    secret = "PRIVATE-SENTINEL tomatoes"
+    boom = lambda *a: (_ for _ in ()).throw(RuntimeError(secret))
+    c = TestClient(build_app(lambda t, i, th: "x", "sekrit", conversation_cue_fn=boom, conversation_summary_fn=boom))
+    ok = {"session": "s1", "transcript": "A: hi", "started": "2026-12-05 13:00"}
+    with caplog.at_level(logging.DEBUG):
+        c.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"})
+        c.post("/conversation/summary", json=ok, headers={"Authorization": "Bearer sekrit"})
+    assert secret not in caplog.text and "RuntimeError" in caplog.text

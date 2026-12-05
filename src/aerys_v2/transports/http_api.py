@@ -591,8 +591,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                                                         "shown (up to 10 earlier cues, optional)")
         try:
             cue = conversation_cue_fn(session, transcript, started, shown)
-        except Exception:
-            log.warning("conversation cue failed", exc_info=True)
+        except Exception as exc:
+            log.warning("conversation cue failed (%s)", type(exc).__name__)   # the class only, never the words
             cue = None
         return {"cue": cue or ""}
 
@@ -611,8 +611,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional)")
         try:
             got = conversation_summary_fn(session, transcript, started)
-        except Exception:
-            log.warning("conversation summary failed", exc_info=True)
+        except Exception as exc:
+            # The class only: an exception's text can carry the transcript or her answer (Codex 12/05).
+            log.warning("conversation summary failed (%s)", type(exc).__name__)
             got = None
         title, summary = got if got else ("", "")
         return {"title": title, "summary": summary}
