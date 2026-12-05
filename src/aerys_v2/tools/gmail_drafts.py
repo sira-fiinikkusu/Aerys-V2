@@ -5,6 +5,7 @@ import base64
 import logging
 import re
 import time
+import uuid
 from threading import Lock
 from html.parser import HTMLParser
 from email.message import Message
@@ -234,22 +235,52 @@ class GmailDrafts:
 
 
 #: #255 (Google, 11/24: "AI agents ... must use MCP to access Workspace data, rather than calling Workspace REST
-#: APIs directly", enforced from Feb 1 2027). Google's own remote Gmail MCP server, the SELF endpoint: no in-chat
-#: approval prompts, and no send at all (his mailbox stays create-only for her). Streamable HTTP, JSON-RPC.
+#: APIs directly", enforced from Feb 1 2027). Google's own remote Gmail MCP server, the SELF endpoint, and no send at
+#: all (his mailbox stays create-only for her). Streamable HTTP, JSON-RPC, protocol 2026-07-28 (stateless).
+#:
+#: APPROVALS (12/04): Google asks the account owner before an agent reads mail other people sent ("form elicitation").
+#: A client that doesn't declare it can show that question gets the mail WITHHELD (omittedContent,
+#: DATA_PROTECTION_POLICY), silently. So every call declares the capability, and when Google asks
+#: (resultType input_required) the question goes to HIM as an Approve / Decline button (approvals.py). She never
+#: answers it: only his tap does, and on his Approve her next call for that tool answers Google's fresh question with
+#: "Always allow this tool" (his 12/04 20:19 choice, made himself); Decline answers "Don't allow". Mail Google still
+#: holds back is said as held back, never as "no matching messages" (an "always" can lapse without an error).
 MCP_URL = 'https://gmailmcp.googleapis.com/mcp/v1self'
+MCP_VERSION = '2026-07-28'
+MCP_META = {'io.modelcontextprotocol/protocolVersion': MCP_VERSION,
+            'io.modelcontextprotocol/clientInfo': {'name': 'aerys', 'version': '1'},
+            'io.modelcontextprotocol/clientCapabilities': {'elicitation': {'form': {}}}}
+ALLOW, DENY = 'ALLOW_TOOL_ALWAYS', 'DENY_ONCE'
+#: What each of her Gmail actions is called on his button.
+MCP_VERBS = {'search_threads': 'search your mail', 'get_message': 'open an email', 'create_draft': 'save a draft'}
+
+
+class GmailNeedsApproval(Exception):
+    """Google asked the account owner; the call did not happen."""
+
+    def __init__(self, tool, message=''):
+        super().__init__(tool)
+        self.tool, self.message = tool, message
 
 
 class GmailMcp(GmailDrafts):
     """The same reads and create-only drafts as GmailDrafts, through Google's Gmail MCP server instead of the REST
     API (same words back, so the tools above don't change). Same token handling: his OAuth client's refresh token;
-    that client must be marked 'Use this client for an AI-powered agent' and the Gmail MCP API enabled."""
+    that client must be marked 'Use this client for an AI-powered agent' and the Gmail MCP API enabled.
+    approvals: approvals.Approvals, or None (then a question from Google is reported, never answered)."""
 
-    def _call(self, client, name, arguments):
-        token = self._access_token(client)
-        response = client.post(MCP_URL, headers={'Authorization': f'Bearer {token}', 'content-type': 'application/json',
-                                                 'accept': 'application/json, text/event-stream'},
-                               json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
-                                     'params': {'name': name, 'arguments': arguments}})
+    def __init__(self, *args, approvals=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.approvals = approvals
+        self._asked: dict[str, int] = {}        # tool -> his approval request (this process; a restart asks again)
+        self._lock = Lock()
+
+    def _post(self, client, token, name, params):
+        response = client.post(MCP_URL, headers={
+            'Authorization': f'Bearer {token}', 'content-type': 'application/json',
+            'accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': MCP_VERSION,
+            'Mcp-Method': 'tools/call', 'Mcp-Name': name},
+            json={'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': params})
         response.raise_for_status()
         body = response.text
         if 'text/event-stream' in (response.headers.get('content-type') or ''):
@@ -258,7 +289,25 @@ class GmailMcp(GmailDrafts):
             body = data[-1] if data else ''
         reply = json.loads(body)
         result = reply.get('result') if isinstance(reply, dict) else None
-        if not isinstance(result, dict) or result.get('isError') or 'error' in reply:
+        if not isinstance(result, dict) or 'error' in reply:
+            raise ValueError('the Gmail MCP tool failed')
+        return result
+
+    def _call(self, client, name, arguments):
+        token = self._access_token(client)
+        params = {'name': name, 'arguments': arguments, '_meta': MCP_META}
+        result = self._post(client, token, name, params)
+        if result.get('resultType') == 'input_required':
+            choice = self._his_answer(name)
+            if choice is None:
+                raise GmailNeedsApproval(name)
+            # His answer to THIS question (Google sends a fresh one each call): the identical call again, with it.
+            result = self._post(client, token, name, {**params, 'requestState': result.get('requestState'),
+                                                      'inputResponses': {'approval_choice': {
+                                                          'action': 'accept', 'content': {'approval_choice': choice}}}})
+            if choice == DENY or result.get('resultType') == 'input_required':
+                raise GmailNeedsApproval(name, 'declined' if choice == DENY else '')
+        if result.get('isError'):
             raise ValueError('the Gmail MCP tool failed')
         out = result.get('structuredContent')
         if not isinstance(out, dict):
@@ -267,6 +316,48 @@ class GmailMcp(GmailDrafts):
         if not isinstance(out, dict):
             raise ValueError('invalid response')
         return out
+
+    def _his_answer(self, tool):
+        """ALLOW / DENY when HE has answered the button for this tool (and it's used up now), else None after asking.
+        No approvals wired, an unreadable record, or anything but his explicit tap: None (never an answer)."""
+        if self.approvals is None:
+            return None
+        with self._lock:
+            asked = self._asked.get(tool)
+            if asked is not None:
+                status = self.approvals.status(asked)
+                if status == 'approved':
+                    self._asked.pop(tool, None)
+                    return ALLOW
+                if status == 'declined':
+                    self._asked.pop(tool, None)
+                    return DENY
+                if status in ('pending', 'unknown'):
+                    return None
+                self._asked.pop(tool, None)      # expired or withdrawn: ask again below
+            verb = MCP_VERBS.get(tool, tool)
+            try:
+                self._asked[tool] = self.approvals.request(
+                    'gmail', f'Google asks before Aerys can {verb}: approve = "Always allow this tool"',
+                    detail=(f'Google\'s Gmail tool "{tool}" wants your OK. Approve tells Google "Always allow this tool" '
+                            'for her, so she isn\'t asked again for it; Decline tells Google "Don\'t allow" this time.'),
+                    key=f'gmail:{tool}:{uuid.uuid4().hex[:8]}')
+            except Exception:
+                log.warning('gmail mcp: could not ask him about %s', tool, exc_info=True)
+            return None
+
+    @staticmethod
+    def _held(tool, why=''):
+        if why == 'declined':
+            return f"Couldn't read his email: he declined Google's question for this ({MCP_VERBS.get(tool, tool)})."
+        return ("Couldn't read his email yet: Google asks his OK before I can " + MCP_VERBS.get(tool, tool) +
+                ". I've sent him an Approve button (Discord, with a phone ping); ask again after he taps it.")
+
+    @staticmethod
+    def _withheld(data):
+        """How many results Google held back, or 0. Held back is never 'nothing found'."""
+        counts = ((data.get('omittedContent') or {}).get('omittedReasonCounts') or []) if isinstance(data, dict) else []
+        return sum(int(c.get('omittedCount') or 0) for c in counts if isinstance(c, dict))
 
     @staticmethod
     def _who(value):
@@ -279,15 +370,25 @@ class GmailMcp(GmailDrafts):
             message_id(ident)  # refuse before even refreshing
             with httpx.Client(timeout=20, follow_redirects=False, transport=self.transport) as client:
                 m = self._call(client, 'get_message', {'messageId': ident, 'messageFormat': 'PLAIN_TEXT'})
+                body = m.get('plaintextBody') or ''
+                if not body.strip():
+                    # An HTML-only email has no plain text: ask for the full content and read its HTML as text.
+                    full = self._call(client, 'get_message', {'messageId': ident, 'messageFormat': 'FULL_CONTENT'})
+                    if full.get('htmlBody'):
+                        parser = _HTMLText()
+                        parser.feed(str(full.get('htmlBody')))
+                        body = ''.join(parser.text).strip()
             lines = [f'From: {self._who(m.get("sender"))}', f'To: {self._who(m.get("toRecipients"))}']
             if m.get('ccRecipients'):
                 lines.append(f'Cc: {self._who(m.get("ccRecipients"))}')
             lines += [f'Date: {m.get("date") or ""}', f'Subject: {m.get("subject") or ""}']
-            body = clipped(m.get('plaintextBody') or m.get('snippet') or '')
+            body = clipped(body or m.get('snippet') or '(no readable text body; attachments are not fetched)')
             names = [f'{a.get("filename") or "(unnamed)"} ({a.get("mimeType") or "?"})'
                      for a in m.get('attachments') or () if isinstance(a, dict)]
             return DATA_HEADER + '\n'.join(lines) + '\n\n' + body + (
                 '\n\nAttachments (names and types only):\n' + '\n'.join(names) if names else '')
+        except GmailNeedsApproval as held:
+            return self._held(held.tool, held.message)
         except Exception:
             return "Couldn't read his email: invalid message id, Google request failed, or response was unreadable."
 
@@ -304,7 +405,15 @@ class GmailMcp(GmailDrafts):
                 results.append(f'id: {ident}\nFrom: {self._who(m.get("sender"))}\nSubject: {m.get("subject") or ""}'
                                f'\nDate: {m.get("date") or ""}\nSnippet: '
                                + clipped(m.get('snippet') or thread.get('snippet') or '', 1000))
-            return DATA_HEADER + ('\n\n'.join(results) or 'No matching messages.')
+            held = self._withheld(data)
+            note = (f'\n\nGoogle held back {held} more matching message(s) under its data protection policy: they exist, '
+                    'but I can\'t see them until he OKs it again.') if held else ''
+            if not results and held:
+                return (f"Couldn't read his email: Google found {held} matching message(s) but held them back under its "
+                        "data protection policy. That's not an empty inbox; it needs his OK again.")
+            return DATA_HEADER + ('\n\n'.join(results) or 'No matching messages.') + note
+        except GmailNeedsApproval as held:
+            return self._held(held.tool, held.message)
         except Exception:
             return "Couldn't read his email: Google search failed or returned an unreadable response."
 
@@ -328,6 +437,10 @@ class GmailMcp(GmailDrafts):
                 out = self._call(client, 'create_draft', args)
             if not str(out.get('id') or '').strip():
                 return 'Not drafted: Google returned no draft id; check Gmail before trying again.'
+        except GmailNeedsApproval as held:
+            return ('Not drafted: Google asks his OK before I can save a draft. ' + (
+                'He declined it this time.' if held.message == 'declined' else
+                "I've sent him an Approve button; ask again after he taps it."))
         except httpx.TimeoutException:
             return 'Not drafted: draft creation timed out; check Gmail before trying again.'
         except Exception:
@@ -380,10 +493,16 @@ def _gmail_client_for(settings, switch, label):
         return None
     # #255: through Google's Gmail MCP server once he has switched it on (gmail_mcp); REST until then.
     cls = GmailMcp if getattr(settings, 'gmail_mcp', False) else GmailDrafts
+    extra = {}
+    if cls is GmailMcp:
+        # Google's approval questions go to HIM as a button; without approvals armed they're reported, never answered.
+        from aerys_v2.approvals import approvals_for
+
+        extra['approvals'] = approvals_for(settings)
     client = cls(client_id=settings.gmail_drafts_client_id,
-                         client_secret=settings.gmail_drafts_client_secret,
-                         refresh_token=settings.gmail_drafts_refresh_token,
-                         from_address=settings.gmail_drafts_from)
+                 client_secret=settings.gmail_drafts_client_secret,
+                 refresh_token=settings.gmail_drafts_refresh_token,
+                 from_address=settings.gmail_drafts_from, **extra)
     log.info('gmail %s armed (%s)', label, 'MCP' if cls is GmailMcp else 'REST')
     return client
 

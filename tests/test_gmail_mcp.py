@@ -13,7 +13,7 @@ from pydantic import SecretStr
 from aerys_v2.tools import gmail_drafts as gd
 
 
-def fake_google(handler):
+def fake_google(handler, approvals=None):
     calls = []
 
     def respond(request):
@@ -24,7 +24,8 @@ def fake_google(handler):
         return handler(body)
     client = gd.GmailMcp(client_id='placeholder-client', client_secret=SecretStr('placeholder-secret'),
                          refresh_token=SecretStr('placeholder-refresh'), from_address='him@example.com',
-                         transport=httpx.MockTransport(respond))
+                         transport=httpx.MockTransport(respond), approvals=approvals)
+    client.headers_seen = []
     return client, calls
 
 
@@ -68,7 +69,8 @@ def test_search_reads_the_newest_message_of_each_thread_as_before():
     out = client.search('from:ann', max_results=50)
     assert out.startswith(gd.DATA_HEADER)
     assert 'id: m2\nFrom: Ann <ann@example.com>\nSubject: Re: plan\nDate: Tue\nSnippet: newest' in out
-    assert calls[0][2]['params'] == {'name': 'search_threads', 'arguments': {'query': 'from:ann', 'pageSize': 10}}
+    p = calls[0][2]['params']
+    assert (p['name'], p['arguments']) == ('search_threads', {'query': 'from:ann', 'pageSize': 10}) and '_meta' in p
 
 
 def test_read_has_the_rest_clients_shape_and_an_sse_reply_is_understood():
@@ -100,3 +102,133 @@ def test_the_self_endpoint_has_no_send():
     names = {t['name'] for t in json.load(open(path))['result']['tools']}
     assert {'create_draft', 'search_threads', 'get_message'} <= names
     assert not {'send_message', 'reply', 'forward'} & names
+
+
+
+# --- 12/04: Google's approval questions (form elicitation, protocol 2026-07-28) -------------------------------------
+
+def asks(state="st-1"):
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {
+        "resultType": "input_required", "requestState": state,
+        "inputRequests": {"approval_choice": {"message": "This agent wants to read **x** from an external user."}}}})
+
+
+class Button:
+    """approvals.Approvals' surface: request() -> id, status(id)."""
+
+    def __init__(self, status="pending"):
+        self.requested, self.state = [], status
+
+    def request(self, kind, summary, detail="", key=None, **kw):
+        self.requested.append((kind, summary, key))
+        return len(self.requested)
+
+    def status(self, approval_id):
+        return self.state
+
+
+def test_every_call_declares_it_can_show_googles_question():
+    seen = []
+
+    def respond(request):
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+        seen.append((dict(request.headers), json.loads(request.content)))
+        return result({"threads": []})
+    client = gd.GmailMcp(client_id="c", client_secret=SecretStr("s"), refresh_token=SecretStr("r"),
+                         from_address="him@example.com", transport=httpx.MockTransport(respond))
+    client.search("in:inbox")
+    headers, body = seen[0]
+    assert headers["mcp-protocol-version"] == "2026-07-28" and headers["mcp-method"] == "tools/call"
+    assert headers["mcp-name"] == "search_threads"
+    meta = body["params"]["_meta"]
+    assert meta["io.modelcontextprotocol/clientCapabilities"] == {"elicitation": {"form": {}}}
+    assert meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+
+
+def test_without_the_button_a_question_is_reported_never_answered():
+    client, calls = fake_google(lambda body: asks())
+    out = client.search("in:inbox")
+    assert "asks his OK" in out and len(calls) == 1 and "inputResponses" not in calls[0][2]["params"]
+
+
+def test_a_question_becomes_his_button_once_and_nothing_is_answered_until_he_taps():
+    button = Button("pending")
+    client, calls = fake_google(lambda body: asks(), approvals=button)
+    assert "Approve button" in client.search("in:inbox")
+    assert "Approve button" in client.search("in:inbox")           # asked once, not per call
+    assert len(button.requested) == 1 and button.requested[0][0] == "gmail"
+    assert "search your mail" in button.requested[0][1] and "Always allow this tool" in button.requested[0][1]
+    assert all("inputResponses" not in c[2]["params"] for c in calls)
+
+
+def test_his_approve_answers_googles_fresh_question_with_always_allow_this_tool():
+    button = Button("pending")
+    answers = []
+
+    def handler(body):
+        if "inputResponses" in body["params"]:
+            answers.append((body["params"]["requestState"], body["params"]["inputResponses"]))
+            return result({"threads": [{"messages": [{"id": "abc123", "sender": "a@b.c", "subject": "S",
+                                                      "snippet": "hi"}]}]})
+        return asks(state=f"st-{len(answers) + 1}")
+    client, calls = fake_google(handler, approvals=button)
+    client.search("in:inbox")                                       # asks him
+    button.state = "approved"
+    out = client.search("in:inbox")
+    assert "id: abc123" in out
+    (state, responses), = answers
+    assert state == "st-1" and responses == {"approval_choice": {
+        "action": "accept", "content": {"approval_choice": "ALLOW_TOOL_ALWAYS"}}}
+    # the same call was resent: identical tool name and arguments
+    first, resent = calls[-2][2]["params"], calls[-1][2]["params"]
+    assert first["name"] == resent["name"] and first["arguments"] == resent["arguments"]
+
+
+def test_his_decline_answers_dont_allow_and_she_says_so():
+    button = Button("pending")
+    client, calls = fake_google(lambda body: asks() if "inputResponses" not in body["params"] else result({}),
+                                approvals=button)
+    client.read("abc123")
+    button.state = "declined"
+    out = client.read("abc123")
+    assert "declined" in out
+    assert calls[-1][2]["params"]["inputResponses"]["approval_choice"]["content"]["approval_choice"] == "DENY_ONCE"
+
+
+def test_an_unreadable_record_is_never_an_answer():
+    button = Button("unknown")
+    client, calls = fake_google(lambda body: asks(), approvals=button)
+    client.search("in:inbox")
+    client.search("in:inbox")
+    assert all("inputResponses" not in c[2]["params"] for c in calls)
+
+
+def test_mail_google_holds_back_is_never_said_as_no_mail():
+    held = {"resultCountEstimate": "201", "omittedContent": {"omittedReasonCounts": [
+        {"reason": "DATA_PROTECTION_POLICY", "omittedCount": 5}]}}
+    client, _ = fake_google(lambda body: result(held))
+    out = client.search("in:inbox")
+    assert "held them back" in out and "No matching messages" not in out
+    some = {"threads": [{"messages": [{"id": "abc123", "subject": "S"}]}], **held}
+    client, _ = fake_google(lambda body: result(some))
+    out = client.search("in:inbox")
+    assert "id: abc123" in out and "held back 5 more" in out
+
+
+def test_an_html_only_email_is_read_from_its_html():
+    def handler(body):
+        fmt = body["params"]["arguments"].get("messageFormat")
+        if fmt == "PLAIN_TEXT":
+            return result({"id": "abc123", "subject": "S", "sender": "a@b.c"})
+        return result({"id": "abc123", "htmlBody": "<p>Hello <b>there</b></p><script>x()</script>"})
+    client, calls = fake_google(handler)
+    out = client.read("abc123")
+    assert "Hello there" in out and "x()" not in out
+    assert [c[2]["params"]["arguments"]["messageFormat"] for c in calls] == ["PLAIN_TEXT", "FULL_CONTENT"]
+
+
+def test_a_draft_google_holds_is_honest():
+    client, calls = fake_google(lambda body: asks())
+    out = client.create("bob@example.com", "Hi", "b")
+    assert out.startswith("Not drafted:") and "OK" in out and len(calls) == 1
