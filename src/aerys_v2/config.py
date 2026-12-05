@@ -858,6 +858,10 @@ class Settings(BaseSettings):
     # #255: his mailbox through Google's Gmail MCP server (gmailmcp.googleapis.com/mcp/v1self) instead of the REST API.
     # Off until the Gmail MCP API is on in his Google project and his OAuth client is marked as an AI agent.
     gmail_mcp: bool = False
+    # D84 (#293): the read-only vault search on Leviathan, used only by glasses conversation mode. Both unset = no
+    # vault in conversation mode (the tool is never built).
+    vault_query_url: str = ""
+    vault_query_token: SecretStr | None = None
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
