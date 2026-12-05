@@ -12,6 +12,7 @@ from aerys_v2.vault_reach import NOT_HERE, allowed, vault_channels_for, vault_re
 OWNER = "11111111-1111-1111-1111-111111111111"
 OTHER = "22222222-2222-2222-2222-222222222222"
 CH = frozenset({"discord_dm", "telegram_dm", "voice"})
+ALL = CH | {"lens", "desk"}          # owner 12/05 18:43: "both of those should open too"
 
 
 def _dm(user=OWNER):
@@ -47,11 +48,16 @@ def test_a_thread_name_a_caller_chose_opens_nothing():
     assert not allowed({"user_id": OWNER, "voice": True}, "voice:beta", CH, OWNER)              # no speaker verdict
 
 
-def test_his_glasses_and_desk_are_not_voice():
-    """Codex 12/05: a lens turn carries the voice flag; he named DMs and Voice, not the glasses."""
-    assert not allowed(_voice(surface="lens"), f"person:{OWNER}", CH, OWNER)
-    assert not allowed({"user_id": OWNER, "voice": True, "surface": "lens"}, f"person:{OWNER}", CH, OWNER)
-    assert not allowed(_voice(surface="desk"), "desk", CH, OWNER)
+def test_his_glasses_and_desk_are_their_own_surfaces_never_voice():
+    """Codex 12/05: a lens turn carries the voice flag. They are 'lens' and 'desk', open only when named
+    (owner 12/05 18:43: "both of those should open too")."""
+    lens = {"user_id": OWNER, "voice": True, "surface": "lens"}
+    desk = {"user_id": OWNER, "surface": "desk"}
+    assert not allowed(lens, f"person:{OWNER}", CH, OWNER) and not allowed(desk, "desk", CH, OWNER)
+    assert allowed(lens, f"person:{OWNER}", ALL, OWNER) and allowed(desk, "desk", ALL, OWNER)
+    assert allowed(_voice(surface="lens"), f"person:{OWNER}", ALL, OWNER)       # spoken on the glasses: lens
+    assert not allowed({"user_id": OTHER, "surface": "lens"}, f"person:{OTHER}", ALL, OWNER)
+    assert not allowed({"user_id": OWNER, "surface": "panel"}, f"person:{OWNER}", ALL, OWNER)   # not named
 
 
 def test_his_voice_only_shown_and_run_even_with_no_second_person():

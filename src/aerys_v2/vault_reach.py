@@ -1,10 +1,10 @@
-"""His vault outside glasses conversation mode (D84 widened, owner 12/05 18:25 and 18:31).
+"""His vault outside glasses conversation mode (D84 widened, owner 12/05 18:25, 18:31 and 18:43).
 
 His words: "i kinda wanna open it to DMs and Voice", and for Voice, "my voice only". So search_vault joins her
 main graph ONLY when VAULT_SEARCH_CHANNELS names the surfaces (empty = off, the default), and on that graph:
 
-- it is shown and runs only on those surfaces (surface_channel: 'discord_dm', 'telegram_dm', 'voice'), never in a
-  guild or group, on a stick, his desk or the glasses lens unless he names them;
+- it is shown and runs only on those surfaces (surface_of: 'discord_dm', 'telegram_dm', 'voice', and since 18:43
+  'lens' and 'desk'), never in a guild or group, on a stick, or anywhere he has not named;
 - it is shown only to him (the turn's caller is the owner); owner_only.OWNER_ONLY refuses it for anyone else and,
   while a second person is configured, for an unsure voice that does not clearly lean him (the rule his email
   tools follow).
@@ -48,13 +48,19 @@ def surface_of(identity: dict) -> str:
     (Codex 12/05: an /ask caller could name a "discord:dm:..." thread). '' = not one this module knows.
 
     - 'discord_dm' / 'telegram_dm': only the Discord and Telegram gateways set platform + channel_kind;
-    - 'voice': the voice flag WITH a speaker verdict from the voice door; his glasses (surface lens) and his
-      desk are never 'voice', whatever else the turn carries (Codex 12/05: lens turns read as voice)."""
+    - 'voice': the voice flag WITH a speaker verdict from the voice door (the house speakers);
+    - 'lens': his glasses (surface lens, set by the glasses bridge), never read as 'voice' even when spoken
+      (Codex 12/05); 'desk': his desk window (surface desk, which only the desk door sets). Owner 12/05 18:43:
+      "both of those should open too". Any other named surface: ''."""
     from aerys_v2.state import VOICE_KEY, is_desk_surface, is_lens_surface
 
     ident = identity if isinstance(identity, dict) else {}
-    if is_lens_surface(ident) or is_desk_surface(ident) or ident.get("surface"):
-        return ""                                  # glasses, desk, or any other named surface: not named by him
+    if is_lens_surface(ident):
+        return "lens"
+    if is_desk_surface(ident):
+        return "desk"
+    if ident.get("surface"):
+        return ""                                  # any other named surface: not one he named
     if ident.get(VOICE_KEY):
         return "voice" if isinstance(ident.get("speaker"), dict) else ""
     platform = str(ident.get("platform") or "").lower()
