@@ -3306,9 +3306,9 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     # person's speech is untrusted (conversation.CONVERSATION_TOOLS). Off unless CONVERSATION_MODE.
     action_graph.conversation_graph = None
     if getattr(settings, "conversation_mode", False) and settings.owner_person_id is not None:
-        from aerys_v2.conversation import conversation_tools
+        from aerys_v2.conversation import conversation_middleware, conversation_tools
         from aerys_v2.tools.vault_search import vault_search_for
-        from aerys_v2.wakeups import WakeGate, wake_middleware
+        from aerys_v2.wakeups import WakeGate
 
         vault = vault_search_for(settings)
         conv_list = conversation_tools(list(tools) + ([vault] if vault is not None else []))
@@ -3319,8 +3319,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             overlay=overlay,
             presence_fn=None,
             context_trailing=settings.prompt_context_trailing,
+            # NONE of the action graph's extra middleware (they can offer file and home-job tools): only the
+            # conversation fence, which shows and runs nothing but the reading tools (Codex 12/05).
             **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
-               "extra_middleware": wake_middleware(extra.get("extra_middleware") or [])},
+               "extra_middleware": [conversation_middleware()]},
         )
         log.info("conversation mode armed | tools: %s", ", ".join(sorted(getattr(t, "name", "") for t in conv_list)))
     # Phase 4 (2026-09-19): the live decider may carry out ONE plain device
