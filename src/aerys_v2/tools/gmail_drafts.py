@@ -256,11 +256,33 @@ MCP_VERBS = {'search_threads': 'search your mail', 'get_message': 'open an email
 
 
 class GmailNeedsApproval(Exception):
-    """Google asked the account owner; the call did not happen."""
+    """Google asked the account owner; the call did not happen. message: 'asked' (his button went out), 'pending'
+    (it's waiting on him), 'declined', 'no_button' (no approvals armed), 'ask_failed' (the button couldn't be sent),
+    'unsupported' (Google offered no answer his button can give)."""
 
-    def __init__(self, tool, message=''):
+    def __init__(self, tool, message='asked'):
         super().__init__(tool)
         self.tool, self.message = tool, message
+
+
+def offered_choices(result) -> set:
+    """The approval_choice values Google's question offers (enum / oneOf consts anywhere under inputRequests)."""
+    found = set()
+
+    def walk(x):
+        if isinstance(x, dict):
+            for k, v in x.items():
+                if k in ('enum',) and isinstance(v, list):
+                    found.update(str(e) for e in v if isinstance(e, str))
+                elif k == 'const' and isinstance(v, str):
+                    found.add(v)
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk((result or {}).get('inputRequests'))
+    return {c for c in found if c.startswith(('ALLOW_', 'DENY_'))}
 
 
 class GmailMcp(GmailDrafts):
@@ -298,60 +320,86 @@ class GmailMcp(GmailDrafts):
         params = {'name': name, 'arguments': arguments, '_meta': MCP_META}
         result = self._post(client, token, name, params)
         if result.get('resultType') == 'input_required':
-            choice = self._his_answer(name)
+            offered = offered_choices(result)
+            approve = ALLOW if ALLOW in offered else ('ALLOW_ONCE' if 'ALLOW_ONCE' in offered else None)
+            if approve is None or DENY not in offered:
+                # No answer his Approve / Decline can give (Codex on 423016e): reported, never answered, nothing asked.
+                raise GmailNeedsApproval(name, 'unsupported')
+            choice, state = self._his_answer(name, approve)
             if choice is None:
-                raise GmailNeedsApproval(name)
+                raise GmailNeedsApproval(name, state)
+            if choice == 'approved':
+                choice = approve
             # His answer to THIS question (Google sends a fresh one each call): the identical call again, with it.
             result = self._post(client, token, name, {**params, 'requestState': result.get('requestState'),
                                                       'inputResponses': {'approval_choice': {
                                                           'action': 'accept', 'content': {'approval_choice': choice}}}})
             if choice == DENY or result.get('resultType') == 'input_required':
-                raise GmailNeedsApproval(name, 'declined' if choice == DENY else '')
+                raise GmailNeedsApproval(name, 'declined' if choice == DENY else 'unsupported')
         if result.get('isError'):
             raise ValueError('the Gmail MCP tool failed')
         out = result.get('structuredContent')
         if not isinstance(out, dict):
             texts = [c.get('text') for c in result.get('content') or () if isinstance(c, dict) and c.get('type') == 'text']
-            out = json.loads(texts[0]) if texts else {}
+            if not texts:
+                raise ValueError('no tool payload')       # never read as an empty result (Codex on 423016e)
+            out = json.loads(texts[0])
         if not isinstance(out, dict):
             raise ValueError('invalid response')
         return out
 
-    def _his_answer(self, tool):
-        """ALLOW / DENY when HE has answered the button for this tool (and it's used up now), else None after asking.
-        No approvals wired, an unreadable record, or anything but his explicit tap: None (never an answer)."""
+    def _his_answer(self, tool, approve):
+        """('approved' | DENY, '') once HE has answered the button for this tool (used up now); else (None, state):
+        'asked', 'pending', 'no_button' or 'ask_failed'. No approvals wired, an unreadable record, or anything but his
+        explicit tap is never an answer. approve: what his Approve tells Google (shown on the button)."""
         if self.approvals is None:
-            return None
+            return None, 'no_button'
         with self._lock:
             asked = self._asked.get(tool)
             if asked is not None:
-                status = self.approvals.status(asked)
+                approval_id, promised = asked
+                status = self.approvals.status(approval_id)
                 if status == 'approved':
                     self._asked.pop(tool, None)
-                    return ALLOW
+                    if promised != approve:
+                        return None, 'unsupported'      # Google now offers a different answer than his button said
+                    return 'approved', ''
                 if status == 'declined':
                     self._asked.pop(tool, None)
-                    return DENY
+                    return DENY, ''
                 if status in ('pending', 'unknown'):
-                    return None
+                    return None, 'pending'
                 self._asked.pop(tool, None)      # expired or withdrawn: ask again below
             verb = MCP_VERBS.get(tool, tool)
+            said = 'Always allow this tool' if approve == ALLOW else 'Allow once'
             try:
-                self._asked[tool] = self.approvals.request(
-                    'gmail', f'Google asks before Aerys can {verb}: approve = "Always allow this tool"',
-                    detail=(f'Google\'s Gmail tool "{tool}" wants your OK. Approve tells Google "Always allow this tool" '
-                            'for her, so she isn\'t asked again for it; Decline tells Google "Don\'t allow" this time.'),
+                approval_id = self.approvals.request(
+                    'gmail', f'Google asks before Aerys can {verb}: approve = "{said}"',
+                    detail=(f'Google\'s Gmail tool "{tool}" wants your OK. Approve tells Google "{said}" for her'
+                            + (', so she isn\'t asked again for it' if approve == ALLOW else ' (Google offered no '
+                               '"always" this time)') + '; Decline tells Google "Don\'t allow" this time.'),
                     key=f'gmail:{tool}:{uuid.uuid4().hex[:8]}')
             except Exception:
                 log.warning('gmail mcp: could not ask him about %s', tool, exc_info=True)
-            return None
+                return None, 'ask_failed'
+            self._asked[tool] = (approval_id, approve)
+            return None, 'asked'
 
     @staticmethod
-    def _held(tool, why=''):
-        if why == 'declined':
-            return f"Couldn't read his email: he declined Google's question for this ({MCP_VERBS.get(tool, tool)})."
-        return ("Couldn't read his email yet: Google asks his OK before I can " + MCP_VERBS.get(tool, tool) +
-                ". I've sent him an Approve button (Discord, with a phone ping); ask again after he taps it.")
+    def _held(tool, why='asked'):
+        verb = MCP_VERBS.get(tool, tool)
+        return {
+            'declined': f"Couldn't read his email: he declined Google's question for this ({verb}).",
+            'pending': (f"Couldn't read his email yet: Google asks his OK before I can {verb}, and his Approve button "
+                        "is still waiting on him."),
+            'no_button': (f"Couldn't read his email: Google asks his OK before I can {verb}, and I have no way to put "
+                          "the question to him here (no approval button is set up). Nothing was answered."),
+            'ask_failed': (f"Couldn't read his email: Google asks his OK before I can {verb}, and sending him the "
+                           "button failed. Nothing was answered; ask again in a bit."),
+            'unsupported': (f"Couldn't read his email: Google asked his OK before I can {verb}, but not in a form his "
+                            "Approve / Decline button can answer. Nothing was answered."),
+        }.get(why, f"Couldn't read his email yet: Google asks his OK before I can {verb}. I've sent him an Approve "
+                   "button (Discord, with a phone ping); ask again after he taps it.")
 
     @staticmethod
     def _withheld(data):
@@ -438,9 +486,7 @@ class GmailMcp(GmailDrafts):
             if not str(out.get('id') or '').strip():
                 return 'Not drafted: Google returned no draft id; check Gmail before trying again.'
         except GmailNeedsApproval as held:
-            return ('Not drafted: Google asks his OK before I can save a draft. ' + (
-                'He declined it this time.' if held.message == 'declined' else
-                "I've sent him an Approve button; ask again after he taps it."))
+            return 'Not drafted: ' + GmailMcp._held('create_draft', held.message).split(': ', 1)[1]
         except httpx.TimeoutException:
             return 'Not drafted: draft creation timed out; check Gmail before trying again.'
         except Exception:

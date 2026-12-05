@@ -107,10 +107,15 @@ def test_the_self_endpoint_has_no_send():
 
 # --- 12/04: Google's approval questions (form elicitation, protocol 2026-07-28) -------------------------------------
 
-def asks(state="st-1"):
+ALL_CHOICES = ["ALLOW_ONCE", "DENY_ONCE", "ALLOW_TOOL_ALWAYS", "ALLOW_RESOURCE_ALWAYS"]
+
+
+def asks(state="st-1", choices=ALL_CHOICES):
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {
         "resultType": "input_required", "requestState": state,
-        "inputRequests": {"approval_choice": {"message": "This agent wants to read **x** from an external user."}}}})
+        "inputRequests": {"approval_choice": {"method": "elicitation/create", "params": {
+            "message": "This agent wants to read **x** from an external user.",
+            "requestedSchema": {"properties": {"approval_choice": {"type": "string", "enum": choices}}}}}}}})
 
 
 class Button:
@@ -146,10 +151,11 @@ def test_every_call_declares_it_can_show_googles_question():
     assert meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
 
 
-def test_without_the_button_a_question_is_reported_never_answered():
+def test_without_the_button_a_question_is_reported_never_answered_and_never_claims_a_button():
     client, calls = fake_google(lambda body: asks())
     out = client.search("in:inbox")
-    assert "asks his OK" in out and len(calls) == 1 and "inputResponses" not in calls[0][2]["params"]
+    assert "asks his OK" in out and "no approval button" in out and "sent him" not in out
+    assert len(calls) == 1 and "inputResponses" not in calls[0][2]["params"]
 
 
 def test_a_question_becomes_his_button_once_and_nothing_is_answered_until_he_taps():
@@ -232,3 +238,48 @@ def test_a_draft_google_holds_is_honest():
     client, calls = fake_google(lambda body: asks())
     out = client.create("bob@example.com", "Hi", "b")
     assert out.startswith("Not drafted:") and "OK" in out and len(calls) == 1
+
+
+
+# --- Codex on 423016e ----------------------------------------------------------------------------------------------
+
+def test_his_button_promises_only_what_google_offers():
+    button = Button("pending")
+    answers = []
+
+    def handler(body):
+        if "inputResponses" in body["params"]:
+            answers.append(body["params"]["inputResponses"]["approval_choice"]["content"]["approval_choice"])
+            return result({"threads": []})
+        return asks(choices=["ALLOW_ONCE", "DENY_ONCE"])
+    client, calls = fake_google(handler, approvals=button)
+    client.search("in:inbox")
+    assert '"Allow once"' in button.requested[0][1]                     # no "always" on offer: the button says once
+    button.state = "approved"
+    client.search("in:inbox")
+    assert answers == ["ALLOW_ONCE"]
+
+
+def test_a_question_no_button_can_answer_is_reported_and_nothing_asked():
+    button = Button("approved")
+    client, calls = fake_google(lambda body: asks(choices=["ALLOW_RESOURCE_ALWAYS"]), approvals=button)
+    out = client.search("in:inbox")
+    assert "not in a form" in out and button.requested == []
+    assert all("inputResponses" not in c[2]["params"] for c in calls)
+
+
+def test_a_button_that_could_not_be_sent_is_said_so():
+    class Broken(Button):
+        def request(self, *a, **k):
+            raise RuntimeError("db down")
+    client, calls = fake_google(lambda body: asks(), approvals=Broken())
+    out = client.search("in:inbox")
+    assert "sending him the button failed" in out and "Approve button (Discord" not in out
+    assert client.create("bob@example.com", "Hi", "b").startswith("Not drafted:")
+
+
+def test_a_reply_with_no_payload_is_unreadable_not_empty():
+    client, _ = fake_google(lambda body: httpx.Response(200, json={"jsonrpc": "2.0", "id": 1,
+                                                                    "result": {"resultType": "complete"}}))
+    out = client.search("in:inbox")
+    assert "No matching messages" not in out and "unreadable" in out
