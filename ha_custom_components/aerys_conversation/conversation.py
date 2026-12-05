@@ -78,13 +78,17 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
         last = (self.hass.data.get(SPEAKER_DOMAIN) or {}).get(SPEAKER_LAST_KEY)
         if not last or time.monotonic() - float(last.get("at", 0)) > SPEAKER_TTL_S:
             return None
-        return {"id": last.get("user_id"), "confidence": last.get("confidence")}
+        return {"id": last.get("user_id"), "confidence": last.get("confidence"), "scores": last.get("all_scores") or None}
 
     async def _async_handle_message(
         self, user_input: ConversationInput, chat_log
     ) -> ConversationResult:
         session = async_get_clientsession(self.hass)
         intent_response = intent.IntentResponse(language=user_input.language)
+        # Keep listening (11/11): the Brain says when to leave the mic open (the owner's
+        # input_boolean.aerys_keep_listening is on and her reply asks him something). An
+        # empty reply (a bare "never mind" right after she opened the mic) stays silent.
+        keep_listening = False
         try:
             resp = await session.post(
                 f"{self._base_url}/ask",
@@ -107,12 +111,17 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
             )
             resp.raise_for_status()
             data = await resp.json()
-            intent_response.async_set_speech(data["reply"])
+            reply = data.get("reply") or ""
+            if reply:
+                intent_response.async_set_speech(reply)
+            keep_listening = data.get("keep_listening") is True
         except Exception as err:  # never crash the pipeline — speak the failure
             intent_response.async_set_error(
                 intent.IntentResponseErrorCode.UNKNOWN,
                 f"Aerys is unreachable: {err}",
             )
         return ConversationResult(
-            response=intent_response, conversation_id=user_input.conversation_id
+            response=intent_response,
+            conversation_id=user_input.conversation_id,
+            continue_conversation=keep_listening,
         )

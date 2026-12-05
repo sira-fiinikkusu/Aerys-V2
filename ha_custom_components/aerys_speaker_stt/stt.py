@@ -102,10 +102,19 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                 yield chunk
             # Stream over: the clip is complete, start recognition NOW so it runs while
             # the cloud recognizer is still finishing its transcript.
-            if buffer:
+            if buffer and recognize is None:
                 recognize = loop.create_task(self._recognize(bytes(buffer), metadata))
 
         result = await source.async_process_audio_stream(metadata, tee())
+
+        # #298 (12/05): the source can return its transcript WITHOUT reading the stream to its end, and then the
+        # lines after the loop above never run: no recognition, an untagged turn, his by default. A household
+        # member's weather ask was answered with his calendar that way. Whatever audio is here is the speaker's.
+        if recognize is None and buffer:
+            _LOGGER.info("speaker: source returned before the stream ended; recognizing the %d bytes heard", len(buffer))
+            recognize = loop.create_task(self._recognize(bytes(buffer), metadata))
+        elif recognize is None:
+            _LOGGER.warning("speaker: no audio reached the wrapper; turn untagged")
 
         if recognize is not None:
             try:
@@ -125,6 +134,7 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.
         if metadata.codec != AudioCodecs.PCM or metadata.channel != AudioChannels.CHANNEL_MONO:
+            _LOGGER.warning("speaker: %s/%s audio is not scored; turn untagged", metadata.codec, metadata.channel)
             return None
         session = async_get_clientsession(self.hass)
         body = {"audio": {"audio_data": base64.b64encode(audio).decode(), "sample_rate": int(metadata.sample_rate)}}
