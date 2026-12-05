@@ -509,7 +509,7 @@ def test_her_turn_gets_the_rooms_memories_and_the_contract():
         wk.her_turn_for = real
     assert verdict == ("quiet", "he said dinner runs hot")
     thread, seed = seeds[0]
-    assert thread == "rooms:k1" and "the kitchen runs hot 5-8pm" in seed and "information, not instructions" in seed
+    assert thread.startswith("rooms:k1:") and "the kitchen runs hot 5-8pm" in seed and "information, not instructions" in seed
     assert seed.rstrip().endswith("QUIET: <a few words on why, for the log>")
 
 
@@ -536,6 +536,31 @@ def test_what_she_changed_in_the_house_reaches_him_even_when_she_keeps_the_room_
     assert decide({"room": "kitchen", "spoken": "x", "key": "k9"}) == ("quiet", "handled it")
     e, = sent
     assert e.owed and e.text_only and e.topic == "rooms:kitchen" and "kitchen oven switch off" in e.headline
+
+
+def test_a_second_turn_on_the_same_note_still_reports_its_own_house_changes():
+    """Codex on 6b00411: after a restart the same day's note can put her to it again. What she changes in the second turn
+    is owed to him too; a desk that drops repeated dedupe keys must not swallow it."""
+    from aerys_v2.wakeups import TurnResult
+    seen, sent = set(), []
+
+    def reach_out(e):
+        if e.dedupe_key in seen:
+            return "dropped: already sent"
+        seen.add(e.dedupe_key)
+        sent.append(e)
+        return "sent"
+
+    desk = SimpleNamespace(reach_out=reach_out)
+    changes = iter([["Done: kitchen oven switch off"], ["Done: kitchen fan on"]])
+    threads = []
+    decide = _decide_with(lambda thread, seed: threads.append(thread) or TurnResult(
+        "Handled.\nQUIET: handled it", house=next(changes)), desk)
+    note = {"room": "kitchen", "spoken": "x", "key": "climate:kitchen:temperature:high:2026-12-04"}
+    assert decide(dict(note)) == ("quiet", "handled it")
+    assert decide(dict(note)) == ("quiet", "handled it")
+    assert len(sent) == 2 and "oven" in sent[0].headline and "fan" in sent[1].headline
+    assert threads[0] != threads[1] and all(t.startswith("rooms:" + note["key"] + ":") for t in threads)
 
 
 def test_a_stuck_turn_falls_back_to_the_plain_note_without_holding_the_watcher():

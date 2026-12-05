@@ -21,6 +21,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -256,7 +257,11 @@ def decide_for(settings, action_graph, desk=None, wall_s: float = TURN_WALL_S
         held = memories(note["room"])
         seed = ROOM_SEED.format(spoken=note["spoken"], room=note["room"],
                                 memories="\n".join(held) if held else "(nothing about this room)")
-        thread, box = f"rooms:{note['key']}", {}
+        # Each turn is its own occurrence (Codex on 6b00411): the day's climate key says "this note was raised", but a
+        # restart can ask her again the same day, and what she changes in that turn is owed to him on its own. So her
+        # thread, its house record, and the house report's dedupe key all carry this turn's id, never the day key alone.
+        turn_id = f"{note['key']}:{uuid.uuid4().hex[:12]}"
+        thread, box = f"rooms:{turn_id}", {}
 
         def work():
             try:
@@ -274,7 +279,7 @@ def decide_for(settings, action_graph, desk=None, wall_s: float = TURN_WALL_S
         if did and desk is not None:
             from aerys_v2.brief import report_house
 
-            report_house(desk, did, source="room_climate", topic=room_topic(note["room"]), key=note["key"])
+            report_house(desk, did, source="room_climate", topic=room_topic(note["room"]), key=turn_id)
         if worker.is_alive() or "err" in box or out is None:
             log.warning("room climate %s: her turn %s; the plain note goes", note["key"],
                         "ran too long" if worker.is_alive() else "failed")
