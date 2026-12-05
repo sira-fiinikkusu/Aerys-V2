@@ -393,7 +393,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 return None
             if not math.isfinite(value):
                 return None
-            values[str(name).strip().lower()] = value
+            key = str(name).strip().lower()
+            if key in values:
+                return None             # two prints under one name (" Chris " and "chris"): malformed (Codex 12/05)
+            values[key] = value
+        # His own print must have been scored and beaten: a map missing him is no evidence the clip isn't his,
+        # and his turn by default never moves on an incomplete comparison (Codex 12/05).
+        if not owner_person_id or not any(speaker_persons.get(n) == owner_person_id for n in values):
+            return None
         top = max(values, key=values.get)
         person = speaker_persons.get(top)
         if person is None or person == owner_person_id:

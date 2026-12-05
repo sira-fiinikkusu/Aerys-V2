@@ -272,6 +272,12 @@ def test_an_unsure_clip_still_falls_to_him_when_it_leans_him_or_leans_nobody():
     # everyone down where a stranger scores: still a guest
     assert _ask(c, {"id": "unknown", "confidence": 0.12, "scores": {"chris": 0.02, "robin": 0.12}})[
         "thread_id"].startswith("person:voice-guest:")
+    # Codex on 08d2df5: two prints under one name are malformed (never an overwrite, never a crash) ...
+    assert _ask(c, {"id": "unknown", "confidence": 0.35,
+                    "scores": {"chris": 0.8, " Chris ": 0.05, "robin": 0.35}})["thread_id"] == HIS
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, " Robin ": 0.35}})["thread_id"] == HIS
+    # ... and a map with no score for HIS print is no evidence against him
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, "unmapped": 0.05}})["thread_id"] == HIS
 
 
 def test_the_gate_reads_the_doors_demotion_flag_not_the_raw_id():
