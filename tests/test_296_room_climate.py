@@ -511,3 +511,60 @@ def test_her_turn_gets_the_rooms_memories_and_the_contract():
     thread, seed = seeds[0]
     assert thread == "rooms:k1" and "the kitchen runs hot 5-8pm" in seed and "information, not instructions" in seed
     assert seed.rstrip().endswith("QUIET: <a few words on why, for the log>")
+
+
+# --- Codex on 97b1341, and Chris 20:34 ("I personally see this as a good thing"): she may act; he hears of it ----
+
+def _decide_with(turn_fn, desk=None, wall_s=5):
+    from aerys_v2 import climate_watch as cwm
+    import aerys_v2.wakeups as wk
+    real, orig = wk.her_turn_for, cwm.room_memories_for
+    wk.her_turn_for = lambda settings, graph: turn_fn
+    cwm.room_memories_for = lambda settings, limit=6: (lambda room: [])
+    try:
+        return cwm.decide_for(settings(), object(), desk, wall_s=wall_s)
+    finally:
+        wk.her_turn_for, cwm.room_memories_for = real, orig
+
+
+def test_what_she_changed_in_the_house_reaches_him_even_when_she_keeps_the_room_quiet():
+    from aerys_v2.wakeups import TurnResult
+    sent = []
+    desk = SimpleNamespace(reach_out=lambda e: sent.append(e) or "sent")
+    decide = _decide_with(lambda thread, seed: TurnResult("Turned the oven off.\nQUIET: handled it",
+                                                          house=["Done: kitchen oven switch off"]), desk)
+    assert decide({"room": "kitchen", "spoken": "x", "key": "k9"}) == ("quiet", "handled it")
+    e, = sent
+    assert e.owed and e.text_only and e.topic == "rooms:kitchen" and "kitchen oven switch off" in e.headline
+
+
+def test_a_stuck_turn_falls_back_to_the_plain_note_without_holding_the_watcher():
+    import threading as th
+    gate = th.Event()
+    decide = _decide_with(lambda thread, seed: gate.wait(5), wall_s=0.2)
+    try:
+        assert decide({"room": "kitchen", "spoken": "x", "key": "k8"}) is None
+    finally:
+        gate.set()
+
+
+def test_end_is_outside_the_contract_and_the_note_still_goes():
+    from aerys_v2.wakeups import TurnResult
+    decide = _decide_with(lambda thread, seed: TurnResult("END: The kitchen needs checking"))
+    assert decide({"room": "kitchen", "spoken": "x", "key": "k7"}) is None
+
+
+def test_a_mute_check_that_fails_puts_nothing_to_her_and_the_plain_note_goes():
+    w, desk = watcher(hot_for(70))
+    w._decide = lambda note: pytest.fail("she was asked while his mutes couldn't be read")
+    w._muted = lambda topic: (_ for _ in ()).throw(RuntimeError("db"))
+    w.tick()
+    assert desk.sent[0][0].startswith("The kitchen has been at 87 degrees")
+
+
+def test_her_words_go_whole():
+    w, desk = watcher(hot_for(70))
+    long = "The kitchen's been hot for an hour. " * 20
+    w._decide = lambda note: ("tell", long)
+    w.tick()
+    assert desk.sent[0][0] == " ".join(long.split())

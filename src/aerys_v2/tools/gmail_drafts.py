@@ -325,17 +325,17 @@ class GmailMcp(GmailDrafts):
             if approve is None or DENY not in offered:
                 # No answer his Approve / Decline can give (Codex on 423016e): reported, never answered, nothing asked.
                 raise GmailNeedsApproval(name, 'unsupported')
-            choice, state = self._his_answer(name, approve)
+            choice, state = self._his_answer(name, approve, offered)
             if choice is None:
                 raise GmailNeedsApproval(name, state)
-            if choice == 'approved':
-                choice = approve
             # His answer to THIS question (Google sends a fresh one each call): the identical call again, with it.
             result = self._post(client, token, name, {**params, 'requestState': result.get('requestState'),
                                                       'inputResponses': {'approval_choice': {
                                                           'action': 'accept', 'content': {'approval_choice': choice}}}})
-            if choice == DENY or result.get('resultType') == 'input_required':
-                raise GmailNeedsApproval(name, 'declined' if choice == DENY else 'unsupported')
+            if choice == DENY:
+                raise GmailNeedsApproval(name, 'declined')
+            if result.get('resultType') == 'input_required':
+                raise GmailNeedsApproval(name, 'asked_again')     # his answer WAS sent; Google asked once more
         if result.get('isError'):
             raise ValueError('the Gmail MCP tool failed')
         out = result.get('structuredContent')
@@ -348,7 +348,7 @@ class GmailMcp(GmailDrafts):
             raise ValueError('invalid response')
         return out
 
-    def _his_answer(self, tool, approve):
+    def _his_answer(self, tool, approve, offered=frozenset()):
         """('approved' | DENY, '') once HE has answered the button for this tool (used up now); else (None, state):
         'asked', 'pending', 'no_button' or 'ask_failed'. No approvals wired, an unreadable record, or anything but his
         explicit tap is never an answer. approve: what his Approve tells Google (shown on the button)."""
@@ -360,10 +360,11 @@ class GmailMcp(GmailDrafts):
                 approval_id, promised = asked
                 status = self.approvals.status(approval_id)
                 if status == 'approved':
-                    self._asked.pop(tool, None)
-                    if promised != approve:
-                        return None, 'unsupported'      # Google now offers a different answer than his button said
-                    return 'approved', ''
+                    if promised not in offered:
+                        # His tap promised an answer this question doesn't offer: kept (not spent), nothing sent.
+                        return None, 'unsupported'
+                    self._asked.pop(tool, None)          # spent here, on the answer his button said
+                    return promised, ''
                 if status == 'declined':
                     self._asked.pop(tool, None)
                     return DENY, ''
@@ -398,6 +399,8 @@ class GmailMcp(GmailDrafts):
                            "button failed. Nothing was answered; ask again in a bit."),
             'unsupported': (f"Couldn't read his email: Google asked his OK before I can {verb}, but not in a form his "
                             "Approve / Decline button can answer. Nothing was answered."),
+            'asked_again': (f"Couldn't read his email: his answer went to Google, and Google asked again before I "
+                            f"could {verb}. Ask me again in a bit; if it keeps asking, it needs a look."),
         }.get(why, f"Couldn't read his email yet: Google asks his OK before I can {verb}. I've sent him an Approve "
                    "button (Discord, with a phone ping); ask again after he taps it.")
 

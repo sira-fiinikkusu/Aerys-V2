@@ -283,3 +283,35 @@ def test_a_reply_with_no_payload_is_unreadable_not_empty():
                                                                     "result": {"resultType": "complete"}}))
     out = client.search("in:inbox")
     assert "No matching messages" not in out and "unreadable" in out
+
+
+# --- Codex on 97b1341 --------------------------------------------------------------------------------------------
+
+def test_a_once_tap_is_used_when_the_fresh_question_offers_once_and_kept_when_it_does_not():
+    button = Button("pending")
+    state = {"offer": ["ALLOW_ONCE", "DENY_ONCE"], "answers": []}
+
+    def handler(body):
+        if "inputResponses" in body["params"]:
+            state["answers"].append(body["params"]["inputResponses"]["approval_choice"]["content"]["approval_choice"])
+            return result({"threads": []})
+        return asks(choices=state["offer"])
+    client, calls = fake_google(handler, approvals=button)
+    client.search("in:inbox")                                         # button promises "Allow once"
+    button.state = "approved"
+    state["offer"] = ["ALLOW_TOOL_ALWAYS", "DENY_ONCE"]                 # no "once" on offer now
+    assert "not in a form" in client.search("in:inbox") and state["answers"] == []
+    assert "search_threads" in client._asked                          # his tap is kept, not spent
+    state["offer"] = ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"]   # both on offer: his promised answer goes
+    client.search("in:inbox")
+    assert state["answers"] == ["ALLOW_ONCE"] and "search_threads" not in client._asked
+
+
+def test_google_asking_again_after_his_answer_is_said_so():
+    button = Button("pending")
+    client, calls = fake_google(lambda body: asks(), approvals=button)
+    client.search("in:inbox")
+    button.state = "approved"
+    out = client.search("in:inbox")
+    assert "his answer went to Google" in out and "Nothing was answered" not in out
+    assert any("inputResponses" in c[2]["params"] for c in calls)

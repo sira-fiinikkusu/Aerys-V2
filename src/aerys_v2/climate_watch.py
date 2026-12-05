@@ -124,15 +124,19 @@ class ClimateWatcher:
                 if self._muted is not None and self._muted(topic):
                     log.info("room climate %s: he has %s quiet; not asking her", key, topic)
                     continue
+                ask_her = True
             except Exception:
-                log.debug("room climate %s: mute check failed; the desk checks again", key, exc_info=True)
+                # Can't tell whether he quieted it: she isn't put to it (her turn may act in the house); the plain note
+                # still goes to the desk, which checks his mutes again itself.
+                log.warning("room climate %s: mute check failed; plain note only", key, exc_info=True)
+                ask_her = False
             unit = band.unit
             detail = (f"Room sensors: the {_base_room(room)} {metric} has stayed "
                       f"{'above' if side == 'high' else 'below'} its usual range "
                       f"({rc._range(band, metric, unit)}, from its own last 7 days) for the past hour; "
                       f"now {rc._fmt(value, metric, unit)}.")
             spoken = headline(room, metric, side, value, band)
-            if self._decide is not None:
+            if self._decide is not None and ask_her:
                 verdict = None
                 try:
                     verdict = self._decide({"room": _base_room(room), "metric": metric, "side": side, "value": value,
@@ -144,7 +148,7 @@ class ClimateWatcher:
                     raised.append(key)
                     continue
                 if verdict is not None and verdict[0] == "tell" and str(verdict[1]).strip():
-                    spoken = " ".join(str(verdict[1]).split())[:400]
+                    spoken = " ".join(str(verdict[1]).split())     # her words, whole (brevity is in her prompt)
             try:
                 outcome = self._reach(spoken, detail, key, topic)
                 log.info("room climate %s: %s by the desk", key, outcome)
@@ -196,7 +200,8 @@ ROOM_SEED = (
     "Chris asked that you decide yourself whether this is worth telling him. If he's told you it's normal (cooking, "
     "the afternoon sun, a known quirk) or it plainly doesn't matter, keep it to yourself. If it might matter "
     "(something left on, the AC or heat acting up, damp), tell him briefly in your own voice what's off and anything "
-    "worth checking; you may check the house first.\n\n"
+    "worth checking. You may check the house first, and put it right yourself when that's plainly what he'd want "
+    "(he hears about anything you change).\n\n"
     "Finish with exactly one of these on a line of its own, as the last thing you write:\n"
     "TELL: <one or two sentences for him; it may be spoken aloud>\n"
     "QUIET: <a few words on why, for the log>")
@@ -231,9 +236,16 @@ def room_memories_for(settings, limit: int = 6) -> Callable[[str], list[str]]:
     return memories
 
 
-def decide_for(settings, action_graph) -> Callable[[dict], tuple[str, str] | None] | None:
-    """Her own turn deciding one room note, or None (no wake graph: the plain note, as before)."""
-    from aerys_v2.wakeups import her_turn_for, parse_answer
+#: How long a room's turn may take before the plain note goes (she may check the house first).
+TURN_WALL_S = 120
+
+
+def decide_for(settings, action_graph, desk=None, wall_s: float = TURN_WALL_S
+               ) -> Callable[[dict], tuple[str, str] | None] | None:
+    """Her own turn deciding one room note, or None (no wake graph: the plain note, as before). Her own turns may act in
+    the house (the wake rails: never the alarm, locks or garage); whatever she changed reaches him as its own owed text
+    (brief.report_house), whether she tells him about the room or keeps it to herself."""
+    from aerys_v2.wakeups import close_house_record, her_turn_for, open_house_record, parse_answer
 
     turn = her_turn_for(settings, action_graph)
     if turn is None:
@@ -244,13 +256,35 @@ def decide_for(settings, action_graph) -> Callable[[dict], tuple[str, str] | Non
         held = memories(note["room"])
         seed = ROOM_SEED.format(spoken=note["spoken"], room=note["room"],
                                 memories="\n".join(held) if held else "(nothing about this room)")
-        result = turn(f"rooms:{note['key']}", seed)
-        answer = parse_answer(getattr(result, "text", result))
+        thread, box = f"rooms:{note['key']}", {}
+
+        def work():
+            try:
+                box["out"] = turn(thread, seed)
+            except Exception as e:  # noqa: BLE001
+                box["err"] = e
+
+        open_house_record(thread)                   # before the turn starts: closed below, whatever happens
+        worker = threading.Thread(target=work, daemon=True, name="room-turn")
+        worker.start()
+        worker.join(wall_s)
+        recorded = close_house_record(thread)       # closing refuses a still-running turn's later writes
+        out = box.get("out")
+        did = recorded or list(getattr(out, "house", None) or [])
+        if did and desk is not None:
+            from aerys_v2.brief import report_house
+
+            report_house(desk, did, source="room_climate", topic=room_topic(note["room"]), key=note["key"])
+        if worker.is_alive() or "err" in box or out is None:
+            log.warning("room climate %s: her turn %s; the plain note goes", note["key"],
+                        "ran too long" if worker.is_alive() else "failed")
+            return None
+        answer = parse_answer(getattr(out, "text", out))
         if answer.kind == "tell":
             return ("tell", answer.text)
-        if answer.kind in ("quiet", "end"):
+        if answer.kind == "quiet":
             return ("quiet", answer.text)
-        return None                                  # no clear answer: the plain note goes
+        return None                                  # END or no clear answer: outside this contract, the plain note goes
 
     return decide
 
@@ -288,7 +322,7 @@ def start_climate_watch(settings, desk=None, action_graph=None) -> threading.Thr
     watcher = ClimateWatcher(rooms=rooms, baselines=rc.shared_baselines(base, token, rooms),
                              history=ha_history(base, token), reach=desk_reach(desk), decided=desk_decided(desk),
                              units=lambda: rc._units(base, token, rooms),
-                             decide=decide_for(settings, action_graph) if action_graph is not None else None,
+                             decide=decide_for(settings, action_graph, desk) if action_graph is not None else None,
                              muted=desk_muted(desk))
     thread = threading.Thread(target=watcher.run_forever, daemon=True, name="room-climate-watch")
     thread.start()
