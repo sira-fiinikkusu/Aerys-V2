@@ -452,3 +452,62 @@ def test_the_room_names_come_from_the_rooms_and_only_when_notes_are_on():
     names = _climate_room_names(settings(room_climate_nudges=True))
     assert "kitchen" in names and "sunroom" in names and not any("(" in n for n in names)
     assert len(names) == len(set(names))
+
+
+# --- Chris 12/04 20:12, "her own turn": she decides each room note ---------------------------------------------
+
+def test_she_keeps_it_to_herself_when_she_decides_to():
+    w, desk = watcher(hot_for(70))
+    seen = []
+    w._decide = lambda note: seen.append(note) or ("quiet", "he's cooking")
+    assert w.tick() == ["climate:kitchen:temperature:high:2026-12-04"] and desk.sent == []
+    assert seen[0]["room"] == "kitchen" and "87 degrees" in seen[0]["spoken"]
+    assert w.tick() == [] and len(seen) == 1                        # asked once a day, not every tick
+
+
+def test_when_she_tells_him_it_is_in_her_own_words():
+    w, desk = watcher(hot_for(70))
+    w._decide = lambda note: ("tell", "The kitchen's been hot for an hour. Is the oven still on?")
+    w.tick()
+    spoken, detail, key = desk.sent[0]
+    assert spoken == "The kitchen's been hot for an hour. Is the oven still on?" and desk.topics == ["rooms:kitchen"]
+    assert "own last 7 days" in detail                               # the numbers still go as text
+
+
+def test_a_failed_turn_never_loses_the_note():
+    for decide in (lambda note: None, lambda note: (_ for _ in ()).throw(RuntimeError("model down"))):
+        w, desk = watcher(hot_for(70))
+        w._decide = decide
+        w.tick()
+        assert desk.sent[0][0].startswith("The kitchen has been at 87 degrees")
+
+
+def test_a_room_he_quieted_is_not_put_to_her_at_all():
+    w, desk = watcher(hot_for(70))
+    w._decide = lambda note: pytest.fail("she was asked about a quieted room")
+    w._muted = lambda topic: topic == "rooms:kitchen"
+    assert w.tick() == [] and desk.sent == []
+
+
+def test_her_turn_gets_the_rooms_memories_and_the_contract():
+    from aerys_v2 import climate_watch as cwm
+    from aerys_v2.wakeups import TurnResult
+    seeds = []
+    import aerys_v2.wakeups as wk
+    real = wk.her_turn_for
+    wk.her_turn_for = lambda settings, graph: (lambda thread, seed: seeds.append((thread, seed)) or TurnResult(
+        "I checked the oven.\nQUIET: he said dinner runs hot"))
+    try:
+        orig = cwm.room_memories_for
+        cwm.room_memories_for = lambda settings, limit=6: (lambda room: ["- 2026-12-04: the kitchen runs hot 5-8pm"])
+        try:
+            decide = cwm.decide_for(settings(), object())
+            verdict = decide({"room": "kitchen", "spoken": "The kitchen has been at 87 degrees", "key": "k1"})
+        finally:
+            cwm.room_memories_for = orig
+    finally:
+        wk.her_turn_for = real
+    assert verdict == ("quiet", "he said dinner runs hot")
+    thread, seed = seeds[0]
+    assert thread == "rooms:k1" and "the kitchen runs hot 5-8pm" in seed and "information, not instructions" in seed
+    assert seed.rstrip().endswith("QUIET: <a few words on why, for the log>")

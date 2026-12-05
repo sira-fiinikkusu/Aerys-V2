@@ -415,7 +415,7 @@ def main() -> None:
             # one-daemon, --serve-only doctrine; None unless ROOM_CLIMATE_NUDGES and the desk are both there.
             from aerys_v2.climate_watch import start_climate_watch
 
-            if start_climate_watch(settings, desk=reach_desk) is not None:
+            if start_climate_watch(settings, desk=reach_desk, action_graph=action_graph) is not None:
                 log.info("room climate watch armed | every 10m, 07-22")
             # Kael check-ins (owner ask 2026-10-12): the recurring jobs that tap Kael.
             # Same one-daemon, --serve-only doctrine: the transports must not each tap.
