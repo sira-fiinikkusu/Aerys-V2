@@ -3301,6 +3301,28 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
                "extra_middleware": wake_middleware(extra.get("extra_middleware") or [])},
         )
+    # GLASSES CONVERSATION MODE (D84, #293): a graph that only READS (his vault through search_vault, her memory,
+    # past chats, a web fact-check), on the wake graph's rails. No send, act or house tool can be in it: the other
+    # person's speech is untrusted (conversation.CONVERSATION_TOOLS). Off unless CONVERSATION_MODE.
+    action_graph.conversation_graph = None
+    if getattr(settings, "conversation_mode", False) and settings.owner_person_id is not None:
+        from aerys_v2.conversation import conversation_tools
+        from aerys_v2.tools.vault_search import vault_search_for
+        from aerys_v2.wakeups import WakeGate, wake_middleware
+
+        vault = vault_search_for(settings)
+        conv_list = conversation_tools(list(tools) + ([vault] if vault is not None else []))
+        conv_models, _ = _action_engine(settings, conv_list)
+        action_graph.conversation_graph = build(
+            conv_models, soul, conv_list,
+            context_fn=context_fn_for(settings, profile_only=True),
+            overlay=overlay,
+            presence_fn=None,
+            context_trailing=settings.prompt_context_trailing,
+            **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
+               "extra_middleware": wake_middleware(extra.get("extra_middleware") or [])},
+        )
+        log.info("conversation mode armed | tools: %s", ", ".join(sorted(getattr(t, "name", "") for t in conv_list)))
     # Phase 4 (2026-09-19): the live decider may carry out ONE plain device
     # command through this same tool before the specialist speaks. Graph
     # configuration, never state — like history_window_messages.

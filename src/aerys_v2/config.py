@@ -862,6 +862,8 @@ class Settings(BaseSettings):
     # vault in conversation mode (the tool is never built).
     vault_query_url: str = ""
     vault_query_token: SecretStr | None = None
+    # D84 (#293): glasses conversation mode (a read-only graph + /conversation/cue for the bridge). Off by default.
+    conversation_mode: bool = False
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the

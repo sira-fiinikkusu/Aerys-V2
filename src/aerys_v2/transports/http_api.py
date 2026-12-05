@@ -10,6 +10,7 @@ taught the pattern — the header check happens before ANYTHING else runs.
 """
 
 import hmac
+import re
 import threading
 import time
 import logging
@@ -255,7 +256,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               gaps_fn=None, health_probe=None, kael_note_fn=None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
-              guest_clock=None, desk_token: str | None = None) -> FastAPI:
+              guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -570,6 +571,25 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     # speaker_redirect is injected on its own by cli.py (explicit beats derived; tests can
     # pass a fake). Correction to a20bc2f's message: cli.py DOES pass settings here — the
     # first office test failed on mpv's keep-open, not on missing wiring.
+
+    @app.post("/conversation/cue")
+    def conversation_cue(body: dict, _: None = Depends(require_token)) -> dict:
+        """D84 (#293): the glasses bridge sends the transcript window of a conversation Chris is having; she
+        answers with ONE short cue for his lens, or nothing. Read-only graph; 404 when the mode isn't armed."""
+        if conversation_cue_fn is None:
+            raise HTTPException(status_code=404, detail="conversation mode is off")
+        session, transcript = body.get("session"), body.get("transcript")
+        started = body.get("started") or ""
+        if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session)
+                or not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 50_000
+                or not isinstance(started, str) or len(started) > 32):
+            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional)")
+        try:
+            cue = conversation_cue_fn(session, transcript, started)
+        except Exception:
+            log.warning("conversation cue failed", exc_info=True)
+            cue = None
+        return {"cue": cue or ""}
 
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
