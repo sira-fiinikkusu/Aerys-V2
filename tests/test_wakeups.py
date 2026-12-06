@@ -1254,3 +1254,44 @@ def test_d54_a_wake_turn_that_starts_after_its_timeout_cannot_write():
     life.tick_at(NOW + timedelta(minutes=30))
     time.sleep(0.6)
     assert tried == [True] and TIME_UP
+
+
+def test_conversation_mode_graph_reads_her_memory_and_holds_nothing_else(monkeypatch):
+    """Codex 12/05 (#293): conversation mode had been built on the wake graph's middleware, whose fence refuses
+    search_memory and search_history. Its graph must run her memory search, and hold only the reading tools."""
+    import aerys_v2.factory as factory
+    import aerys_v2.hands_gate as hands
+    from aerys_v2.conversation import cue_thread
+
+    @tool("search_memory")
+    def search_memory(query: str) -> str:
+        """Look."""
+        return "tomatoes went in Sunday"
+
+    @tool("remember")
+    def remember(fact: str) -> str:
+        """Keep."""
+        return "Kept: it"
+
+    @tool("home_control")
+    def home_control(operation: str, entity_id: str) -> str:
+        """House."""
+        return "done"
+
+    box = gate_box()
+    script = [call("search_memory", {"query": "garden"}, "s"), AIMessage(content="CUE: tomatoes went in Sunday")]
+    monkeypatch.setattr(hands, "hands_gate_for", lambda s: box.gate)
+    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory, remember, home_control])
+    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+        GenericFakeChatModel(messages=iter(list(script))), factory.build_action_graph))
+    url = "postgresql://u:p@localhost:1/aerys_v2"
+    _, off = factory.action_stack_for(settings(database_url=url), "test")
+    assert off.conversation_graph is None
+    _, graph = factory.action_stack_for(settings(database_url=url, conversation_mode=True), "test")
+    conv = graph.conversation_graph
+    assert conv is not None and set(conv.nodes["tools"].bound.tools_by_name) == {"search_memory"}
+    thread = cue_thread("s1")
+    result = conv.invoke({"messages": [HumanMessage(content="seed")]},
+                         wake_config(0, OWNER, thread=thread, house_key=thread, seeded_outside=True))
+    said = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
+    assert said == {"s": "tomatoes went in Sunday"} and not box.approvals.rows

@@ -3167,7 +3167,19 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
 
     from aerys_v2.kael_line import family_notes_fn_for
 
-    models, build = _action_engine(settings, tools)
+    # D84 widened (owner 12/05): his vault on the MAIN graph only, on the surfaces he named and for him only
+    # (vault_reach.py). The wake, return and guest graphs keep `tools` as they were.
+    main_tools, vault_reach = tools, None
+    from aerys_v2.vault_reach import vault_channels_for, vault_reach_middleware
+    vault_channels = vault_channels_for(settings)
+    if vault_channels and settings.owner_person_id is not None:
+        from aerys_v2.tools.vault_search import vault_search_for
+        vault_tool = vault_search_for(settings)
+        if vault_tool is not None:
+            main_tools = [*tools, vault_tool]
+            vault_reach = vault_reach_middleware(vault_channels, settings.owner_person_id)
+            log.info("vault search on her main graph | surfaces: %s | him only", ", ".join(sorted(vault_channels)))
+    models, build = _action_engine(settings, main_tools)
     # Her long jobs at home (home_jobs.py, s3-02): on the new loop only, behind the D10 gate.
     # None (the usual case) changes nothing: same overlay, same middleware, same graph.
     home_jobs = None
@@ -3237,10 +3249,12 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )
+    if vault_reach is not None:
+        main_build["extra_middleware"] = [*(main_build.get("extra_middleware") or ()), vault_reach]
     action_graph = build(
         models,
         soul,  # used by voice banter turns; action routes swap in the charter per call
-        tools,
+        main_tools,
         **main_build,
     )
     # A HOME JOB REPORTING BACK TO HER (board #276; home_job_her_turn): the turn she takes on a returned
@@ -3323,6 +3337,33 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
                "extra_middleware": wake_middleware(extra.get("extra_middleware") or [])},
         )
+    # GLASSES CONVERSATION MODE (D84, #293): a graph that only READS (his vault through search_vault, her memory,
+    # past chats, a web fact-check), on the wake graph's rails. No send, act or house tool can be in it: the other
+    # person's speech is untrusted (conversation.CONVERSATION_TOOLS). Off unless CONVERSATION_MODE.
+    action_graph.conversation_graph = None
+    if getattr(settings, "conversation_mode", False) and settings.owner_person_id is not None:
+        from aerys_v2.conversation import CONVERSATION_OVERLAY, conversation_middleware, conversation_tools
+        from aerys_v2.tools.vault_search import vault_search_for
+        from aerys_v2.wakeups import WakeGate
+
+        vault = vault_search_for(settings)
+        conv_list = conversation_tools(list(tools) + ([vault] if vault is not None else []))
+        conv_models, _ = _action_engine(settings, conv_list)
+        action_graph.conversation_graph = build(
+            conv_models, soul, conv_list,
+            context_fn=context_fn_for(settings, profile_only=True),
+            # Owner 12/05 20:15 ("i dont think she needs her full prompt when she is just helping me with
+            # conversations"): her soul and who he is, but NOT the action overlay (~12.7K chars of house, cart and tool
+            # rules, resent on every search round). The cue rules ride each check's own message (cue_seed).
+            overlay=CONVERSATION_OVERLAY,
+            presence_fn=None,
+            context_trailing=settings.prompt_context_trailing,
+            # NONE of the action graph's extra middleware (they can offer file and home-job tools): only the
+            # conversation fence, which shows and runs nothing but the reading tools (Codex 12/05).
+            **{**extra, "outside_gate": WakeGate(outside_gate) if outside_gate is not None else None,
+               "extra_middleware": [conversation_middleware()]},
+        )
+        log.info("conversation mode armed | tools: %s", ", ".join(sorted(getattr(t, "name", "") for t in conv_list)))
     # Phase 4 (2026-09-19): the live decider may carry out ONE plain device
     # command through this same tool before the specialist speaks. Graph
     # configuration, never state — like history_window_messages.

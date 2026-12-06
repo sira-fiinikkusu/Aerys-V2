@@ -858,6 +858,15 @@ class Settings(BaseSettings):
     # #255: his mailbox through Google's Gmail MCP server (gmailmcp.googleapis.com/mcp/v1self) instead of the REST API.
     # Off until the Gmail MCP API is on in his Google project and his OAuth client is marked as an AI agent.
     gmail_mcp: bool = False
+    # D84 (#293): the read-only vault search on Leviathan, used only by glasses conversation mode. Both unset = no
+    # vault in conversation mode (the tool is never built).
+    vault_query_url: str = ""
+    vault_query_token: SecretStr | None = None
+    # D84 (#293): glasses conversation mode (a read-only graph + /conversation/cue for the bridge). Off by default.
+    conversation_mode: bool = False
+    # D84 widened (owner 12/05 18:25/18:31): the surfaces where search_vault joins her MAIN graph, for him only
+    # (vault_reach.py), e.g. "discord_dm,telegram_dm,voice". Empty = off. Needs vault_query_url + token too.
+    vault_search_channels: str = ""
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
