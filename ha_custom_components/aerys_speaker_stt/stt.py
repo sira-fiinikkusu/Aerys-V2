@@ -17,12 +17,13 @@ from homeassistant.components.stt import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers import chat_session
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
-    CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN, LAST_KEY,
+    BY_TURN_KEY, BY_TURN_TTL_S, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,16 +45,23 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._timeout: float = float(entry.data.get(CONF_TIMEOUT, DEFAULT_TIMEOUT))
         self._attr_unique_id = entry.entry_id
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
-        # #298 (Codex 12/05): the verdict slot is one per house, and the conversation agent that reads it cannot
-        # tell which turn wrote it. So while two turns overlap (two satellites at once), neither publishes: both
-        # stay untagged (the existing default) rather than one borrowing the other's speaker. The count lives
-        # beside the slot in hass.data (one per house, whatever number of wrapper entities: Codex r3).
 
-    def _shared(self) -> dict:
-        d = self.hass.data.setdefault(DOMAIN, {})
-        d.setdefault("active_turns", 0)
-        d.setdefault("overlap", False)
+    def _by_turn(self) -> dict:
+        """Verdicts by the voice turn they belong to (#298, owner 12/05 20:24: "do it right before we add more
+        speakers"). Home Assistant runs every voice pipeline inside a chat session (assist_pipeline and
+        assist_satellite wrap the run in chat_session.async_get_chat_session), so the session's conversation_id
+        names THIS turn here, and the conversation agent receives the same id. No shared slot: a verdict can only
+        ever reach its own turn, however many satellites talk at once. Old entries are dropped as they age."""
+        d = self.hass.data.setdefault(DOMAIN, {}).setdefault(BY_TURN_KEY, {})
+        now = time.monotonic()
+        for key in [k for k, v in d.items() if now - float(v.get("at", 0)) > BY_TURN_TTL_S]:
+            d.pop(key, None)
         return d
+
+    @staticmethod
+    def _turn_id() -> str | None:
+        session = chat_session.current_session.get()
+        return getattr(session, "conversation_id", None) or None
 
     # ---- mirror the source entity's capabilities -------------------------------
     def _source(self):
@@ -101,13 +109,11 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
             _LOGGER.error("source STT entity %s is missing", self._source_id)
             return SpeechResult(None, SpeechResultState.ERROR)
 
-        # #298 (Codex 12/05): a verdict belongs to ITS turn. Clear the last one now, so a turn whose recognition
-        # fails can never pick up the previous speaker's verdict (it stays untagged, as before).
-        shared = self._shared()
-        shared.pop(LAST_KEY, None)
-        shared["active_turns"] += 1
-        if shared["active_turns"] > 1:
-            shared["overlap"] = True
+        # #298: a verdict belongs to ITS turn. A continued conversation reuses its id, so this turn's slot starts
+        # empty: a turn whose recognition fails stays untagged (as before), never the previous turn's speaker.
+        turn = self._turn_id()
+        if turn is not None:
+            self._by_turn().pop(turn, None)
 
         buffer = bytearray()
         recognize: asyncio.Task | None = None
@@ -147,12 +153,11 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                 except Exception:  # noqa: BLE001 — identity is fail-open, speech is not
                     _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
                     verdict = None
-                if verdict and self._shared()["overlap"]:
-                    self.hass.data.setdefault(DOMAIN, {}).pop(LAST_KEY, None)
-                    _LOGGER.warning("speaker: another turn overlapped this one; both stay untagged")
-                elif verdict:
-                    self.hass.data.setdefault(DOMAIN, {})[LAST_KEY] = {**verdict, "at": time.monotonic(),
-                                                                       "entity_id": self.entity_id}
+                if verdict:
+                    if turn is not None:
+                        self._by_turn()[turn] = {**verdict, "at": time.monotonic(), "entity_id": self.entity_id}
+                    else:
+                        _LOGGER.warning("speaker: no voice turn to tie the verdict to (no chat session); untagged")
                     self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
                     _LOGGER.info("speaker: %s (%.2f) %s", verdict["user_id"], verdict["confidence"],
                                  verdict.get("all_scores"))
@@ -167,10 +172,6 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                     await recognize          # its cleanup has finished, and a failure is retrieved (Codex r3)
                 except BaseException:        # noqa: BLE001 - cancelled, or failed: either way it has ended
                     pass
-            shared = self._shared()
-            shared["active_turns"] -= 1
-            if shared["active_turns"] == 0:
-                shared["overlap"] = False
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.

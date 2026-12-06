@@ -34,8 +34,9 @@ from . import CONF_API_TOKEN, CONF_BASE_URL
 # turn to the person who spoke. Absent/stale = untagged (the Brain treats that as
 # the owner, exactly as before speaker ID existed).
 SPEAKER_DOMAIN = "aerys_speaker_stt"
-SPEAKER_LAST_KEY = "last_result"
-SPEAKER_TTL_S = 15.0
+# #298 (12/05): the verdict of THIS turn, keyed by the chat session (conversation_id) the voice pipeline runs in.
+SPEAKER_BY_TURN_KEY = "by_turn"
+SPEAKER_TTL_S = 60.0
 
 # One shared voice thread for the beta pipeline (owner decision: voice rides the
 # owner thread) — matches the thread_id the OpenAI shim used, so history is
@@ -74,11 +75,16 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
 
-    def _fresh_speaker(self) -> dict | None:
-        last = (self.hass.data.get(SPEAKER_DOMAIN) or {}).get(SPEAKER_LAST_KEY)
-        if not last or time.monotonic() - float(last.get("at", 0)) > SPEAKER_TTL_S:
+    def _turn_speaker(self, conversation_id: str | None) -> dict | None:
+        """This turn's own speaker verdict (#298, 12/05), taken once. Another satellite's turn can never reach it:
+        verdicts are keyed by the conversation_id of the voice pipeline that heard them. None = untagged."""
+        if not conversation_id:
             return None
-        return {"id": last.get("user_id"), "confidence": last.get("confidence"), "scores": last.get("all_scores") or None}
+        by_turn = (self.hass.data.get(SPEAKER_DOMAIN) or {}).get(SPEAKER_BY_TURN_KEY) or {}
+        mine = by_turn.pop(conversation_id, None)
+        if not mine or time.monotonic() - float(mine.get("at", 0)) > SPEAKER_TTL_S:
+            return None
+        return {"id": mine.get("user_id"), "confidence": mine.get("confidence"), "scores": mine.get("all_scores") or None}
 
     async def _async_handle_message(
         self, user_input: ConversationInput, chat_log
@@ -104,7 +110,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     "display_name": DISPLAY_NAME,
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
-                    "speaker": self._fresh_speaker(),
+                    "speaker": self._turn_speaker(user_input.conversation_id),
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),
