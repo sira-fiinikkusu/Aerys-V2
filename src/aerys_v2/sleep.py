@@ -566,7 +566,9 @@ Write in the first person, 150 to 250 words, and cover:
 
 Only what the day shows. Never invent a moment, a feeling of his, or an event that isn't in it. A quiet day
 gets a short note. If you see a pattern across this note and your last ones, end with one line starting
-"Pattern:" that names it; it goes to Kael as a gap report. Otherwise leave that line out.
+"Pattern:" that names it; it goes to Kael as a gap report. Otherwise leave that line out. A pattern needs an
+example from TODAY: don't carry one forward from your last notes when today doesn't show it again (some of what
+your earlier notes called unbacked was backed by facts you couldn't see then).
 The note is yours. Chris can read it on his dashboard this first week. It isn't sent to anyone, and it
 changes nothing by itself: not your soul file, not any fact about him."""
 

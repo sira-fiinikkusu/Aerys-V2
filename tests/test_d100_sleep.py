@@ -694,3 +694,10 @@ def test_she_is_told_a_message_built_from_unseen_facts_or_an_unkept_tool_result_
     for said in ("a note from Kael", "built from facts listed beside it", "a detail in it that fits those is backed",
                  "A tool's full result isn't kept", "Some voice turns are left out"):
         assert said in p, said
+
+
+
+def test_a_pattern_needs_todays_own_example_and_is_not_carried_forward():
+    # 12/06 replay: every run still ended with a Pattern line restating her last notes (side agent's note).
+    p = sl.REFLECT_PROMPT
+    assert "A pattern needs an" in p and "example from TODAY" in p and "don't carry one forward" in p
