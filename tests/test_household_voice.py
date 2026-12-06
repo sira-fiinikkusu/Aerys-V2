@@ -443,3 +443,21 @@ def test_no_portable_read_for_a_voice_nobody_placed():
     for uid in (HOUSEHOLD_VOICE_ID, "voice-guest"):
         assert portable_block({"user_id": uid, "privacy_context": "private"}, fn) == ""
     assert asked == []
+
+
+def test_his_vault_is_never_open_to_the_household_or_a_carried_clip():
+    # The household tier meets D84's vault reach (merged 12/06): only his own voice, named or clearly leaning him.
+    from aerys_v2.state import SPEAKER_LEANS_OWNER
+    from aerys_v2.vault_reach import allowed
+
+    voice = frozenset({"voice", "discord_dm"})
+    hh = {"user_id": HOUSEHOLD_VOICE_ID, "voice": True, "speaker": {"id": "unknown", "confidence": 0.31, "household": True}}
+    untagged_carried = {"user_id": OWNER, "voice": True, VOICE_OWNER_ASSUMED_KEY: True}
+    unsure_carried = {"user_id": OWNER, "voice": True, VOICE_OWNER_ASSUMED_KEY: True,
+                      "speaker": {"id": "unknown", "confidence": 0.31, "carried": True}}
+    named = {"user_id": OWNER, "voice": True, "speaker": {"id": "chris", "confidence": 0.8}}
+    leans = {"user_id": OWNER, "voice": True, VOICE_OWNER_ASSUMED_KEY: True,
+             "speaker": {"id": "unknown", "confidence": 0.31, SPEAKER_LEANS_OWNER: True}}
+    for who in (hh, untagged_carried, unsure_carried):
+        assert not allowed(who, "", voice, OWNER), who
+    assert allowed(named, "", voice, OWNER) and allowed(leans, "", voice, OWNER)       # the control: his voice opens it
