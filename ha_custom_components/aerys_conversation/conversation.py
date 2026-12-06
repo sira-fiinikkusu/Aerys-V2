@@ -45,7 +45,7 @@ SPEAKER_TURN_VAR_KEY = "turn_var"
 SPEAKER_RUN_WINDOW_S = 30.0
 # A voice turn from a speaker (it carries a device_id; a typed question does not) that arrives without its run means
 # that speaker's voice assistant doesn't run the Aerys speaker step, or Home Assistant changed how it runs voice
-# turns. Either way everyone on it is quietly Chris by default, so it is said where he will see it: once per speaker
+# turns. Either way nobody on it can be told apart, so it is said where he will see it: once per speaker
 # per Home Assistant start. Side-agent note 12/05: a NEW speaker set up with plain cloud speech-to-text must announce
 # itself, not hide.
 EVENT_UNMATCHED = "aerys_speaker_unmatched"
@@ -123,13 +123,13 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
         except Exception:  # noqa: BLE001 - the name is a nicety; the warning is not
             pass
         _LOGGER.error("speaker: a voice turn from %s reached Aerys without its speaker match; turns from it are "
-                      "untagged (treated as Chris)", name)
+                      "untagged (Aerys can't tell who is speaking)", name)
         self.hass.bus.async_fire(EVENT_UNMATCHED, {"device_id": device_id, "name": name})
         self.hass.async_create_task(self.hass.services.async_call(
             "persistent_notification", "create",
             {"title": "Aerys speaker ID",
-             "message": f"A voice turn from {name} reached Aerys without her voice matching, so everyone on it is "
-                        "treated as Chris. Set that speaker's voice assistant to the Aerys one (with the Aerys "
+             "message": f"A voice turn from {name} reached Aerys without her voice matching, so she can't tell who "
+                        "is speaking there. Set that speaker's voice assistant to the Aerys one (with the Aerys "
                         "speaker step), or tell Kael if it already is.",
              "notification_id": f"aerys_speaker_unmatched_{device_id}"}))
 
