@@ -608,7 +608,15 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             identity["voice"] = True
             thread_id = voice_thread()
             if body.speaker is None:
-                if (owner_person_id and speaker_persons and not is_lens_surface(identity)
+                # D43 for a clip with no verdict at all (owner 12/06 10:32, "2. mine"): too short to score, moments
+                # after him on the same speaker, it is his turn by default only, as a stray unknown clip is. It does
+                # not renew the carry window (only his own turns do).
+                untagged_carried = owner_just_spoke(body.device_id) if owner_person_id else None
+                if untagged_carried is not None:
+                    identity[VOICE_OWNER_ASSUMED_KEY] = True
+                    log.info("voice: an untagged clip on %s %ds after him counts as his by default (D43)",
+                             body.device_id, int(untagged_carried))
+                elif (owner_person_id and speaker_persons and not is_lens_surface(identity)
                         and settings is not None and settings.voice_unknown_speaker == "guest"):
                     # The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."): no
                     # verdict at all (the recognizer down, too slow or too short a clip, or a speaker whose assistant

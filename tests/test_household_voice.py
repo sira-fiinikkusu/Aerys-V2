@@ -110,6 +110,21 @@ def test_an_unsure_clip_moments_after_him_keeps_the_d43_carry():
     assert not his(named)
 
 
+def test_an_untagged_clip_moments_after_him_is_his_by_default():
+    # Owner 12/06 10:32 ("2. mine"): a clip too short to score, right after him on the same speaker, is his.
+    d = Door()
+    d.say(HIM, device="hall")
+    turn = d.say(None, device="hall", after=10)
+    assert his(turn) and turn[0].get(VOICE_OWNER_ASSUMED_KEY) is True
+    # another speaker is still the household, and so is the same speaker once the window has passed
+    assert household(d.say(None, device="porch", after=1))
+    assert household(d.say(None, device="hall", after=3600))
+    # an untagged clip never opens or renews the window by itself
+    d2 = Door()
+    d2.say(None, device="hall")
+    assert household(d2.say(None, device="hall", after=5))
+
+
 def test_the_setting_that_sends_unknown_voices_to_him_is_still_honoured():
     assert his(Door(voice_unknown_speaker="owner").say(LEANS_NOBODY))
 
