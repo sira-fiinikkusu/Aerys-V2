@@ -128,6 +128,80 @@ def test_the_clip_is_scored_whether_or_not_the_source_reads_to_the_end(monkeypat
     assert hass.data["aerys_speaker_stt"]["last_result"]["user_id"] == "partner"
 
 
+def test_a_failed_recognition_never_reuses_the_last_speaker(monkeypatch):
+    """Codex 12/05: the previous turn's verdict sat in hass.data for 15 s; a turn whose recognition failed could be
+    tagged with it. Each turn clears it first."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    ent, hass, heard = _entity(stt, _source(SpeechResult, State, read=None))
+
+    async def fails(audio, metadata):
+        raise RuntimeError("recognizer down")
+
+    ent._recognize = fails
+    hass.data["aerys_speaker_stt"] = {"last_result": {"user_id": "owner", "confidence": 0.9, "at": 0}}
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+    asyncio.run(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+    assert "last_result" not in hass.data["aerys_speaker_stt"] and hass.bus.fired == []
+
+
+def test_no_recognition_starts_or_runs_after_the_turn(monkeypatch):
+    """Codex 12/05: a source that hands its stream on and drains it later must not start a recognition after the
+    wrapper answered, and one still running when the turn ends is cancelled."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    later = []
+
+    class Lazy:
+        async def async_process_audio_stream(self, metadata, stream):
+            later.append(stream)                 # reads nothing now
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent, hass, heard = _entity(stt, Lazy())
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+
+    async def turn_then_drain():
+        await ent.async_process_audio_stream(meta, _stream([b"aa", b"bb"]))
+        async for _ in later[0]:                 # drained only after the wrapper answered
+            pass
+        await asyncio.sleep(0)
+
+    asyncio.run(turn_then_drain())
+    assert heard == [] and hass.bus.fired == []
+
+    cancelled = []
+
+    async def slow(audio, metadata):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    class Drains:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            await asyncio.sleep(30)              # still transcribing when the turn is cancelled
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent2, _hass2, _ = _entity(stt, Drains())
+    ent2._recognize = slow
+
+    async def cancel_mid_turn():
+        task = asyncio.ensure_future(ent2.async_process_audio_stream(meta, _stream([b"aa"])))
+        for _ in range(20):
+            await asyncio.sleep(0)               # the stream drains and the recognition starts
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    asyncio.run(cancel_mid_turn())
+    assert cancelled == [True]
+
+
 def test_no_audio_at_all_stays_untagged(monkeypatch):
     stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
     ent, hass, heard = _entity(stt, _source(SpeechResult, State, read=None))

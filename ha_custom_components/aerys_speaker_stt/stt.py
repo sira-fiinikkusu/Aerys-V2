@@ -91,8 +91,13 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
             _LOGGER.error("source STT entity %s is missing", self._source_id)
             return SpeechResult(None, SpeechResultState.ERROR)
 
+        # #298 (Codex 12/05): a verdict belongs to ITS turn. Clear the last one now, so a turn whose recognition
+        # fails can never pick up the previous speaker's verdict (it stays untagged, as before).
+        self.hass.data.setdefault(DOMAIN, {}).pop(LAST_KEY, None)
+
         buffer = bytearray()
         recognize: asyncio.Task | None = None
+        returned = False                     # once the wrapper has answered, nothing starts a recognition
         loop = asyncio.get_running_loop()
 
         async def tee() -> AsyncIterable[bytes]:
@@ -102,34 +107,44 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                 yield chunk
             # Stream over: the clip is complete, start recognition NOW so it runs while
             # the cloud recognizer is still finishing its transcript.
-            if buffer and recognize is None:
+            if buffer and recognize is None and not returned:
                 recognize = loop.create_task(self._recognize(bytes(buffer), metadata))
 
-        result = await source.async_process_audio_stream(metadata, tee())
+        try:
+            result = await source.async_process_audio_stream(metadata, tee())
 
-        # #298 (12/05): the source can return its transcript WITHOUT reading the stream to its end, and then the
-        # lines after the loop above never run: no recognition, an untagged turn, his by default. A household
-        # member's weather ask was answered with his calendar that way. Whatever audio is here is the speaker's.
-        if recognize is None and buffer:
-            _LOGGER.info("speaker: source returned before the stream ended; recognizing the %d bytes heard", len(buffer))
-            recognize = loop.create_task(self._recognize(bytes(buffer), metadata))
-        elif recognize is None:
-            _LOGGER.warning("speaker: no audio reached the wrapper; turn untagged")
+            # #298 (12/05): the source can return its transcript WITHOUT reading the stream to its end, and then the
+            # lines after the loop above never run: no recognition, an untagged turn, his by default. A household
+            # member's weather ask was answered with his calendar that way. Whatever audio is here is the speaker's;
+            # the recognizer's own gates (minimum length, match floor, margin) decide, as for a full clip.
+            if recognize is None and buffer:
+                _LOGGER.info("speaker: source returned before the stream ended; recognizing the %d bytes heard",
+                             len(buffer))
+                recognize = loop.create_task(self._recognize(bytes(buffer), metadata))
+            elif recognize is None:
+                _LOGGER.warning("speaker: no audio reached the wrapper; turn untagged")
 
-        if recognize is not None:
-            try:
-                verdict = await asyncio.wait_for(recognize, timeout=self._timeout)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("speaker recognizer timed out (%.1fs); turn untagged", self._timeout)
-                verdict = None
-            except Exception:  # noqa: BLE001 — identity is fail-open, speech is not
-                _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
-                verdict = None
-            if verdict:
-                self.hass.data.setdefault(DOMAIN, {})[LAST_KEY] = {**verdict, "at": time.monotonic(), "entity_id": self.entity_id}
-                self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
-                _LOGGER.info("speaker: %s (%.2f) %s", verdict["user_id"], verdict["confidence"], verdict.get("all_scores"))
-        return result
+            if recognize is not None:
+                try:
+                    verdict = await asyncio.wait_for(recognize, timeout=self._timeout)
+                except asyncio.TimeoutError:
+                    _LOGGER.warning("speaker recognizer timed out (%.1fs); turn untagged", self._timeout)
+                    verdict = None
+                except Exception:  # noqa: BLE001 — identity is fail-open, speech is not
+                    _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
+                    verdict = None
+                if verdict:
+                    self.hass.data.setdefault(DOMAIN, {})[LAST_KEY] = {**verdict, "at": time.monotonic(),
+                                                                       "entity_id": self.entity_id}
+                    self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
+                    _LOGGER.info("speaker: %s (%.2f) %s", verdict["user_id"], verdict["confidence"],
+                                 verdict.get("all_scores"))
+            return result
+        finally:
+            # A recognition never outlives its turn (Codex 12/05): cancelled with it, and none starts later.
+            returned = True
+            if recognize is not None and not recognize.done():
+                recognize.cancel()
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.
