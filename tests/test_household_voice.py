@@ -119,7 +119,12 @@ def test_an_untagged_clip_moments_after_him_is_his_by_default():
     # another speaker is still the household, and so is the same speaker once the window has passed
     assert household(d.say(None, device="porch", after=1))
     assert household(d.say(None, device="hall", after=3600))
-    # an untagged clip never opens or renews the window by itself
+    # a carried untagged clip never renews the window (Codex 12/06): him at 0, carried at 40, past the window at 70
+    d3 = Door(voice_owner_carry_s=60)
+    d3.say(HIM, device="den")
+    assert his(d3.say(None, device="den", after=40))
+    assert household(d3.say(None, device="den", after=30))
+    # an untagged clip never opens the window by itself
     d2 = Door()
     d2.say(None, device="hall")
     assert household(d2.say(None, device="hall", after=5))
