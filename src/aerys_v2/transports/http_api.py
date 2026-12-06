@@ -608,12 +608,13 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             identity["voice"] = True
             thread_id = voice_thread()
             if body.speaker is None:
-                if owner_person_id and speaker_persons and not is_lens_surface(identity):
+                if (owner_person_id and speaker_persons and not is_lens_surface(identity)
+                        and settings is not None and settings.voice_unknown_speaker == "guest"):
                     # The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."): no
                     # verdict at all (the recognizer down, too slow or too short a clip, or a speaker whose assistant
                     # skips the matching step) is nobody's turn in particular. His glasses are his by device (11/27).
-                    # Only where voices are enrolled at all: a brain with no speaker ID set up has no verdicts to
-                    # miss, and every voice turn there stays his as before.
+                    # Only where voices are enrolled at all (a brain with no speaker ID set up has no verdicts to
+                    # miss), and not when the setting sends unknown voices to him on purpose (Codex 12/05).
                     identity["user_id"], identity["display_name"] = HOUSEHOLD_VOICE_ID, HOUSEHOLD_DISPLAY
                     thread_id = guest_thread(body.device_id, HOUSEHOLD_VOICE_ID)
                 elif owner_person_id:

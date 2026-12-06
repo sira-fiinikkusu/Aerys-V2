@@ -261,3 +261,57 @@ def test_the_people_block_is_empty_for_a_pseudo_caller():
 
     for who in (HOUSEHOLD_VOICE_ID, GUEST_VOICE_ID):
         assert people_knowledge(Ctx, {"user_id": who}, [], "is Jordan home?") == ""
+
+
+# --- music: a voice nobody placed never plays from his library (Codex 12/05) --------------------------------------------
+
+def _music(owner_lib_calls):
+    import json
+
+    import httpx
+
+    from aerys_v2.tools.music import build_music_tool
+
+    public = {"playlists": [{"name": "Favorites Mix (public)", "uri": "spotify://playlist/pub"}], "tracks": [],
+              "artists": [], "albums": []}
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("get_library"):
+            owner_lib_calls.append(json.loads(request.content).get("media_type"))
+            return httpx.Response(200, json={"service_response": {"items": [
+                {"name": "My Favorites", "uri": "spotify://playlist/his-private"}]}})
+        if path.endswith("/search"):
+            return httpx.Response(200, json={"service_response": public})
+        if path.endswith("/play_media") or "/media_player/" in path:
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"state": "idle", "attributes": {}})
+
+    return build_music_tool(base_url="http://ha.test:8123", token="t", config_entry_id="entry-1",
+                            players={"dev-kitchen": "media_player.kitchen"}, owner_person_id=OWNER,
+                            client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def test_household_playback_never_reads_or_plays_his_library():
+    for op in ("play", "play_next", "add_to_queue"):
+        calls = []
+        out = _music(calls).invoke({"operation": op, "query": "my favorites"}, config={"configurable": {
+            "identity": {"user_id": HOUSEHOLD_VOICE_ID, "voice": True, "device_id": "dev-kitchen"},
+            "thread_id": f"person:{HOUSEHOLD_VOICE_ID}:dev-kitchen:1"}})
+        assert calls == [], op                                   # his library was never even listed
+        assert "My Favorites" not in out and "his-private" not in out, (op, out)
+
+
+def test_he_still_plays_from_his_own_library():
+    calls = []
+    _music(calls).invoke({"operation": "play", "query": "my favorites"}, config={"configurable": {
+        "identity": {"user_id": OWNER, "voice": True, "device_id": "dev-kitchen"}, "thread_id": HIS}})
+    assert calls                                                 # the control: his own ask does read it
+
+
+def test_the_owner_override_also_keeps_untagged_turns_his():
+    # Codex 12/05: voice_unknown_speaker=owner sends unknown voices to him on purpose; an untagged turn too
+    d = Door(voice_unknown_speaker="owner")
+    turn = d.say(None)
+    assert his(turn) and turn[0].get(VOICE_OWNER_ASSUMED_KEY) is True
+    assert his(d.say(LEANS_NOBODY))

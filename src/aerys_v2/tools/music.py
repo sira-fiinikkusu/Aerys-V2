@@ -578,13 +578,20 @@ def build_music_tool(
             return "Tell me what to play — an artist, song, album, or playlist name."
         wanted = media_type.strip().lower()
         results = saved = None
+        # The household tier (owner 12/05 20:57) plays from the public catalog only: a voice nobody could place never
+        # reaches his library, not even by playing from it ("my favorites" would name and play his playlist).
+        from aerys_v2.state import HOUSEHOLD_VOICE_ID
+
+        library_ok = str(identity_from_config(config).get("user_id") or "") != HOUSEHOLD_VOICE_ID
         try:
             # A library outage must not disable the existing global search.
-            if wanted in {"", "playlist"}:
+            if not library_ok:
+                pass
+            elif wanted in {"", "playlist"}:
                 hit = _library_match(what, _playlists())
                 if hit:
                     results = {"playlists": [hit]}
-            if results is None and wanted in {"", "track", "artist"}:
+            if library_ok and results is None and wanted in {"", "track", "artist"}:
                 tracks = _saved("track")
                 artists = _saved("artist") if wanted != "track" else []
                 if wanted != "track":                     # an artist he only has songs of counts too (T-21)
