@@ -3355,7 +3355,9 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             # Owner 12/05 20:15 ("i dont think she needs her full prompt when she is just helping me with
             # conversations"): her soul and who he is, but NOT the action overlay (~12.7K chars of house, cart and tool
             # rules, resent on every search round). The cue rules ride each check's own message (cue_seed).
-            overlay=CONVERSATION_OVERLAY,
+            # Plus the one recall line every graph that holds a search carries (#RECALL, 12/06): a detail from before
+            # must be in front of her or come back from a lookup. One paragraph, not the overlay.
+            overlay=CONVERSATION_OVERLAY + "\n\n" + VOLUNTEERED_RECALL_WITH_SEARCH,
             presence_fn=None,
             context_trailing=settings.prompt_context_trailing,
             # NONE of the action graph's extra middleware (they can offer file and home-job tools): only the
