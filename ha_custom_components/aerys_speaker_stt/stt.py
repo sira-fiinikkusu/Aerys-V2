@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterable
 
 import aiohttp
@@ -17,13 +19,12 @@ from homeassistant.components.stt import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
-from homeassistant.helpers import chat_session
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
-    BY_TURN_KEY, BY_TURN_TTL_S, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
+    BY_TURN_KEY, BY_TURN_TTL_S, TURN_VAR_KEY, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,21 +48,22 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
 
     def _by_turn(self) -> dict:
-        """Verdicts by the voice turn they belong to (#298, owner 12/05 20:24: "do it right before we add more
-        speakers"). Home Assistant runs every voice pipeline inside a chat session (assist_pipeline and
-        assist_satellite wrap the run in chat_session.async_get_chat_session), so the session's conversation_id
-        names THIS turn here, and the conversation agent receives the same id. No shared slot: a verdict can only
-        ever reach its own turn, however many satellites talk at once. Old entries are dropped as they age."""
+        """Verdicts by the voice run that heard them (#298, owner 12/05 20:24: "do it right before we add more
+        speakers"). Keyed by a token made fresh for every run, never by anything two runs could share. Old entries
+        are dropped as they age."""
         d = self.hass.data.setdefault(DOMAIN, {}).setdefault(BY_TURN_KEY, {})
         now = time.monotonic()
         for key in [k for k, v in d.items() if now - float(v.get("at", 0)) > BY_TURN_TTL_S]:
             d.pop(key, None)
         return d
 
-    @staticmethod
-    def _turn_id() -> str | None:
-        session = chat_session.current_session.get()
-        return getattr(session, "conversation_id", None) or None
+    def _turn_var(self) -> contextvars.ContextVar:
+        """The run token's carrier. Home Assistant awaits the STT step and then the conversation agent inline, in the
+        one task that runs the voice pipeline (assist_pipeline/default_pipeline.py), so a value set here is what
+        aerys_conversation reads for the same run, and no other run (another satellite, a later turn, a typed
+        question) can see it. Kept in hass.data so the conversation agent needs no import from this package."""
+        return self.hass.data.setdefault(DOMAIN, {}).setdefault(
+            TURN_VAR_KEY, contextvars.ContextVar("aerys_speaker_turn", default=None))
 
     # ---- mirror the source entity's capabilities -------------------------------
     def _source(self):
@@ -104,16 +106,15 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
 
     # ---- the turn ---------------------------------------------------------------
     async def async_process_audio_stream(self, metadata: SpeechMetadata, stream: AsyncIterable[bytes]) -> SpeechResult:
+        # #298: this run's own token, set FIRST (before any early return), so whatever this run's conversation reads
+        # is this run's verdict or nothing: an earlier run's verdict, used or abandoned, can never reach it.
+        turn = uuid.uuid4().hex
+        self._turn_var().set(turn)
+
         source = self._source()
         if source is None:
             _LOGGER.error("source STT entity %s is missing", self._source_id)
             return SpeechResult(None, SpeechResultState.ERROR)
-
-        # #298: a verdict belongs to ITS turn. A continued conversation reuses its id, so this turn's slot starts
-        # empty: a turn whose recognition fails stays untagged (as before), never the previous turn's speaker.
-        turn = self._turn_id()
-        if turn is not None:
-            self._by_turn().pop(turn, None)
 
         buffer = bytearray()
         recognize: asyncio.Task | None = None
@@ -154,10 +155,7 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                     _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
                     verdict = None
                 if verdict:
-                    if turn is not None:
-                        self._by_turn()[turn] = {**verdict, "at": time.monotonic(), "entity_id": self.entity_id}
-                    else:
-                        _LOGGER.warning("speaker: no voice turn to tie the verdict to (no chat session); untagged")
+                    self._by_turn()[turn] = {**verdict, "at": time.monotonic(), "entity_id": self.entity_id}
                     self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
                     _LOGGER.info("speaker: %s (%.2f) %s", verdict["user_id"], verdict["confidence"],
                                  verdict.get("all_scores"))
