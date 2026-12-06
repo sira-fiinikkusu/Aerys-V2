@@ -111,8 +111,10 @@ def _name_key(value: str) -> str:
 #: Streaming catalogs anyone can play: the household tier's search keeps hits from these only (an allowlist, so a
 #: local share, Plex or a file provider never counts as public; stand-in review 12/06).
 _PUBLIC_SCHEMES = frozenset({"spotify", "tidal", "qobuz", "deezer", "ytmusic", "apple_music", "soundcloud"})
-#: Library copies the household may play when it named them exactly (never his playlists or radio favourites).
-_HOUSEHOLD_LIBRARY_CATEGORIES = frozenset({"artists", "albums", "tracks"})
+#: Library copies the household may play when it named them exactly: artists only. A track or album line names its
+#: artist too ("Hello by <whoever he saved>"), which the household never said (stand-in review r4); never his
+#: playlists or radio favourites.
+_HOUSEHOLD_LIBRARY_CATEGORIES = frozenset({"artists"})
 
 
 def _public_hit(hit) -> bool:
@@ -123,14 +125,16 @@ def _public_hit(hit) -> bool:
     uri = hit.get("uri")
     if not isinstance(uri, str) or "://" not in uri:
         return False
-    scheme = uri.split("://", 1)[0].strip().lower()
+    # Music Assistant puts the provider instance in the scheme ("spotify--cWfubQyw://track/...", live 12/06), so the
+    # catalog is the part before "--".
+    scheme = uri.split("://", 1)[0].strip().lower().split("--", 1)[0]
     provider = str(hit.get("provider") or "").strip().lower()
     return scheme in _PUBLIC_SCHEMES and provider != "library"
 
 
 def _household_hit(hit, category: str, asked: str) -> bool:
-    """What the household tier may see and play from a search: a public hit, or the library copy of an artist, album
-    or track whose name is exactly what was asked. Music Assistant hides the public copy of anything he has saved
+    """What the household tier may see and play from a search: a public hit, or the library copy of an artist whose
+    name is exactly what was asked. Music Assistant hides the public copy of anything he has saved
     (live check 12/06: a saved artist comes back only as library://), so without this the house could not play an
     artist he follows. The name was said aloud, so playing it reveals nothing new; a near name is still dropped."""
     if _public_hit(hit):

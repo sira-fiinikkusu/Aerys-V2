@@ -290,9 +290,9 @@ def _music(owner_lib_calls, sent=None, search=None):
     # Music Assistant's search covers his library too (Codex 12/05 r2): a library hit, a hit marked as the library's
     # provider and one with no URI come back beside the public one.
     public = {"playlists": [{"name": "Private family favorites", "uri": "library://playlist/42"},
-                            {"name": "Road trip (his)", "uri": "spotify://playlist/x", "provider": "library"},
+                            {"name": "Road trip (his)", "uri": "spotify--cWfubQyw://playlist/x", "provider": "library"},
                             {"name": "No address", "uri": None},
-                            {"name": "Favorites Mix (public)", "uri": "spotify://playlist/pub"}],
+                            {"name": "Favorites Mix (public)", "uri": "spotify--cWfubQyw://playlist/pub"}],
               "tracks": [], "artists": [], "albums": []}
 
     def handler(request):
@@ -324,7 +324,7 @@ def test_household_playback_never_reads_or_plays_his_library():
         for private in ("My Favorites", "his-private", "Private family favorites", "Road trip (his)", "No address"):
             assert private not in out, (op, private, out)
         played = [b for p, b in sent if p.endswith("/play_media")]
-        assert played and all(b.get("media_id") == "spotify://playlist/pub" for b in played), (op, played)
+        assert played and all(b.get("media_id") == "spotify--cWfubQyw://playlist/pub" for b in played), (op, played)
 
 
 HOUSE = {"configurable": {"identity": {"user_id": HOUSEHOLD_VOICE_ID, "voice": True, "device_id": "dev-kitchen"},
@@ -340,6 +340,26 @@ def test_the_household_can_play_an_artist_he_follows_when_it_names_it_exactly():
     played = [b.get("media_id") for p, b in sent if p.endswith("/play_media")]
     assert played and played[0] == "library://artist/7", out
     assert calls == []                                           # still never listed his library
+
+
+def test_the_household_plays_the_public_catalog_as_music_assistant_names_it():
+    # Live 12/06: every public hit's scheme carries the provider instance ("spotify--<id>://"); round 4 caught the
+    # allowlist refusing all of them.
+    calls, sent = [], []
+    search = {"tracks": [{"name": "One More Time", "uri": "spotify--cWfubQyw://track/abc", "artists": [{"name": "X"}]}],
+              "artists": [], "albums": [], "playlists": []}
+    _music(calls, sent, search).invoke({"operation": "play", "query": "one more time"}, config=HOUSE)
+    played = [b.get("media_id") for p, b in sent if p.endswith("/play_media")]
+    assert played and played[0] == "spotify--cWfubQyw://track/abc"
+
+
+def test_a_saved_track_is_never_the_households_even_named_exactly():
+    # Its line would name the artist he saved it by ("Hello by ..."), which the household never said.
+    calls, sent = [], []
+    search = {"tracks": [{"name": "Hello", "uri": "library://track/9", "artists": [{"name": "Obscure Band"}]}],
+              "albums": [{"name": "Hello", "uri": "library://album/3"}], "artists": [], "playlists": []}
+    out = _music(calls, sent, search).invoke({"operation": "play", "query": "hello"}, config=HOUSE)
+    assert "Obscure Band" not in out and not [b for p, b in sent if p.endswith("/play_media")]
 
 
 def test_the_household_never_sees_a_library_name_it_did_not_say():
