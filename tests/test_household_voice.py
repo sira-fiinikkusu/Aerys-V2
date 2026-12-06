@@ -95,6 +95,21 @@ def test_what_stays_his_stays_his():
     assert his(lens) and lens[0].get(VOICE_OWNER_ASSUMED_KEY) is True
 
 
+def test_an_unsure_clip_moments_after_him_keeps_the_d43_carry():
+    # Stand-in review 12/06: a clearer clip (the unsure band) must not lose the carry a fainter one keeps.
+    d = Door()
+    d.say(HIM, device="hall")
+    carried = d.say(LEANS_NOBODY, device="hall", after=10)
+    assert his(carried) and carried[0]["speaker"].get("carried") is True
+    assert carried[0].get(VOICE_OWNER_ASSUMED_KEY) is True                # his by default only
+    assert not carried[0]["speaker"].get("household")
+    # another speaker, or long after, is still the household
+    assert d.say(LEANS_NOBODY, device="porch", after=5)[1].startswith(f"person:{HOUSEHOLD_VOICE_ID}:")
+    # a named voice is never carried onto him
+    named = d.say({"id": "robin", "confidence": 0.2, "scores": {"chris": 0.1, "robin": 0.2}}, device="hall", after=5)
+    assert not his(named)
+
+
 def test_the_setting_that_sends_unknown_voices_to_him_is_still_honoured():
     assert his(Door(voice_unknown_speaker="owner").say(LEANS_NOBODY))
 
@@ -265,7 +280,7 @@ def test_the_people_block_is_empty_for_a_pseudo_caller():
 
 # --- music: a voice nobody placed never plays from his library (Codex 12/05) --------------------------------------------
 
-def _music(owner_lib_calls, sent=None):
+def _music(owner_lib_calls, sent=None, search=None):
     import json
 
     import httpx
@@ -289,7 +304,7 @@ def _music(owner_lib_calls, sent=None):
             return httpx.Response(200, json={"service_response": {"items": [
                 {"name": "My Favorites", "uri": "spotify://playlist/his-private"}]}})
         if path.endswith("/search"):
-            return httpx.Response(200, json={"service_response": public})
+            return httpx.Response(200, json={"service_response": search if search is not None else public})
         if path.endswith("/play_media") or "/media_player/" in path:
             return httpx.Response(200, json=[])
         return httpx.Response(200, json={"state": "idle", "attributes": {}})
@@ -312,6 +327,33 @@ def test_household_playback_never_reads_or_plays_his_library():
         assert played and all(b.get("media_id") == "spotify://playlist/pub" for b in played), (op, played)
 
 
+HOUSE = {"configurable": {"identity": {"user_id": HOUSEHOLD_VOICE_ID, "voice": True, "device_id": "dev-kitchen"},
+                          "thread_id": f"person:{HOUSEHOLD_VOICE_ID}:dev-kitchen:1"}}
+
+
+def test_the_household_can_play_an_artist_he_follows_when_it_names_it_exactly():
+    # Live 12/06: Music Assistant returns a saved artist ONLY as its library copy (the public one is folded into it).
+    calls, sent = [], []
+    search = {"artists": [{"name": "Lilith Max", "uri": "library://artist/7"}], "tracks": [], "albums": [],
+              "playlists": []}
+    out = _music(calls, sent, search).invoke({"operation": "play", "query": "lilith max"}, config=HOUSE)
+    played = [b.get("media_id") for p, b in sent if p.endswith("/play_media")]
+    assert played and played[0] == "library://artist/7", out
+    assert calls == []                                           # still never listed his library
+
+
+def test_the_household_never_sees_a_library_name_it_did_not_say():
+    calls, sent = [], []
+    search = {"artists": [{"name": "Lilith Maxwell", "uri": "library://artist/8"}],
+              "tracks": [{"name": "Lilith Max", "uri": "filesystem://track/1"}],          # a local share is not public
+              "playlists": [{"name": "Lilith Max", "uri": "library://playlist/9"}],        # never his playlists
+              "albums": []}
+    out = _music(calls, sent, search).invoke({"operation": "play", "query": "lilith max"}, config=HOUSE)
+    assert "Lilith Maxwell" not in out and "library://" not in out and "filesystem" not in out
+    assert not [b for p, b in sent if p.endswith("/play_media")]
+    assert "couldn't find" in out
+
+
 def test_he_still_plays_from_his_own_library():
     calls = []
     _music(calls).invoke({"operation": "play", "query": "my favorites"}, config={"configurable": {
@@ -325,3 +367,39 @@ def test_the_owner_override_also_keeps_untagged_turns_his():
     turn = d.say(None)
     assert his(turn) and turn[0].get(VOICE_OWNER_ASSUMED_KEY) is True
     assert his(d.say(LEANS_NOBODY))
+
+
+# --- stand-in review 12/06 ------------------------------------------------------------------------------------------
+
+def test_every_tool_set_from_one_settings_shares_the_timer_strip_and_mirror():
+    from types import SimpleNamespace
+
+    from aerys_v2 import factory
+
+    s1, s2 = SimpleNamespace(), SimpleNamespace()
+    built = []
+    make = lambda: built.append(object()) or built[-1]                       # noqa: E731
+    a = factory._shared_timer_helper(s1, "strip", make)
+    assert factory._shared_timer_helper(s1, "strip", make) is a              # his, the guest's, the household's: one
+    assert factory._shared_timer_helper(s2, "strip", make) is not a          # another settings gets its own
+    assert factory._shared_timer_helper(s1, "mirror", make) is not a
+
+
+def test_household_chat_turns_carry_the_line_and_nobody_elses_do():
+    from aerys_v2.factory import HOUSEHOLD_OVERLAY, household_chat_overlay
+
+    conf = lambda uid: {"configurable": {"identity": {"user_id": uid}}}      # noqa: E731
+    assert HOUSEHOLD_OVERLAY in household_chat_overlay(conf(HOUSEHOLD_VOICE_ID))
+    for uid in (OWNER, ROBIN, "voice-guest", None):
+        assert household_chat_overlay(conf(uid)) == ""
+    assert household_chat_overlay(None) == ""
+
+
+def test_no_portable_read_for_a_voice_nobody_placed():
+    from aerys_v2.factory import portable_block
+
+    asked = []
+    fn = lambda person: asked.append(person) or "x"                          # noqa: E731
+    for uid in (HOUSEHOLD_VOICE_ID, "voice-guest"):
+        assert portable_block({"user_id": uid, "privacy_context": "private"}, fn) == ""
+    assert asked == []

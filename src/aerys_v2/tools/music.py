@@ -108,9 +108,16 @@ def _name_key(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
+#: Streaming catalogs anyone can play: the household tier's search keeps hits from these only (an allowlist, so a
+#: local share, Plex or a file provider never counts as public; stand-in review 12/06).
+_PUBLIC_SCHEMES = frozenset({"spotify", "tidal", "qobuz", "deezer", "ytmusic", "apple_music", "soundcloud"})
+#: Library copies the household may play when it named them exactly (never his playlists or radio favourites).
+_HOUSEHOLD_LIBRARY_CATEGORIES = frozenset({"artists", "albums", "tracks"})
+
+
 def _public_hit(hit) -> bool:
-    """A search hit a public provider returned (spotify://, ...), never one of his library's (library://) or one
-    without a URI to tell by. The household tier plays only these."""
+    """A search hit a public streaming catalog returned (spotify://, ...), never one of his library's (library://),
+    one marked as the library's, or one without a URI to tell by."""
     if not isinstance(hit, dict):
         return False
     uri = hit.get("uri")
@@ -118,7 +125,21 @@ def _public_hit(hit) -> bool:
         return False
     scheme = uri.split("://", 1)[0].strip().lower()
     provider = str(hit.get("provider") or "").strip().lower()
-    return bool(scheme) and scheme != "library" and provider != "library"
+    return scheme in _PUBLIC_SCHEMES and provider != "library"
+
+
+def _household_hit(hit, category: str, asked: str) -> bool:
+    """What the household tier may see and play from a search: a public hit, or the library copy of an artist, album
+    or track whose name is exactly what was asked. Music Assistant hides the public copy of anything he has saved
+    (live check 12/06: a saved artist comes back only as library://), so without this the house could not play an
+    artist he follows. The name was said aloud, so playing it reveals nothing new; a near name is still dropped."""
+    if _public_hit(hit):
+        return True
+    if category not in _HOUSEHOLD_LIBRARY_CATEGORIES or not isinstance(hit, dict):
+        return False
+    uri, want = hit.get("uri"), _name_key(asked)
+    return (isinstance(uri, str) and uri.lower().startswith("library://") and bool(want)
+            and _name_key(str(hit.get("name") or "")) == want)
 
 
 def _library_match(query: str, playlists: list[dict]) -> dict | None:
@@ -640,9 +661,10 @@ def build_music_tool(
                 results = {}
         if not library_ok:
             # Music Assistant's search covers his library as well as the providers (Codex 12/05 r2): for the household
-            # tier keep only hits a public provider returned, by URI. Anything from the library, or with no URI to tell
-            # by, is dropped (fail closed), so neither its name nor its address reaches the reply or play_media.
-            results = {category: [hit for hit in (hits or []) if _public_hit(hit)]
+            # tier keep only hits a public catalog returned, by URI, plus the library copy of an artist, album or track
+            # named exactly what was asked (_household_hit). Anything else from the library, or with no URI to tell by,
+            # is dropped (fail closed), so neither its name nor its address reaches the reply or play_media.
+            results = {category: [hit for hit in (hits or []) if _household_hit(hit, category, what)]
                        for category, hits in (results or {}).items() if isinstance(hits, list)}
 
         if wanted and wanted in _TYPE_TO_CATEGORY:

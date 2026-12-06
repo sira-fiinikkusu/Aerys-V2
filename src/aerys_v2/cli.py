@@ -204,6 +204,7 @@ def main() -> None:
             action_stack_for,
             guest_action_graph_for,
             household_action_graph_for,
+            household_chat_overlay,
             build_graph,
             build_model,
             checkpointer_for,
@@ -281,6 +282,8 @@ def main() -> None:
                 # Family splice (task #66): owner threads see Kael's
                 # family_visible notes; fn enforces the owner gate itself.
                 family_notes_fn=family_notes_fn_for(settings),
+                # The household tier's line on chat turns too (it is '' for everyone else).
+                guest_overlay_fn=household_chat_overlay,
             )
             # TOOLS block (Option C): arms when HA_TOKEN (home) and/or
             # EMBEDDINGS_API_KEY (media) is set (the api key the router/tool

@@ -645,8 +645,17 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     if (carried is None and not leans_owner(body.speaker.scores)
                             and settings is not None and speaker_persons and settings.voice_unknown_speaker == "guest"
                             and not is_lens_surface(identity)):
-                        placed_nowhere = True
-                        identity.pop(VOICE_OWNER_ASSUMED_KEY, None)
+                        # D43 holds here too: an unsure clip that names no one, moments after him on the same
+                        # speaker ("ten minutes" to her "for how long?"), stays his by default only. Without
+                        # this a clearer clip lost the carry a fainter one kept (stand-in review 12/06).
+                        if (body.speaker.id or "unknown").strip().lower() == "unknown":
+                            carried = owner_just_spoke(body.device_id)
+                            if carried is not None:
+                                log.info("voice: an unsure clip on %s %ds after him counts as his by default (D43)",
+                                         body.device_id, int(carried))
+                        if carried is None:
+                            placed_nowhere = True
+                            identity.pop(VOICE_OWNER_ASSUMED_KEY, None)
                 # The DOOR decides whether a verdict demotes; the gate obeys that flag
                 # rather than re-reading the id, so the two can never disagree.
                 demoted = who is not None and who[0] == GUEST_VOICE_ID

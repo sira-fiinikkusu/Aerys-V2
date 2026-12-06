@@ -2501,15 +2501,29 @@ def build_action_graph(
     )
 
 
+#: One timer strip and one wall-screen mirror per Settings: every action tool set built from the same settings (his,
+#: the guest's, the household's) shares them, so one graph's pending clear can't wipe a timer another just set
+#: (stand-in review 12/06). Keyed by id with the settings held, so the id can't be reused while cached.
+_TIMER_HELPERS: dict[tuple, tuple] = {}
+
+
+def _shared_timer_helper(settings: Settings, kind: str, build):
+    key = (id(settings), kind)
+    hit = _TIMER_HELPERS.get(key)
+    if hit is None or hit[0] is not settings:
+        hit = _TIMER_HELPERS[key] = (settings, build())
+    return hit[1]
+
+
 def _timer_mirror_for(settings: Settings):
     """The wall screen's copy of a room speaker's timers, or None when it is not configured."""
     from aerys_v2.tools.timer_mirror import build_timer_mirror, devices_set
 
     if settings.ha_token is None:
         return None
-    return build_timer_mirror(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
-                              entity=settings.ha_timer_mirror_entity,
-                              devices=devices_set(settings.ha_timer_mirror_devices))
+    return _shared_timer_helper(settings, "mirror", lambda: build_timer_mirror(
+        base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+        entity=settings.ha_timer_mirror_entity, devices=devices_set(settings.ha_timer_mirror_devices)))
 
 
 def action_tools_for(settings: Settings, *, guest: bool = False, reach_desk=None) -> list:
@@ -2606,7 +2620,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 fallback_entity=settings.ha_timer_fallback_entity,
                 # Mirrors active timers onto the desk panel's top strip —
                 # armed off the same knob as the face (PANEL_STATE_URL).
-                strip_push=build_timer_strip(settings.panel_state_url),
+                strip_push=_shared_timer_helper(settings, "strip",
+                                                lambda: build_timer_strip(settings.panel_state_url)),
                 # A room speaker's timers, written where a wall screen reads them
                 # (None unless both the entity and the devices are configured).
                 mirror=_timer_mirror_for(settings),
@@ -3386,6 +3401,15 @@ HOUSEHOLD_OVERLAY = (
 )
 
 
+def household_chat_overlay(config) -> str:
+    """The chat graph's line for a household turn (stand-in review 12/06): a voice nobody placed that she just talks
+    with still must not be taken for Chris. '' for everyone else."""
+    from aerys_v2.state import HOUSEHOLD_VOICE_ID
+
+    identity = ((config or {}).get("configurable") or {}).get("identity") or {}
+    return HOUSEHOLD_OVERLAY + "\n" if str(identity.get("user_id") or "") == HOUSEHOLD_VOICE_ID else ""
+
+
 def household_tools_for(settings: Settings, *, reach_desk=None) -> list:
     """The household tier's tools: the full action set filtered to HOUSEHOLD_TOOLS by name. Empty when nothing of it
     is armed (then the turn falls to the guest graph, see ask())."""
@@ -3513,7 +3537,7 @@ def portable_block(identity: dict, portable_context_fn) -> str:
     if identity.get("privacy_context") != "private":
         return ""
     person = str(identity.get("user_id") or "")
-    if not person:
+    if not person or person in _PSEUDO_VOICE_IDS:      # a voice nobody placed has no portable turns (and no uuid)
         return ""
     try:
         block = portable_context_fn(person)
