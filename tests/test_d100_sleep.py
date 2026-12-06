@@ -302,10 +302,10 @@ def turn(text="the router keeps dropping", reply="I'll check it", at=None, tools
 
 
 class ReflectDb:
-    def __init__(self, turns=(), previous=(), exists=False, reached=(), reach_fails=False):
+    def __init__(self, turns=(), previous=(), exists=False, reached=(), reach_fails=False, kael=()):
         from aerys_v2.services import recall_search as rs
         self.rs, self.turns, self.previous, self.exists, self.calls = rs, list(turns), list(previous), exists, []
-        self.reached, self.reach_fails = list(reached), reach_fails
+        self.reached, self.reach_fails, self.kael = list(reached), reach_fails, list(kael)
 
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
@@ -317,6 +317,8 @@ class ReflectDb:
             if self.reach_fails:
                 raise RuntimeError("relation v2_reachouts does not exist")
             rows = self.reached
+        elif sql == sl.KAEL_NOTES_SQL:
+            rows = self.kael
         elif sql == sl.SECOND_LINES_SQL:
             rows = [(t["id"], t.get("raw_reply"), t.get("classifier_intent")) for t in self.turns
                     if t["id"] in params["ids"]]
@@ -650,3 +652,45 @@ def test_her_reflection_sees_the_layout_she_chose():
                                   {"title": "Radar", "size": "large", "place": "right"}]
     text = sl.transcript([turn(tools=calls)], [])
     assert 'show_card (ok, 2 cards up: "Tomorrow, Thu Dec 3" tall left; "Radar" large right)' in text
+
+
+
+# ---- 12/06: what her reflection could not see (27 of 34 "unbacked" details were backed) ---------------------
+
+def test_the_day_is_named_so_a_saturday_in_a_friday_message_is_not_called_wrong():
+    text = sl.transcript([turn()], [], day=date(2026, 12, 5))
+    assert "The day: Saturday December 5, 2026" in text
+
+
+def test_each_unasked_message_says_what_kinds_of_facts_it_was_built_from_never_the_facts():
+    reached = sl.day_reachouts(ReflectDb(reached=[_reach(1, 8, "welcome", "Did you end up at the garden center tonight?")]),
+                               date(2026, 12, 1))
+    text = sl.transcript([turn()], [], reached)
+    assert "It was built from facts you can't see here: where his phone stopped while he was out" in text
+    assert text.count("garden center") == 1                    # only her own words; no stop or place is added
+    for src in sl.REACH_LABEL:
+        assert src in sl.REACH_BASIS, src                     # every kind she can send says what it drew on
+
+
+def test_her_home_job_reports_and_check_ins_are_in_her_day():
+    got = sl.day_reachouts(ReflectDb(reached=[_reach(9, 0, "home-job", "Wordle 1,993 solved in four."),
+                                              _reach(9, 5, "check-in", "Checking in."),
+                                              _reach(9, 6, "relay", "a guest's words")]), date(2026, 12, 1))
+    assert [r["source"] for r in got] == ["home-job", "check-in"]
+
+
+def test_kaels_notes_to_her_sit_in_her_day_at_their_time():
+    conn = ReflectDb([turn()], kael=[(datetime(2026, 12, 1, 4, 17, tzinfo=timezone.utc), "Search went live on 11/25.")])
+    model = Model("ok")
+    sl.reflect(db(conn), ME, date(2026, 11, 30), model=model, soul="")
+    human = model.calls[0][1].content
+    assert "(a note from Kael on your line, read by you) Search went live on 11/25." in human
+    (params,) = [p for s, p in conn.calls if s == sl.KAEL_NOTES_SQL]
+    assert params["thread"] == f"person:{ME}"
+
+
+def test_she_is_told_a_message_built_from_unseen_facts_or_an_unkept_tool_result_is_backed():
+    p = sl.REFLECT_PROMPT
+    for said in ("a note from Kael", "built from facts listed beside it", "a detail in it that fits those is backed",
+                 "A tool's full result isn't kept", "Some voice turns are left out"):
+        assert said in p, said

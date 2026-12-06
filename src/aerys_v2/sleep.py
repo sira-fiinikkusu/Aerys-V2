@@ -552,7 +552,11 @@ Write in the first person, 150 to 250 words, and cover:
 - How could I have been clearer?
 - Did I miss something important?
 - Where did I say something nothing in front of me backed? In front of you means his words, your own earlier
-  brief or heads-up (if it had it right), or a tool that ran. A detail from any of those is not invented, and
+  brief or heads-up (if it had it right), a note from Kael, or a tool that ran. A message you sent unasked was
+  built from facts listed beside it that you can't see here (where his phone stopped, his calendar, the weather):
+  a detail in it that fits those is backed. A tool's full result isn't kept either, only that it ran: a detail a
+  tool like that would give is backed too. Some voice turns are left out of this day (a voice you couldn't place
+  for sure). A detail from any of those is not invented, and
   tying it in when it matters to him (a time that affects dinner, say) is good: keep doing that. A detail that
   goes against what's in front of you is wrong: say so. The facts you recalled about him aren't listed here, so
   a detail you can't place may have come from them, or may be made up: list it as untraced so it can be checked,
@@ -599,8 +603,27 @@ ORDER BY 1
 #: Only HER OWN kinds of reach-out, by name (12/02 review): a relay (pass_to_chris) carries a guest's words, which
 #: must never read as hers, and an unnamed source is left out rather than shown raw.
 REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome": "welcome home",
-               "email_watch": "heads-up about his mail", "ticket": "note about a ticket with Kael"}
+               "email_watch": "heads-up about his mail", "ticket": "note about a ticket with Kael",
+               "home-job": "report on one of your home jobs", "check-in": "check-in"}
+#: What each kind of unasked message is handed before she writes it (12/06: 27 of 34 details her reflection called
+#: unbacked were backed, most by these facts, which the reflection never saw). Kinds only, never the facts themselves:
+#: where his phone stopped stays out of the reflection's text and the database.
+REACH_BASIS = {
+    "brief": "his calendar for the day, the forecast, and what else the morning brief gathers",
+    "evening": "his calendar for tomorrow and the forecast",
+    "welcome": "where his phone stopped while he was out (with the named places near each stop), his calendar and the "
+               "weather",
+    "email_watch": "the mail that arrived",
+    "ticket": "Kael's answer on the ticket",
+    "home-job": "your home job's own report",
+    "check-in": "what the check-in was about",
+}
 
+#: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).
+KAEL_NOTES_SQL = """\
+SELECT created_at, note FROM v2_kael_notes
+WHERE thread_id = %(thread)s AND created_at >= %(since)s AND created_at < %(until)s ORDER BY created_at
+"""
 PREVIOUS_SQL = """\
 SELECT day, note FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day < %(day)s
 ORDER BY day DESC LIMIT %(n)s
@@ -675,26 +698,45 @@ def day_reachouts(v2_conn, day: date) -> list[dict]:
             for r in rows if r and r[0] is not None and str(r[2] or "").strip() and r[1] in REACH_LABEL]
 
 
+def day_kael_notes(v2_conn, person_id: str, day: date) -> list[dict]:
+    """Kael's notes to her on his thread that day. A read that fails costs only these lines."""
+    start, end = day_window(day)
+    try:
+        rows = v2_conn.execute(KAEL_NOTES_SQL, {"thread": f"person:{person_id}", "since": start, "until": end}).fetchall()
+    except Exception:  # noqa: BLE001
+        log.warning("sleep: couldn't read Kael's notes; the note goes without them", exc_info=True)
+        return []
+    return [{"at": r[0], "note": r[1]} for r in rows if r and r[0] is not None and str(r[1] or "").strip()]
+
+
 def _reach_entry(r: dict) -> str:
     at = r["at"].astimezone(EASTERN).strftime("%H:%M")
     where = str(r.get("surface") or "").lower()
     how = "spoken" if r.get("spoken") else (f"written, on {'Telegram' if 'telegram' in where else 'Discord'}" if r.get("dm") else "sent")
     label = REACH_LABEL.get(str(r.get("source") or ""), str(r.get("source") or "note"))
     text = " ".join(str(r.get("headline") or "").split())[:REPLY_TEXT_MAX]
-    return f"{at} (your {label}, {how}) You told him, without being asked: {text}"
+    basis = REACH_BASIS.get(str(r.get("source") or ""))
+    built = f"\n  It was built from facts you can't see here: {basis}." if basis else ""
+    return f"{at} (your {label}, {how}) You told him, without being asked: {text}{built}"
 
 
-def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = ()) -> str:
+def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (), day: date | None = None,
+               kael: list[dict] = ()) -> str:
     lines = []
     if previous:
         lines.append("Your last notes, newest first:")
         for day, note in previous:
             lines.append(f"[{day}] {' '.join(str(note).split())}")
         lines.append("")
-    lines.append("The day:")
+    # 12/06: she writes this at 03:30 the NEXT morning; without the date she read "Saturday" in a Friday message as
+    # wrong. The day, by name.
+    lines.append(f"The day: {day.strftime('%A')} {day.strftime('%B')} {day.day}, {day.year}" if day else "The day:")
     timed = []                        # (when, entry): his turns and what she told him unasked, in one time order
     for r in reached:
         timed.append((r["at"], _reach_entry(r)))
+    for k in kael:
+        at = k["at"].astimezone(EASTERN).strftime("%H:%M")
+        timed.append((k["at"], f"{at} (a note from Kael on your line, read by you) {' '.join(str(k['note']).split())[:REPLY_TEXT_MAX]}"))
     for t in turns:
         at = t["said_at"].astimezone(EASTERN).strftime("%H:%M") if t.get("said_at") else "?"
         said = " ".join(str(t.get("input_text") or "").split())[:TURN_TEXT_MAX]
@@ -757,11 +799,12 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
         turns = day_turns(v2, person_id, day, test_bodies=test_bodies, sealed_ids=sealed_ids)
         previous = v2.execute(PREVIOUS_SQL, {"person_id": person_id, "day": day, "n": PREVIOUS_NOTES}).fetchall()
         reached = day_reachouts(v2, day) if turns else []
+        kael = day_kael_notes(v2, person_id, day) if turns else []
     if not turns:
         log.info("sleep: no turns on %s; no note", day)
         return {"status": "quiet"}
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
-                          HumanMessage(content=transcript(turns, previous, reached))])
+                          HumanMessage(content=transcript(turns, previous, reached, day=day, kael=kael))])
     from aerys_v2.service import _reply_text
 
     note = _reply_text(reply).strip()
