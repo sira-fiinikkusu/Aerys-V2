@@ -10,8 +10,9 @@ the web, the radar) and it rises out of her core on her screen in his office. Th
 listener (the same one her voice state and the "while you were out" card use), which rebuilds it from known fields
 and answers whether it is up. So she is told the truth: on his screen, or not and why (his desk is locked).
 
-On her own wake-ups the card goes up only while his phone's settled room is the office (his ruling); the wake
-graph gets that copy of this tool (wake_copy). A tap on a button reaches her as "Tapped "<label>" on your card."
+On her own wake-ups too (owner 12/06 10:32, "4. a. yes", changing 12/02's office-only rule): a card she starts
+herself goes to his desktop like any other and, when nobody is in the office, waits there until he's back; she is
+told so and never that he has seen it. A tap on a button reaches her as "Tapped "<label>" on your card."
 (his tap, never words he typed). Failure posture: honest strings, never raises.
 """
 from __future__ import annotations
@@ -316,16 +317,7 @@ def office_reader_for(settings) -> Callable[[], str | None] | None:
 
 
 def wake_copy(tools: list, settings) -> list:
-    """The wake graph's tools with show_card swapped for the office-only copy (or taken out when the house
-    can't say where he is)."""
-    if not any(getattr(t, "name", "") == "show_card" for t in tools):
-        return tools
-    check = office_reader_for(settings)
-    out = []
-    for t in tools:
-        if getattr(t, "name", "") != "show_card":
-            out.append(t)
-        elif check is not None:
-            out.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url), office_only=check,
-                                            home_file=home_file_reader_for(settings)))
-    return out
+    """The wake graph's tools. Until 12/06 this swapped show_card for an office-only copy; the owner's 10:32 ruling
+    ("4. a. yes": her cards may wait for him while he's out) leaves her one card tool everywhere. Kept as the seam
+    the wake and return graphs call."""
+    return list(tools)

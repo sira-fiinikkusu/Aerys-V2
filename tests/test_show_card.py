@@ -151,16 +151,15 @@ def test_the_office_check_reads_his_settled_room(monkeypatch):
     assert check() == "I couldn't tell whether he's in the office"
 
 
-def test_the_wake_graph_gets_the_office_only_copy_or_none(monkeypatch):
+def test_her_own_cards_wait_for_him_like_any_other(monkeypatch):
+    # Owner 12/06 10:32 "4. a. yes": her self-started cards may wait for him while he's out (was office-only, 12/02).
     import aerys_v2.desk_away as da
 
     monkeypatch.setattr(da, "room_reader_for", lambda s: (lambda: ("kitchen", None)))
     other = SimpleNamespace(name="dinners")
     tools = [other, build_show_card_tool(mirror_url=URL)]
-    out = wake_copy(tools, settings())
-    assert out[0] is other and out[1].name == "show_card" and out[1] is not tools[1]
-    assert out[1].invoke(WEATHER) == "Not done: he isn't in the office, so nothing is on his screen."
-    assert [t.name for t in wake_copy(tools, settings(presence_settled_entity=""))] == ["dinners"]
+    assert wake_copy(tools, settings()) == tools                         # the same tool; no office gate
+    assert wake_copy(tools, settings(presence_settled_entity="")) == tools
     assert wake_copy([other], settings()) == [other]
 
 
@@ -421,21 +420,9 @@ def test_a_file_wins_over_a_url_given_with_it():
     assert "url" not in piece and piece["data"]
 
 
-def test_the_rebuilt_wake_copy_fetches_from_home_and_still_keeps_to_the_office(monkeypatch):
-    import aerys_v2.tools.show_card as sc
-    home = Home()
-    monkeypatch.setattr(sc, "home_file_reader_for", lambda s: home_reader(home))
-    where = {"room": None}
-    monkeypatch.setattr(sc, "office_reader_for", lambda s: (lambda: where["room"]))
-    posts = []
-    monkeypatch.setattr(sc.httpx, "post", lambda url, json, timeout: posts.append((url, json, timeout)) or httpx.Response(200, json={"shown": True}))
-    s = SimpleNamespace(panel_mirror_url=URL)
-    tool = [t for t in wake_copy([build_show_card_tool(mirror_url=URL)], s) if t.name == "show_card"][0]
-    out = tool.invoke({"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
-    assert out.startswith(SHOWN) and len(home.asked) == 1 and posts[0][2] == 20.0
-    where["room"] = "he isn't in the office"
-    out = tool.invoke({"title": "Done", "items": [{"t": "picture", "file": "end.jpg"}]})
-    assert out.startswith("Not done: he isn't in the office") and len(posts) == 1
+def test_the_wake_copy_is_the_same_card_tool_with_its_home_reader(monkeypatch):
+    tool = build_show_card_tool(mirror_url=URL)
+    assert wake_copy([tool], SimpleNamespace(panel_mirror_url=URL))[0] is tool
 
 
 def test_she_leans_toward_showing_but_is_never_made_to():
@@ -447,3 +434,13 @@ def test_she_leans_toward_showing_but_is_never_made_to():
         assert "Lean toward showing him" in flat and "never required" in flat and "what you say stays the same" in flat
     d = " ".join(card(Desk()).description.split())
     assert "rather see more than less" in d and "never a duty" in d
+
+
+def test_welcome_home_puts_his_trip_on_a_quiet_card_and_the_tool_free_hello_does_not_try():
+    # #288 (owner 12/06 10:32 "b. yes (she can be invasive with her cards)")
+    from aerys_v2.welcome import TRIP_CARD, WELCOME_PROMPT, WELCOME_PROMPT_TOOL_FREE
+    for said in ("show_card", "While you were out", "welcome-trip", "importance quiet", "probably",
+                 "never a house number", "waits on his screen", "Say nothing about the card aloud"):
+        assert said in WELCOME_PROMPT, said
+    assert TRIP_CARD and TRIP_CARD not in WELCOME_PROMPT_TOOL_FREE and "show_card" not in WELCOME_PROMPT_TOOL_FREE
+    assert "Use ONLY the facts" in WELCOME_PROMPT_TOOL_FREE

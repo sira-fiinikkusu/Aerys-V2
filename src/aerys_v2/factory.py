@@ -2736,7 +2736,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             # HER CARDS (owner 12/02, step 3): she composes pop-up cards on his desktop ("Jarvis level"), sent
             # to the same listener her voice state uses. His turns only: guests never get it, and a household
             # member on this graph is refused (owner_only.OWNER_ONLY). Turns she starts herself (wake-ups,
-            # a home job's return) get the office-only copy (tools/show_card.wake_copy).
+            # a home job's return) get the same tool; their cards wait on his desktop when he is out (owner 12/06).
             from aerys_v2.tools.show_card import build_show_card_tool, home_file_reader_for
 
             tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url),
