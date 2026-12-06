@@ -6,10 +6,7 @@ CONF_TIMEOUT = "recognizer_timeout"
 DEFAULT_SOURCE_STT = "stt.home_assistant_cloud"
 DEFAULT_RECOGNIZER_URL = "http://192.168.1.107:8099"
 DEFAULT_TIMEOUT = 2.0
-# hass.data[DOMAIN][BY_TURN_KEY][token] = {"user_id", "confidence", "all_scores", "at", "entity_id"}: the verdict of
-# ONE voice pipeline run, keyed by a token made fresh for that run (#298, 12/05). The token rides
-# hass.data[DOMAIN][TURN_VAR_KEY], a ContextVar set inside the run, and aerys_conversation takes the entry for the
-# token it sees, once. Never a transcript prefix, never a shared slot. Entries older than BY_TURN_TTL_S are dropped.
-BY_TURN_KEY = "by_turn"
+# hass.data[DOMAIN][TURN_VAR_KEY] is a ContextVar holding the record of the voice run in progress (#298, 12/05):
+# {"id", "text", "done_at", "verdict", "used", "entity_id"}. The wrapper sets a fresh one at the start of every run;
+# aerys_conversation takes it once, for the same words, within its window. Never a shared slot, never a prefix match.
 TURN_VAR_KEY = "turn_var"
-BY_TURN_TTL_S = 60.0

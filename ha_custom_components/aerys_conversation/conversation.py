@@ -37,18 +37,19 @@ _LOGGER = logging.getLogger(__name__)
 # turn to the person who spoke. Absent/stale = untagged (the Brain treats that as
 # the owner, exactly as before speaker ID existed).
 SPEAKER_DOMAIN = "aerys_speaker_stt"
-# #298 (12/05): the verdict of THIS voice run, keyed by a token the wrapper makes fresh for each run and sets on a
-# ContextVar (hass.data[SPEAKER_DOMAIN][SPEAKER_TURN_VAR_KEY]) inside the run; this agent runs in the same task and
-# reads the same token. No token = not a voice run the wrapper heard = untagged.
-SPEAKER_BY_TURN_KEY = "by_turn"
+# #298 (12/05): the speaker of THIS voice run. The wrapper sets a fresh run record on a ContextVar
+# (hass.data[SPEAKER_DOMAIN][SPEAKER_TURN_VAR_KEY]) at the start of every run; Home Assistant awaits STT and then this
+# agent inline in the same task, handing over the transcript unchanged. The record is taken once, only for the exact
+# words that run heard, within SPEAKER_RUN_WINDOW_S of the transcript. Anything else = untagged.
 SPEAKER_TURN_VAR_KEY = "turn_var"
-SPEAKER_TTL_S = 60.0
-# The tripwire: voice runs that reach this agent WITHOUT a token while the wrapper is publishing verdicts mean the
-# token no longer travels (Home Assistant changed how it runs the pipeline). Each such turn would quietly be the
-# owner's by default, so after this many in a row it says so where Chris and Kael will see it, once per start.
-SPEAKER_FRESH_S = 15.0
-SPEAKER_MISSES_TO_REPORT = 2
-EVENT_UNTIED = "aerys_speaker_untied"
+SPEAKER_RUN_WINDOW_S = 30.0
+# A voice turn from a speaker (it carries a device_id; a typed question does not) that arrives without its run means
+# that speaker's voice assistant doesn't run the Aerys speaker step, or Home Assistant changed how it runs voice
+# turns. Either way everyone on it is quietly Chris by default, so it is said where he will see it: once per speaker
+# per Home Assistant start. Side-agent note 12/05: a NEW speaker set up with plain cloud speech-to-text must announce
+# itself, not hide.
+EVENT_UNMATCHED = "aerys_speaker_unmatched"
+WARNED_KEY = "unmatched_devices"
 
 # One shared voice thread for the beta pipeline (owner decision: voice rides the
 # owner thread) — matches the thread_id the OpenAI shim used, so history is
@@ -87,42 +88,50 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
 
-    def _turn_speaker(self) -> dict | None:
-        """This voice run's own speaker verdict (#298, 12/05), taken once. Another run (another satellite, an earlier
-        turn, a typed question) can never reach it: verdicts are filed under a token only this run can see.
-        None = untagged."""
-        d = self.hass.data.get(SPEAKER_DOMAIN)
-        if not d:
-            return None                     # the speaker wrapper is not installed: untagged, as before it existed
+    @staticmethod
+    def _words(text: str | None) -> str:
+        return " ".join((text or "").split()).casefold()
+
+    def _turn_speaker(self, text: str | None, device_id: str | None) -> dict | None:
+        """This voice run's own speaker verdict (#298, 12/05), taken once. None = untagged."""
+        d = self.hass.data.get(SPEAKER_DOMAIN) or {}
         var = d.get(SPEAKER_TURN_VAR_KEY)
-        token = var.get() if var is not None else None
-        by_turn = d.get(SPEAKER_BY_TURN_KEY) or {}
-        if not token:
-            self._missed_token(d, by_turn)
+        run = var.get() if var is not None else None
+        ok = (isinstance(run, dict) and not run.get("used") and run.get("done_at") is not None
+              and time.monotonic() - float(run["done_at"]) <= SPEAKER_RUN_WINDOW_S
+              and run.get("text") is not None and self._words(run["text"]) == self._words(text))
+        if not ok:
+            if device_id:
+                self._unmatched(device_id)
             return None
-        d["token_misses"] = 0
-        mine = by_turn.pop(token, None)
-        if not mine or time.monotonic() - float(mine.get("at", 0)) > SPEAKER_TTL_S:
-            return None
+        run["used"] = True
+        mine = run.get("verdict")
+        if not mine:
+            return None                     # the run was heard; recognition gave no verdict (fail-open)
         return {"id": mine.get("user_id"), "confidence": mine.get("confidence"), "scores": mine.get("all_scores") or None}
 
-    def _missed_token(self, d: dict, by_turn: dict) -> None:
-        now = time.monotonic()
-        if not any(now - float(v.get("at", 0)) <= SPEAKER_FRESH_S for v in by_turn.values()):
-            return                          # nothing heard just now: a typed question, or no voice traffic
-        d["token_misses"] = d.get("token_misses", 0) + 1
-        if d["token_misses"] < SPEAKER_MISSES_TO_REPORT or d.get("untied_reported"):
+    def _unmatched(self, device_id: str) -> None:
+        warned = self.hass.data.setdefault(SPEAKER_DOMAIN, {}).setdefault(WARNED_KEY, set())
+        if device_id in warned:
             return
-        d["untied_reported"] = True
-        _LOGGER.error("speaker: voice turns are reaching Aerys without their speaker match; every voice turn is "
-                      "untagged until this is fixed")
-        self.hass.bus.async_fire(EVENT_UNTIED, {"misses": d["token_misses"]})
+        warned.add(device_id)
+        name = device_id
+        try:
+            from homeassistant.helpers import device_registry as dr
+            dev = dr.async_get(self.hass).async_get(device_id)
+            name = (dev.name_by_user or dev.name or device_id) if dev else device_id
+        except Exception:  # noqa: BLE001 - the name is a nicety; the warning is not
+            pass
+        _LOGGER.error("speaker: a voice turn from %s reached Aerys without its speaker match; turns from it are "
+                      "untagged (treated as Chris)", name)
+        self.hass.bus.async_fire(EVENT_UNMATCHED, {"device_id": device_id, "name": name})
         self.hass.async_create_task(self.hass.services.async_call(
             "persistent_notification", "create",
             {"title": "Aerys speaker ID",
-             "message": "Aerys can't match voices to their turns any more (Home Assistant changed how it runs voice "
-                        "turns). Every voice turn is being treated as Chris's by default. Tell Kael.",
-             "notification_id": "aerys_speaker_untied"}))
+             "message": f"A voice turn from {name} reached Aerys without her voice matching, so everyone on it is "
+                        "treated as Chris. Set that speaker's voice assistant to the Aerys one (with the Aerys "
+                        "speaker step), or tell Kael if it already is.",
+             "notification_id": f"aerys_speaker_unmatched_{device_id}"}))
 
     async def _async_handle_message(
         self, user_input: ConversationInput, chat_log
@@ -148,7 +157,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     "display_name": DISPLAY_NAME,
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
-                    "speaker": self._turn_speaker(),
+                    "speaker": self._turn_speaker(user_input.text, user_input.device_id),
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),

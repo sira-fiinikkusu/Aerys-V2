@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
-    BY_TURN_KEY, BY_TURN_TTL_S, TURN_VAR_KEY, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
+    TURN_VAR_KEY, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,23 +47,14 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._attr_unique_id = entry.entry_id
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
 
-    def _by_turn(self) -> dict:
-        """Verdicts by the voice run that heard them (#298, owner 12/05 20:24: "do it right before we add more
-        speakers"). Keyed by a token made fresh for every run, never by anything two runs could share. Old entries
-        are dropped as they age."""
-        d = self.hass.data.setdefault(DOMAIN, {}).setdefault(BY_TURN_KEY, {})
-        now = time.monotonic()
-        for key in [k for k, v in d.items() if now - float(v.get("at", 0)) > BY_TURN_TTL_S]:
-            d.pop(key, None)
-        return d
-
     def _turn_var(self) -> contextvars.ContextVar:
-        """The run token's carrier. Home Assistant awaits the STT step and then the conversation agent inline, in the
-        one task that runs the voice pipeline (assist_pipeline/default_pipeline.py), so a value set here is what
-        aerys_conversation reads for the same run, and no other run (another satellite, a later turn, a typed
-        question) can see it. Kept in hass.data so the conversation agent needs no import from this package."""
+        """The carrier of this voice run's record (#298, owner 12/05 20:24: "do it right before we add more
+        speakers"). Home Assistant awaits the STT step and then the conversation agent inline, in the one task that
+        runs the voice pipeline (assist_pipeline/default_pipeline.py: speech_to_text, then recognize_intent, then
+        conversation.async_converse with the transcript unchanged), so the record set here is what aerys_conversation
+        reads for the same run. Kept in hass.data so the conversation agent needs no import from this package."""
         return self.hass.data.setdefault(DOMAIN, {}).setdefault(
-            TURN_VAR_KEY, contextvars.ContextVar("aerys_speaker_turn", default=None))
+            TURN_VAR_KEY, contextvars.ContextVar("aerys_speaker_run", default=None))
 
     # ---- mirror the source entity's capabilities -------------------------------
     def _source(self):
@@ -106,10 +97,12 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
 
     # ---- the turn ---------------------------------------------------------------
     async def async_process_audio_stream(self, metadata: SpeechMetadata, stream: AsyncIterable[bytes]) -> SpeechResult:
-        # #298: this run's own token, set FIRST (before any early return), so whatever this run's conversation reads
-        # is this run's verdict or nothing: an earlier run's verdict, used or abandoned, can never reach it.
-        turn = uuid.uuid4().hex
-        self._turn_var().set(turn)
+        # #298: this run's own record, set FIRST (before any early return), so the conversation that follows reads
+        # this run or nothing. aerys_conversation takes it once, only for the exact words this run heard, and only
+        # within RUN_WINDOW_S of the transcript: an earlier run, used or abandoned, can never reach a later turn.
+        run = {"id": uuid.uuid4().hex, "text": None, "done_at": None, "verdict": None, "used": False,
+               "entity_id": self.entity_id}
+        self._turn_var().set(run)
 
         source = self._source()
         if source is None:
@@ -155,10 +148,12 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                     _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
                     verdict = None
                 if verdict:
-                    self._by_turn()[turn] = {**verdict, "at": time.monotonic(), "entity_id": self.entity_id}
+                    run["verdict"] = verdict
                     self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
                     _LOGGER.info("speaker: %s (%.2f) %s", verdict["user_id"], verdict["confidence"],
                                  verdict.get("all_scores"))
+            run["text"] = getattr(result, "text", None)
+            run["done_at"] = time.monotonic()
             return result
         finally:
             # A recognition never outlives its turn (Codex 12/05): cancelled with it, and none starts later.

@@ -147,18 +147,17 @@ def _agent(c, hass):
     return agent
 
 
-async def _run(ent, agent, meta, chunks, *, converse=True):
-    """One voice pipeline run as Home Assistant does it: STT, then the conversation agent, awaited inline in ONE task
-    (assist_pipeline/default_pipeline.py). Each run is its own task, as each satellite's pipeline is."""
+WORDS = "what's the weather"            # what every stub source hears
+
+
+async def _run(ent, agent, meta, chunks, *, converse=True, device="sat-kitchen"):
+    """One voice pipeline run as Home Assistant does it: STT, then the conversation agent with the transcript
+    unchanged, awaited inline in ONE task (assist_pipeline/default_pipeline.py). Each run is its own task."""
     async def pipeline():
-        await ent.async_process_audio_stream(meta, _stream(chunks))
-        return agent._turn_speaker() if converse else None
+        result = await ent.async_process_audio_stream(meta, _stream(chunks))
+        return agent._turn_speaker(result.text, device) if converse else None
 
     return await asyncio.ensure_future(pipeline())
-
-
-def _by_turn(hass):
-    return hass.data.get("aerys_speaker_stt", {}).get("by_turn", {})
 
 
 def _both(monkeypatch, source_factory):
@@ -166,6 +165,10 @@ def _both(monkeypatch, source_factory):
     c = _load_conversation(monkeypatch)
     hass = _hass(source_factory(SpeechResult, State))
     return stt, c, hass, _meta(Codec, Channels)
+
+
+def _warnings(hass):
+    return [x for x in hass.services.calls if x[:2] == ("persistent_notification", "create")]
 
 
 @pytest.mark.parametrize("read", [None, 1, 2])
@@ -182,39 +185,13 @@ def test_the_clip_is_scored_whether_or_not_the_source_reads_to_the_end(monkeypat
     got = asyncio.run(_run(ent, agent, meta, [b"aa", b"bb", b"cc"]))
     assert heard == [b"aabbcc"[: 2 * (read or 3)]]                 # scored once, on what was heard
     assert got == {"id": "partner", "confidence": 0.71, "scores": {"owner": 0.1, "partner": 0.71}}
-    assert _by_turn(hass) == {}                                     # taken by its own run
     assert [n for n, _ in hass.bus.fired] == ["aerys_speaker_detected"]
+    assert _warnings(hass) == []
 
 
-def test_two_satellites_at_once_each_get_their_own_speaker(monkeypatch):
-    """Codex 12/05 (blocker 1): a conversation id two runs can share is a shared slot. Two wrappers, two runs at once,
-    their verdicts land while both are open: each conversation gets its own run's speaker, never the other's."""
-    gate = asyncio.Event()
-    stt, c, hass, meta = _both(monkeypatch, lambda R, S: _source(R, S, gate=gate))
-    kitchen, office = _entity(stt, hass, "e1"), _entity(stt, hass, "e2")
-    agent = _agent(c, hass)
-    by_audio = {b"aa": "owner", b"bb": "partner"}
-
-    async def recognize(audio, metadata):
-        return {"user_id": by_audio[audio], "confidence": 0.8, "all_scores": {}}
-
-    kitchen._recognize = office._recognize = recognize
-
-    async def both():
-        a = asyncio.ensure_future(_run(kitchen, agent, meta, [b"aa"]))
-        b = asyncio.ensure_future(_run(office, agent, meta, [b"bb"]))
-        for _ in range(5):
-            await asyncio.sleep(0)
-        gate.set()
-        return await asyncio.gather(a, b)
-
-    a, b = asyncio.run(both())
-    assert a["id"] == "owner" and b["id"] == "partner"
-
-
-def test_the_token_survives_home_assistants_progress_generators(monkeypatch):
+def test_the_run_survives_home_assistants_progress_generators(monkeypatch):
     """HA 2026.12 (stt/entity.py) reaches an entity through internal_async_process_audio_stream, two nested async
-    generators under aclosing, then async_process_audio_stream. A ContextVar set down there must still be what the
+    generators under aclosing, then async_process_audio_stream. The record set down there must still be what the
     conversation agent sees when the pipeline awaits it next, in the same task."""
     from contextlib import aclosing
 
@@ -236,38 +213,76 @@ def test_the_token_survives_home_assistants_progress_generators(monkeypatch):
                 return result
 
     async def pipeline():
-        await internal(meta, _stream([b"aa"]))
-        return agent._turn_speaker()
+        result = await internal(meta, _stream([b"aa"]))
+        return agent._turn_speaker(result.text, "sat-kitchen")
 
     assert asyncio.run(pipeline())["id"] == "partner"
 
 
-def test_an_abandoned_verdict_reaches_no_later_turn(monkeypatch):
-    """Codex 12/05 (blocker 2): a run whose conversation never ran leaves its verdict behind. A later voice run whose
-    recognition fails, and a typed question, both stay untagged: neither can take the leftover."""
+def test_two_satellites_at_once_each_get_their_own_speaker(monkeypatch):
+    gate = asyncio.Event()
+    stt, c, hass, meta = _both(monkeypatch, lambda R, S: _source(R, S, gate=gate))
+    kitchen, office = _entity(stt, hass, "e1"), _entity(stt, hass, "e2")
+    agent = _agent(c, hass)
+    by_audio = {b"aa": "owner", b"bb": "partner"}
+
+    async def recognize(audio, metadata):
+        return {"user_id": by_audio[audio], "confidence": 0.8, "all_scores": {}}
+
+    kitchen._recognize = office._recognize = recognize
+
+    async def both():
+        a = asyncio.ensure_future(_run(kitchen, agent, meta, [b"aa"], device="sat-kitchen"))
+        b = asyncio.ensure_future(_run(office, agent, meta, [b"bb"], device="sat-office"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        return await asyncio.gather(a, b)
+
+    a, b = asyncio.run(both())
+    assert a["id"] == "owner" and b["id"] == "partner"
+
+
+def test_an_abandoned_run_reaches_no_later_conversation_in_the_same_task(monkeypatch):
+    """Codex 12/05 r4 (blocker): the record lives as long as the task. A run whose conversation never came, then a
+    later conversation in the same task (other words, or the same words after the window), stays untagged."""
+    import time
+
     stt, c, hass, meta = _both(monkeypatch, _source)
     ent, agent = _entity(stt, hass), _agent(c, hass)
     ent._recognize = _says("owner")
-    asyncio.run(_run(ent, agent, meta, [b"aa"], converse=False))   # heard, never answered
-    assert len(_by_turn(hass)) == 1
 
-    async def fails(audio, metadata):
-        raise RuntimeError("recognizer down")
+    async def same_task():
+        await ent.async_process_audio_stream(meta, _stream([b"aa"]))       # heard; its conversation never ran
+        other = agent._turn_speaker("turn off the lights", None)          # an intent-only turn, other words
+        var = hass.data["aerys_speaker_stt"]["turn_var"]
+        var.get()["done_at"] = time.monotonic() - 999
+        late = agent._turn_speaker(WORDS, None)                           # the same words, long after
+        return other, late
 
-    ent._recognize = fails
-    assert asyncio.run(_run(ent, agent, meta, [b"bb"])) is None       # its own recognition failed: untagged
-
-    async def typed():
-        return agent._turn_speaker()                                    # a typed question: no voice run at all
-
-    assert asyncio.run(typed()) is None
-    assert len(_by_turn(hass)) == 1                                     # the leftover is still unclaimed
+    assert asyncio.run(same_task()) == (None, None)
 
 
-def test_a_run_whose_source_is_missing_still_takes_a_fresh_token(monkeypatch):
-    """Codex 12/05 (should-fix): the early return for a missing source must not leave an earlier run's token in
-    place. Same task, two runs: the first is heard and abandoned, the second has no source; its conversation is
-    untagged."""
+def test_a_child_task_cannot_take_the_run_a_second_time(monkeypatch):
+    """Codex 12/05 r4 (blocker): a task created after STT inherits the record. It is taken once, by one of them."""
+    stt, c, hass, meta = _both(monkeypatch, _source)
+    ent, agent = _entity(stt, hass), _agent(c, hass)
+    ent._recognize = _says("owner")
+
+    async def parent_then_child():
+        await ent.async_process_audio_stream(meta, _stream([b"aa"]))
+        first = agent._turn_speaker(WORDS, "sat-kitchen")
+
+        async def child():
+            return agent._turn_speaker(WORDS, None)
+
+        return first, await asyncio.ensure_future(child())
+
+    first, second = asyncio.run(parent_then_child())
+    assert first["id"] == "owner" and second is None
+
+
+def test_a_run_whose_source_is_missing_leaves_nothing_to_take(monkeypatch):
     stt, c, hass, meta = _both(monkeypatch, _source)
     ent, agent = _entity(stt, hass), _agent(c, hass)
     ent._recognize = _says("owner")
@@ -276,68 +291,65 @@ def test_a_run_whose_source_is_missing_still_takes_a_fresh_token(monkeypatch):
         await ent.async_process_audio_stream(meta, _stream([b"aa"]))      # heard; its conversation never ran
         hass.sources.pop("stt.cloud")
         result = await ent.async_process_audio_stream(meta, _stream([b"bb"]))
-        return result, agent._turn_speaker()
+        return result, agent._turn_speaker(WORDS, None)
 
     result, got = asyncio.run(same_task_twice())
     assert result.text is None and got is None
 
 
-def test_when_the_token_stops_travelling_it_says_so_loudly_once(monkeypatch):
-    """If Home Assistant ever runs STT and the conversation in different tasks, the token would not arrive and every
-    voice turn would quietly be the owner's by default. After two such turns in a row while verdicts are being
-    published, an event and a notification say so, once per start. One typed question in a busy moment does not."""
+def test_a_failed_recognition_is_untagged_without_a_warning(monkeypatch):
     stt, c, hass, meta = _both(monkeypatch, _source)
     ent, agent = _entity(stt, hass), _agent(c, hass)
-    ent._recognize = _says("owner")
 
-    async def broken_run():
-        await asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))   # STT in another task
-        return agent._turn_speaker()
+    async def fails(audio, metadata):
+        raise RuntimeError("recognizer down")
 
-    async def one_typed_then_two_broken_then_one_more():
-        await asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))
-        assert agent._turn_speaker() is None                           # a typed question, fresh verdict around
-        assert hass.bus.fired[-1][0] == "aerys_speaker_detected"
-        await _run(ent, agent, meta, [b"aa"])                           # a good voice run resets the count
-        got = [await broken_run() for _ in range(3)]
+    ent._recognize = fails
+    assert asyncio.run(_run(ent, agent, meta, [b"aa"])) is None
+    assert _warnings(hass) == []                                          # the run arrived; only the match failed
+
+
+def test_a_speaker_without_the_matching_step_says_so_once(monkeypatch):
+    """Side-agent note 12/05: a speaker whose voice assistant uses plain cloud STT never runs the wrapper, so every
+    turn from it would quietly be the owner's. Its first turn raises a notification naming it, once per speaker per
+    start; a typed question (no device) never does."""
+    c = _load_conversation(monkeypatch)
+    hass = _hass(None)
+    agent = _agent(c, hass)
+
+    async def turns():
+        got = [agent._turn_speaker(WORDS, "sat-new"), agent._turn_speaker(WORDS, "sat-new"),
+               agent._turn_speaker(WORDS, None), agent._turn_speaker(WORDS, "sat-garage")]
         await asyncio.sleep(0)
         return got
 
-    assert asyncio.run(one_typed_then_two_broken_then_one_more()) == [None, None, None]
-    assert [n for n, _ in hass.bus.fired].count("aerys_speaker_untied") == 1
-    notes = [x for x in hass.services.calls if x[:2] == ("persistent_notification", "create")]
-    assert len(notes) == 1 and notes[0][2]["notification_id"] == "aerys_speaker_untied"
+    assert asyncio.run(turns()) == [None, None, None, None]
+    notes = _warnings(hass)
+    assert [n[2]["notification_id"] for n in notes] == ["aerys_speaker_unmatched_sat-new",
+                                                       "aerys_speaker_unmatched_sat-garage"]
+    assert [n for n, _ in hass.bus.fired].count("aerys_speaker_unmatched") == 2
 
 
-def test_old_verdicts_age_out(monkeypatch):
-    stt, c, hass, meta = _both(monkeypatch, _source)
-    ent = _entity(stt, hass)
-    ent._recognize = _says("owner")
-    hass.data["aerys_speaker_stt"] = {"by_turn": {"stale": {"user_id": "x", "at": -1e9}}}
-    asyncio.run(_run(ent, _agent(c, hass), meta, [b"aa"], converse=False))
-    assert "stale" not in _by_turn(hass) and len(_by_turn(hass)) == 1
-
-
-def test_an_old_verdict_of_its_own_is_not_used(monkeypatch):
-    import time
-
+def test_a_stale_inherited_run_does_not_hide_a_broken_handoff(monkeypatch):
+    """Codex 12/05 r4 (should-fix): one good turn, then STT runs in child tasks while the conversation stays in the
+    parent. The parent still holds the old, used record; each such voice turn is untagged and the speaker is named."""
     stt, c, hass, meta = _both(monkeypatch, _source)
     ent, agent = _entity(stt, hass), _agent(c, hass)
     ent._recognize = _says("owner")
 
-    async def slow_conversation():
-        await ent.async_process_audio_stream(meta, _stream([b"aa"]))
-        (entry,) = _by_turn(hass).values()
-        entry["at"] = time.monotonic() - 999
-        return agent._turn_speaker()
+    async def good_then_broken():
+        result = await ent.async_process_audio_stream(meta, _stream([b"aa"]))
+        good = agent._turn_speaker(result.text, "sat-kitchen")
+        broken = []
+        for _ in range(3):
+            r = await asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+            broken.append(agent._turn_speaker(r.text, "sat-kitchen"))
+        await asyncio.sleep(0)
+        return good, broken
 
-    assert asyncio.run(slow_conversation()) is None
-
-
-def test_without_the_wrapper_every_turn_is_untagged_quietly(monkeypatch):
-    c = _load_conversation(monkeypatch)
-    hass = _hass(None)
-    assert _agent(c, hass)._turn_speaker() is None and hass.bus.fired == []
+    good, broken = asyncio.run(good_then_broken())
+    assert good["id"] == "owner" and broken == [None, None, None]
+    assert len(_warnings(hass)) == 1
 
 
 def test_no_recognition_starts_or_runs_after_the_turn(monkeypatch):
