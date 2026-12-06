@@ -46,9 +46,14 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
         # #298 (Codex 12/05): the verdict slot is one per house, and the conversation agent that reads it cannot
         # tell which turn wrote it. So while two turns overlap (two satellites at once), neither publishes: both
-        # stay untagged (the existing default) rather than one borrowing the other's speaker.
-        self._active = 0
-        self._overlap = False
+        # stay untagged (the existing default) rather than one borrowing the other's speaker. The count lives
+        # beside the slot in hass.data (one per house, whatever number of wrapper entities: Codex r3).
+
+    def _shared(self) -> dict:
+        d = self.hass.data.setdefault(DOMAIN, {})
+        d.setdefault("active_turns", 0)
+        d.setdefault("overlap", False)
+        return d
 
     # ---- mirror the source entity's capabilities -------------------------------
     def _source(self):
@@ -98,10 +103,11 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
 
         # #298 (Codex 12/05): a verdict belongs to ITS turn. Clear the last one now, so a turn whose recognition
         # fails can never pick up the previous speaker's verdict (it stays untagged, as before).
-        self.hass.data.setdefault(DOMAIN, {}).pop(LAST_KEY, None)
-        self._active += 1
-        if self._active > 1:
-            self._overlap = True
+        shared = self._shared()
+        shared.pop(LAST_KEY, None)
+        shared["active_turns"] += 1
+        if shared["active_turns"] > 1:
+            shared["overlap"] = True
 
         buffer = bytearray()
         recognize: asyncio.Task | None = None
@@ -141,7 +147,7 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                 except Exception:  # noqa: BLE001 — identity is fail-open, speech is not
                     _LOGGER.warning("speaker recognizer failed; turn untagged", exc_info=True)
                     verdict = None
-                if verdict and self._overlap:
+                if verdict and self._shared()["overlap"]:
                     self.hass.data.setdefault(DOMAIN, {}).pop(LAST_KEY, None)
                     _LOGGER.warning("speaker: another turn overlapped this one; both stay untagged")
                 elif verdict:
@@ -154,15 +160,17 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         finally:
             # A recognition never outlives its turn (Codex 12/05): cancelled with it, and none starts later.
             returned = True
-            if recognize is not None and not recognize.done():
-                recognize.cancel()
+            if recognize is not None:
+                if not recognize.done():
+                    recognize.cancel()
                 try:
-                    await recognize          # its own cleanup finishes before the turn does
+                    await recognize          # its cleanup has finished, and a failure is retrieved (Codex r3)
                 except BaseException:        # noqa: BLE001 - cancelled, or failed: either way it has ended
                     pass
-            self._active -= 1
-            if self._active == 0:
-                self._overlap = False
+            shared = self._shared()
+            shared["active_turns"] -= 1
+            if shared["active_turns"] == 0:
+                shared["overlap"] = False
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.

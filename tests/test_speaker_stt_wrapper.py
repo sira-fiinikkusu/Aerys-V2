@@ -296,3 +296,90 @@ def test_no_audio_at_all_stays_untagged(monkeypatch):
     meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
     asyncio.run(ent.async_process_audio_stream(meta, _stream([])))
     assert heard == [] and hass.bus.fired == []
+
+
+def test_two_wrapper_entities_share_one_overlap_count(monkeypatch):
+    """Codex 12/05 r3: the overlap count was per entity while the verdict slot is per house; two wrappers (two
+    source STT entities) never saw each other."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    gate = asyncio.Event()
+
+    class Waits:
+        def __init__(self, g):
+            self.g = g
+
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            if self.g is not None:
+                await self.g.wait()
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent_a, hass, _ = _entity(stt, Waits(gate))
+    entry_b = types.SimpleNamespace(entry_id="e2", data={"source_stt_entity": "stt.other",
+                                                         "recognizer_url": "http://rec:8099", "recognizer_timeout": 2.0})
+    hass.sources["stt.other"] = Waits(None)
+    ent_b = stt.AerysSpeakerSttEntity(hass, entry_b)
+    ent_b.entity_id = "stt.aerys_speaker_other"
+
+    async def owner(audio, metadata):
+        return {"user_id": "owner", "confidence": 0.9, "all_scores": {}}
+
+    async def fails(audio, metadata):
+        raise RuntimeError("down")
+
+    ent_a._recognize, ent_b._recognize = owner, fails
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+
+    async def run():
+        a = asyncio.ensure_future(ent_a.async_process_audio_stream(meta, _stream([b"aa"])))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        b = asyncio.ensure_future(ent_b.async_process_audio_stream(meta, _stream([b"bb"])))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate.set()
+        await a
+        await b
+
+    asyncio.run(run())
+    assert "last_result" not in hass.data["aerys_speaker_stt"] and hass.bus.fired == []
+    assert hass.data["aerys_speaker_stt"]["active_turns"] == 0 and hass.data["aerys_speaker_stt"]["overlap"] is False
+
+
+def test_a_recognition_that_already_failed_is_retrieved(monkeypatch, caplog):
+    """Codex 12/05 r3: a recognition that failed while the source was still running, then the turn cancelled, left
+    'Task exception was never retrieved'."""
+    import gc
+    import logging
+
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+
+    async def fails(audio, metadata):
+        raise RuntimeError("down")
+
+    class Drains:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            await asyncio.sleep(30)
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent, _hass, _ = _entity(stt, Drains())
+    ent._recognize = fails
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+
+    async def run():
+        task = asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+        for _ in range(20):
+            await asyncio.sleep(0)            # the recognition has failed by now; the source still runs
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    with caplog.at_level(logging.ERROR, logger="asyncio"):
+        asyncio.run(run())
+        gc.collect()
+    assert "never retrieved" not in caplog.text
