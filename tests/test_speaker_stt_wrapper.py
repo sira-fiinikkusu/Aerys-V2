@@ -202,6 +202,94 @@ def test_no_recognition_starts_or_runs_after_the_turn(monkeypatch):
     assert cancelled == [True]
 
 
+def test_a_cancelled_recognition_has_finished_its_cleanup_when_the_turn_ends(monkeypatch):
+    """Codex 12/05 r2: cancel() alone did not wait for the recognition's own cleanup."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    cleaned = []
+
+    async def slow(audio, metadata):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)            # asynchronous cleanup
+            cleaned.append(True)
+            raise
+
+    class Drains:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            await asyncio.sleep(30)
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent, _hass, _ = _entity(stt, Drains())
+    ent._recognize = slow
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+
+    async def run():
+        task = asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return list(cleaned)                     # read right when the turn has ended, no extra loop turns
+
+    assert asyncio.run(run()) == [True]
+
+
+def test_overlapping_turns_never_borrow_each_others_speaker(monkeypatch):
+    """Codex 12/05 r2: turn A (the owner) starts, turn B starts and clears the slot, A publishes the owner, B's
+    recognition fails, and B finished with A's verdict. Now, while turns overlap, neither publishes."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    gate_a = asyncio.Event()
+
+    class Waits:
+        def __init__(self, gate):
+            self.gate = gate
+
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            if self.gate is not None:
+                await self.gate.wait()
+            return SpeechResult("hi", State.SUCCESS)
+
+    ent, hass, _ = _entity(stt, Waits(gate_a))
+    verdicts = {"a": {"user_id": "owner", "confidence": 0.9, "all_scores": {}}}
+
+    async def recognize(audio, metadata):
+        if audio == b"bb":
+            raise RuntimeError("recognizer down")
+        return verdicts["a"]
+
+    ent._recognize = recognize
+    meta = types.SimpleNamespace(codec=Codec.PCM, channel=Channels.CHANNEL_MONO, sample_rate=16000)
+
+    async def run():
+        a = asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        hass.sources["stt.cloud"] = Waits(None)
+        b = asyncio.ensure_future(ent.async_process_audio_stream(meta, _stream([b"bb"])))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        gate_a.set()
+        await a
+        await b
+        return dict(hass.data.get("aerys_speaker_stt") or {})
+
+    slot = asyncio.run(run())
+    assert "last_result" not in slot and hass.bus.fired == []           # nobody borrows; both untagged
+    # and once the overlap is over, a lone turn publishes again
+    ent2_hass_sources = hass.sources
+    ent2_hass_sources["stt.cloud"] = Waits(None)
+    asyncio.run(ent.async_process_audio_stream(meta, _stream([b"aa"])))
+    assert hass.data["aerys_speaker_stt"]["last_result"]["user_id"] == "owner"
+
+
 def test_no_audio_at_all_stays_untagged(monkeypatch):
     stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
     ent, hass, heard = _entity(stt, _source(SpeechResult, State, read=None))
