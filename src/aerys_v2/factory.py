@@ -3320,7 +3320,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     # person's speech is untrusted (conversation.CONVERSATION_TOOLS). Off unless CONVERSATION_MODE.
     action_graph.conversation_graph = None
     if getattr(settings, "conversation_mode", False) and settings.owner_person_id is not None:
-        from aerys_v2.conversation import conversation_middleware, conversation_tools
+        from aerys_v2.conversation import CONVERSATION_OVERLAY, conversation_middleware, conversation_tools
         from aerys_v2.tools.vault_search import vault_search_for
         from aerys_v2.wakeups import WakeGate
 
@@ -3330,7 +3330,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         action_graph.conversation_graph = build(
             conv_models, soul, conv_list,
             context_fn=context_fn_for(settings, profile_only=True),
-            overlay=overlay,
+            # Owner 12/05 20:15 ("i dont think she needs her full prompt when she is just helping me with
+            # conversations"): her soul and who he is, but NOT the action overlay (~12.7K chars of house, cart and tool
+            # rules, resent on every search round). The cue rules ride each check's own message (cue_seed).
+            overlay=CONVERSATION_OVERLAY,
             presence_fn=None,
             context_trailing=settings.prompt_context_trailing,
             # NONE of the action graph's extra middleware (they can offer file and home-job tools): only the

@@ -157,3 +157,41 @@ def test_the_conversation_routes_never_log_the_words(caplog):
         c.post("/conversation/cue", json=ok, headers={"Authorization": "Bearer sekrit"})
         c.post("/conversation/summary", json=ok, headers={"Authorization": "Bearer sekrit"})
     assert secret not in caplog.text and "RuntimeError" in caplog.text
+
+
+def test_a_cue_check_carries_her_soul_but_not_the_action_overlay(monkeypatch):
+    """Owner 12/05 20:15: "i dont think she needs her full prompt when she is just helping me with conversations"."""
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+
+    import aerys_v2.factory as factory
+    import aerys_v2.hands_gate as hands
+    from aerys_v2.conversation import CONVERSATION_OVERLAY
+    from test_wakeups import gate_box, settings
+
+    @tool("search_memory")
+    def search_memory(query: str) -> str:
+        """Look."""
+        return "x"
+
+    seen = {}
+    real = factory.build_action_graph
+
+    def recording(models, soul, tools, **kw):
+        names = {getattr(t, "name", "") for t in tools}
+        seen["conversation" if names == {"search_memory"} and "home_control" not in names and kw.get("presence_fn") is None
+             and kw.get("overlay") == CONVERSATION_OVERLAY else "other:" + str(len(seen))] = kw.get("overlay")
+        return real(models, soul, tools, **kw)
+
+    monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
+    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory])
+    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+        GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording))
+    _, graph = factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2",
+                                                 conversation_mode=True), "test")
+    assert graph.conversation_graph is not None
+    assert seen.get("conversation") == CONVERSATION_OVERLAY
+    main = [v for k, v in seen.items() if k != "conversation"]
+    assert main and all(v != CONVERSATION_OVERLAY for v in main)       # her main graph keeps its full overlay
+    assert len(CONVERSATION_OVERLAY) < 400
