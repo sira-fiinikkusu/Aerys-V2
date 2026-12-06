@@ -108,6 +108,19 @@ def _name_key(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
+def _public_hit(hit) -> bool:
+    """A search hit a public provider returned (spotify://, ...), never one of his library's (library://) or one
+    without a URI to tell by. The household tier plays only these."""
+    if not isinstance(hit, dict):
+        return False
+    uri = hit.get("uri")
+    if not isinstance(uri, str) or "://" not in uri:
+        return False
+    scheme = uri.split("://", 1)[0].strip().lower()
+    provider = str(hit.get("provider") or "").strip().lower()
+    return bool(scheme) and scheme != "library" and provider != "library"
+
+
 def _library_match(query: str, playlists: list[dict]) -> dict | None:
     """Prefer exact names; fuzzy matches need both confidence and separation."""
     want = _name_key(query)
@@ -625,6 +638,12 @@ def build_music_tool(
                 if not saved:
                     return f"Music search is unreachable right now ({e})."
                 results = {}
+        if not library_ok:
+            # Music Assistant's search covers his library as well as the providers (Codex 12/05 r2): for the household
+            # tier keep only hits a public provider returned, by URI. Anything from the library, or with no URI to tell
+            # by, is dropped (fail closed), so neither its name nor its address reaches the reply or play_media.
+            results = {category: [hit for hit in (hits or []) if _public_hit(hit)]
+                       for category, hits in (results or {}).items() if isinstance(hits, list)}
 
         if wanted and wanted in _TYPE_TO_CATEGORY:
             order = ((_TYPE_TO_CATEGORY[wanted], wanted),)

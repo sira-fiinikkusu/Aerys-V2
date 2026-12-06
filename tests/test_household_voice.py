@@ -265,18 +265,25 @@ def test_the_people_block_is_empty_for_a_pseudo_caller():
 
 # --- music: a voice nobody placed never plays from his library (Codex 12/05) --------------------------------------------
 
-def _music(owner_lib_calls):
+def _music(owner_lib_calls, sent=None):
     import json
 
     import httpx
 
     from aerys_v2.tools.music import build_music_tool
 
-    public = {"playlists": [{"name": "Favorites Mix (public)", "uri": "spotify://playlist/pub"}], "tracks": [],
-              "artists": [], "albums": []}
+    # Music Assistant's search covers his library too (Codex 12/05 r2): a library hit, a hit marked as the library's
+    # provider and one with no URI come back beside the public one.
+    public = {"playlists": [{"name": "Private family favorites", "uri": "library://playlist/42"},
+                            {"name": "Road trip (his)", "uri": "spotify://playlist/x", "provider": "library"},
+                            {"name": "No address", "uri": None},
+                            {"name": "Favorites Mix (public)", "uri": "spotify://playlist/pub"}],
+              "tracks": [], "artists": [], "albums": []}
 
     def handler(request):
         path = request.url.path
+        if sent is not None and request.content:
+            sent.append((path, json.loads(request.content)))
         if path.endswith("get_library"):
             owner_lib_calls.append(json.loads(request.content).get("media_type"))
             return httpx.Response(200, json={"service_response": {"items": [
@@ -294,12 +301,15 @@ def _music(owner_lib_calls):
 
 def test_household_playback_never_reads_or_plays_his_library():
     for op in ("play", "play_next", "add_to_queue"):
-        calls = []
-        out = _music(calls).invoke({"operation": op, "query": "my favorites"}, config={"configurable": {
+        calls, sent = [], []
+        out = _music(calls, sent).invoke({"operation": op, "query": "my favorites"}, config={"configurable": {
             "identity": {"user_id": HOUSEHOLD_VOICE_ID, "voice": True, "device_id": "dev-kitchen"},
             "thread_id": f"person:{HOUSEHOLD_VOICE_ID}:dev-kitchen:1"}})
         assert calls == [], op                                   # his library was never even listed
-        assert "My Favorites" not in out and "his-private" not in out, (op, out)
+        for private in ("My Favorites", "his-private", "Private family favorites", "Road trip (his)", "No address"):
+            assert private not in out, (op, private, out)
+        played = [b for p, b in sent if p.endswith("/play_media")]
+        assert played and all(b.get("media_id") == "spotify://playlist/pub" for b in played), (op, played)
 
 
 def test_he_still_plays_from_his_own_library():
