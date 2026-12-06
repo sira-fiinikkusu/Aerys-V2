@@ -64,7 +64,7 @@ from aerys_v2.services.content_privacy import (
     SEALED_ROOM_KEY,
     gate_for_room,
 )
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
+from aerys_v2.state import HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
@@ -1454,6 +1454,7 @@ def _ask_turn(
     action_graph: object | None = None,
     specialists: dict[str, object] | None = None,
     guest_action_graph: object | None = None,
+    household_action_graph: object | None = None,
     speak_fn: Callable[[str, str], None] | None = None,
     satellite_for: Callable[[str | None], str] | None = None,
     followup_router: Callable[[str, str | None], None] | None = None,
@@ -1509,6 +1510,10 @@ def _ask_turn(
     - guest_action_graph: the reduced action graph (media tools only) used for
       non-allowlisted callers, from factory.guest_action_graph_for. None = they get
       no tools at all (chat-only), preserving the pre-media-split behavior.
+    - household_action_graph: the household tier (owner 12/05 20:57), from
+      factory.household_action_graph_for: the graph a voice turn she could not place
+      gets (identity user_id == state.HOUSEHOLD_VOICE_ID): the house and the
+      calendars plus a guest's tools. None = that turn takes the guest graph.
     - record_turn: the v2_turns audit seam (factory.turn_recorder_for). Called
       once per completed turn on EVERY path with the fully-built row, off the hot
       path and fail-open (see _fire_turn_record). None = no auditing (dev/CI, no
@@ -1568,7 +1573,14 @@ def _ask_turn(
     # Gate the action stack BEFORE anything else can arm it. A caller outside the
     # allowlist never reaches home_control / search_entities / get_state — closing
     # both the unauthorized-actuation and the presence-disclosure (reads) risks.
-    if action_allowlist is not None and identity.get("user_id") not in action_allowlist:
+    if action_allowlist is not None and identity.get("user_id") == HOUSEHOLD_VOICE_ID \
+            and household_action_graph is not None:
+        # The household tier (owner 12/05 20:57): an unplaced voice gets its own closed graph, the house and the
+        # calendars, never his. Checked before the allowlist: the pseudo id is never on it, and without a household
+        # graph it falls to the guest swap below like any other caller outside the allowlist.
+        action_graph = household_action_graph
+        specialists = {"action": action_graph}
+    elif action_allowlist is not None and identity.get("user_id") not in action_allowlist:
         # Non-allowlisted callers lose house control + presence + web search, but
         # KEEP media (analyze_image / read_document / youtube) — reading what someone
         # shares is not sensitive. Swap to the media-only graph; if none is armed,

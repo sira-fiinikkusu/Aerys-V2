@@ -1,0 +1,263 @@
+"""The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."; 20:58: a clip that was
+scored but leans nobody goes the same way; 21:03: D43 kept).
+
+A voice turn she could not place is nobody's in particular: it takes the household identity on a thread of its own
+per device, and a closed graph with the house and the calendars plus a guest's tools. His glasses stay his (11/27), a
+clip that clearly leans him stays his (11/30), and a clip right after him on the same speaker stays his (D43).
+Placeholder ids and text only."""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+
+from aerys_v2.router import RouteDecision
+from aerys_v2.state import HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.transports.http_api import build_app
+
+OWNER = "11111111-1111-1111-1111-111111111111"
+ROBIN = "22222222-2222-2222-2222-222222222222"
+HIS = f"person:{OWNER}"
+
+
+def settings(**kw):
+    from aerys_v2.config import Settings
+    return Settings(_env_file=None, anthropic_api_key="x", owner_person_id=OWNER,
+                    voice_speaker_persons=f"chris={OWNER},robin={ROBIN}", **kw)
+
+
+class Door:
+    def __init__(self, **kw):
+        self.now, self.seen = {"t": 1000.0}, []
+
+        def ask(text, identity, thread_id):
+            self.seen.append((dict(identity), thread_id))
+            return "ok"
+
+        self.c = TestClient(build_app(ask, "sekrit", owner_person_id=OWNER, settings=settings(**kw),
+                                      guest_clock=lambda: self.now["t"]))
+
+    def say(self, speaker, device="kitchen", after=0, **extra):
+        self.now["t"] += after
+        body = {"text": "hi", "thread_id": "voice:beta", "voice": True, "display_name": "Chris (Voice)", **extra}
+        if device is not None:
+            body["device_id"] = device
+        if speaker is not None:
+            body["speaker"] = speaker
+        r = self.c.post("/ask", json=body, headers={"Authorization": "Bearer sekrit"})
+        assert r.status_code == 200, r.text
+        return self.seen[-1]
+
+
+def household(turn):
+    identity, thread = turn
+    return (identity["user_id"] == HOUSEHOLD_VOICE_ID and identity["display_name"] == "Household (Voice)"
+            and thread.startswith(f"person:{HOUSEHOLD_VOICE_ID}:") and not identity.get(VOICE_OWNER_ASSUMED_KEY))
+
+
+def his(turn):
+    return turn[1] == HIS and turn[0]["user_id"] == OWNER
+
+
+HIM = {"id": "chris", "confidence": 0.8}
+LEANS_NOBODY = {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.28, "robin": 0.31}}
+LEANS_HIM = {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "robin": 0.10}}
+STRAY = {"id": "unknown", "confidence": 0.1}
+
+
+# --- the door -----------------------------------------------------------------------------------------------------------
+
+def test_an_unscored_voice_turn_is_the_households_not_his():
+    turn = Door().say(None)
+    assert household(turn)
+    assert "speaker" not in turn[0]
+
+
+def test_a_scored_clip_that_leans_nobody_is_the_households():
+    for clip in (LEANS_NOBODY,
+                 {"id": "unknown", "confidence": 0.31},                                   # no scores sent
+                 {"id": "unknown", "confidence": 0.35, "scores": {"chris": 0.05, "robin": "x"}}):   # malformed
+        turn = Door().say(clip)
+        assert household(turn), clip
+        assert turn[0]["speaker"]["household"] is True and turn[0]["speaker"]["demoted"] is False
+
+
+def test_what_stays_his_stays_his():
+    d = Door()
+    assert his(d.say(HIM))                                         # a named match
+    assert his(d.say(LEANS_HIM, device="office"))                  # unsure, but clearly him (11/30)
+    d.say(HIM, device="hall")
+    carried = d.say(STRAY, device="hall", after=20)                # D43, kept 21:03
+    assert his(carried) and carried[0]["speaker"].get("carried") is True
+    # his glasses, untagged: his by device (11/27), by default only as before
+    lens = d.say(None, device=None, surface="lens")
+    assert his(lens) and lens[0].get(VOICE_OWNER_ASSUMED_KEY) is True
+
+
+def test_the_setting_that_sends_unknown_voices_to_him_is_still_honoured():
+    assert his(Door(voice_unknown_speaker="owner").say(LEANS_NOBODY))
+
+
+def test_a_household_turn_never_opens_his_carry_window():
+    d = Door()
+    d.say(LEANS_NOBODY)
+    assert d.say(STRAY, after=5)[1].startswith("person:voice-guest:")   # not carried onto him
+
+
+def test_other_people_are_unchanged():
+    d = Door()
+    assert d.say({"id": "robin", "confidence": 0.7})[1] == f"person:{ROBIN}"
+    assert d.say(STRAY, device="porch")[1].startswith("person:voice-guest:")
+
+
+def test_household_threads_are_per_device_and_never_a_guests():
+    d = Door()
+    a, b = d.say(None, device="kitchen")[1], d.say(None, device="kitchen", after=5)[1]
+    c = d.say(None, device="office")[1]
+    g = d.say(STRAY, device="kitchen")[1]
+    assert a == b and a != c
+    assert a.startswith(f"person:{HOUSEHOLD_VOICE_ID}:kitchen:") and g.startswith("person:voice-guest:kitchen:")
+
+
+def test_a_non_voice_caller_is_byte_for_byte_unchanged():
+    d = Door()
+    d.c.post("/ask", json={"text": "hi", "thread_id": "glasses:abc", "display_name": "Chris"},
+             headers={"Authorization": "Bearer sekrit"})
+    identity, thread = d.seen[-1]
+    assert identity["user_id"] == OWNER and thread == "glasses:abc"
+
+
+# --- the tools: a closed list -------------------------------------------------------------------------------------------
+
+def _armed():
+    from aerys_v2.config import Settings
+    return Settings(
+        _env_file=None, anthropic_api_key="sk-test", owner_person_id=OWNER,
+        ha_token="tok", ha_base_url="http://ha.test", ha_canary_entities="light.desk,switch.desk_fan",
+        embeddings_api_key="emb-test", tavily_api_key="tav-test", firecrawl_api_key="fc-test",
+        ha_calendar_entities="calendar.family", ha_dinner_calendar="calendar.dinner",
+        ha_alarm_entity="alarm_control_panel.house", ha_sticky_note_entity="input_text.sticky",
+        ha_todo_lists="groceries=todo.groceries", presence_geocoded_entity="sensor.phone_geocoded",
+        presence_person_entity="person.chris",
+    )
+
+
+def test_the_household_tool_list_is_exactly_the_house_the_calendars_and_a_guests():
+    from aerys_v2.factory import action_tools_for, household_tools_for
+
+    s = _armed()
+    full = {t.name for t in action_tools_for(s)}
+    mine = {t.name for t in household_tools_for(s)}
+    assert mine == {"home_control", "search_entities", "timer", "get_weather", "calendar_events", "dinners",
+                    "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "no_action"}
+    # what the main graph has and the household tier must not
+    for his_only in ("control_alarm", "where_is_chris_nearby", "sticky_note", "manage_list"):
+        assert his_only in full and his_only not in mine, his_only
+
+
+def test_nothing_new_on_the_main_graph_reaches_the_household_unless_named():
+    from aerys_v2 import factory
+
+    s = _armed()
+    names = {t.name for t in factory.household_tools_for(s)}
+    assert names <= factory.HOUSEHOLD_TOOLS
+
+
+def test_the_household_home_control_is_the_full_house_one_not_the_guests_lights_only_copy():
+    from aerys_v2.factory import household_tools_for
+    from aerys_v2.tools.home_control import GUEST_LIGHTS_NOT_HERE
+
+    hc = next(t for t in household_tools_for(_armed()) if t.name == "home_control")
+    # the guest's copy refuses any call that isn't a voice turn on a room satellite; the household's doesn't
+    assert hc.invoke({"operation": "turn_on", "entity_id": "light.nowhere"}) != GUEST_LIGHTS_NOT_HERE
+
+
+def test_no_house_armed_means_no_household_graph():
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import household_tools_for
+
+    assert household_tools_for(Settings(_env_file=None, anthropic_api_key="sk-test")) == []
+
+
+def test_the_overlay_says_who_this_is_not_known_to_be():
+    from aerys_v2.factory import household_overlay_for
+
+    text = household_overlay_for(_armed())
+    assert "could not be placed" in text and "home_control" in text
+    for his_tool in ("add_to_cart_link", "search_memory", "search_history", "message_kael", "send_email"):
+        assert his_tool not in text, his_tool
+
+
+# --- ask() takes the household graph ------------------------------------------------------------------------------------
+
+class StubActionGraph:
+    def __init__(self, final):
+        self.final, self.calls = final, []
+
+    def invoke(self, inp, config):
+        self.calls.append(inp["messages"][-1].content)
+        return {"messages": [AIMessage(content=self.final)]}
+
+
+def _graph():
+    from aerys_v2.factory import build_graph
+    return build_graph(GenericFakeChatModel(messages=iter([AIMessage(content="never")])), soul="s")
+
+
+def _route(_t):
+    return RouteDecision(route="action", ack="")
+
+
+# The graph is chosen by the caller's id alone; the voice-only paths (ack, speaking, the parallel start) are out of
+# this test's way when the turn isn't flagged as voice.
+HOUSEHOLD = {"user_id": HOUSEHOLD_VOICE_ID, "display_name": "Household (Voice)"}
+
+
+def test_a_household_turn_runs_on_the_household_graph_never_his():
+    from aerys_v2.service import ask
+
+    house, guest, hh = StubActionGraph("HIS"), StubActionGraph("GUEST"), StubActionGraph("HOUSEHOLD")
+    out = ask(_graph(), "turn on the kitchen lights", identity=HOUSEHOLD, thread_id="t", router=_route,
+              action_graph=house, guest_action_graph=guest, household_action_graph=hh,
+              action_allowlist=frozenset({OWNER}))
+    assert out == "HOUSEHOLD" and house.calls == [] and guest.calls == []
+
+
+def test_without_a_household_graph_it_falls_to_the_guests():
+    from aerys_v2.service import ask
+
+    house, guest = StubActionGraph("HIS"), StubActionGraph("GUEST")
+    out = ask(_graph(), "turn on the kitchen lights", identity=HOUSEHOLD, thread_id="t", router=_route,
+              action_graph=house, guest_action_graph=guest, action_allowlist=frozenset({OWNER}))
+    assert out == "GUEST" and house.calls == []
+
+
+def test_the_owner_and_strangers_are_unchanged():
+    from aerys_v2.service import ask
+
+    house, guest, hh = StubActionGraph("HIS"), StubActionGraph("GUEST"), StubActionGraph("HOUSEHOLD")
+    me = {"user_id": OWNER, "display_name": "Chris"}
+    assert ask(_graph(), "turn on the light", identity=me, thread_id="t", router=_route, action_graph=house,
+               guest_action_graph=guest, household_action_graph=hh, action_allowlist=frozenset({OWNER})) == "HIS"
+    other = {"user_id": "stranger:1", "display_name": "x"}
+    assert ask(_graph(), "turn on the light", identity=other, thread_id="t2", router=_route, action_graph=house,
+               guest_action_graph=guest, household_action_graph=hh, action_allowlist=frozenset({OWNER})) == "GUEST"
+    assert hh.calls == []
+
+
+# --- the people block never queries for a pseudo caller -----------------------------------------------------------------
+
+def test_the_people_block_is_empty_for_a_pseudo_caller():
+    from aerys_v2.factory import _PSEUDO_VOICE_IDS, people_knowledge
+    from aerys_v2.transports.http_api import GUEST_VOICE_ID
+
+    assert {GUEST_VOICE_ID, HOUSEHOLD_VOICE_ID} == set(_PSEUDO_VOICE_IDS)
+
+    class Ctx:
+        @staticmethod
+        def people(*_):
+            raise AssertionError("a pseudo id must never reach the database")
+
+    for who in (HOUSEHOLD_VOICE_ID, GUEST_VOICE_ID):
+        assert people_knowledge(Ctx, {"user_id": who}, [], "is Jordan home?") == ""

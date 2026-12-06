@@ -323,10 +323,17 @@ def people_window(messages, query_text: str, *, last: int = 6) -> str:
     return "\n".join(texts)
 
 
+_PSEUDO_VOICE_IDS = frozenset({"voice-guest", "voice-household"})   # http_api.GUEST_VOICE_ID, state.HOUSEHOLD_VOICE_ID
+
+
 def people_knowledge(context_fn, identity: dict, messages, query_text: str, *, memo=None) -> str:
     """The '[People in this conversation]' block, or '' (no seam, nobody named, or a failure)."""
     people = getattr(context_fn, "people", None)
     if people is None:
+        return ""
+    if str(identity.get("user_id", "")) in _PSEUDO_VOICE_IDS:
+        # A voice with no person row (a guest, the household tier) knows nobody here, and its id would fail the
+        # ::uuid cast in the people query on every pass that named someone.
         return ""
     if memo is not None:
         factory = getattr(people, "with_memo", None)
@@ -3357,6 +3364,82 @@ def guest_action_graph_for(settings: Settings, soul: str, room_context_fn: RoomC
         # turns — and a guest has no portable body. Wiring it would buy nothing and
         # would put a person-keyed read on the path used by people she does not know.
     )
+
+
+#: The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."; 20:58: a clip that was
+#: scored but leans nobody goes the same way). A voice turn she could not place gets the house and the calendars plus
+#: what a guest already has: lights and switches, timers, the room's music, the weather, the calendars (and the dinner
+#: plan), images and documents, the web. Nothing of his: no memory or history search, no remember, no mail, no cards, no
+#: messages, no Kael, no alarm, no whereabouts. A closed list of tool NAMES taken from the full set, so a tool added to
+#: the main graph later never reaches an unplaced voice unless it is named here.
+HOUSEHOLD_TOOLS = frozenset({
+    "home_control", "search_entities", "timer", "get_weather", "music",
+    "calendar_events", "dinners",
+    "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page",
+    "no_action",
+})
+
+HOUSEHOLD_OVERLAY = (
+    "This voice in the house could not be placed: you don't know who is speaking. It could be Chris, someone who lives "
+    "here, or a visitor. Help with the house, the calendars and anything public, as you would anyone at home. Don't "
+    "bring up Chris's private life, your memories of him or past conversations with him, and don't assume this is him."
+)
+
+
+def household_tools_for(settings: Settings, *, reach_desk=None) -> list:
+    """The household tier's tools: the full action set filtered to HOUSEHOLD_TOOLS by name. Empty when nothing of it
+    is armed (then the turn falls to the guest graph, see ask())."""
+    tools = [t for t in action_tools_for(settings, reach_desk=reach_desk) if getattr(t, "name", "") in HOUSEHOLD_TOOLS]
+    return tools if any(getattr(t, "name", "") != "no_action" for t in tools) else []
+
+
+def household_overlay_for(settings: Settings) -> str:
+    """The action overlay for the household tier: the house parts the full overlay has, the public parts a guest's has,
+    and the line that says who this is not known to be."""
+    parts = [HOUSEHOLD_OVERLAY]
+    if settings.ha_token is not None:
+        parts.append(ACTION_OVERLAY)
+        parts.append(TIMER_OVERLAY)
+        if settings.ha_music_config_entry:
+            parts.append(MUSIC_OVERLAY)
+    parts.append(action_overlay_for(settings, guest=True))
+    return "\n\n".join(p for p in parts if p)
+
+
+def household_action_graph_for(settings: Settings, soul: str, room_context_fn: RoomContextFn | None = None, *,
+                               reach_desk=None) -> object | None:
+    """The household tier's action graph (see HOUSEHOLD_TOOLS): built like the guest's, from its own closed tool list,
+    with the guest's profile-only context (a pseudo id has no profile or memories) and no portable seam. It carries
+    the same fast-path attributes as the main graph so a plain "lights off" still takes the direct device path.
+    None when nothing of the tier is armed."""
+    tools = household_tools_for(settings, reach_desk=reach_desk)
+    if not tools:
+        return None
+
+    def overlay(config):
+        return household_overlay_for(settings)
+
+    models, build = _action_engine(settings, tools)
+    graph = build(
+        models,
+        soul,
+        tools,
+        context_fn=context_fn_for(settings, profile_only=True),
+        overlay=overlay,
+        context_trailing=settings.prompt_context_trailing,
+        room_context_fn=room_context_fn,
+        presence_fn=presence_fn_for(settings),   # owner-gated inside (presence_block): nothing for this tier
+        voice_room_fn=voice_room_fn_for(settings),
+    )
+    from aerys_v2.tools.home_control import canary_set, device_target_choices, room_aliases
+    home_tool = next((t for t in tools if getattr(t, "name", "") == "home_control"), None)
+    canary = canary_set(settings.ha_canary_entities)
+    graph.home_control_tool = home_tool
+    graph.device_targets = (device_target_choices(canary, aliases=room_aliases(settings.ha_room_aliases))
+                            if home_tool is not None else {})
+    graph.canary_entities = canary
+    graph.room_aliases = room_aliases(settings.ha_room_aliases)
+    return graph
 
 
 EASTERN = ZoneInfo("America/New_York")  # Chris's timezone — the clock she reasons in

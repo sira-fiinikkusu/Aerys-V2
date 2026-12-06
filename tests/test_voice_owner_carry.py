@@ -75,7 +75,8 @@ def test_past_the_window_or_on_another_speaker_it_is_a_guest():
 
 def test_an_unsure_turn_of_his_opens_the_window_too():
     d = Door()
-    assert not guest(d.say(UNSURE))                           # the unsure band: his by default
+    # the unsure band, leaning him (since 12/05 20:58 one leaning nobody is the household's and opens nothing)
+    assert not guest(d.say({**UNSURE, "scores": {"chris": 0.31, "robin": 0.1}}))
     assert his_by_default(d.say(STRAY, after=16))             # "Stop. Harris." then "Hold off on the diagram."
 
 

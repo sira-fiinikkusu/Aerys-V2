@@ -29,12 +29,20 @@ def _voice(c, speaker=None):
     return c.post("/ask", json=body, headers={"Authorization": "Bearer sekrit"})
 
 
-def test_untagged_and_unsure_voice_turns_are_his_by_default_only():
+def test_unsure_voice_turns_that_lean_him_are_his_by_default_only():
     c, seen = _app()
-    _voice(c)                                              # untagged (recognizer down, no prints)
-    _voice(c, {"id": "unknown", "confidence": 0.31})       # the unsure band
-    assert [s.get(VOICE_OWNER_ASSUMED_KEY) for s in seen] == [True, True]
-    assert all(s["user_id"] == OWNER for s in seen), "chat still answers him (9/22 rule)"
+    _voice(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "robin": 0.1}})   # unsure, leans him
+    assert seen[-1].get(VOICE_OWNER_ASSUMED_KEY) is True and seen[-1]["user_id"] == OWNER
+
+
+def test_untagged_and_unplaced_voice_turns_are_the_households_and_never_marked_as_his():
+    # 12/05 20:57/20:58: untagged and unsure-leaning-nobody are no longer his by default; they are the household's,
+    # so nothing about them is "assumed him" (the marker would wrongly read as his words).
+    c, seen = _app()
+    _voice(c)                                              # untagged (recognizer down, too short, no wrapper)
+    _voice(c, {"id": "unknown", "confidence": 0.31})       # the unsure band, leaning nobody
+    assert [s["user_id"] for s in seen] == ["voice-household", "voice-household"]
+    assert not any(s.get(VOICE_OWNER_ASSUMED_KEY) for s in seen)
 
 
 def test_a_clear_match_robin_and_guests_are_not_marked():

@@ -20,7 +20,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from aerys_v2.state import DESK_SURFACE, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.state import (DESK_SURFACE, HOUSEHOLD_VOICE_ID, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity,
+                            VOICE_OWNER_ASSUMED_KEY, is_lens_surface)
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ log = logging.getLogger(__name__)
 #: The identity an unrecognized voice lands on. Named once so the door and the
 #: engage gate cannot drift on what "a stranger spoke" means.
 GUEST_VOICE_ID = "voice-guest"
+HOUSEHOLD_DISPLAY = "Household (Voice)"
 OWNER_HEARD_MAX = 256          # D43: devices remembered for the carry window
 OWNER_CARRY_MAX_S = 300        # the setting's ceiling (config.voice_owner_carry_s)
 #: T-17 (11/13): one forever-thread for every unrecognized voice let a 2 AM stray ("Call Ryan's nearest")
@@ -440,9 +442,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             age = None if seen is None else clock() - seen
         return age if age is not None and 0 <= age <= window else None
 
-    def guest_thread(device_id) -> str:
-        """The guest's thread for THIS conversation: per device, and new after GUEST_SESSION_IDLE_S of quiet."""
-        key = str(device_id or "-")
+    def guest_thread(device_id, who: str = GUEST_VOICE_ID) -> str:
+        """The guest's thread for THIS conversation: per device, and new after GUEST_SESSION_IDLE_S of quiet. The
+        household tier (who=HOUSEHOLD_VOICE_ID) keeps its own sessions the same way, never shared with a guest's."""
+        key = str(device_id or "-") if who == GUEST_VOICE_ID else f"{who}|{device_id or '-'}"
         with guest_lock:
             now = clock()
             last, session = guest_sessions.get(key, (None, ""))
@@ -452,7 +455,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if len(guest_sessions) > 256:                      # bounded: forget devices quiet a day or more
                 for k in [k for k, (seen, _) in guest_sessions.items() if now - seen >= 86400]:
                     guest_sessions.pop(k, None)
-        return f"{person_thread_key(GUEST_VOICE_ID)}:{session}"
+        return f"{person_thread_key(who)}:{session.split('|', 1)[-1]}"
 
     def voice_thread() -> str:
         """The checkpointer thread a voice turn rides. When an owner is configured (the
@@ -605,8 +608,16 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             identity["voice"] = True
             thread_id = voice_thread()
             if body.speaker is None:
-                if owner_person_id:
-                    identity[VOICE_OWNER_ASSUMED_KEY] = True    # untagged: his by default only
+                if owner_person_id and speaker_persons and not is_lens_surface(identity):
+                    # The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."): no
+                    # verdict at all (the recognizer down, too slow or too short a clip, or a speaker whose assistant
+                    # skips the matching step) is nobody's turn in particular. His glasses are his by device (11/27).
+                    # Only where voices are enrolled at all: a brain with no speaker ID set up has no verdicts to
+                    # miss, and every voice turn there stays his as before.
+                    identity["user_id"], identity["display_name"] = HOUSEHOLD_VOICE_ID, HOUSEHOLD_DISPLAY
+                    thread_id = guest_thread(body.device_id, HOUSEHOLD_VOICE_ID)
+                elif owner_person_id:
+                    identity[VOICE_OWNER_ASSUMED_KEY] = True    # his lens, untagged: his by default only
             else:
                 # Who spoke decides WHOSE turn this is. The Bearer proved the owner's
                 # infrastructure is calling; the voice decides the person.
@@ -623,8 +634,18 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                         who = None
                         log.info("voice: an unknown clip on %s %ds after him counts as his by default (D43)",
                                  body.device_id, int(carried))
+                placed_nowhere = False
                 if who is None and owner_person_id and not owner_confirmed(body.speaker.id, body.speaker.confidence):
                     identity[VOICE_OWNER_ASSUMED_KEY] = True    # the unsure band: his by default only
+                    # The household tier, 20:58 ("yes thats fine"): a clip the recognizer heard but could not place, that
+                    # leans nobody, is not his turn either. Kept his: a clip that clearly leans him (11/30), a clip
+                    # carried from him moments before on the same speaker (D43, kept 12/05 21:03), and the setting
+                    # that sends unknown voices to him on purpose.
+                    if (carried is None and not leans_owner(body.speaker.scores)
+                            and settings is not None and speaker_persons and settings.voice_unknown_speaker == "guest"
+                            and not is_lens_surface(identity)):
+                        placed_nowhere = True
+                        identity.pop(VOICE_OWNER_ASSUMED_KEY, None)
                 # The DOOR decides whether a verdict demotes; the gate obeys that flag
                 # rather than re-reading the id, so the two can never disagree.
                 demoted = who is not None and who[0] == GUEST_VOICE_ID
@@ -632,6 +653,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                                        "demoted": demoted}
                 if identity.get(VOICE_OWNER_ASSUMED_KEY) and leans_owner(body.speaker.scores):
                     identity["speaker"][SPEAKER_LEANS_OWNER] = True     # unsure, but clearly his (owner_only.py)
+                if placed_nowhere:
+                    identity["speaker"]["household"] = True
+                    who = (HOUSEHOLD_VOICE_ID, HOUSEHOLD_DISPLAY)
                 if carried is not None:
                     identity["speaker"]["carried"] = True
                 elif who is None and owner_person_id:
@@ -647,7 +671,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                              body.device_id, who[1])
                 if who is not None:
                     identity["user_id"], identity["display_name"] = who
-                    thread_id = (guest_thread(body.device_id) if who[0] == GUEST_VOICE_ID
+                    thread_id = (guest_thread(body.device_id, who[0]) if who[0] in (GUEST_VOICE_ID, HOUSEHOLD_VOICE_ID)
                                  else person_thread_key(who[0]))
         else:
             thread_id = body.thread_id

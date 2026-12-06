@@ -139,8 +139,13 @@ def test_the_voice_door_says_which_way_an_unsure_clip_leans(scores, leans):
     if scores is not None:
         tag["scores"] = scores
     identity, him, _ = voice_identity(tag)
-    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True      # still his turn by default
-    assert bool(identity["speaker"].get("leans_owner")) is leans
+    if leans:
+        assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True  # still his turn by default
+        assert identity["speaker"].get("leans_owner") is True
+    else:
+        # 12/05 20:58: an unsure clip that leans nobody is the household's, never his and never marked as leaning him
+        assert identity["user_id"] == "voice-household" and not identity.get("voice_owner_assumed")
+        assert not identity["speaker"].get("leans_owner") and identity["speaker"].get("household") is True
 
 
 @pytest.mark.parametrize("confidence, scores", [
@@ -186,7 +191,8 @@ def test_a_named_match_or_a_guest_is_never_marked_as_leaning():
 
 def test_an_untagged_clip_does_not_lean():
     identity, him, _ = voice_identity(None)
-    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True
+    # 12/05 20:57: untagged is the household's (before: his by default only); it never leans him either way
+    assert identity["user_id"] == "voice-household" and not identity.get("voice_owner_assumed")
     assert not (identity.get("speaker") or {}).get("leans_owner")
 
 

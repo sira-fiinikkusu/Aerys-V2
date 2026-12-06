@@ -90,6 +90,9 @@ VOICE_KEY = "voice"
 # extractor skips the turn and the remember tool won't keep its facts, so a voice
 # that wasn't clearly his (his wife, a guest, the TV) can't be written in as him.
 VOICE_OWNER_ASSUMED_KEY = "voice_owner_assumed"
+# The household tier (owner 12/05 20:57): the user_id a voice turn takes when she could not place the speaker (no
+# verdict, or a verdict leaning nobody). Its own thread per device, the house and the calendars, nothing of his.
+HOUSEHOLD_VOICE_ID = "voice-household"
 VOICE_OWNER_ASSUMED_MARKER = "voice_owner_assumed"
 # Set by the voice door inside identity["speaker"] on an assumed turn whose scores still clearly lean
 # the owner (his own print on top, ahead of every other enrolled voice by the margin). Read by

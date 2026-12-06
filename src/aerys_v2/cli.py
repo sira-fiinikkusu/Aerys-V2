@@ -203,6 +203,7 @@ def main() -> None:
             action_allowlist_for,
             action_stack_for,
             guest_action_graph_for,
+            household_action_graph_for,
             build_graph,
             build_model,
             checkpointer_for,
@@ -288,7 +289,7 @@ def main() -> None:
             from aerys_v2.kael_line import reach_desk_for
 
             reach_desk = reach_desk_for(settings, graph, face_push=face_push)
-            router = action_graph = guest_action_graph = None
+            router = action_graph = guest_action_graph = household_action_graph = None
             stack = action_stack_for(
                 settings, soul, room_context_fn=room_context,
                 portable_context_fn=portable_context)
@@ -296,6 +297,9 @@ def main() -> None:
                 router, action_graph = stack
                 guest_action_graph = guest_action_graph_for(settings, soul, room_context_fn=room_context,
                                                             reach_desk=reach_desk)
+                # The household tier (owner 12/05 20:57): the graph a voice she could not place gets.
+                household_action_graph = household_action_graph_for(settings, soul, room_context_fn=room_context,
+                                                                    reach_desk=reach_desk)
                 router, reflex = _arm_live_reflex(settings, reflex, router, action_graph)
                 log.info("action stack armed | ha=%s canary=[%s] media=%s",
                          settings.ha_base_url if settings.ha_token else "(off)",
@@ -339,6 +343,7 @@ def main() -> None:
                 lambda text, identity, thread: ask(
                     graph, text, identity=identity, thread_id=thread,
                     router=router, action_graph=action_graph, guest_action_graph=guest_action_graph,
+                    household_action_graph=household_action_graph,
                     speak_fn=speak_fn, satellite_for=satellite_for,
                     followup_router=followup_router,
                     display_push=display_push,
