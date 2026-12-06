@@ -40,3 +40,38 @@ def test_not_built_without_its_settings():
     assert vault_search_for(S()) is None
     S.vault_query_url = "http://vault.test:8395"
     assert vault_search_for(S()) is None
+
+
+def test_nothing_is_cut_or_changed_without_saying_so():
+    # Codex 12/06: a long query, a clamped limit and unreadable results are all stated; none readable is a failure.
+    sent = []
+
+    def ok(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"results": [{"title": "Dentist", "modified": "2026-12-01", "excerpt": "10 AM"}]})
+
+    out = _tool(ok).invoke({"query": "word " * 80, "limit": 9})
+    assert "first 200 characters" in out and "at most per search (asked for 9)" in out
+    assert len(sent[0]["query"]) == 200 and sent[0]["limit"] == 5
+
+    bad = _tool(lambda r: httpx.Response(200, json={"results": [None, 7]})).invoke({"query": "dentist"})
+    assert bad.startswith("Couldn't search his notes") and "No note" not in bad
+
+    mixed = _tool(lambda r: httpx.Response(200, json={"results": [None, {"title": "Dentist", "excerpt": "x"}]})).invoke(
+        {"query": "dentist"})
+    assert "Dentist" in mixed and "1 result(s) the service sent couldn't be read" in mixed
+
+    plain = _tool(ok).invoke({"query": "dentist", "limit": 2})
+    assert "(" not in plain.split("\n")[-1] or "Dentist" in plain.split("\n")[-1]     # nothing to say: no note
+
+
+def test_a_long_conversation_says_earlier_talk_is_left_out():
+    from aerys_v2.conversation import CUE_TRANSCRIPT_MAX, _tail, parse_title_summary, SUMMARY_MAX
+
+    assert _tail("short talk") == "short talk"
+    long = "word " * (CUE_TRANSCRIPT_MAX // 3)
+    t = _tail(long)
+    assert t.startswith("[earlier talk left out of this view]") and len(t) <= CUE_TRANSCRIPT_MAX + 60
+    title, summary = parse_title_summary("TITLE: " + "T" * 300 + "\n" + "s" * (SUMMARY_MAX + 500))
+    assert title.endswith("…") and summary.endswith("[the rest of her summary was cut for length]")
+    assert len(summary) <= SUMMARY_MAX
