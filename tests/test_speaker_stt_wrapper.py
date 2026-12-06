@@ -212,6 +212,36 @@ def test_two_satellites_at_once_each_get_their_own_speaker(monkeypatch):
     assert a["id"] == "owner" and b["id"] == "partner"
 
 
+def test_the_token_survives_home_assistants_progress_generators(monkeypatch):
+    """HA 2026.12 (stt/entity.py) reaches an entity through internal_async_process_audio_stream, two nested async
+    generators under aclosing, then async_process_audio_stream. A ContextVar set down there must still be what the
+    conversation agent sees when the pipeline awaits it next, in the same task."""
+    from contextlib import aclosing
+
+    stt, c, hass, meta = _both(monkeypatch, _source)
+    ent, agent = _entity(stt, hass), _agent(c, hass)
+    ent._recognize = _says("partner")
+
+    async def with_progress(metadata, stream):            # the default async_process_audio_stream_with_progress
+        yield await ent.async_process_audio_stream(metadata=metadata, stream=stream)
+
+    async def internal_with_progress(metadata, stream):
+        async with aclosing(with_progress(metadata, stream)) as results:
+            async for result in results:
+                yield result
+
+    async def internal(metadata, stream):                  # what default_pipeline.speech_to_text awaits
+        async with aclosing(internal_with_progress(metadata, stream)) as results:
+            async for result in results:
+                return result
+
+    async def pipeline():
+        await internal(meta, _stream([b"aa"]))
+        return agent._turn_speaker()
+
+    assert asyncio.run(pipeline())["id"] == "partner"
+
+
 def test_an_abandoned_verdict_reaches_no_later_turn(monkeypatch):
     """Codex 12/05 (blocker 2): a run whose conversation never ran leaves its verdict behind. A later voice run whose
     recognition fails, and a typed question, both stay untagged: neither can take the leftover."""
