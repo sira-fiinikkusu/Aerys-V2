@@ -730,7 +730,12 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
         lines.append("")
     # 12/06: she writes this at 03:30 the NEXT morning; without the date she read "Saturday" in a Friday message as
     # wrong. The day, by name.
-    lines.append(f"The day: {day.strftime('%A')} {day.strftime('%B')} {day.day}, {day.year}" if day else "The day:")
+    if day:
+        nxt = day + timedelta(days=1)
+        lines.append(f"The day: {day.strftime('%A')} {day.strftime('%B')} {day.day}, {day.year} (so \"tomorrow\" in it "
+                     f"means {nxt.strftime('%A')} {nxt.strftime('%B')} {nxt.day})")
+    else:
+        lines.append("The day:")
     timed = []                        # (when, entry): his turns and what she told him unasked, in one time order
     for r in reached:
         timed.append((r["at"], _reach_entry(r)))

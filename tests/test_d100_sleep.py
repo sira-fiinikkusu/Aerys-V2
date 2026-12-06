@@ -659,7 +659,7 @@ def test_her_reflection_sees_the_layout_she_chose():
 
 def test_the_day_is_named_so_a_saturday_in_a_friday_message_is_not_called_wrong():
     text = sl.transcript([turn()], [], day=date(2026, 12, 5))
-    assert "The day: Saturday December 5, 2026" in text
+    assert 'The day: Saturday December 5, 2026 (so "tomorrow" in it means Sunday December 6)' in text
 
 
 def test_each_unasked_message_says_what_kinds_of_facts_it_was_built_from_never_the_facts():
