@@ -1289,6 +1289,10 @@ def recall_tools_for(settings: Settings) -> list:
     return tools
 
 
+#: The only keys a writer record may ask to supersede (video_memory.py: one memory per person and watched video).
+SUPERSEDE_KEY_PREFIX = "aerys.watched.video_"
+
+
 def remember_writer_for(settings: Settings):
     """The house back end of the remember tool: triage_memory over the prod memories DB.
 
@@ -1312,7 +1316,7 @@ def remember_writer_for(settings: Settings):
         import psycopg
 
         from aerys_v2.services.memory import embedding_to_pgvector
-        from aerys_v2.workers.extraction import triage_memory
+        from aerys_v2.workers.extraction import TRIAGE_RETIRE_SQL, TRIAGE_SELECT_ALL_SQL, triage_memory
 
         from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 
@@ -1320,6 +1324,16 @@ def remember_writer_for(settings: Settings):
             return LOCATION_REFUSAL
         embedding = embedding_to_pgvector(embed(record["fact"]))
         with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
+            # #305 (12/07): her memory of one watched video follows her latest whole look. aerys.* keys add up for
+            # every writer (D97), so a corrected description would sit BESIDE the wrong one; this one origin, on its
+            # own fixed per-video key only, retires that key's live rows in the same transaction as the new write
+            # (rolled back if the write isn't kept).
+            supersede = (record.get("supersede_key") is True and record.get("origin") == "video_library"
+                         and str(record["key_label"]).startswith(SUPERSEDE_KEY_PREFIX))
+            if supersede:
+                for row in conn.execute(TRIAGE_SELECT_ALL_SQL, {"person_id": record["person_id"],
+                                                                "key_label": record["key_label"]}).fetchall():
+                    conn.execute(TRIAGE_RETIRE_SQL, {"old_id": row[0], "person_id": record["person_id"]})
             action = triage_memory(
                 conn,
                 person_id=record["person_id"],
@@ -1338,6 +1352,9 @@ def remember_writer_for(settings: Settings):
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
             )
+            if supersede and action in ("skipped", "held"):
+                conn.rollback()               # the old words stay rather than leaving nothing
+                return action
             conn.commit()
         return action
 

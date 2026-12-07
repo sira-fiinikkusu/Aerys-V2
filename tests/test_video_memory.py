@@ -77,9 +77,11 @@ def test_one_memory_of_hers_with_the_turns_privacy(silent_watch):
     assert r["privacy_level"] == "private" and r["person_id"] == "owner-id" and r["owner_asked"] is False
     assert r["fact"].startswith("Aerys watched a 11-second video Chris sent her on Dec 6, 2026") and REPLY in r["fact"]
     assert len(r["fact"]) <= FACT_LIMIT
-    video_memory.after_turn([kept], "Watching it again, the hedge is my favourite part.", OWNER, wait=True)
-    assert len(w.records) == 1, "one memory per person and video"
-    assert db.entries[("owner-id", CID)]["summary"].startswith("Watching it again"), "the summary keeps current"
+    again = "Looking again, those are the neighbour's lights across the street, not yours."
+    video_memory.after_turn([kept], again, OWNER, wait=True)
+    assert len(w.records) == 2 and w.records[1]["key_label"] == r["key_label"] and w.records[1]["supersede_key"] is True
+    assert again in w.records[1]["fact"], "a later look corrects her memory"
+    assert db.entries[("owner-id", CID)]["summary"] == again, "and her library entry"
 
 
 def test_a_public_room_keeps_it_public(silent_watch):
@@ -177,3 +179,78 @@ def test_a_blank_reply_hands_nothing_over(monkeypatch):
     monkeypatch.setattr(video_memory, "after_turn", lambda *a, **kw: seen.append(a))
     run("hi", action=Action(""))
     assert seen == []
+
+
+class _Conn:
+    def __init__(self, live):
+        self.sql, self.live, self.committed, self.rolled = [], live, False, False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params):
+        self.sql.append((" ".join(sql.split())[:40], dict(params)))
+        rows = [(i,) for i in self.live] if sql.lstrip().startswith("SELECT id, content, event_date") else []
+
+        class R:
+            def fetchall(self_inner):
+                return rows
+        return R()
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        self.rolled = True
+
+
+@pytest.fixture
+def real_writer(monkeypatch):
+    import psycopg
+
+    from aerys_v2 import factory
+    from aerys_v2.config import Settings
+    from aerys_v2.services import context
+    from aerys_v2.workers import extraction
+    conns, answers = [], ["inserted"]
+    monkeypatch.setattr(context, "embedder_from_settings", lambda s: (lambda text: [0.0] * 1536))
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: conns.append(_Conn(["old-1", "old-2"])) or conns[-1])
+    monkeypatch.setattr(extraction, "triage_memory", lambda conn, **kw: answers[0])
+    w = factory.remember_writer_for(Settings(_env_file=None, anthropic_api_key="x", embeddings_api_key="e",
+                                             memories_database_url="postgresql://x@nas/aerys"))
+    return w, conns, answers
+
+
+def _rec(**kw):
+    base = {"person_id": "owner-id", "fact": "Aerys watched a video.", "key_label": f"aerys.watched.video_{CID}",
+            "privacy_level": "private", "trust": "assistant", "read": [], "origin": "video_library",
+            "owner_asked": False, "supersede_key": True, "source_platform": "discord", "channel": "dm-1"}
+    return {**base, **kw}
+
+
+def test_the_writer_retires_this_videos_old_words_in_the_same_write(real_writer):
+    w, conns, _ = real_writer
+    assert w(_rec()) == "inserted"
+    retired = [p["old_id"] for s, p in conns[-1].sql if s.startswith("UPDATE memories SET deleted_at")]
+    assert retired == ["old-1", "old-2"] and conns[-1].committed
+
+
+def test_a_write_that_isnt_kept_rolls_the_retire_back(real_writer):
+    w, conns, answers = real_writer
+    answers[0] = "skipped"
+    assert w(_rec()) == "skipped"
+    assert conns[-1].rolled and not conns[-1].committed
+
+
+@pytest.mark.parametrize("rec", [
+    _rec(origin="remember"),                                  # her remember tool can never supersede
+    _rec(key_label="aerys.told.lights"),                      # nor any key outside the per-video ones
+    _rec(supersede_key=False),
+])
+def test_nothing_else_can_supersede(real_writer, rec):
+    w, conns, _ = real_writer
+    w(rec)
+    assert not any(s.startswith("UPDATE memories SET deleted_at") for s, _ in conns[-1].sql)

@@ -4,13 +4,17 @@ are...)").
 
 The forge's timeline has no words for what a video SHOWS (frames are pictures, the text is speech, sounds and cuts), so
 the only words for it are hers: her reply after the watch. After a turn in which a whole watch was kept in her library,
-this module (1) stores that reply as the entry's summary, so recall_video finds the video by what she saw, and (2) on
-the first time, writes ONE memory through the same writer her remember tool uses (embedding, dedup, provenance, the
-location guard), so her per-turn recall can bring the video up with no prompting. The memory is hers:
+this module (1) stores that reply as the entry's summary, so recall_video finds the video by what she saw, and (2)
+writes ONE memory per person and video through the same writer her remember tool uses (embedding, dedup, provenance,
+the location guard), so her per-turn recall can bring the video up with no prompting. The key is fixed per video, and the
+record asks the writer to supersede it (aerys.* keys otherwise add up): so a later whole look REPLACES her earlier
+words. That is the correction path for a video she got wrong: she looks again (or is asked to),
+and the memory follows what she says then (side note 12/07: a wrong first description must not stick). The memory is hers:
 key aerys.watched.video_<clip id>, content "Aerys watched ...", trust assistant, the turn's privacy, origin video_library.
 
-Two databases, no shared transaction: each half is idempotent (the summary is a plain overwrite; the memory is written
-only while the entry's memory_kept_at is empty, then marked) and each reports on its own in the log. Nothing here can
+Two databases, no shared transaction: each half is idempotent (the summary is a plain overwrite; the memory is one row
+per fixed key, superseded by the writer on each write; memory_kept_at records the last write) and each reports on its own in
+the log. Nothing here can
 change the turn: it runs after the reply, off the turn's thread, and a failure is logged, never raised.
 """
 from __future__ import annotations
@@ -98,8 +102,6 @@ def _keep(library, writer, links, reply, identity) -> None:
             log.info("video memory: %s summary kept (%d chars)", cid, len(reply))
         except Exception:
             log.warning("video memory: %s summary couldn't be written", cid, exc_info=True)
-        if entry["memory_kept_at"] is not None:
-            continue                                   # one memory per person and video; the summary keeps current
         if writer is None:
             log.warning("video memory: %s no memory writer armed (memories or embeddings off); not in memory", cid)
             continue
@@ -125,7 +127,7 @@ def _remember(library, writer, who, cid, entry, reply, identity) -> None:
     record = {
         "person_id": who, "fact": fact, "key_label": f"aerys.watched.video_{cid}",
         "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
-        "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False,
+        "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False, "supersede_key": True,
         "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
         "channel": identity.get("channel_id"),
     }
