@@ -2844,7 +2844,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
     if settings.eyes_url and settings.eyes_token is not None:
         # #305: she watches videos herself (frames + what is said), the heavy work on the forge.
-        from aerys_v2.tools.video import build_grab_still_tool, build_recall_video_tool, build_watch_video_tool
+        from aerys_v2.tools.video import (build_find_in_video_tool, build_grab_still_tool, build_recall_video_tool,
+                                          build_video_text_tool, build_watch_video_tool)
 
         # #305 step 2: her video library (aerys_v2, migration 037), when her database is configured. Owner-side for
         # now, like her other writes (log_gap, cart links): a guest's videos are watched but not kept (the owner's call).
@@ -2854,6 +2855,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             library = connector(settings.database_url)
         eyes_key = settings.eyes_token.get_secret_value()
         tools.append(build_watch_video_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
+        # #305 Find (owner 12/06 23:01: Grab, then Find, then Cut): reads, available wherever watch_video is
+        tools.append(build_video_text_tool(base_url=settings.eyes_url, token=eyes_key))
+        tools.append(build_find_in_video_tool(base_url=settings.eyes_url, token=eyes_key))
         if library is not None:
             tools.append(build_grab_still_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
             tools.append(build_recall_video_tool(library=library))
@@ -3501,6 +3505,7 @@ HOUSEHOLD_TOOLS = frozenset({
     "home_control", "search_entities", "timer", "get_weather", "music",
     "calendar_events", "dinners",
     "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "watch_video",
+    "read_video_text", "find_in_video",
     "no_action",
 })
 
