@@ -19,7 +19,10 @@ log = logging.getLogger(__name__)
 
 READERS = frozenset({'search_web', 'read_web_page', 'analyze_image', 'read_document',
                      'youtube_summary', 'search_email', 'read_email', 'search_his_email', 'read_his_email',
-                     'check_async_task', 'list_async_tasks'})
+                     'check_async_task', 'list_async_tasks',
+                     # #305 (12/07): a video's speech, frames and on-screen text are outside text like a web page or
+                     # an image; a kept still and a recalled video bring the same content back (D27/D28 unchanged)
+                     'watch_video', 'grab_still', 'recall_video'})
 # search_history is deliberately absent (D98, Chris 11/25 11:30: "i dont need her asking for permission
 # for this at all"): her own past conversations never hold her next action for a tap.
 # draft_in_his_gmail is deliberately absent: a draft reaches no one; the owner

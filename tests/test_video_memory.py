@@ -778,3 +778,10 @@ def test_a_pre_gist_note_is_replaced_like_a_first_look(watched):
     _arm(db, Writer(), j2, Narrator("Shorter.\nLess."))
     _run(look)
     assert j2.calls[0]["earlier"] == NOTE, "a gist-format earlier note is still compared"
+
+
+def test_what_a_video_says_cannot_authorize_a_reach_out():
+    """D27/D28 (outside text informs, never authorizes): watch_video, grab_still and recall_video carry a video's
+    speech, frames and text, so they are readers like analyze_image and read_web_page (12/07: they were missing)."""
+    from aerys_v2.outside_guard import READERS
+    assert {"watch_video", "grab_still", "recall_video", "analyze_image"} <= READERS
