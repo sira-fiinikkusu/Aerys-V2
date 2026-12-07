@@ -4,7 +4,8 @@
 -- v2_video_library: one row per (person, video) she has watched: clip_id = the forge's clip id (the same video whatever
 -- its link's signature), person_id = who sent it (the turn's caller; the library is kept per person, like her memory,
 -- so two people who send the same clip each get their own entry), timeline = her latest whole-clip timeline (what was
--- seen, said and heard, as text), summary = her own words when she keeps one. The full clip lives on the forge for 30
+-- seen, said and heard, as text), summary = her own words about it (her reply after the watch), memory_kept_at = when
+-- the memory pointing at this entry was written (owner 12/07 09:42: recall must be ambient, like her other memory). The full clip lives on the forge for 30
 -- days after her last look; this row and its stills stay.
 -- v2_video_stills: the key stills she kept (Grab), as JPEG bytes in this database (on the NAS, in the nightly backup),
 -- each with the time it came from and her caption, tied to that person's entry.
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS v2_video_library (
     summary     TEXT NOT NULL DEFAULT '',
     first_seen  TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    memory_kept_at TIMESTAMPTZ,
     PRIMARY KEY (person_id, clip_id)
 );
 CREATE INDEX IF NOT EXISTS v2_video_library_recent ON v2_video_library (person_id, last_seen DESC);

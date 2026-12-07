@@ -1334,7 +1334,7 @@ def remember_writer_for(settings: Settings):
                 created_at=datetime.now(timezone.utc).isoformat(),
                 channel=record.get("channel"),
                 # D105: what she read before keeping it travels with the fact (recall marks it).
-                category=[f"trust:{record['trust']}", "remember"]
+                category=[f"trust:{record['trust']}", str(record.get("origin") or "remember")]
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
             )
@@ -2815,6 +2815,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
         if library is not None:
             tools.append(build_grab_still_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
             tools.append(build_recall_video_tool(library=library))
+            # owner 12/07 09:42: what she watched comes back on its own, like her other memory (video_memory.py)
+            from aerys_v2 import video_memory
+            video_memory.configure(library=library, memory_writer=remember_writer_for(settings))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after

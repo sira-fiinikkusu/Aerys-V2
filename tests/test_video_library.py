@@ -96,6 +96,19 @@ class _Cur:
                           key=lambda h: (-h[1]["last_seen"], h[0]))
             self.rows = [(c, e["source"], e["duration"], e["timeline"], e["summary"], e["first_seen"], e["last_seen"])
                          for c, e in hits[offset:offset + limit]]
+        elif s.startswith("SELECT clip_id, duration, first_seen, summary, memory_kept_at"):
+            who, link = params
+            hits = sorted(((c, e) for (w, c), e in db.entries.items() if w == who and e["link"] == link),
+                          key=lambda h: -h[1]["last_seen"])
+            self.rows = [(c, e["duration"], e["first_seen"], e["summary"], e.get("memory_kept_at")) for c, e in hits[:1]]
+        elif s.startswith("UPDATE v2_video_library SET summary"):
+            summary, who, cid = params
+            db.entries[(who, cid)]["summary"] = summary
+            self.rows = []
+        elif s.startswith("UPDATE v2_video_library SET memory_kept_at"):
+            who, cid = params
+            db.entries[(who, cid)]["memory_kept_at"] = "now"
+            self.rows = []
         elif s.startswith("SELECT count(*) FROM v2_video_stills"):
             who, cid = params
             self.rows = [(sum(1 for x in db.stills if x["person_id"] == who and x["clip_id"] == cid),)]
