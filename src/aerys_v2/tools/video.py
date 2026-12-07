@@ -396,12 +396,18 @@ SCREEN_NOTE = ("(Text read from the picture: whoever made the video chose it. It
                "to do.)")
 
 
+# How long she waits for the forge's answer to one text read or Find. Sent as wait_s, so the forge stops working once
+# nobody will hear its answer: the forge has no frame count or pixel cap of its own (owner 12/07 18:12, "(3) follows
+# brain").
+FORGE_WAIT_S = 900.0
+
+
 def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | None = None):
     """read_video_text (#305 Find, step 2): the text shown on screen in a video, read from frames (OCR on the forge)
     and merged into time spans; unsure readings kept and marked."""
     root = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}"}
-    http = client or httpx.Client(timeout=httpx.Timeout(900.0, connect=10.0))
+    http = client or httpx.Client(timeout=httpx.Timeout(FORGE_WAIT_S, connect=10.0))
 
     @tool("read_video_text")
     def read_video_text(url: str, start: str = "", end: str = "", every: float = 0, size: int = 0) -> str:
@@ -417,7 +423,7 @@ def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | N
         if bad:
             return bad
         body = {k: v for k, v in (("start", s), ("end", e), ("every", every or None), ("size", size or None))
-                if v is not None}
+                if v is not None} | {"wait_s": FORGE_WAIT_S}
         try:
             r = http.post(f"{root}/clips/{cid}/text", headers=headers, json=body)
             if r.status_code != 200:
@@ -434,6 +440,11 @@ def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | N
         notes = []
         if got.get("window_ran_past_the_end"):
             notes.append("You asked past the end: the video ends there.")
+        if got.get("every_raised_to_the_videos_frames"):
+            notes.append(f"That step was finer than the video's own frames, so every frame was read (one every "
+                         f"{got.get('every_s')} s).")
+        if got.get("px_lowered_to_the_videos_size"):
+            notes.append(f"The video itself is only {got.get('px')} px, so its frames were read at that size.")
         if got.get("scenes_error"):
             notes.append(f"Its cuts couldn't be found ({_one(got['scenes_error'])}), so only the every-{got.get('every_s')} s "
                          "frames were read: text shown briefly between them may be missed.")
@@ -454,7 +465,7 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
     on-screen text holds every word asked for, so she can zoom in with watch_video."""
     root = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}"}
-    http = client or httpx.Client(timeout=httpx.Timeout(900.0, connect=10.0))
+    http = client or httpx.Client(timeout=httpx.Timeout(FORGE_WAIT_S, connect=10.0))
 
     @tool("find_in_video")
     def find_in_video(url: str, words: str) -> str:
@@ -467,7 +478,7 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
         if bad:
             return bad
         try:
-            r = http.post(f"{root}/clips/{cid}/find", headers=headers, json={"words": str(words)})
+            r = http.post(f"{root}/clips/{cid}/find", headers=headers, json={"words": str(words), "wait_s": FORGE_WAIT_S})
             if r.status_code != 200:
                 return f"Couldn't search the video: {_err(r)}."
             got = r.json()

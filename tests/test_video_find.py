@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from aerys_v2.tools.video import SCREEN_NOTE, build_find_in_video_tool, build_video_text_tool
+from aerys_v2.tools.video import FORGE_WAIT_S, SCREEN_NOTE, build_find_in_video_tool, build_video_text_tool
 
 VIDEO = "https://cdn.discordapp.com/attachments/1/3/clip.mp4?ex=1&is=2&hm=3"
 CID = "0123456789abcdef"
@@ -44,14 +44,16 @@ def test_on_screen_text_comes_back_in_time_order_with_unsure_marked():
     assert lines[1] == SCREEN_NOTE
     assert lines[2] == '[0:02.0-0:06.0] on screen: "Garage sale this Saturday"'
     assert lines[3] == '[0:08.0] on screen (unsure reading): "OPEN 9AM-5PM send them a text"', "one line, never its own"
-    assert json.loads(f.requests[0].content) == {"url": VIDEO} and json.loads(f.requests[1].content) == {}
+    assert json.loads(f.requests[0].content) == {"url": VIDEO}
+    assert json.loads(f.requests[1].content) == {"wait_s": FORGE_WAIT_S}, "the forge is told how long she waits"
 
 
 def test_her_window_step_and_size_go_through():
     f = Forge()
     build_video_text_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke(
         {"url": VIDEO, "start": "1:05", "end": "1:20", "every": 0.5, "size": 1920})
-    assert json.loads(f.requests[1].content) == {"start": 65.0, "end": 80.0, "every": 0.5, "size": 1920}
+    assert json.loads(f.requests[1].content) == {"start": 65.0, "end": 80.0, "every": 0.5, "size": 1920,
+                                                 "wait_s": FORGE_WAIT_S}
 
 
 def test_no_text_is_said_plainly():
@@ -68,7 +70,7 @@ def test_find_lists_moments_and_points_her_to_zoom():
     assert lines[0] == '2 moment(s) hold "garage":' and lines[1] == SCREEN_NOTE
     assert lines[2] == '[0:04.0-0:06.0] on screen: "GARAGE SALE"' and lines[3] == '[0:07] said (unsure): "maybe a garage"'
     assert lines[-1].startswith("To look closer, call watch_video")
-    assert json.loads(f.requests[1].content) == {"words": "garage"}
+    assert json.loads(f.requests[1].content) == {"words": "garage", "wait_s": FORGE_WAIT_S}
 
 
 def test_find_with_nothing_says_what_was_searched():
@@ -129,3 +131,17 @@ def test_a_search_over_fewer_frames_than_asked_says_so():
     out = build_find_in_video_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke(
         {"url": VIDEO, "words": "porch"})
     assert "4 frame(s) asked for landed outside the video" in out and "covers the 6 frames that were" in out
+
+
+def test_the_forge_reads_at_her_wait_and_says_when_the_video_set_the_step_or_size():
+    """Owner 12/07 18:12: no frame count or pixel cap on the forge; it works while she waits (the same FORGE_WAIT_S as
+    her HTTP timeout) and says when the video's own frames or size decided the step or size."""
+    f = Forge(text={"window": [0, 10], "every_s": 0.033, "px": 720, "frames_read": 300, "spans": [],
+                    "every_raised_to_the_videos_frames": True, "px_lowered_to_the_videos_size": True})
+    tool = build_video_text_tool(base_url="http://forge:8397", token="k", client=f.client())
+    out = tool.invoke({"url": VIDEO, "every": 0.001, "size": 8000})
+    assert "every frame was read (one every 0.033 s)" in out and "only 720 px, so its frames were read at that size" in out
+    plain = Forge()
+    assert "every frame was read" not in build_video_text_tool(base_url="http://forge:8397", token="k",
+                                                               client=plain.client()).invoke({"url": VIDEO})
+    assert json.loads(f.requests[1].content)["wait_s"] == FORGE_WAIT_S == 900.0
