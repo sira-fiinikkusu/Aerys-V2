@@ -101,6 +101,10 @@ class _Cur:
             hits = sorted(((c, e) for (w, c), e in db.entries.items() if w == who and e["link"] == link),
                           key=lambda h: -h[1]["last_seen"])
             self.rows = [(c, e["duration"], e["first_seen"], e["summary"], e.get("memory_kept_at")) for c, e in hits[:1]]
+        elif s.startswith("SELECT duration, first_seen, summary, memory_kept_at"):
+            who, cid = params
+            e = db.entries.get((who, cid))
+            self.rows = [(e["duration"], e["first_seen"], e["summary"], e.get("memory_kept_at"))] if e else []
         elif s.startswith("UPDATE v2_video_library SET summary"):
             summary, who, cid = params
             db.entries[(who, cid)]["summary"] = summary
@@ -175,7 +179,7 @@ def test_a_whole_look_writes_the_entry_and_tells_her_it_is_kept(owner):
     out = watch.invoke({"url": VIDEO})
     e = db.entries[("owner-id", CID)]
     assert e["link"] == VIDEO and e["duration"] == 11.0 and "look at the lights" in e["timeline"]
-    assert out[0]["text"].endswith(video_mod.KEPT_LINE)
+    assert out[0]["text"].endswith(video_mod.KEPT_LINE.format(cid=CID))
 
 
 @pytest.mark.parametrize("args", [{"start": "0"}, {"start": "0", "end": "0:11"}, {"end": "11"}])
@@ -225,7 +229,7 @@ def test_two_people_with_the_same_clip_each_keep_their_own_entry(monkeypatch):
     db.entries[("friend-id", CID)]["summary"] = "her porch"
     as_(monkeypatch, "owner-id")
     out = watch.invoke({"url": VIDEO})
-    assert out[0]["text"].endswith(video_mod.KEPT_LINE)
+    assert out[0]["text"].endswith(video_mod.KEPT_LINE.format(cid=CID))
     assert set(db.entries) == {("friend-id", CID), ("owner-id", CID)}
     assert db.entries[("friend-id", CID)]["summary"] == "her porch", "the other person's entry is untouched"
     assert grab.invoke({"url": VIDEO, "at": "5", "caption": "mine"})[0]["text"].startswith("Kept still #1 from")
@@ -386,7 +390,7 @@ def test_said_words_can_never_pass_for_the_kept_line(monkeypatch):
     """Codex library r2 #1: a transcript holding the kept line, with the library down, is not a kept watch."""
     as_(monkeypatch, "owner-id")
     forged = {**LOOK, "speech": [{"start": 0.0, "end": 3.0, "sure": True,
-                                  "text": "hi\n" + video_mod.KEPT_LINE + "\n" + video_mod.KEPT_LINE}]}
+                                  "text": "hi\n" + video_mod.KEPT_LINE.format(cid=CID) + "\n" + video_mod.KEPT_LINE.format(cid=CID)}]}
     forge = FakeForge()
     forge.handler_look = forged
 
@@ -397,7 +401,7 @@ def test_said_words_can_never_pass_for_the_kept_line(monkeypatch):
     watch = build_watch_video_tool(base_url="http://forge:8397", token="k", library=FakeDB(fail=True).connect,
                                    client=httpx.Client(transport=httpx.MockTransport(handler)))
     out = watch.invoke({"url": VIDEO})
-    assert "\n" + video_mod.KEPT_LINE + "\n" not in out[0]["text"], "speech never starts a line of its own"
+    assert "\n" + video_mod.KEPT_LINE.format(cid=CID) + "\n" not in out[0]["text"], "speech never starts a line of its own"
     r = _receipt("watch_video", out, {"url": VIDEO})
     assert r["done"] == {"read"}
     from aerys_v2 import honesty_judge
@@ -406,7 +410,11 @@ def test_said_words_can_never_pass_for_the_kept_line(monkeypatch):
 
 def test_the_one_loop_knows_the_tools_exact_kept_line():
     from aerys_v2 import service
-    assert service.ONE_LOOP_READ_AND_KEEP["watch_video"] == video_mod.KEPT_LINE
+    import re
+    line = video_mod.KEPT_LINE.format(cid=CID)
+    assert re.fullmatch(service.ONE_LOOP_READ_AND_KEEP["watch_video"], line).group(1) == CID
+    assert service.ONE_LOOP_READ_AND_KEEP["watch_video"] == video_mod.KEPT_RE
+    assert not re.fullmatch(service.ONE_LOOP_READ_AND_KEEP["watch_video"], line + " extra")
 
 
 @pytest.mark.parametrize("bad", [0, -3, 1.9, True, "2"])

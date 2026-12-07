@@ -100,11 +100,12 @@ def refusal(reply: str) -> str | None:
 
 
 def looks_in(messages: list) -> list[dict]:
-    """The whole watches this turn KEPT in her library: [{url, timeline, frames}], from the tool's own messages; kept
-    is decided by the one-loop receipt (the answer's exact last line)."""
+    """The whole watches this turn KEPT in her library: [{clip_id, url, timeline, frames}], from the tool's own
+    messages. Kept is decided by the one-loop receipt (the answer's exact last line), and the clip's id is read from
+    that same line: the clip the watch kept, never looked up again by its link (Codex vmem r2 #3)."""
     from langchain_core.messages import AIMessage
 
-    from aerys_v2.service import _one_loop_receipts
+    from aerys_v2.service import ONE_LOOP_READ_AND_KEEP, _one_loop_receipts, _one_loop_text
 
     asked = {}
     for m in messages:
@@ -123,12 +124,16 @@ def looks_in(messages: list) -> list[dict]:
         receipts = _one_loop_receipts([call, m])
         if not receipts or "record" not in set(receipts[0].get("done") or ()):
             continue
+        lines = [ln for ln in _one_loop_text(m.content).splitlines() if ln.strip()]
+        cid = re.fullmatch(ONE_LOOP_READ_AND_KEEP["watch_video"], lines[-1].strip()) if lines else None
+        if cid is None:
+            continue
         blocks = m.content if isinstance(m.content, list) else []
         timeline = next((b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"), "")
         frames = [b["source"]["data"] for b in blocks if isinstance(b, dict) and b.get("type") == "image"
                   and isinstance(b.get("source"), dict) and b["source"].get("data")]
         seen.add(url)
-        out.append({"url": url, "timeline": timeline, "frames": frames})
+        out.append({"clip_id": cid.group(1), "url": url, "timeline": timeline, "frames": frames})
     return out
 
 
@@ -150,49 +155,63 @@ def after_turn(messages: list, reply: str, identity: dict, *, wait: bool = False
     return t
 
 
-def _keep(looks, reply, identity, seq) -> None:
+#: When Jev was unavailable (down, slow, a bad answer): look again after these many seconds, with the same frames,
+#: words and revision (side note 12/07: a first watch must not be lost to one outage). A "no" is never retried: the
+#: same words would get the same answer. A restart forgets pending retries (logged when they were scheduled).
+RETRY_AFTER_S = (120, 900, 3600)
+
+
+def _retry(look, reply, identity, seq, attempt) -> None:
+    ctx = contextvars.copy_context()
+    t = threading.Timer(RETRY_AFTER_S[attempt - 1], ctx.run, args=(_keep, [look], reply, identity, seq, attempt))
+    t.daemon = True
+    t.start()
+
+
+def _keep(looks, reply, identity, seq, attempt: int = 0) -> None:
     from aerys_v2 import video_library
 
     library, writer, judge = _state["library"], _state["writer"], _state["judge"]
     who = str(identity.get("user_id") or "")
     if not who:
-        log.warning("video memory: no caller on the turn; nothing kept")
+        log.warning("video memory: NOT KEPT: no caller on the turn; nothing kept")
         return
     why = refusal(reply)
     if why:
-        log.warning("video memory: her reply was not stored (%s)", why)
+        log.warning("video memory: NOT KEPT: her reply was not stored (%s)", why)
         return
     if judge is None:
-        log.warning("video memory: no judge armed (no TypeSafe key); nothing kept")
+        log.warning("video memory: NOT KEPT: no judge armed (no TypeSafe key); nothing kept")
         return
     for look in looks:
-        try:
-            entry = video_library.entry_for_link(library, person_id=who, link=look["url"])
-        except Exception:
-            log.warning("video memory: couldn't read the library entry", exc_info=True)
-            continue
-        if entry is None:
-            log.warning("video memory: no library entry for this person's watched link; nothing kept")
-            continue
-        cid = entry["clip_id"]
+        cid = look["clip_id"]
         with _guard:
             lock = _locks.setdefault((who, cid), threading.Lock())
         with lock:
             if _applied.get((who, cid), 0) > seq:
                 log.info("video memory: %s a newer look was already kept; this older one is dropped", cid)
                 continue
-            try:     # re-read under the lock: a look that finished while this one waited may have changed it
-                entry = video_library.entry_for_link(library, person_id=who, link=look["url"]) or entry
+            try:     # read under the lock: a look that finished while this one waited may have changed it
+                entry = video_library.entry_for(library, person_id=who, clip_id=cid)
             except Exception:
-                log.warning("video memory: %s couldn't re-read the entry; nothing changes", cid, exc_info=True)
+                log.warning("video memory: NOT KEPT: %s couldn't read the entry; nothing changes", cid, exc_info=True)
+                continue
+            if entry is None:
+                log.warning("video memory: NOT KEPT: %s no library entry for this person and clip; nothing kept", cid)
                 continue
             earlier = entry["summary"] or None
             verdict = judge(look["frames"], look["timeline"], reply, earlier)
             if verdict is None:
-                log.warning("video memory: %s the judge was unavailable; nothing changes", cid)
+                if attempt < len(RETRY_AFTER_S):
+                    log.warning("video memory: %s the judge was unavailable; trying again in %d s (try %d of %d)",
+                                cid, RETRY_AFTER_S[attempt], attempt + 2, len(RETRY_AFTER_S) + 1)
+                    _retry(look, reply, identity, seq, attempt + 1)
+                else:
+                    log.warning("video memory: NOT KEPT: %s the judge was unavailable %d times; nothing changes",
+                                cid, attempt + 1)
                 continue
             if not verdict.keep:
-                log.info("video memory: %s the judge kept %s (%s)", cid,
+                log.warning("video memory: NOT KEPT: %s the judge kept %s (%s)", cid,
                          "her earlier words" if earlier else "this take out",
                          ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items()))
                 continue
@@ -200,12 +219,12 @@ def _keep(looks, reply, identity, seq) -> None:
                 video_library.describe(library, person_id=who, clip_id=cid, summary=reply)
                 log.info("video memory: %s her words kept in the library (%d chars)", cid, len(reply))
             except Exception:
-                log.warning("video memory: %s the library couldn't be written; memory left as it was", cid,
+                log.warning("video memory: NOT KEPT: %s the library couldn't be written; memory left as it was", cid,
                             exc_info=True)
                 continue
             _applied[(who, cid)] = seq
             if writer is None:
-                log.warning("video memory: %s no memory writer armed (memories or embeddings off); not in memory", cid)
+                log.warning("video memory: NOT KEPT: %s no memory writer armed (memories or embeddings off); not in memory", cid)
                 continue
             _remember(library, writer, who, cid, entry, reply, identity)
 
@@ -218,7 +237,7 @@ def _remember(library, writer, who, cid, entry, reply, identity) -> None:
     fact = memory_fact(name=str(identity.get("display_name") or ""), when=entry["first_seen"],
                        duration=entry["duration"], reply=reply)
     if fact is None:
-        log.warning("video memory: %s her first sentence alone is over %d characters; the library holds her words, "
+        log.warning("video memory: NOT KEPT: %s her first sentence alone is over %d characters (in memory); the library holds her words, "
                     "no memory written", cid, FACT_LIMIT)
         return
     record = {
@@ -231,13 +250,13 @@ def _remember(library, writer, who, cid, entry, reply, identity) -> None:
     try:
         action = writer(record)
     except Exception:
-        log.warning("video memory: %s the memory writer failed; not in memory", cid, exc_info=True)
+        log.warning("video memory: NOT KEPT: %s the memory writer failed; not in memory", cid, exc_info=True)
         return
     if action == LOCATION_REFUSAL:
-        log.warning("video memory: %s refused by the location guard; not in memory", cid)
+        log.warning("video memory: NOT KEPT: %s refused by the location guard; not in memory", cid)
         return
     if action in ("skipped", "held"):
-        log.warning("video memory: %s not kept by the memory checks (%s)", cid, action)
+        log.warning("video memory: NOT KEPT: %s not kept by the memory checks (%s)", cid, action)
         return
     try:
         video_library.mark_memory_kept(library, person_id=who, clip_id=cid)

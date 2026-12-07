@@ -24,7 +24,10 @@ YES = 0.7
 #: Frames shown to Jev, spread across the look (each side 280..1568 px: TypeSafe's limits, never resized for us).
 MAX_FRAMES = 6
 MIN_SIDE, MAX_SIDE = 280, 1568
-TEXT_MAX = 4000
+#: The longest text Jev is shown WHOLE. Longer is refused, never cut: the judge must see every word it approves
+#: (Codex vmem r2 #1). Her description and her earlier words, and the timeline it is judged against.
+TEXT_MAX = 6000
+TIMELINE_MAX = 12000
 
 
 def _noul(instructions: str, true: str, false: str) -> dict:
@@ -91,14 +94,20 @@ def jpeg_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+MALFORMED = "malformed"
+
+
 def fit_frame(b64: str) -> str | None:
-    """The frame as it is when it's inside TypeSafe's limits (each side 280..1568 px; never resized for us), else
-    None (left out). The forge's frames are 512 px (overview) or 768 px (zoom) on the long edge."""
+    """The frame as it is when it's inside TypeSafe's limits (each side 280..1568 px; never resized for us), None
+    when its size is outside them (left out, a documented exclusion), MALFORMED when it isn't a readable JPEG. The
+    forge's frames are 512 px (overview) or 768 px (zoom) on the long edge."""
     try:
         size = jpeg_size(base64.b64decode(b64, validate=True))
     except Exception:
-        return None
-    if not size or min(size) < MIN_SIDE or max(size) > MAX_SIDE:
+        return MALFORMED
+    if not size:
+        return MALFORMED
+    if min(size) < MIN_SIDE or max(size) > MAX_SIDE:
         return None
     return b64
 
@@ -110,11 +119,6 @@ def spread(frames: list[str], n: int = MAX_FRAMES) -> list[str]:
     return [frames[round(i * step)] for i in range(n)]
 
 
-def _clip(text: str) -> str:
-    text = str(text or "")
-    return text if len(text) <= TEXT_MAX else text[:TEXT_MAX // 2] + " …[middle omitted]… " + text[-TEXT_MAX // 2:]
-
-
 class VideoJudge:
     """judge(frames_b64, timeline, description, earlier=None) -> Verdict | None (None: unavailable; change nothing)."""
 
@@ -122,15 +126,33 @@ class VideoJudge:
         self.client, self.model, self.timeout_s = client, model, timeout_s
 
     def __call__(self, frames: list[str], timeline: str, description: str, earlier: str | None = None) -> Verdict | None:
-        shown = [f for f in (fit_frame(b) for b in spread(frames)) if f]
-        if not shown or not str(description or "").strip():
+        if not str(description or "").strip():
+            return None
+        for name, text, limit in (("description", description, TEXT_MAX), ("earlier words", earlier or "", TEXT_MAX),
+                                  ("timeline", timeline or "", TIMELINE_MAX)):
+            if len(str(text)) > limit:
+                log.warning("video judge: the %s is %d characters, over the %d Jev is shown whole; not judged, "
+                            "nothing changes", name, len(str(text)), limit)
+                return None
+        picked = spread(frames)
+        fitted = [fit_frame(b) for b in picked]
+        if MALFORMED in fitted:
+            log.warning("video judge: %d of %d frames aren't readable JPEGs; not judged, nothing changes",
+                        fitted.count(MALFORMED), len(fitted))
+            return None
+        shown = [f for f in fitted if f]
+        if len(shown) < len(fitted):
+            log.info("video judge: %d of %d frames left out (outside %d..%d px)", len(fitted) - len(shown),
+                     len(fitted), MIN_SIDE, MAX_SIDE)
+        if not shown:
+            log.warning("video judge: no frame within Jev's size limits; not judged, nothing changes")
             return None
         assets = {f"frame-{i}": {"type": "image", "format": "jpg", "data_base64": b} for i, b in enumerate(shown, 1)}
-        state = {"about": ABOUT, "timeline": _clip(timeline), "description": _clip(description),
+        state = {"about": ABOUT, "timeline": str(timeline or ""), "description": str(description),
                  **{f"frame_{i}": f"frame-{i}" for i in range(1, len(shown) + 1)}}
         questions = dict(QUESTIONS)
         if earlier:
-            state["earlier"] = _clip(earlier)
+            state["earlier"] = str(earlier)
             state["about"] += " `earlier` is what she said about the same video the last time she looked."
             questions.update(LATER)
         try:

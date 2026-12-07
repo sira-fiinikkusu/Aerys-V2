@@ -1291,6 +1291,12 @@ def recall_tools_for(settings: Settings) -> list:
 
 #: The only keys a writer record may ask to supersede (video_memory.py: one memory per person and watched video).
 SUPERSEDE_KEY_PREFIX = "aerys.watched.video_"
+#: Any live row under the key that the video library did NOT write (then a supersede writes nothing).
+SUPERSEDE_FOREIGN_SQL = """\
+SELECT id FROM memories
+WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s AND deleted_at IS NULL
+  AND NOT ('video_library' = ANY(COALESCE(category, ARRAY[]::text[])))
+"""
 #: The rows a supersede may retire: this person's live rows under the key that the video library wrote.
 SUPERSEDE_SELECT_SQL = """\
 SELECT id FROM memories
@@ -1340,6 +1346,15 @@ def remember_writer_for(settings: Settings):
             if supersede:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtext(%(k)s))",
                              {"k": f"{record['person_id']}|{record['key_label']}"})
+                # Codex vmem r2 #2: triage's own same-key dedup would update another writer's row (and the next
+                # supersede would retire it): when any live row under this key isn't the library's, write nothing.
+                foreign = conn.execute(SUPERSEDE_FOREIGN_SQL, {"person_id": record["person_id"],
+                                                               "key_label": record["key_label"]}).fetchall()
+                if foreign:
+                    conn.rollback()
+                    log.warning("video memory: another writer's memory holds key %s; nothing written",
+                                record["key_label"])
+                    return "skipped"
                 for row in conn.execute(SUPERSEDE_SELECT_SQL, {"person_id": record["person_id"],
                                                                "key_label": record["key_label"]}).fetchall():
                     conn.execute(TRIAGE_RETIRE_SQL, {"old_id": row[0], "person_id": record["person_id"]})

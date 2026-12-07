@@ -130,7 +130,10 @@ def _caller() -> str:
 
 #: The line a whole look adds when its library entry was written: always the answer's LAST text line, and the one-loop
 #: reads the record half of a watch only from that exact last line (never from anywhere in the timeline).
-KEPT_LINE = "(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"
+KEPT_LINE = "(Kept in your video library as clip {cid}: grab_still keeps a frame, recall_video brings it back later.)"
+#: The kept line exactly (fullmatch on the answer's last line), with the clip's id: the id the watch kept, carried to
+#: video_memory so it never has to find the clip again by its (mutable) link (Codex vmem r2 #3).
+KEPT_RE = r"\(Kept in your video library as clip ([0-9a-f]{16}): grab_still keeps a frame, recall_video brings it back later\.\)"
 
 
 def covers_whole(look: dict, slack: float = 0.05) -> bool:
@@ -201,7 +204,7 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
                     from aerys_v2.video_library import record_watch
                     record_watch(library, clip_id=cid, person_id=who, source="discord", link=target,
                                  duration=float(look.get("duration") or 0), timeline=text)
-                    text += "\n" + KEPT_LINE
+                    text += "\n" + KEPT_LINE.format(cid=cid)
                 except Exception:
                     log.warning("watch_video: the library entry couldn't be written", exc_info=True)
                     text += "\n(Your video library couldn't be written just now, so this video isn't kept there.)"

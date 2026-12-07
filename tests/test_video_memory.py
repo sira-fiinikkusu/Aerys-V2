@@ -246,7 +246,7 @@ def test_a_real_one_loop_turn_hands_its_messages_and_final_reply_over(watched, m
     (messages, reply, identity), = seen
     assert reply == REPLY and identity.get("user_id")
     (look,) = video_memory.looks_in(messages)
-    assert look["url"] == PHONE_LINK and len(look["frames"]) == 9
+    assert look["url"] == PHONE_LINK and len(look["frames"]) == 9 and look["clip_id"] == CID
 
 
 def test_a_blank_reply_hands_nothing_over(monkeypatch):
@@ -305,7 +305,8 @@ def test_frames_outside_typesafes_limits_are_left_out_never_resized():
     assert video_judge.jpeg_size(base64.b64decode(_jpeg(512, 288))) == (512, 288)
     assert video_judge.fit_frame(_jpeg(512, 288)) == _jpeg(512, 288) and video_judge.fit_frame(_jpeg(288, 512))
     assert video_judge.fit_frame(_jpeg(512, 219)) is None and video_judge.fit_frame(_jpeg(2000, 1200)) is None
-    assert video_judge.fit_frame("not base64!") is None and video_judge.fit_frame(base64.b64encode(b"png").decode()) is None
+    assert video_judge.fit_frame("not base64!") == video_judge.MALFORMED
+    assert video_judge.fit_frame(base64.b64encode(b"png").decode()) == video_judge.MALFORMED
     assert video_judge.spread(list(range(20))) == [0, 4, 8, 11, 15, 19]
     c = Client()
     assert video_judge.VideoJudge(c)([_jpeg(512, 219)], "t", REPLY) is None and c.calls == [], "no picture, no judge"
@@ -329,8 +330,8 @@ def test_a_real_forge_frame_is_read_correctly():
 # ---- the writer's supersede --------------------------------------------------------------------------------------
 
 class _Conn:
-    def __init__(self):
-        self.sql, self.committed, self.rolled = [], False, False
+    def __init__(self, foreign=()):
+        self.sql, self.committed, self.rolled, self.foreign = [], False, False, list(foreign)
 
     def __enter__(self):
         return self
@@ -340,7 +341,13 @@ class _Conn:
 
     def execute(self, sql, params):
         self.sql.append((" ".join(sql.split()), dict(params)))
-        rows = [("old-video-1",)] if "FROM memories" in sql and "video_library" in sql else []
+        flat = " ".join(sql.split())
+        if "NOT ('video_library'" in flat:
+            rows = [(f,) for f in self.foreign]
+        elif "FROM memories" in flat and "video_library" in flat:
+            rows = [("old-video-1",)]
+        else:
+            rows = []
 
         class R:
             def fetchall(self_inner):
@@ -362,12 +369,13 @@ def real_writer(monkeypatch):
     from aerys_v2.config import Settings
     from aerys_v2.services import context
     from aerys_v2.workers import extraction
-    conns, answers = [], ["inserted"]
+    conns, answers, foreign = [], ["inserted"], []
     monkeypatch.setattr(context, "embedder_from_settings", lambda s: (lambda text: [0.0] * 1536))
-    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: conns.append(_Conn()) or conns[-1])
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: conns.append(_Conn(foreign)) or conns[-1])
     monkeypatch.setattr(extraction, "triage_memory", lambda conn, **kw: answers[0])
     w = factory.remember_writer_for(Settings(_env_file=None, anthropic_api_key="x", embeddings_api_key="e",
                                              memories_database_url="postgresql://x@nas/aerys"))
+    w.foreign = foreign
     return w, conns, answers
 
 
@@ -400,3 +408,88 @@ def test_nothing_else_can_supersede(real_writer, rec):
     w, conns, _ = real_writer
     w(rec)
     assert not any(s.startswith(("UPDATE memories SET deleted_at", "SELECT pg_advisory")) for s, _ in conns[-1].sql)
+
+
+def test_a_key_another_writer_holds_is_never_touched(real_writer, monkeypatch):
+    """Codex vmem r2 #2: triage's own dedup would update a remember-tool row under the key; write nothing instead."""
+    from aerys_v2.workers import extraction
+    w, conns, _ = real_writer
+    w.foreign.append("remember-row-7")
+    called = []
+    monkeypatch.setattr(extraction, "triage_memory", lambda conn, **kw: called.append(1) or "updated")
+    assert w(_rec()) == "skipped" and called == []
+    sql = [s for s, _ in conns[-1].sql]
+    assert not any(s.startswith("UPDATE memories SET deleted_at") for s in sql) and conns[-1].rolled
+
+
+def test_an_unavailable_judge_is_tried_again_and_a_no_is_not(watched, monkeypatch, caplog):
+    db, msgs = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.05, 0.05))
+
+    class Flaky(Judge):
+        def __call__(self, *a, **kw):
+            self.keep = None if len(self.calls) == 0 else True
+            return super().__call__(*a, **kw)
+    j = Flaky()
+    _arm(db, Writer(), j)
+    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
+    import time
+    for _ in range(100):
+        if _entry(db)["summary"]:
+            break
+        time.sleep(0.02)
+    assert len(j.calls) == 2 and _entry(db)["summary"] == REPLY and "trying again" in caplog.text
+    no = Judge(False)
+    _arm(db, Writer(), no)
+    video_memory.after_turn(msgs, "Oh nice!", OWNER, wait=True)
+    time.sleep(0.2)
+    assert len(no.calls) == 1 and "NOT KEPT" in caplog.text
+
+
+def test_an_always_unavailable_judge_gives_up_loudly(watched, monkeypatch, caplog):
+    db, msgs = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02,))
+    j = Judge(None)
+    _arm(db, Writer(), j)
+    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
+    import time
+    for _ in range(100):
+        if "unavailable 2 times" in caplog.text:
+            break
+        time.sleep(0.02)
+    assert len(j.calls) == 2 and "NOT KEPT" in caplog.text and _entry(db)["summary"] == ""
+
+
+def test_the_judge_never_approves_words_it_didnt_see(caplog):
+    c = Client()
+    long = "The hedge lights are blue. " * 300
+    assert video_judge.VideoJudge(c)([FRAME], "t", long) is None and c.calls == []
+    assert video_judge.VideoJudge(c)([FRAME], "t", REPLY, earlier=long) is None and c.calls == []
+    assert video_judge.VideoJudge(c)([FRAME], "x" * 12001, REPLY) is None and "Jev is shown whole" in caplog.text
+    video_judge.VideoJudge(c)([FRAME], "t", REPLY, earlier="before")
+    assert c.calls[0]["state"]["description"] == REPLY and c.calls[0]["state"]["earlier"] == "before"
+
+
+def test_a_malformed_frame_stops_the_judgement(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="aerys_v2.video_judge")
+    c = Client()
+    bad = base64.b64encode(b"not a jpeg at all").decode()
+    assert video_judge.VideoJudge(c)([FRAME, bad], "t", REPLY) is None and c.calls == []
+    assert "aren't readable JPEGs" in caplog.text
+    assert video_judge.VideoJudge(c)([FRAME, _jpeg(512, 219)], "t", REPLY).keep and "left out" in caplog.text
+
+
+def test_the_clip_comes_from_the_kept_line_not_the_link(watched):
+    db, msgs = watched
+    other = "fedcba9876543210"
+    tool = msgs[1]
+    content = list(tool.content)
+    content[0] = {**content[0], "text": content[0]["text"].replace(CID, other)}
+    swapped = [msgs[0], ToolMessage(content=content, tool_call_id="w1", name="watch_video")]
+    (look,) = video_memory.looks_in(swapped)
+    assert look["clip_id"] == other
+    w = Writer()
+    _arm(db, w, Judge())
+    video_memory._keep([look], REPLY, OWNER, 99)
+    assert w.records == [] and _entry(db)["summary"] == "", "no entry for that clip: nothing written to another one"

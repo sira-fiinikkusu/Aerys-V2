@@ -115,3 +115,16 @@ def mark_memory_kept(connect, *, person_id: str, clip_id: str) -> None:
     with connect() as conn, conn.cursor() as cur:
         cur.execute("UPDATE v2_video_library SET memory_kept_at = now() WHERE person_id = %s AND clip_id = %s",
                     (person_id, clip_id))
+
+
+def entry_for(connect, *, person_id: str, clip_id: str) -> dict | None:
+    """This person's entry for exactly this clip, or None."""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT duration, first_seen, summary, memory_kept_at FROM v2_video_library
+                       WHERE person_id = %s AND clip_id = %s""", (person_id, clip_id))
+        row = cur.fetchone()
+    if not row:
+        return None
+    duration, first, summary, kept = row
+    return {"clip_id": clip_id, "duration": float(duration), "first_seen": first, "summary": summary,
+            "memory_kept_at": kept}
