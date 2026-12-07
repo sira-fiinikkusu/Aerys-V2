@@ -53,35 +53,52 @@ def timeline(look: dict) -> str:
     head = [f"Watching a {_mmss(dur, dur <= 120)} video ({w}x{h}): "
             + ("the whole clip" if whole else f"{_mmss(s, fine)} to {_mmss(e, fine)}")
             + f". {len(frames)} frames below, in order, each with its time in the corner"
-            + (f" ({look['near_duplicates_dropped']} near-identical frames skipped: the picture held)" if look.get("near_duplicates_dropped") else "")
+            + (f" ({look['near_duplicates_folded']} near-identical frames folded in: the picture held)" if look.get("near_duplicates_folded") else "")
             + "."]
+    sure = [x for x in look.get("speech", []) if x.get("sure", True)]
     if not look.get("audio"):
         head.append("The clip has no sound track.")
-    elif look.get("nearly_silent"):
-        head.append("The clip is nearly silent: no speech, only faint background sound.")
     elif look.get("speech_error"):
         head.append(f"No transcript: {look['speech_error']}.")
-    elif not look.get("speech"):
-        head.append("No speech heard in this part.")
+    elif look.get("nearly_silent") and not sure:
+        head.append("The clip is nearly silent: no clear speech, only faint background sound.")
+    elif not sure:
+        head.append("No clear speech in this part.")
     elif look.get("language"):
         head.append(f"Speech is in {look['language']}.")
+    for key, what in (("scenes_error", "cuts"), ("sounds_error", "quiet stretches")):
+        if look.get(key):
+            head.append(f"The {what} aren't marked: {look[key]}.")
     events = []
     for i, f in enumerate(frames, 1):
         held = f" (the picture holds to {f['same_until']})" if f.get("same_until") else ""
         events.append((f["t"], 0, f"[{f['at']}] frame {i}{held}"))
     for x in look.get("speech", []):
-        events.append((x["start"], 1, f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}] said: \"{x['text']}\""))
+        when = f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}]"
+        if x.get("sure", True):
+            events.append((x["start"], 1, f"{when} said: \"{x['text']}\""))
+        else:          # kept, never erased (Codex 12/06): she weighs it
+            events.append((x["start"], 1, f"{when} maybe said, unsure ({x.get('why', 'low confidence')}): \"{x['text']}\""))
     for x in look.get("sounds", []):
         events.append((x["start"], 2, f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}] {x.get('what', 'quiet')}"))
     for t in look.get("scene_changes", []):
         events.append((t, -1, f"[{_mmss(t, fine)}] the picture cuts to something new"))
     lines = head + [""] + [text for _, _, text in sorted(events, key=lambda x: (x[0], x[1]))]
-    unseen = look.get("not_seen_yet") or []
+    gaps = look.get("gaps_between_samples") or []
     lines.append("")
-    lines.append(("Not seen yet: " + ", ".join(unseen) + ".") if unseen else "You have now seen the whole clip.")
+    every = look.get("sampled_every_s")
+    lines.append((f"This look checked the picture about every {every} s" if every else "This look checked the picture")
+                 + (f"; it did not check between {', '.join(gaps)}." if gaps else " with no wide gaps."))
     lines.append("To look closer, call watch_video again with start and end (frames and size too, if you want more or "
-                 "bigger pictures). These frames are what you saw: describe them as yours.")
+                 "bigger pictures). The pictures below are what you looked at.")
     return "\n".join(lines)
+
+
+def _err(r: httpx.Response) -> str:
+    try:
+        return str(r.json().get("error") or r.status_code)
+    except ValueError:
+        return f"HTTP {r.status_code}"
 
 
 def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None):
@@ -106,26 +123,26 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         """
         target = url.strip() if isinstance(url, str) else ""
         if not target:
-            return "watch_video needs the video's link."
+            return "Couldn't watch: no link was given."
         try:
             s, e = parse_time(start), parse_time(end)
         except ValueError as err:
-            return f"I couldn't read that time: {err}."
+            return f"Couldn't watch: that time can't be read ({err})."
         try:
             r = http.post(f"{root}/clips", headers=headers, json={"url": target})
             if r.status_code != 200:
-                return f"The video couldn't be prepared: {r.json().get('error', r.status_code)}."
+                return f"Couldn't prepare the video: {_err(r)}."
             cid = r.json()["id"]
             body = {k: v for k, v in (("start", s), ("end", e), ("frames", frames or None), ("size", size or None))
                     if v is not None}
             r = http.post(f"{root}/clips/{cid}/look", headers=headers, json=body)
             if r.status_code != 200:
-                return f"The look didn't work: {r.json().get('error', r.status_code)}."
+                return f"Couldn't look at the video: {_err(r)}."
             look = r.json()
         except httpx.HTTPError as err:
-            return f"The forge (where videos are watched) didn't answer: {err}."
+            return f"Couldn't reach the forge, where videos are watched: {err}."
         except (ValueError, KeyError) as err:
-            return f"The forge's answer came back malformed: {err}."
+            return f"Couldn't read the forge's answer: {err}."
         blocks: list = [{"type": "text", "text": timeline(look)}]
         for f in look.get("frames", []):
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f["jpeg"]}})

@@ -16,9 +16,9 @@ JPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP"
 LOOK = {
     "id": "0123456789abcdef", "duration": 11.0, "size": [720, 1280], "window": [0.0, 11.0], "frame_px": 512,
     "frames": [{"t": 0.1, "at": "0:00.1", "jpeg": JPEG}, {"t": 5.2, "at": "0:05.2", "jpeg": JPEG, "same_until": "0:10.5"}],
-    "near_duplicates_dropped": 4, "speech": [{"start": 0.0, "end": 6.83, "text": "And so my fellow Americans"}],
+    "near_duplicates_folded": 4, "speech": [{"start": 0.0, "end": 6.83, "text": "And so my fellow Americans", "sure": True}],
     "language": "english", "speech_error": "", "audio": True, "sounds": [{"start": 7.0, "end": 9.0, "what": "quiet"}],
-    "scene_changes": [5.0], "not_seen_yet": [],
+    "scene_changes": [5.0], "sampled_every_s": 0.9, "gaps_between_samples": [],
 }
 
 
@@ -59,32 +59,66 @@ def test_a_look_is_a_timeline_in_time_order_and_every_frame_a_picture():
     text = out[0]["text"]
     order = [text.index(x) for x in ('said: "And so', 'frame 1', "cuts to something new", "frame 2", "quiet")]
     assert order == sorted(order), text
-    assert "the picture holds to 0:10.5" in text and "4 near-identical frames skipped" in text
-    assert "You have now seen the whole clip." in text and "describe them as yours" in text
+    assert "the picture holds to 0:10.5" in text and "4 near-identical frames folded in" in text
+    assert "about every 0.9 s with no wide gaps" in text and "The pictures below are what you looked at." in text
     assert json.loads(forge.requests[0].content) == {"url": VIDEO}, "the link goes on EXACTLY, signature kept"
 
 
 def test_a_zoom_sends_its_window_and_only_what_she_asked_for():
-    forge = FakeForge(look={**LOOK, "window": [65.0, 80.0], "duration": 300.0, "not_seen_yet": ["0:00-1:05", "1:20-5:00"]})
+    forge = FakeForge(look={**LOOK, "window": [65.0, 80.0], "duration": 300.0, "gaps_between_samples": ["1:10-1:14"]})
     out = forge.tool().invoke({"url": VIDEO, "start": "1:05", "end": "1:20", "frames": 30})
     assert json.loads(forge.requests[1].content) == {"start": 65.0, "end": 80.0, "frames": 30}
-    assert "Not seen yet: 0:00-1:05, 1:20-5:00." in out[0]["text"]
+    assert "it did not check between 1:10-1:14." in out[0]["text"]
 
 
-def test_failures_are_said_plainly_never_as_unseen_pictures():
-    assert "couldn't be prepared: only Discord attachment links" in FakeForge(prepare_status=400).tool().invoke({"url": VIDEO})
-    assert "the window 0:20-0:30 is empty" in FakeForge(look_status=400).tool().invoke({"url": VIDEO, "start": "20"})
-    assert "couldn't read that time" in FakeForge().tool().invoke({"url": VIDEO, "start": "soon"})
+FAILURES = [
+    (dict(prepare_status=400), {"url": VIDEO}, "Couldn't prepare the video: only Discord attachment links"),
+    (dict(look_status=400), {"url": VIDEO, "start": "20"}, "Couldn't look at the video: the window 0:20-0:30 is empty"),
+    (dict(), {"url": VIDEO, "start": "soon"}, "Couldn't watch: that time can't be read"),
+    (dict(), {"url": " "}, "Couldn't watch: no link was given."),
+]
+
+
+@pytest.mark.parametrize("forge_kw,args,said", FAILURES)
+def test_failures_are_said_plainly_and_never_count_as_watched(forge_kw, args, said):
+    """Codex 12/06: a failed watch must never back "I watched it" (her read-refusal classifier)."""
+    from aerys_v2.service import _one_loop_done_kinds
+    out = FakeForge(**forge_kw).tool().invoke(args)
+    assert isinstance(out, str) and out.startswith(said), out
+    assert _one_loop_done_kinds("watch_video", args, out) == frozenset()
+
+
+def test_a_forge_that_is_down_is_said_and_never_counts_as_watched():
+    from aerys_v2.service import _one_loop_done_kinds
 
     def down(request):
         raise httpx.ConnectError("refused")
     dead = build_watch_video_tool(base_url="http://forge:8397", token="k", client=httpx.Client(transport=httpx.MockTransport(down)))
-    assert "didn't answer" in dead.invoke({"url": VIDEO})
+    out = dead.invoke({"url": VIDEO})
+    assert out.startswith("Couldn't reach the forge") and _one_loop_done_kinds("watch_video", {"url": VIDEO}, out) == frozenset()
+
+
+def test_a_real_look_counts_as_watched():
+    from aerys_v2.service import _one_loop_done_kinds
+    out = FakeForge().tool().invoke({"url": VIDEO})
+    assert _one_loop_done_kinds("watch_video", {"url": VIDEO}, out) == frozenset({"read"})
+
+
+def test_unsure_speech_is_kept_and_marked_never_erased():
+    text = timeline({**LOOK, "nearly_silent": True, "speech": [
+        {"start": 0.0, "end": 10.0, "text": "awning.", "sure": False, "why": "the sound there is near silence"}]})
+    assert 'maybe said, unsure (the sound there is near silence): "awning."' in text
+    assert "nearly silent: no clear speech" in text and "Speech is in" not in text
+
+
+def test_a_failed_scan_is_named_not_shown_as_nothing():
+    text = timeline({**LOOK, "scene_changes": [], "scenes_error": "the scene-change scan failed"})
+    assert "The cuts aren't marked: the scene-change scan failed." in text
 
 
 def test_no_sound_and_no_speech_are_told_apart():
     assert "no sound track" in timeline({**LOOK, "audio": False, "speech": []})
-    assert "No speech heard" in timeline({**LOOK, "speech": []})
+    assert "No clear speech" in timeline({**LOOK, "speech": []})
     assert "nearly silent" in timeline({**LOOK, "speech": [], "nearly_silent": True})
     assert "No transcript: the transcript failed" in timeline({**LOOK, "speech": [], "speech_error": "the transcript failed: boom"})
 
@@ -103,10 +137,33 @@ def test_the_plan_adapter_carries_a_tools_pictures_right_after_its_result():
     assert "frame 1" in blocks[i]["text"]
 
 
-def test_the_text_only_lifeboat_is_told_a_tools_pictures_were_there():
+def test_the_text_only_lifeboat_is_told_it_has_not_seen_the_pictures():
+    """Codex 12/06: stripping the pictures also strips the line that says she looked at them."""
     msgs = images.without_images([ToolMessage(content=FakeForge().tool().invoke({"url": VIDEO}), tool_call_id="c1")])
-    assert not any(isinstance(b, dict) and b.get("type") == "image" for b in msgs[0].content)
-    assert "2 pictures came with this result" in msgs[0].content[-1]["text"]
+    blocks = msgs[0].content
+    assert not any(isinstance(b, dict) and b.get("type") == "image" for b in blocks)
+    assert "you have NOT seen them" in blocks[0]["text"]
+    assert not any("what you looked at" in b.get("text", "") for b in blocks)
+
+
+def test_a_request_never_carries_more_than_the_models_100_pictures():
+    """Codex 12/06: the limit is per REQUEST; an earlier look's frames give way first, his photos never."""
+    from aerys_v2.oauth_model import MODEL_MAX_PICTURES, _prompt_blocks
+    pic = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": JPEG}}
+    look1 = [{"type": "text", "text": "look one"}] + [pic] * 60
+    look2 = [{"type": "text", "text": "look two"}] + [pic] * 60
+    photo = HumanMessage(content=[{"type": "text", "text": "and this photo"}, pic])
+    prompt = [SystemMessage(content="soul"), photo,
+              AIMessage(content="", tool_calls=[{"id": "a", "name": "watch_video", "args": {"url": VIDEO}}]),
+              ToolMessage(content=look1, tool_call_id="a"),
+              AIMessage(content="", tool_calls=[{"id": "b", "name": "watch_video", "args": {"url": VIDEO, "start": "1"}}]),
+              ToolMessage(content=look2, tool_call_id="b")]
+    blocks = _prompt_blocks(prompt)
+    assert sum(b["type"] == "image" for b in blocks) == MODEL_MAX_PICTURES == 100
+    text = "".join(b.get("text", "") for b in blocks if b["type"] == "text")
+    assert "21 of this result's pictures were left out" in text
+    i = next(n for n, b in enumerate(blocks) if b["type"] == "text" and "and this photo" in b["text"])
+    assert blocks[i + 1]["type"] == "image", "his photo stays"
 
 
 def test_with_watching_on_the_video_note_carries_the_link_for_the_tool():
