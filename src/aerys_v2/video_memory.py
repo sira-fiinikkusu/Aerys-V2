@@ -10,7 +10,8 @@ thread, this module:
   2. refuses the note outright when it holds a secret, a place (under the turn's own location context, carried into
      the worker) or a claim that she can't do something (D97 I3): nothing stored, logged without the text;
   3. asks Jev (video_judge.py), shown every frame she saw and the timeline, whether the note describes the video and
-     is accurate; on a later look, also whether it is more accurate and at least as detailed than the earlier note.
+     is accurate; on a later look, also whether it is more accurate and at least as detailed than the earlier note (an
+     earlier note in the old one-block format, with no gist line, is judged as a first look instead).
      Only a clear yes changes anything;
   4. writes the note as the library entry's summary (recall_video finds the video by what she saw) and one memory of
      hers through the remember writer: key aerys.watched.video_<clip> (reserved for the library in triage_memory),
@@ -98,7 +99,8 @@ def after_watch(*, clip_id: str, frames: list[str], timeline: str, identity: dic
 RETRY_AFTER_S = (120, 900, 3600)
 #: Fresh notes written for a FIRST look when Jev turns one down (12/07, real Jev on his clip: correct notes' accuracy
 #: varies run to run, 0.48-0.81, so one refusal is often just that note). Each is new words, judged on its own; a later
-#: look never rewrites (her earlier note stays unless the new one is judged better).
+#: look never rewrites (her earlier note stays unless the new one is judged better), except an earlier note in the old
+#: one-block format (no gist line), which is judged as a first look (12/07).
 FIRST_NOTE_TRIES = 2
 
 
