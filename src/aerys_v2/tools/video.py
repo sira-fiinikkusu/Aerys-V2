@@ -109,7 +109,19 @@ def _err(r: httpx.Response) -> str:
         return f"HTTP {r.status_code}"
 
 
-def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None):
+def _caller() -> str:
+    """Who this turn is for (the library is kept per person, like her memory); '' outside a run."""
+    try:
+        from langgraph.config import get_config
+
+        from aerys_v2.state import identity_from_config
+
+        return str(identity_from_config(get_config()).get("user_id") or "")
+    except RuntimeError:
+        return ""
+
+
+def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None, library=None):
     """The tool, closed over the forge's address and key (the factory passes Settings values)."""
     if not base_url or not token:
         raise ValueError("watch_video needs the forge's address and key")
@@ -151,10 +163,117 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
             return f"Couldn't reach the forge, where videos are watched: {err}."
         except (ValueError, KeyError) as err:
             return f"Couldn't read the forge's answer: {err}."
-        blocks: list = [{"type": "text", "text": timeline(look)}]
+        text = timeline(look)
+        whole = s is None and e is None
+        if library is not None and whole:
+            # #305 step 2: every video she looks over goes into her library (her timeline, who sent it, when)
+            who = _caller()
+            if who:
+                try:
+                    from aerys_v2.video_library import record_watch
+                    record_watch(library, video_id=cid, person_id=who, source="discord", link=target,
+                                 duration=float(look.get("duration") or 0), timeline=text)
+                    text += "\n(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"
+                except Exception:
+                    log.warning("watch_video: the library entry couldn't be written", exc_info=True)
+                    text += "\n(Your video library couldn't be written just now, so this video isn't kept there.)"
+        blocks: list = [{"type": "text", "text": text}]
         for f in look.get("frames", []):
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f["jpeg"]}})
         log.info("watch_video: %s %s-%s, %d frames", cid, look["window"][0], look["window"][1], len(look.get("frames", [])))
         return blocks
 
     return watch_video
+
+
+def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.Client | None = None):
+    """grab_still (#305 step 2, Grab first: owner 12/06 23:01): one frame of a video she watched, full size, kept in her
+    library with her caption, and shown to her. The kept still is what her cards and messages can use."""
+    root = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {token}"}
+    http = client or httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0))
+
+    @tool("grab_still")
+    def grab_still(url: str, at: str, caption: str = "") -> list | str:
+        """Keep one frame of a video you watched: a full-size still at a moment ("0:05", or seconds), with a short
+        caption of what it shows. It goes into your video library with the video, so you can see it again later
+        (recall_video), and you get it back here to look at. url: the video link exactly as it appeared."""
+        target = url.strip() if isinstance(url, str) else ""
+        if not target:
+            return "Couldn't keep a still: no link was given."
+        try:
+            t = parse_time(at)
+        except ValueError as err:
+            return f"Couldn't keep a still: that time can't be read ({err})."
+        if t is None:
+            return "Couldn't keep a still: say which moment (like 0:05)."
+        who = _caller()
+        if not who:
+            return "Couldn't keep a still: this turn has no one to keep it for."
+        try:
+            r = http.post(f"{root}/clips", headers=headers, json={"url": target})
+            if r.status_code != 200:
+                return f"Couldn't prepare the video: {_err(r)}."
+            cid = r.json()["id"]
+            r = http.post(f"{root}/clips/{cid}/still", headers=headers, json={"at": t})
+            if r.status_code != 200:
+                return f"Couldn't take the still: {_err(r)}."
+            got = r.json()
+            import base64 as b64
+            jpeg = b64.b64decode(got["jpeg"])
+        except httpx.HTTPError as err:
+            return f"Couldn't reach the forge, where videos are watched: {err}."
+        except (ValueError, KeyError) as err:
+            return f"Couldn't read the forge's answer: {err}."
+        from aerys_v2.video_library import keep_still
+        try:
+            n = keep_still(library, video_id=cid, person_id=who, at_s=float(got["t"]),
+                           caption=str(caption or "")[:300], jpeg=jpeg)
+        except Exception:
+            log.warning("grab_still: the still couldn't be kept", exc_info=True)
+            return "Couldn't keep the still: your video library couldn't be written just now."
+        if n is None:
+            return ("Couldn't keep the still: this video has no entry in your library for this person yet. Watch the "
+                    "whole video first (watch_video with no start or end), then keep the still.")
+        text = (f"Kept still #{n} from {got['at']} (the frame actually at that moment), full size {got.get('px')} px, in "
+                f"your video library" + (f": \"{caption}\"" if caption else "") + ". It's below.")
+        return [{"type": "text", "text": text},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": got["jpeg"]}}]
+
+    return grab_still
+
+
+def build_recall_video_tool(*, library):
+    """recall_video (#305 step 2): her library, searched by words; each match comes back with her timeline and the
+    stills she kept, as pictures, so she sees them again. Only the caller's own videos (kept per person, like memory)."""
+
+    @tool("recall_video")
+    def recall_video(words: str) -> list | str:
+        """Bring back a video you watched before: a few words about it ("christmas lights", "the dog"). You get its
+        timeline and the stills you kept, to look at again. Only videos this person sent you."""
+        who = _caller()
+        if not who:
+            return "Couldn't search your video library: this turn has no one to search it for."
+        from aerys_v2.video_library import recall
+        try:
+            found = recall(library, person_id=who, words=str(words or ""))
+        except Exception:
+            log.warning("recall_video failed", exc_info=True)
+            return "Couldn't search your video library just now."
+        if not found:
+            return "No video in your library matches those words."
+        import base64 as b64
+        blocks: list = []
+        for v in found:
+            day = v["first_seen"].strftime("%Y-%m-%d") if hasattr(v["first_seen"], "strftime") else str(v["first_seen"])[:10]
+            head = f"Video first watched {day} ({v['duration']:.0f} s)" + (f": {v['summary']}" if v["summary"] else "")
+            stills = v["stills"]
+            blocks.append({"type": "text", "text": head + "\n" + v["timeline"]
+                           + (f"\n{len(stills)} kept still(s) below." if stills else "\nNo stills kept from it.")})
+            for st in stills:
+                blocks.append({"type": "text", "text": f"Still from {_mmss(st['at_s'], True)}" + (f": {st['caption']}" if st["caption"] else "")})
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                           "data": b64.b64encode(st["jpeg"]).decode("ascii")}})
+        return blocks
+
+    return recall_video

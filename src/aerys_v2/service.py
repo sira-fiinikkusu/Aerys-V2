@@ -858,11 +858,12 @@ ONE_LOOP_READ_ONLY = frozenset({
     "read_email", "read_his_email", "read_my_code", "read_web_page", "search_email", "search_entities",
     "search_his_email", "search_web", "where_is_chris_nearby", "youtube_summary", "check_async_task",
     "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history",
-    "watch_video",
+    "watch_video", "recall_video",
 })
 #: Tools that keep a record (memory, a note, a list, a draft, a link) and no other kind of act.
 ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "save_contact_email", "draft_email",
-                             "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file"})
+                             "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file",
+                             "grab_still"})   # #305: a still kept in her video library
 #: Tools that change something in the house, and nothing else.
 ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
@@ -935,6 +936,8 @@ _ONE_LOOP_REFUSED_RE = re.compile(
 #: every matching rule adds its kinds (a cart link can be made AND sent). Anything else is not done.
 _ONE_LOOP_DONE_WORDS = {
     "send_message": ((r"^Sent:", {"send"}),),
+    # #305: its result is text + the picture; the kept line is the record ("Kept still #12 from 0:05 ...")
+    "grab_still": ((r"Kept still #\d+ from", {"record"}),),
     "send_email": ((r"^Sent: email\b", {"send"}),),
     "message_kael": ((r"^Delivered\b", {"send"}),
                      (r"^NOT DELIVERED YET:.*\bsaved as ticket\b", {"record"})),   # kept, not delivered

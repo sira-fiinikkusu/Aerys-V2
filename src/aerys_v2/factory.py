@@ -2802,9 +2802,19 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
     if settings.eyes_url and settings.eyes_token is not None:
         # #305: she watches videos herself (frames + what is said), the heavy work on the forge.
-        from aerys_v2.tools.video import build_watch_video_tool
+        from aerys_v2.tools.video import build_grab_still_tool, build_recall_video_tool, build_watch_video_tool
 
-        tools.append(build_watch_video_tool(base_url=settings.eyes_url, token=settings.eyes_token.get_secret_value()))
+        # #305 step 2: her video library (aerys_v2, migration 037), when her database is configured. Owner-side for
+        # now, like her other writes (log_gap, cart links): a guest's videos are watched but not kept (the owner's call).
+        library = None
+        if settings.database_url and not guest:
+            from aerys_v2.video_library import connector
+            library = connector(settings.database_url)
+        eyes_key = settings.eyes_token.get_secret_value()
+        tools.append(build_watch_video_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
+        if library is not None:
+            tools.append(build_grab_still_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
+            tools.append(build_recall_video_tool(library=library))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after
