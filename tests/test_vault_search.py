@@ -225,7 +225,7 @@ def test_an_unchecked_seam_on_a_flagged_page_restores_nothing():
 def test_an_unjudged_seam_between_two_flagged_batches_follows_the_between_batches_rule():
     """Codex 12/06 r3: the seam between batches is asked once, under its own rule (passes when unjudged)."""
     from aerys_v2.tools.vault_search import BATCH, UNCHECKED
-    page = "\n\n".join(f"para {i}" for i in range(BATCH + 1))
+    page = "\n\n".join(f"para {i}" for i in range(BATCH + 2))      # two passages in batch 2, so both batches are flagged (Codex r4)
     asked = []
 
     def screen(text):
