@@ -13,7 +13,7 @@ import logging
 log = logging.getLogger(__name__)
 
 PROMPT = (
-    "You are Aerys. You just watched a short video {who} sent you. Write yourself a private note for your own memory "
+    "You are Aerys. You just watched a short video someone sent you. Write yourself a private note for your own memory "
     "of what the video shows: the subject, the setting, colors, what happens in it and any words said. Plain first "
     "person (\"The clip shows ...\"), 2 to 5 sentences, only what you can see in the pictures or what the timeline says "
     "was heard. Describe people or animals by how they look; never guess a name. Leave out reactions and greetings, "
@@ -23,12 +23,13 @@ PROMPT = (
 
 
 class VideoNarrator:
-    """narrate(frames_b64, timeline, who) -> her note, or None (unavailable)."""
+    """narrate(frames_b64, timeline) -> her note, or None (unavailable or malformed). It sees ONLY the frames and the
+    look's timeline: no caller-supplied text (Codex vmem r6 #1: a name must not steer the note)."""
 
     def __init__(self, model: object):
         self.model = model
 
-    def __call__(self, frames: list[str], timeline: str, who: str = "") -> str | None:
+    def __call__(self, frames: list[str], timeline: str) -> str | None:
         from langchain_core.messages import HumanMessage, SystemMessage
 
         if not frames:
@@ -37,14 +38,21 @@ class VideoNarrator:
         content += [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f}}
                     for f in frames]
         try:
-            out = self.model.invoke([SystemMessage(content=PROMPT.format(who=who or "someone")),
-                                     HumanMessage(content=content)])
-        except Exception:  # noqa: BLE001 -- unavailable: the caller logs and retries
-            log.warning("video note: her model was unavailable", exc_info=True)
+            out = self.model.invoke([SystemMessage(content=PROMPT), HumanMessage(content=content)])
+            body = getattr(out, "content", None)
+            if isinstance(body, str):
+                text = body
+            elif isinstance(body, list):
+                parts = [b.get("text") for b in body if isinstance(b, dict) and b.get("type", "text") == "text"]
+                if any(not isinstance(p, str) for p in parts):
+                    raise ValueError("a text block without text")
+                text = " ".join(parts)
+            else:
+                raise ValueError(f"unexpected answer type {type(body).__name__}")
+        except Exception as err:  # noqa: BLE001 -- unavailable or malformed: the caller logs and retries
+            log.warning("video note: her model's answer was unavailable or malformed (%s)", type(err).__name__)
             return None
-        text = out.content if isinstance(out.content, str) else " ".join(
-            b.get("text", "") for b in out.content if isinstance(b, dict))
-        text = " ".join(str(text).split())
+        text = " ".join(text.split())
         if not text:
             log.warning("video note: her model returned no note")
             return None

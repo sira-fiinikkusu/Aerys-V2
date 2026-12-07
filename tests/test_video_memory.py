@@ -63,8 +63,8 @@ class Narrator:
     def __init__(self, *notes):
         self.notes, self.calls = list(notes) or [NOTE], []
 
-    def __call__(self, frames, timeline, who=""):
-        self.calls.append({"frames": frames, "timeline": timeline, "who": who})
+    def __call__(self, frames, timeline):
+        self.calls.append({"frames": frames, "timeline": timeline})
         return self.notes.pop(0) if len(self.notes) > 1 else self.notes[0]
 
 
@@ -148,7 +148,7 @@ def test_her_private_note_not_her_reply_is_what_gets_judged_and_kept(watched):
     n, j, w = Narrator(), Judge(), Writer()
     _arm(db, w, j, n)
     _run(look)
-    assert n.calls[0]["frames"] == [FRAME] * 9 and n.calls[0]["who"] == "Chris"
+    assert n.calls[0]["frames"] == [FRAME] * 9 and set(n.calls[0]) == {"frames", "timeline"}, "nothing else steers it"
     assert j.calls[0]["description"] == NOTE and j.calls[0]["frames"] == [FRAME] * 9
     assert _entry(db)["summary"] == NOTE
     (r,) = w.records
@@ -306,13 +306,15 @@ class Model:
 def test_the_note_writer_shows_her_model_every_frame_and_the_timeline():
     from aerys_v2.video_note import VideoNarrator
     m = Model()
-    assert VideoNarrator(m)([FRAME] * 9, "nearly silent", "Chris") == "The clip shows lights."
+    assert VideoNarrator(m)([FRAME] * 9, "nearly silent") == "The clip shows lights."
     system, human = m.calls[0]
-    assert "Chris sent you" in system.content and "nobody else reads it" in system.content
+    assert "someone sent you" in system.content and "nobody else reads it" in system.content
+    assert "{" not in system.content, "no caller text is ever formatted into her instructions"
     assert human.content[0]["text"].endswith("nearly silent") and sum(b["type"] == "image" for b in human.content) == 9
 
 
-@pytest.mark.parametrize("model", [Model(boom=True), Model(text="   ")])
+@pytest.mark.parametrize("model", [Model(boom=True), Model(text="   "), Model(text=[{"type": "text", "text": None}]),
+                                   Model(text=None), Model(text=[{"type": "text", "text": 5}])])
 def test_a_note_writer_that_fails_is_none(model):
     from aerys_v2.video_note import VideoNarrator
     assert VideoNarrator(model)([FRAME], "t") is None
@@ -597,3 +599,33 @@ def test_jev_sees_every_frame_of_a_full_look():
     c = Client()
     video_judge.VideoJudge(c)([FRAME] * 100, "t", NOTE)
     assert len(c.calls[0]["extra_body"]["assets"]) == 100
+
+
+def test_a_malformed_note_is_logged_and_retried_never_a_dead_worker(watched, monkeypatch, caplog):
+    """Codex vmem r6 #2: a model answer with a text block of None ended the worker with no retry and no log."""
+    from aerys_v2.video_note import VideoNarrator
+    db, look = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02,))
+
+    class Flip:
+        def __init__(self):
+            self.n = 0
+
+        def invoke(self, messages):
+            self.n += 1
+            body = [{"type": "text", "text": None}] if self.n == 1 else NOTE
+            return type("Out", (), {"content": body})()
+    _arm(db, Writer(), Judge(), VideoNarrator(Flip()))
+    _run(look)
+    import time
+    for _ in range(100):
+        if _entry(db)["summary"]:
+            break
+        time.sleep(0.02)
+    assert "malformed" in caplog.text and "trying again" in caplog.text and _entry(db)["summary"] == NOTE
+
+
+def test_the_library_keeps_the_timeline_without_the_reply_guidance(watched):
+    db, _ = watched
+    stored = _entry(db)["timeline"]
+    assert "Answer like a friend" not in stored and "nearly silent" in stored

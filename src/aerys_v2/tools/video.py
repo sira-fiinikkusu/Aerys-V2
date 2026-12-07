@@ -138,11 +138,11 @@ def _caller() -> str:
     return str(_identity().get("user_id") or "")
 
 
-#: The line a whole look adds when its library entry was written: always the answer's LAST text line, and the one-loop
-#: reads the record half of a watch only from that exact last line (never from anywhere in the timeline).
+#: The line a whole look adds when its library entry was written: always the answer's LAST text line.
 KEPT_LINE = "(Kept in your video library as clip {cid}: grab_still keeps a frame, recall_video brings it back later.)"
-#: The kept line exactly (fullmatch on the answer's last line), with the clip's id: the id the watch kept, carried to
-#: video_memory so it never has to find the clip again by its (mutable) link (Codex vmem r2 #3).
+#: The kept line exactly, with the clip's id. Its consumer is the one-loop's honesty receipt: service.ONE_LOOP_READ_AND_KEEP
+#: holds this same pattern (a test keeps them equal) and counts a watch's record half only when the answer's LAST line
+#: fullmatches it, so nothing said in the video can pass for it.
 KEPT_RE = r"\(Kept in your video library as clip ([0-9a-f]{16}): grab_still keeps a frame, recall_video brings it back later\.\)"
 
 
@@ -214,7 +214,8 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
                 try:
                     from aerys_v2.video_library import record_watch
                     record_watch(library, clip_id=cid, person_id=who, source="discord", link=target,
-                                 duration=float(look.get("duration") or 0), timeline=text)
+                                 duration=float(look.get("duration") or 0),
+                                 timeline=timeline(look, reply_guidance=False))   # what was seen/said, not advice to her
                     kept = True
                     text += "\n" + KEPT_LINE.format(cid=cid)
                 except Exception:
@@ -226,6 +227,7 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
                 from aerys_v2 import video_memory
                 video_memory.after_watch(clip_id=cid, frames=[f["jpeg"] for f in look.get("frames", [])],
                                          timeline=timeline(look, reply_guidance=False), identity=_identity())
+                # (the identity is for who and privacy downstream; the note writer sees only frames + timeline)
             except Exception:
                 log.warning("watch_video: the private note couldn't be started; not in memory", exc_info=True)
         blocks: list = [{"type": "text", "text": text}]

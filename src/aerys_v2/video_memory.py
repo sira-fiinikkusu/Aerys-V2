@@ -155,7 +155,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None) -> Non
                     else "note writer (no chat model)")
         return
     if note is None:
-        note = narrator(look["frames"], look["timeline"], str(identity.get("display_name") or ""))
+        note = narrator(look["frames"], look["timeline"])
         if note is None:
             _unavailable("her note-writing model", look, identity, seq, attempt, None)
             return
