@@ -764,7 +764,7 @@ def test_each_tool_is_sorted_by_what_it_does(name, args, kinds):
 
 #: Every tool half armed (fake values; nothing is reached while building).
 ARMED = dict(
-    anthropic_api_key="sk-test", action_loop="agent", ha_token="ha", ha_base_url="http://ha:8123",
+    anthropic_api_key="sk-test", action_loop="agent", eyes_url="http://forge:8397", eyes_token="k", ha_token="ha", ha_base_url="http://ha:8123",
     database_url="postgresql://x/aerys_v2", memories_database_url="postgresql://x/aerys", owner_person_id=OWNER,
     embeddings_api_key="e", tavily_api_key="t", firecrawl_api_key="f", discord_bot_token="d",
     kael_desk_url="http://desk", kael_desk_token="k", email_address="a@b.c", email_app_password="p",

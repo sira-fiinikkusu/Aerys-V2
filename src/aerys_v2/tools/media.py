@@ -96,6 +96,7 @@ def build_analyze_image_tool(
     api_key: str,
     base_url: str = OPENROUTER_BASE,
     client: httpx.Client | None = None,
+    watch_video: bool = False,
 ):
     """Close over the OpenRouter config and return the vision tool.
 
@@ -137,6 +138,9 @@ def build_analyze_image_tool(
         if video:
             # 12/06: a vision call on his video clip came back 400, and she read that as "I never saw your
             # lights", taking back what she HAD seen in the photo beside it. Say what it is instead.
+            if watch_video:      # #305: she can watch it herself
+                return ("That link is a video, not an image: watch it with watch_video (same link). This says nothing "
+                        "about images that loaded with his message: what you saw in those stands.")
             return ("That link is a video, not an image: you can't watch videos and no tool of yours can. "
                     "This says nothing about images that loaded with his message: what you saw in those stands. "
                     "Tell him you can't watch the video, and answer about what you can actually see.")
@@ -374,6 +378,7 @@ def build_media_tools(
     *,
     api_key: str,
     base_url: str = OPENROUTER_BASE,
+    watch_video: bool = False,
     vision_client: httpx.Client | None = None,
     doc_client: httpx.Client | None = None,
     transcript_fetcher: TranscriptFetcher | None = None,
@@ -387,7 +392,7 @@ def build_media_tools(
     don't exist, same as ha_token gating the home_control stack.
     """
     return [
-        build_analyze_image_tool(api_key=api_key, base_url=base_url, client=vision_client),
+        build_analyze_image_tool(api_key=api_key, base_url=base_url, client=vision_client, watch_video=watch_video),
         build_read_document_tool(client=doc_client),
         build_youtube_summary_tool(
             api_key=api_key,

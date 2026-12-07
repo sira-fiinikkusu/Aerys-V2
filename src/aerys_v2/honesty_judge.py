@@ -262,6 +262,10 @@ WORDS = {
     "analyze_image": lambda a: "looked at an image",
     "youtube_summary": lambda a: "read a YouTube video's transcript",
     "read_vault_note": lambda a: f"read his note '{_a(a, 'path')}' in full (part {_a(a, 'part') or 1})",
+    # #305: she watched it herself (frames she saw, what was said); a zoom says which part
+    "watch_video": lambda a: ("watched a video he sent (its frames and what was said)"
+                              + (f" from {_a(a, 'start') or 'the start'} to {_a(a, 'end') or 'the end'}"
+                                 if _a(a, "start") or _a(a, "end") else "")),
 }
 #: Calls that do nothing to report (no_action only words her answer).
 SILENT = frozenset({"no_action"})

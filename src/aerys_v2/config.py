@@ -867,6 +867,10 @@ class Settings(BaseSettings):
     # D84 widened (owner 12/05 18:25/18:31): the surfaces where search_vault joins her MAIN graph, for him only
     # (vault_reach.py), e.g. "discord_dm,telegram_dm,voice". Empty = off. Needs vault_query_url + token too.
     vault_search_channels: str = ""
+    # #305 (owner 12/06 20:46-20:55): her video watching. aerys-eyes on the forge (Sea LXC 202) and its key. Both set =
+    # watch_video exists on the action path; unset = she can't watch videos and says so (images.VIDEO_NOTE).
+    eyes_url: str = ""
+    eyes_token: SecretStr | None = None
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
