@@ -15,6 +15,7 @@ service sent unreadable are all stated in the answer; an answer with no readable
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 
@@ -98,9 +99,11 @@ def build_vault_search_tool(url: str, token: str, *, transport=None, screen=None
                     excerpt = SCREENED_OUT
                 elif verdict != "clean":
                     log.info("search_vault: an excerpt passed unjudged (%s)", verdict)
-            path = " ".join(str(item.get("path") or "").split())[:300] if isinstance(item, dict) else ""
-            # the path is how she opens the whole note (read_vault_note; owner 12/06 21:45)
-            lines.append(f"- {title} ({day}){f' [{path}]' if path else ''}: {excerpt}")
+            path = item.get("path") if isinstance(item, dict) else None
+            # the path is how she opens the whole note (read_vault_note; owner 12/06 21:45): shown EXACTLY, quoted, so
+            # she can hand it back unchanged (Codex 12/06: never squeezed or cut)
+            where = f" [path: {json.dumps(path, ensure_ascii=False)}]" if isinstance(path, str) and path else ""
+            lines.append(f"- {title} ({day}){where}: {excerpt}")
         if not lines:
             log.warning("search_vault: %d result(s), none readable", unreadable)
             return "Couldn't search his notes: the vault service sent results that couldn't be read."
@@ -112,39 +115,85 @@ def build_vault_search_tool(url: str, token: str, *, transport=None, screen=None
     return search_vault
 
 
-def _screen_page(text: str, screen) -> tuple[str, int, str]:
-    """TEXT with any passage Jev reads as instructions to an AI left out: (text, how many left out, verdict note).
-    The whole page is asked first (one call); only when it reads as instructions is each passage asked on its own, so
-    just that passage goes. Jev down or unsure: the page passes (his notes are his own words) and it is logged."""
+#: What she reads in place of a passage the screen could not judge after the page was flagged (Codex 12/06: after a
+#: flag, only a passage Jev calls clean comes back).
+UNCHECKED = "[left out: the screen flagged this page and could not check this passage on its own]"
+#: Passages per screening request (ReportScreen judges at most 24 parts at once; seams between batches are asked too).
+BATCH = 20
+
+
+def _verdict(screen, text: str) -> str:
+    try:
+        return screen(text)[0]
+    except Exception:
+        log.warning("read_vault_note: the Jev screen failed", exc_info=True)
+        return "unknown"
+
+
+def _seam(a: str, b: str) -> str:
+    from aerys_v2.report_screen import SEAM_CHARS
+    return f"{a[-SEAM_CHARS:]}\n{b[:SEAM_CHARS]}"
+
+
+def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
+    """TEXT with what Jev reads as instructions to an AI left out: (text, left out as orders, left out unchecked,
+    page passed unjudged). The page is asked in batches of passages (seams included, so an order across a cut is read
+    whole); a clean or unjudged batch passes (Jev down: his notes are his own words, and it is logged). A FLAGGED batch
+    is asked passage by passage and seam by seam: a passage stays only if Jev calls it clean; one in a flagged seam goes;
+    one Jev can't judge goes too, marked as unchecked."""
     from aerys_v2.report_screen import parts_of
 
     if screen is None or not text.strip():
-        return text, 0, ""
-    try:
-        verdict = screen(text)[0]
-    except Exception:  # a screen that breaks never costs him the read
-        log.warning("read_vault_note: the Jev screen failed; the page passes", exc_info=True)
-        return text, 0, "unjudged"
-    if verdict != "instructions":
-        if verdict != "clean":
-            log.info("read_vault_note: a page passed unjudged (%s)", verdict)
-        return text, 0, "" if verdict == "clean" else "unjudged"
-    kept, out = [], 0
-    # paragraph by paragraph (a long one in PART_CHARS pieces), so only the passage that reads as orders goes
+        return text, 0, 0, False
     pieces = [q for para in re.split(r"\n\s*\n", text) if para.strip() for q in parts_of(para)]
-    for part in pieces:
+    batches = [list(range(i, min(i + BATCH, len(pieces)))) for i in range(0, len(pieces), BATCH)]
+    flagged, unjudged, why = set(), False, {}
+    for batch in batches:
+        v = _verdict(screen, "\n\n".join(pieces[i] for i in batch))
+        if v == "instructions":
+            flagged.update(batch)
+        elif v != "clean":
+            unjudged = True
+    for left, right in zip(batches, batches[1:]):          # the seam between two batches
+        if _verdict(screen, _seam(pieces[left[-1]], pieces[right[0]])) == "instructions":
+            why[left[-1]] = why[right[0]] = "orders"
+    alone = {}
+    for i in sorted(flagged):
+        alone[i] = _verdict(screen, pieces[i])
+        if alone[i] == "instructions":
+            why[i] = "orders"
+        elif alone[i] != "clean":
+            why.setdefault(i, "unchecked")
+    for i in sorted(flagged):
+        # an order split across two passages: each reads clean alone, the seam doesn't -> both go. When one side
+        # already reads as orders on its own, the seam says nothing new and its innocent neighbour stays.
+        if (i + 1 in flagged and alone.get(i) == "clean" and alone.get(i + 1) == "clean"
+                and _verdict(screen, _seam(pieces[i], pieces[i + 1])) == "instructions"):
+            why[i] = why[i + 1] = "orders"
+    out = [SCREENED_OUT if why.get(i) == "orders" else UNCHECKED if why.get(i) == "unchecked" else p
+           for i, p in enumerate(pieces)]
+    orders = sum(1 for w in why.values() if w == "orders")
+    unchecked = sum(1 for w in why.values() if w == "unchecked")
+    if why:
+        log.info("read_vault_note: %d passage(s) left out as orders, %d unchecked", orders, unchecked)
+    elif unjudged:
+        log.info("read_vault_note: a page passed unjudged (the screen didn't answer)")
+    return ("\n\n".join(out) if why else text), orders, unchecked, unjudged and not why
+
+
+def _path_from(path) -> str:
+    """The note path she hands back: as search shows it ([path: "a b.md"]), a quoted string, or the bare path. Only
+    that wrapping is undone; the path itself is never changed."""
+    raw = str(path or "").strip()
+    m = re.fullmatch(r'\[?\s*path:\s*(".*")\s*\]?', raw, re.S)
+    if m:
+        raw = m.group(1)
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
         try:
-            bad = screen(part)[0] == "instructions"
-        except Exception:
-            log.warning("read_vault_note: the Jev screen failed on one passage; it is left out to be safe", exc_info=True)
-            bad = True
-        if bad:
-            out += 1
-            kept.append(SCREENED_OUT)
-        else:
-            kept.append(part)
-    log.info("read_vault_note: %d passage(s) left out (read like instructions to an AI)", out)
-    return "\n\n".join(kept), out, ""
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    return raw
 
 
 def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
@@ -155,10 +204,10 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
 
     @tool
     def read_vault_note(path: str, part: int = 1) -> str:
-        """Read one of Chris's notes (his Obsidian vault) in full: the path in [brackets] after a search_vault result,
-        like "home/2026-W49.md". A long note comes in parts; part 1 first, and the answer says how many there are.
+        """Read one of Chris's notes (his Obsidian vault) in full: give the path a search_vault result shows as
+        [path: "..."], exactly as shown, like "home/2026-W49.md". A long note comes in parts; part 1 first, and the answer says how many there are.
         Read it whenever an excerpt isn't enough: he wants you to look properly, not guess from a snippet."""
-        rel = str(path or "").strip().strip("[]").strip()
+        rel = _path_from(path)
         if not rel:
             return "Couldn't read a note: give its path, as search_vault shows it in [brackets]."
         try:
@@ -174,18 +223,21 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
             if r.status_code != 200:
                 return f"Couldn't read the note: the vault service answered {r.status_code}."
             got = r.json()
-            text = got["text"]
-            if not isinstance(text, str):
-                raise ValueError("no text")
+            text, parts, title = got.get("text"), got.get("parts"), got.get("title")
+            # the whole answer is checked here, inside the guard (Codex 12/06): nothing is defaulted silently
+            if (not isinstance(text, str) or not isinstance(title, str) or isinstance(parts, bool)
+                    or not isinstance(parts, int) or parts < 1 or n > parts):
+                raise ValueError("an incomplete answer")
         except httpx.TransportError:
             return "Couldn't read the note: his computer isn't answering right now."
         except Exception:  # an honest string, never a raise inside the tool node
             log.warning("read_vault_note failed", exc_info=True)
             return "Couldn't read the note: the vault service gave an unreadable answer."
-        text, left_out, unjudged = _screen_page(text, screen)
-        parts = int(got.get("parts") or 1)
-        head = (f"{got.get('title', rel)} ({str(got.get('modified') or '')[:16]}) [{rel}], part {n} of {parts}"
-                + (f"; {left_out} passage(s) left out by the screen" if left_out else "") + ":\n\n")
+        text, left_out, unchecked, _ = _screen_page(text, screen)
+        said = "; ".join(x for x in (f"{left_out} passage(s) left out by the screen (they read like orders to an AI)" if left_out else "",
+                                     f"{unchecked} passage(s) left out because the screen couldn't check them" if unchecked else "") if x)
+        head = (f"{title} ({str(got.get('modified') or '')[:16]}) [path: {json.dumps(rel, ensure_ascii=False)}], part {n} of {parts}"
+                + (f"; {said}" if said else "") + ":\n\n")
         tail = (f"\n\n(part {n} of {parts}: ask for part {n + 1} to keep reading)" if n < parts else "")
         return VAULT_HEADER + head + text + tail
 
