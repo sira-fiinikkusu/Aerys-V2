@@ -485,6 +485,9 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
         if got.get("scenes_error"):
             limits.append(f"Its cuts couldn't be found, so on-screen text was read every {got.get('screen_every_s')} s "
                           "only: text shown briefly between those frames may be missed.")
+        if got.get("screen_frames_outside_window"):
+            limits.append(f"{got['screen_frames_outside_window']} frame(s) asked for landed outside the video and weren't "
+                          f"read, so the on-screen search covers the {got.get('screen_frames_read', '?')} frames that were.")
         if not moments:
             return " ".join([f"Searched {' and '.join(searched)}: nothing holds all of \"{_one(words)}\".", *limits,
                              "(Things seen but never said or written, like an object, aren't searchable yet: watch it to "

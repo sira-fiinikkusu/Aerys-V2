@@ -121,3 +121,11 @@ def test_an_unsearchable_transcript_is_never_a_confident_nothing():
         {"url": VIDEO, "words": "porch"})
     assert out.startswith("Searched what's shown on screen: nothing holds all of \"porch\".")
     assert "What's said couldn't be searched (whisper was unreachable)." in out and "what's said and" not in out
+
+
+def test_a_search_over_fewer_frames_than_asked_says_so():
+    f = Forge(find={"moments": [], "speech_searched": True, "screen_frames_read": 6, "screen_frames_outside_window": 4,
+                    "screen_every_s": 2})
+    out = build_find_in_video_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke(
+        {"url": VIDEO, "words": "porch"})
+    assert "4 frame(s) asked for landed outside the video" in out and "covers the 6 frames that were" in out
