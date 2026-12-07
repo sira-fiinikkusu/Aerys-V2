@@ -212,18 +212,23 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
                 parts.append(f"<called tool {tc['name']} with {json.dumps(tc.get('args', {}), sort_keys=True)}>")
             lines.append("Aerys: " + " ".join(parts))
     # The model takes at most MODEL_MAX_PICTURES pictures in one request (Anthropic vision docs; Codex 12/06: count
-    # across the whole request, not per look). Over it, the EARLIEST tool pictures (an earlier look's frames) give way,
-    # and their result line says so; his own photos are never the ones left out.
+    # across the whole request, not per look). Over it, the EARLIEST tool pictures (an earlier look's frames) give way
+    # first, then the earliest of his own; every line that lost pictures says exactly which, so nothing that remains in
+    # the text claims a picture she no longer has.
     total = sum(len(v) for v in images.values())
-    tool_lines = sorted(i for i in images if lines[i].startswith("[Tool result "))
-    for i in tool_lines:
+    order = sorted(i for i in images if lines[i].startswith("[Tool result ")) + sorted(
+        i for i in images if not lines[i].startswith("[Tool result "))
+    for i in order:
         if total <= MODEL_MAX_PICTURES:
             break
         drop = min(len(images[i]), total - MODEL_MAX_PICTURES)
+        kept = len(images[i]) - drop
         images[i] = images[i][drop:]
         total -= drop
-        lines[i] += (f"\n[{drop} of this result's pictures were left out of this request (the model takes at most "
-                     f"{MODEL_MAX_PICTURES} at once): you have not seen those]")
+        which = (f"pictures 1-{drop} of this result" if lines[i].startswith("[Tool result ") else f"{drop} of his pictures here")
+        lines[i] += (f"\n[{which} were left out of this request (the model takes at most {MODEL_MAX_PICTURES} pictures at "
+                     f"once): you have NOT seen them"
+                     + (f"; the {kept} picture(s) that follow are the last {kept} of them]" if kept else "]"))
         if not images[i]:
             del images[i]
     head = ("[System instructions]\n" + "\n\n".join(system_parts) + "\n\n") if system_parts else ""
