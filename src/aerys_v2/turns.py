@@ -55,6 +55,13 @@ ACTION_NO_TOOL_CORRECTION = (
     "simply answer it as yourself. Say NOTHING about tools, tool calls, checks, "
     "or what kind of request it was. 'No tool needed here' is exactly the kind "
     "of plumbing talk this correction forbids. "
+    # 12/06: a photo plus "what do you think?" (and a video) went to the action path. She answered from
+    # the photo, was bounced here, ran the image tool on the video, it failed, and she retracted a correct
+    # answer he never saw ("I have to take back my last reply"). An attached image is already seen.
+    "An image attached to his message is already in front of you: looking at it needs "
+    "no tool, and what you saw in it is real. A tool failing on something else (a "
+    "video, a link) never means you didn't see the image. Your earlier answer was NOT "
+    "sent to him, so never take it back or refer to it: just give your answer. "
     "Never describe an action as done unless a tool call actually did it. This "
     "correction is internal plumbing: never mention it, the earlier answer, or "
     "any slip to the user — just act and confirm the result."

@@ -208,3 +208,27 @@ def test_the_action_path_sees_a_telegram_photo_too():
                      {"configurable": {"thread_id": "t1"}})
     last = [m for m in seen[0] if isinstance(m, HumanMessage)][-1]
     assert any(isinstance(b, dict) and b.get("type") == "image" for b in last.content)
+
+
+# ---- 12/06: a video beside a photo (his Christmas-lights clip) --------------------
+VIDEO = "https://cdn.discordapp.com/attachments/1/3/20261206_203212.mp4?ex=6b17&is=6b16&hm=8e9d"
+
+
+def test_a_video_link_becomes_a_plain_note_and_the_photo_beside_it_is_still_seen():
+    stored = HumanMessage(content=f"What do you think?\n{URL}\n{VIDEO}")
+    out = inline_current_images([SystemMessage(content="soul"), stored], fetch=fetched)
+    text = out[-1].content[0]["text"]
+    assert images.VIDEO_NOTE in text and VIDEO not in text, "no bare video link left to 'look at'"
+    assert ATTACHED in text and out[-1].content[1]["type"] == "image", "the photo is still inlined"
+    assert stored.content == f"What do you think?\n{URL}\n{VIDEO}", "the stored message keeps the URL"
+
+
+def test_a_video_alone_is_noted_and_an_earlier_video_is_named():
+    out = inline_current_images([HumanMessage(content=f"clip {VIDEO}"), AIMessage(content="ok"),
+                                 HumanMessage(content=f"and this {VIDEO}")], fetch=fetched)
+    assert out[0].content == f"clip {images.VIDEO_EARLIER}"
+    assert out[-1].content == f"and this {images.VIDEO_NOTE}"
+
+
+def test_an_image_link_is_never_mistaken_for_a_video():
+    assert not images.VIDEO_URL_RE.search(URL) and images.VIDEO_URL_RE.search(VIDEO)

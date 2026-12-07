@@ -28,6 +28,7 @@ import logging
 from io import BytesIO
 from typing import Callable
 
+import re
 import httpx
 from langchain_core.tools import tool
 
@@ -90,6 +91,10 @@ def _default_transcript_fetcher(video_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: A video by its file type (any host; the query string may follow). See analyze_image.
+VIDEO_LINK_RE = re.compile(r"\.(?:mp4|mov|webm|mkv|m4v|avi)(?:[?#]|$)", re.IGNORECASE)
+
+
 def build_analyze_image_tool(
     *,
     api_key: str,
@@ -128,6 +133,12 @@ def build_analyze_image_tool(
         target = url.strip() if isinstance(url, str) else ""
         if not target:
             return "analyze_image needs an image URL — there is nothing to look at."
+        if VIDEO_LINK_RE.search(target):
+            # 12/06: a vision call on his video clip came back 400, and she read that as "I never saw your
+            # lights", taking back what she HAD seen in the photo beside it. Say what it is instead.
+            return ("That link is a video, not an image: you can't watch videos and no tool of yours can. "
+                    "Nothing is wrong with any image attached to your turn; what you saw in it stands. "
+                    "Tell him you can't watch the video, and answer about what you can see.")
 
         # build_vision_body passes the URL through VERBATIM (contract 3) and
         # promotes an empty question to the default describe prompt.

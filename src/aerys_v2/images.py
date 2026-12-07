@@ -39,6 +39,17 @@ MAX_BYTES = 5 * 1024 * 1024          # the API's per-image limit
 FETCH_TIMEOUT_S = 10.0
 ATTACHED = "[image attached]"
 EARLIER = "[an image shared earlier]"
+#: A Discord CDN VIDEO (12/06: his Christmas-lights clip). Nothing she has can watch a video, but its bare
+#: link read to her as "something to look at": on an action turn she ran analyze_image on it, the vision call
+#: refused it, and she took that failure for "I never saw your lights" and took back what she HAD seen in the
+#: photo beside it. At the model boundary the link becomes a plain note (the stored message keeps the URL).
+VIDEO_URL_RE = re.compile(
+    r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/\S+?\.(?:mp4|mov|webm|mkv|m4v|avi)(?:\?\S*)?",
+    re.IGNORECASE,
+)
+VIDEO_NOTE = ("[a video was attached: you can't watch videos and no tool of yours can open one; any image "
+              "attached beside it you CAN see]")
+VIDEO_EARLIER = "[a video shared earlier]"
 NOT_LOADED = "[an image was attached but didn't load]"
 #: A Telegram photo in the stored text (2026-09-29). Never its URL: a Telegram file URL
 #: carries the bot token. The gateway downloads the bytes and hands them to THIS turn
@@ -132,6 +143,17 @@ def _texts(content) -> list[str]:
     return [block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"]
 
 
+def _replace_videos(content, note: str):
+    """CONTENT with every CDN video link in its text replaced by NOTE; other blocks untouched."""
+    if isinstance(content, str):
+        return VIDEO_URL_RE.sub(note, content)
+    return [
+        {**block, "text": VIDEO_URL_RE.sub(note, block.get("text", ""))}
+        if isinstance(block, dict) and block.get("type") == "text" else block
+        for block in content
+    ]
+
+
 def _replace_urls(content, replacement: Callable[[re.Match], str]):
     """CONTENT with every CDN image URL in its text replaced; other blocks untouched."""
     if isinstance(content, str):
@@ -151,6 +173,9 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
     if last is None:
         return prompt
     out = list(prompt)
+    for i in range(last + 1):          # videos first: a plain note, never a link to "look at" (see VIDEO_NOTE)
+        if isinstance(out[i], HumanMessage) and any(VIDEO_URL_RE.search(t) for t in _texts(out[i].content)):
+            out[i] = out[i].model_copy(update={"content": _replace_videos(out[i].content, VIDEO_NOTE if i == last else VIDEO_EARLIER)})
     for i in range(last):
         if isinstance(out[i], HumanMessage) and any(carries_image(t) for t in _texts(out[i].content)):
             content = _replace_urls(out[i].content, lambda _m: EARLIER)

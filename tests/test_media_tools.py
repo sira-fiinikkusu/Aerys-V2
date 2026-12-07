@@ -397,3 +397,18 @@ def test_the_image_tool_never_tells_her_she_cannot_see():
     text = tool.description
     assert 'ZERO visual capability' not in text and 'cannot see images' not in text
     assert 'already attached to your turn' in text and "never say you can't see an image" in text
+
+
+def test_analyze_image_on_a_video_says_so_without_a_vision_call():
+    """12/06: the vision call refused his .mp4 and she took the failure for 'I never saw your lights'."""
+    openrouter = FakeOpenRouter()
+    out = make_vision(openrouter).invoke({"url": "https://cdn.discordapp.com/attachments/1/3/clip.mp4?ex=1&is=2&hm=3"})
+    assert openrouter.requests == [], "no vision call for a video"
+    assert "video, not an image" in out and "what you saw in it stands" in out
+    assert make_vision(FakeOpenRouter()).invoke({"url": "https://example.com/a.MOV"}).startswith("That link is a video")
+
+
+def test_an_image_url_with_mp4_in_its_query_is_still_an_image():
+    openrouter = FakeOpenRouter()
+    make_vision(openrouter).invoke({"url": "https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4z"})
+    assert len(openrouter.requests) == 1
