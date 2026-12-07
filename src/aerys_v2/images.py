@@ -51,12 +51,19 @@ VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi")
 
 
 def is_video_url(url: str) -> bool:
-    """True when URL's path (not its query or fragment) ends in a video extension."""
+    """True when URL's path (not its query or fragment) ends in a video extension.
+    A URL that can't be parsed raises ValueError: callers decide out loud (Codex 12/06: never a silent "not a video")."""
+    return urlsplit(url.strip()).path.lower().endswith(VIDEO_EXTENSIONS)
+
+
+def _video_or_keep(link: str, note: str) -> str:
+    """The boundary's decision for one CDN link: a video becomes NOTE; an image stays; a link that can't be parsed
+    stays as it is and is logged (the image path then fetches or marks it, as for any link)."""
     try:
-        path = urlsplit(url.strip()).path.lower()
-    except ValueError:
-        return False
-    return path.endswith(VIDEO_EXTENSIONS)
+        return note if is_video_url(link) else link
+    except ValueError as e:
+        log.warning("images: a CDN link could not be parsed, left as it is (%s): %.120s", e, link)
+        return link
 
 
 VIDEO_NOTE = ("[a video was attached: you can't watch videos and no tool of yours can open one. An image attached "
@@ -159,7 +166,7 @@ def _replace_videos(content, note: str):
     """CONTENT with every CDN video link in its text replaced by NOTE (the whole link, query and fragment too);
     image links and other blocks untouched."""
     def sub(text):
-        return CDN_URL_RE.sub(lambda m: note if is_video_url(m.group(0)) else m.group(0), text)
+        return CDN_URL_RE.sub(lambda m: _video_or_keep(m.group(0), note), text)
     if isinstance(content, str):
         return sub(content)
     return [
@@ -189,7 +196,7 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
         return prompt
     out = list(prompt)
     for i in range(last + 1):          # videos first: a plain note, never a link to "look at" (see VIDEO_NOTE)
-        if isinstance(out[i], HumanMessage) and any(is_video_url(m.group(0)) for t in _texts(out[i].content) for m in CDN_URL_RE.finditer(t)):
+        if isinstance(out[i], HumanMessage) and any(_video_or_keep(m.group(0), VIDEO_NOTE) == VIDEO_NOTE for t in _texts(out[i].content) for m in CDN_URL_RE.finditer(t)):
             out[i] = out[i].model_copy(update={"content": _replace_videos(out[i].content, VIDEO_NOTE if i == last else VIDEO_EARLIER)})
     for i in range(last):
         if isinstance(out[i], HumanMessage) and any(carries_image(t) for t in _texts(out[i].content)):

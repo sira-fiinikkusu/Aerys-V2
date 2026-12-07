@@ -416,3 +416,10 @@ def test_an_image_url_with_mp4_in_its_name_or_query_is_still_an_image():
         openrouter = FakeOpenRouter()
         make_vision(openrouter).invoke({"url": url})
         assert len(openrouter.requests) == 1, url
+
+
+def test_analyze_image_refuses_a_link_it_cannot_parse_without_a_vision_call():
+    """Codex 12/06 r2: a malformed URL is said so, never treated as an ordinary image."""
+    openrouter = FakeOpenRouter()
+    out = make_vision(openrouter).invoke({"url": "https://[invalid]/clip.mp4"})
+    assert openrouter.requests == [] and "can't be read as a URL" in out

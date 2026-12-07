@@ -129,7 +129,12 @@ def build_analyze_image_tool(
         target = url.strip() if isinstance(url, str) else ""
         if not target:
             return "analyze_image needs an image URL — there is nothing to look at."
-        if is_video_url(target):
+        try:
+            video = is_video_url(target)
+        except ValueError as e:
+            # Codex 12/06: a link that can't be parsed is said so, never sent on as if it were an image
+            return f"That link can't be read as a URL ({e}), so there is nothing to look at. Ask him to send it again."
+        if video:
             # 12/06: a vision call on his video clip came back 400, and she read that as "I never saw your
             # lights", taking back what she HAD seen in the photo beside it. Say what it is instead.
             return ("That link is a video, not an image: you can't watch videos and no tool of yours can. "

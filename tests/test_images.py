@@ -258,3 +258,17 @@ def test_a_photo_that_did_not_load_is_still_named_as_not_loaded_beside_a_video()
     out = inline_current_images([HumanMessage(content=f"{URL}\n{VIDEO}")], fetch=lambda url: None)
     text = out[-1].content if isinstance(out[-1].content, str) else out[-1].content[0]["text"]
     assert NOT_LOADED in text and images.VIDEO_NOTE in text and "that loaded" in images.VIDEO_NOTE
+
+
+def test_a_cdn_link_that_cannot_be_parsed_is_left_as_it_is_and_logged(caplog, monkeypatch):
+    """Codex 12/06 r2: a parse failure is never a silent "not a video": the link stays and a warning is logged."""
+    import pytest
+    with pytest.raises(ValueError):
+        images.is_video_url("https://[invalid]/clip.mp4")
+    def broken(url):
+        raise ValueError("unparseable")
+    monkeypatch.setattr(images, "is_video_url", broken)
+    with caplog.at_level("WARNING"):
+        out = images._replace_videos(f"see {VIDEO}", images.VIDEO_NOTE)
+    assert out == f"see {VIDEO}"
+    assert any("could not be parsed" in r.getMessage() for r in caplog.records)
