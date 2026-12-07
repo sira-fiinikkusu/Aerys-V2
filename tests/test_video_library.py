@@ -410,12 +410,19 @@ def test_the_tool_refuses_a_bad_page(owner, bad):
     assert recall.invoke({"words": "x", "page": bad}).startswith("Couldn't search your video library: page")
 
 
-def test_a_fractional_page_is_refused_by_the_tools_own_schema(owner):
+@pytest.mark.parametrize("field", ["page", "stills_page"])
+@pytest.mark.parametrize("bad", [True, False, 1.9, 2.0, "2"])
+def test_the_tools_schema_refuses_a_non_integer_page_and_never_reaches_the_library(owner, field, bad):
+    """Codex library r3 #1: pydantic must not turn true into page 1 (or 1.9/"2" into anything) before the body runs."""
     import pydantic
-    _, _, recall = _tools(FakeDB(), FakeForge())
+    calls = []
+    db = FakeDB()
+
+    def connect():
+        calls.append(1)
+        return db.connect()
+    recall = build_recall_video_tool(library=connect)
     with pytest.raises(pydantic.ValidationError):
-        recall.invoke({"words": "x", "page": 1.9})
-    assert video_mod._whole_number(None) == 1 and video_mod._whole_number(2) == 2
-    for bad in (1.9, True):
-        with pytest.raises(ValueError):
-            video_mod._whole_number(bad)
+        recall.invoke({"words": "x", field: bad})
+    assert calls == []
+    assert recall.args_schema.model_json_schema()["properties"][field]["type"] == "integer"

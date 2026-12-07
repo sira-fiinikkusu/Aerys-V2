@@ -14,6 +14,7 @@ import logging
 import re
 
 import httpx
+from pydantic import BaseModel, Field, StrictInt
 from langchain_core.tools import tool
 
 log = logging.getLogger(__name__)
@@ -270,6 +271,14 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
     return grab_still
 
 
+class RecallArgs(BaseModel):
+    """recall_video's arguments, strict (Codex library r3 #1): a page is a whole number exactly; true, 1.9 or "2" are
+    refused at the schema, never turned into page 1."""
+    words: str = Field(description='a few words about the video ("christmas lights", "the dog"); every word must match')
+    page: StrictInt = Field(1, description="which page of matching videos, from 1")
+    stills_page: StrictInt = Field(1, description="which page of each video's kept stills, from 1")
+
+
 def _whole_number(value) -> int:
     """A page number as given: 1 when left out, else a whole number exactly (1.9 is refused, never read as 1)."""
     if value is None:
@@ -284,7 +293,7 @@ def build_recall_video_tool(*, library):
     stills she kept, as pictures, so she sees them again. Only the caller's own videos (kept per person, like memory).
     Paged, never cut: every entry and every still can be reached by asking for the next page."""
 
-    @tool("recall_video")
+    @tool("recall_video", args_schema=RecallArgs)
     def recall_video(words: str, page: int = 1, stills_page: int = 1) -> list | str:
         """Bring back a video you watched before: a few words about it ("christmas lights", "the dog"); every word
         must match. You get its timeline and the stills you kept, to look at again. Only videos this person sent you.
