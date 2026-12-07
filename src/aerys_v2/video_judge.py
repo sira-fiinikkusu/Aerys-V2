@@ -21,11 +21,9 @@ MODEL = "jev-1.14.0"
 #: Off the turn (after her reply), so it can take longer than the in-turn judges; pictures make it slower.
 TIMEOUT_S = 15.0
 YES = 0.7
-#: Frames shown to Jev, spread evenly across the look (each side 280..1568 px: TypeSafe's limits, never resized for
-#: us). This bounds the JUDGE's request, not her: she watches every frame she asked for. Six spread frames judged all
-#: six real-Jev test cases right (12/07, ~1 s); every received frame is still checked to be a readable JPEG first,
-#: and how many were shown of how many is logged.
-MAX_FRAMES = 6
+#: Jev is shown EVERY frame she saw (Codex vmem r4: no cap of ours on the evidence for her memory; a look holds at
+#: most 100 frames, the model's own limit). Real Jev took 48 and 100 frames and judged right in under a second.
+#: Each side 280..1568 px (TypeSafe's limits, never resized for us): frames outside are left out, and logged.
 MIN_SIDE, MAX_SIDE = 280, 1568
 #: The longest text Jev is shown WHOLE. Longer is refused, never cut: the judge must see every word it approves
 #: (Codex vmem r2 #1). Her description and her earlier words, and the timeline it is judged against.
@@ -115,13 +113,6 @@ def fit_frame(b64: str) -> str | None:
     return b64
 
 
-def spread(frames: list[str], n: int = MAX_FRAMES) -> list[str]:
-    if len(frames) <= n:
-        return list(frames)
-    step = (len(frames) - 1) / (n - 1)
-    return [frames[round(i * step)] for i in range(n)]
-
-
 class VideoJudge:
     """judge(frames_b64, timeline, description, earlier=None) -> Verdict | None (None: unavailable; change nothing)."""
 
@@ -146,9 +137,7 @@ class VideoJudge:
         if len(usable) < len(fitted):
             log.info("video judge: %d of %d frames left out (outside %d..%d px)", len(fitted) - len(usable),
                      len(fitted), MIN_SIDE, MAX_SIDE)
-        shown = spread(usable)
-        if len(shown) < len(usable):
-            log.info("video judge: showing %d of %d frames, spread evenly across the look", len(shown), len(usable))
+        shown = usable
         if not shown:
             log.warning("video judge: no frame within Jev's size limits; not judged, nothing changes")
             return None

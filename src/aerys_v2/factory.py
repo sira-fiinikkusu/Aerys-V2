@@ -34,6 +34,7 @@ from aerys_v2.history import prompt_with_context, window_messages
 from aerys_v2.router import DEFAULT_TIER, HANDOFF_MARKER, normalize_tier
 from aerys_v2.state import ChatState, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import channel_enum
+from aerys_v2.workers.extraction import VIDEO_KEY_PREFIX
 from contextlib import ExitStack, contextmanager
 
 log = logging.getLogger(__name__)
@@ -1290,7 +1291,7 @@ def recall_tools_for(settings: Settings) -> list:
 
 
 #: The only keys a writer record may ask to supersede (video_memory.py: one memory per person and watched video).
-from aerys_v2.workers.extraction import VIDEO_KEY_PREFIX as SUPERSEDE_KEY_PREFIX  # noqa: E402  (reserved in triage)
+SUPERSEDE_KEY_PREFIX = VIDEO_KEY_PREFIX   # reserved for the video library in triage_memory
 #: Any live row under the key that the video library did NOT write (then a supersede writes nothing).
 SUPERSEDE_FOREIGN_SQL = """\
 SELECT id FROM memories

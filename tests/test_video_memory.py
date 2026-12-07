@@ -281,7 +281,7 @@ def test_the_judge_sends_the_frames_as_pictures_and_asks_the_later_questions_onl
     call = c.calls[0]
     assert v.keep and set(call["questions"]) == {"describes", "accurate"}
     assert call["extra_headers"] == {"TypeSafe-Danger-Zone-Images": "true"}
-    assert len(call["extra_body"]["assets"]) == video_judge.MAX_FRAMES and call["state"]["frame_1"] == "frame-1"
+    assert len(call["extra_body"]["assets"]) == 9 and call["state"]["frame_9"] == "frame-9", "every frame she saw"
     video_judge.VideoJudge(c)([FRAME], "timeline", REPLY, earlier="before")
     assert set(c.calls[1]["questions"]) == {"describes", "accurate", "more_accurate", "as_detailed"}
 
@@ -307,7 +307,6 @@ def test_frames_outside_typesafes_limits_are_left_out_never_resized():
     assert video_judge.fit_frame(_jpeg(512, 219)) is None and video_judge.fit_frame(_jpeg(2000, 1200)) is None
     assert video_judge.fit_frame("not base64!") == video_judge.MALFORMED
     assert video_judge.fit_frame(base64.b64encode(b"png").decode()) == video_judge.MALFORMED
-    assert video_judge.spread(list(range(20))) == [0, 4, 8, 11, 15, 19]
     c = Client()
     assert video_judge.VideoJudge(c)([_jpeg(512, 219)], "t", REPLY) is None and c.calls == [], "no picture, no judge"
 
@@ -540,13 +539,10 @@ def test_a_malformed_frame_anywhere_stops_the_judgement_before_sampling(caplog):
     bad = base64.b64encode(b"not a jpeg").decode()
     frames = [FRAME] * 9
     frames[1] = bad
-    assert video_judge.spread(list(range(9)))[1] != 1, "the sample really would have skipped it"
     assert video_judge.VideoJudge(c)(frames, "t", REPLY) is None and c.calls == []
 
 
-def test_sampling_is_logged(caplog):
-    import logging
-    caplog.set_level(logging.INFO, logger="aerys_v2.video_judge")
+def test_jev_sees_every_frame_of_a_full_look():
     c = Client()
-    video_judge.VideoJudge(c)([FRAME] * 9, "t", REPLY)
-    assert "showing 6 of 9 frames" in caplog.text and len(c.calls[0]["extra_body"]["assets"]) == 6
+    video_judge.VideoJudge(c)([FRAME] * 100, "t", REPLY)
+    assert len(c.calls[0]["extra_body"]["assets"]) == 100
