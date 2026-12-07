@@ -21,10 +21,13 @@ MODEL = "jev-1.14.0"
 #: Off the turn (after her reply), so it can take longer than the in-turn judges; pictures make it slower.
 TIMEOUT_S = 15.0
 YES = 0.7
-#: Per-question bars where measurement put the line elsewhere. "accurate" (12/07, real Jev, his real lights clip, 3
-#: judgements each): correct notes 0.60-0.81 (median ~0.70, so a 0.7 bar refused about half of them); a note with one
-#: planted error: walls called "plain white and unlit" 0.29-0.42, an invented dog 0.08, snow 0.09-0.11, "on a sunny
-#: afternoon" 0.02-0.03; earlier a made-up "golden retriever" 0.02. The line sits at 0.5.
+#: Per-question bars where measurement put the line elsewhere. "accurate", 12/07, real Jev, 3 judgements per note:
+#: - his lights clip: correct notes 0.48-0.81; one planted error 0.02-0.42 (unlit walls 0.29-0.42, an invented dog
+#:   0.08, snow 0.09-0.11, "sunny afternoon" 0.02; earlier a made-up "golden retriever" 0.02);
+#: - 3 public test clips + his other lights clip, her model's notes: correct 0.39-0.83 (median 0.745); each rewritten
+#:   with ONE small false detail ("three-car garage", a tentacle color, a camera move): 0.06-0.76 (median 0.585).
+#: So "accurate" catches a wrong gist and invented things, NOT one small wrong detail (no bar separates those). 0.5
+#: keeps most correct notes and refuses the gross errors; video_memory therefore puts only the gist in her memory.
 BARS = {"accurate": 0.5}
 #: Jev is shown EVERY frame she saw (Codex vmem r4: no cap of ours on the evidence for her memory; a look holds at
 #: most 100 frames, the model's own limit). Real Jev took 48 and 100 frames and judged right in under a second.

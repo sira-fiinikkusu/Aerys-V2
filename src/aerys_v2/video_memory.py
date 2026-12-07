@@ -64,25 +64,18 @@ def _sentences(text: str) -> list[str]:
 
 
 def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
-    """Her memory of the video, under FACT_LIMIT: her note whole when it fits; else her opening WHOLE sentences,
-    marked as continuing, with the rest pointed to in her library. None when not even her first sentence fits."""
+    """Her memory of the video: ONLY her note's opening sentence, the gist (12/07 calibration: Jev catches a wrong gist
+    or an invented thing, not one small wrong detail, so details never enter the memory that comes back on its own;
+    they stay in her library, read only when she pulls the video up). None when the gist doesn't fit FACT_LIMIT."""
     words = " ".join(str(note or "").split())
-    if not words:
+    sentences = _sentences(words)
+    if not sentences:
         return None
     day = when.strftime("%b %d, %Y").replace(" 0", " ") if hasattr(when, "strftime") else str(when)[:10]
     secs = f"{duration:.0f}-second" if duration < 120 else f"{duration / 60:.0f}-minute"
-    head = f"Aerys watched a {secs} video {name or 'someone'} sent her on {day}; her note of what it shows: \""
-    whole = head + words + "\" It's in her video library (recall_video brings it back, with any stills she kept)."
-    if len(whole) <= FACT_LIMIT:
-        return whole
-    tail = " ...\" (her full note is in her video library; recall_video brings it back)."
-    taken = ""
-    for s in _sentences(words):
-        cand = (taken + " " + s).strip()
-        if len(head + cand + tail) > FACT_LIMIT:
-            break
-        taken = cand
-    return head + taken + tail if taken else None
+    fact = (f"Aerys watched a {secs} video {name or 'someone'} sent her on {day}: \"{sentences[0]}\" Her fuller note "
+            "and any stills she kept are in her video library (recall_video brings it back).")
+    return fact if len(fact) <= FACT_LIMIT else None
 
 
 def refusal(note: str) -> str | None:
@@ -128,24 +121,25 @@ RETRY_AFTER_S = (120, 900, 3600)
 FIRST_NOTE_TRIES = 2
 
 
-def _retry(look, identity, seq, attempt, note) -> None:
+def _retry(look, identity, seq, attempt, note, tries) -> None:
     ctx = contextvars.copy_context()
-    t = threading.Timer(RETRY_AFTER_S[attempt - 1], ctx.run, args=(_keep, look, identity, seq, attempt, note))
+    t = threading.Timer(RETRY_AFTER_S[attempt - 1], ctx.run, args=(_keep, look, identity, seq, attempt, note, tries))
     t.daemon = True
     t.start()
 
 
-def _unavailable(what, look, identity, seq, attempt, note) -> None:
+def _unavailable(what, look, identity, seq, attempt, note, tries=1) -> None:
     cid = look["clip_id"]
     if attempt < len(RETRY_AFTER_S):
         log.warning("video memory: %s %s was unavailable; trying again in %d s (try %d of %d)", cid, what,
                     RETRY_AFTER_S[attempt], attempt + 2, len(RETRY_AFTER_S) + 1)
-        _retry(look, identity, seq, attempt + 1, note)
+        _retry(look, identity, seq, attempt + 1, note, tries)
     else:
         log.warning("video memory: NOT KEPT: %s %s was unavailable %d times; nothing changes", cid, what, attempt + 1)
 
 
-def _keep(look, identity, seq, attempt: int = 0, note: str | None = None) -> None:
+def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries: int = 1) -> None:
+    """tries = how many notes this look has written so far (carried through outage retries: Codex vmem r9 #1)."""
     from aerys_v2 import video_library
 
     library, writer, judge, narrator = (_state[k] for k in ("library", "writer", "judge", "narrator"))
@@ -183,17 +177,23 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None) -> Non
             return
         earlier = entry["summary"] or None
         verdict = judge(look["frames"], look["timeline"], note, earlier)
-        tries = 1
         while verdict is not None and not verdict.keep and earlier is None and tries < FIRST_NOTE_TRIES:
             log.info("video memory: %s the judge turned down note %d (%s); writing a fresh one", cid, tries,
                      ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items()))
             fresh = narrator(look["frames"], look["timeline"])
-            if fresh is None or refusal(fresh):
-                break
-            note, tries = fresh, tries + 1
+            tries += 1
+            if fresh is None:
+                log.warning("video memory: NOT KEPT: %s note %d was turned down and her model gave no fresh note",
+                            cid, tries - 1)
+                return
+            why = refusal(fresh)
+            if why:
+                log.warning("video memory: NOT KEPT: %s the fresh note was not stored (%s)", cid, why)
+                return
+            note = fresh
             verdict = judge(look["frames"], look["timeline"], note, earlier)
         if verdict is None:
-            _unavailable("the judge", look, identity, seq, attempt, note)
+            _unavailable("the judge", look, identity, seq, attempt, note, tries)
             return
         if not verdict.keep:
             log.warning("video memory: NOT KEPT: %s the judge kept %s (%s)", cid,

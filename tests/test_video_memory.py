@@ -152,8 +152,7 @@ def test_her_private_note_not_her_reply_is_what_gets_judged_and_kept(watched):
     assert j.calls[0]["description"] == NOTE and j.calls[0]["frames"] == [FRAME] * 9
     assert _entry(db)["summary"] == NOTE
     (r,) = w.records
-    assert r["fact"].startswith("Aerys watched a 11-second video Chris sent her on Dec 6, 2026; her note of what it "
-                                "shows:") and NOTE in r["fact"]
+    assert r["fact"].startswith('Aerys watched a 11-second video Chris sent her on Dec 6, 2026: "') and NOTE in r["fact"]
     assert r["key_label"] == f"aerys.watched.video_{CID}" and r["trust"] == "assistant" and r["origin"] == "video_library"
     assert r["privacy_level"] == "private" and r["supersede_key"] is True and _entry(db)["memory_kept_at"] == "now"
 
@@ -266,16 +265,17 @@ def test_another_persons_turn_finds_no_entry(watched, caplog):
     assert w.records == [] and _entry(db)["summary"] == "" and "no library entry" in caplog.text
 
 
-def test_her_notes_are_never_cut_mid_sentence_nor_at_an_abbreviation():
+def test_her_memory_keeps_only_the_gist_whole_even_past_an_abbreviation():
     when = dt.datetime(2026, 12, 6, 23)
     s1 = "That is Dr. Lee's house on the corner, lit in warm white from end to end."
-    long = " ".join([s1] + [f"Sentence number {i} goes on about the hedge and the blue lights for a while." for i in range(12)])
+    long = " ".join([s1] + [f"Detail {i}: the hedge has blue lights." for i in range(12)])
     fact = video_memory.memory_fact(name="Chris", when=when, duration=11.0, note=long)
-    quoted = fact.split(': "', 1)[1].split(' ..."', 1)[0]
-    assert len(fact) <= FACT_LIMIT and quoted.startswith(s1) and long.startswith(quoted) and quoted.endswith(".")
+    assert s1 in fact and "Detail 0" not in fact and len(fact) <= FACT_LIMIT
+    assert fact.endswith("Her fuller note and any stills she kept are in her video library (recall_video brings it back).")
     assert video_memory._sentences("Hi Dr. Lee. The U.S. flag is up. Done.") == ["Hi Dr. Lee.", "The U.S. flag is up.",
                                                                                "Done."]
     assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 600) is None
+    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="   ") is None
     assert "5-minute video" in video_memory.memory_fact(name="Chris", when=when, duration=300.0, note="Nice.")
 
 
@@ -355,15 +355,16 @@ def test_the_judge_sends_the_frames_as_pictures_and_asks_the_later_questions_onl
     assert set(c.calls[1]["questions"]) == {"describes", "accurate", "more_accurate", "as_detailed"}
 
 
-@pytest.mark.parametrize("scores,keep", [({"describes": 0.9}, True), ({"describes": 0.5}, False),
-                                         ({"accurate": 0.2}, False), ({"accurate": 0.45}, False),
-                                         ({"accurate": 0.55}, True), ({"more_accurate": 0.6}, True)])
-def test_the_judge_keeps_only_on_every_yes(scores, keep):
-    """Accuracy's bar is 0.5 (measured: correct notes 0.60-0.81, one planted error <= 0.42); every other answer 0.7."""
-    earlier = "before" if "more_accurate" in scores else None
-    if earlier:
-        scores = {**scores, "more_accurate": 0.9, "as_detailed": 0.6}   # as_detailed under 0.7 refuses
-        keep = False
+@pytest.mark.parametrize("scores,earlier,keep", [
+    ({"describes": 0.9}, None, True), ({"describes": 0.7}, None, True), ({"describes": 0.69}, None, False),
+    ({"accurate": 0.2}, None, False), ({"accurate": 0.49}, None, False), ({"accurate": 0.5}, None, True),
+    ({"accurate": 0.55}, None, True),
+    ({"more_accurate": 0.69}, "before", False), ({"more_accurate": 0.7}, "before", True),
+    ({"as_detailed": 0.69}, "before", False), ({"as_detailed": 0.7}, "before", True),
+    ({"accurate": 0.5}, "before", True),
+])
+def test_the_judge_keeps_only_on_every_yes(scores, earlier, keep):
+    """Codex vmem r9 #3: each question's own bar, at its boundary, every other answer passing (Client answers 0.9)."""
     assert video_judge.VideoJudge(Client(scores))([FRAME], "t", NOTE, earlier=earlier).keep is keep
 
 
@@ -647,15 +648,16 @@ def test_her_models_reasoning_blocks_are_skipped_on_purpose():
 
 
 def test_her_note_opens_with_the_gist_that_her_memory_keeps():
-    """Owner 12/07 11:25 ("may as well tweak it"): the 500-char memory kept only a first sentence about the house, not
-    the lights. The note now opens with a one-sentence gist, and the memory keeps whole sentences from the start."""
+    """Owner 12/07 11:25 ("may as well tweak it"): the memory kept a first sentence about the house, not the lights. The
+    note opens with a one-sentence gist, and (12/07 calibration) only that gist enters the memory."""
     from aerys_v2.video_note import PROMPT
     assert "Open with ONE short sentence that says what the video is mostly about" in PROMPT
     assert "under 450 characters" in PROMPT and "Christmas" not in PROMPT, "no example from his own clips"
+    assert "say less rather than guess" in PROMPT
     gist = "Christmas lights cycling through colors on the front of a house at night."
-    detail = " ".join(f"Detail {i}: the walls and garage door flash green, red, blue and purple in turn." for i in range(8))
+    detail = "The garage door flashes green, red, blue and purple in turn, and a three-car garage sits on the right."
     fact = video_memory.memory_fact(name="Chris", when=dt.datetime(2026, 12, 7, 11), duration=10.0, note=gist + " " + detail)
-    assert gist in fact and len(fact) <= FACT_LIMIT
+    assert gist in fact and "three-car" not in fact, "a detail Jev can't vouch for never enters her memory"
 
 
 def test_a_first_note_jev_turns_down_gets_one_fresh_rewrite(watched, caplog):
@@ -686,3 +688,44 @@ def test_the_rewrites_stop_at_the_limit_and_never_on_a_later_look(watched, caplo
     _arm(db, Writer(), j2, n2)
     _run(look)
     assert len(j2.calls) == 1 and len(n2.calls) == 1 and _entry(db)["summary"] == NOTE
+
+
+
+def test_the_rewrite_count_survives_an_outage(watched, monkeypatch):
+    """Codex vmem r9 #1: rejection -> fresh note -> judge unavailable -> retry -> rejection: still exactly 2 notes."""
+    db, look = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02,))
+    answers = [False, None, False]
+
+    class Scripted(Judge):
+        def __call__(self, *a, **kw):
+            self.keep = answers[len(self.calls)] if len(self.calls) < len(answers) else False
+            return super().__call__(*a, **kw)
+    j, n = Scripted(), Narrator("Take one.", "Take two.", "Take three.")
+    _arm(db, Writer(), j, n)
+    _run(look)
+    import time
+    for _ in range(100):
+        if len(j.calls) >= 3:
+            break
+        time.sleep(0.02)
+    time.sleep(0.1)
+    assert len(n.calls) == 2 and len(j.calls) == 3 and _entry(db)["summary"] == ""
+
+
+def test_a_refused_fresh_note_never_reaches_jev_or_storage(watched, caplog):
+    """Codex vmem r9 #2."""
+    db, look = watched
+    j, w = Judge(False), Writer()
+    _arm(db, w, j, Narrator("Take one.", "I can't see the frames of this video."))
+    _run(look)
+    assert [c["description"] for c in j.calls] == ["Take one."] and w.records == [] and _entry(db)["summary"] == ""
+    assert "the fresh note was not stored" in caplog.text and "I can't see" not in caplog.text
+
+
+def test_no_fresh_note_is_said_plainly(watched, caplog):
+    db, look = watched
+    j = Judge(False)
+    _arm(db, Writer(), j, Narrator("Take one.", None))
+    _run(look)
+    assert len(j.calls) == 1 and "gave no fresh note" in caplog.text and _entry(db)["summary"] == ""
