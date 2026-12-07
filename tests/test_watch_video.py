@@ -15,7 +15,7 @@ JPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP"
 
 LOOK = {
     "id": "0123456789abcdef", "duration": 11.0, "size": [720, 1280], "window": [0.0, 11.0], "frame_px": 512,
-    "frames": [{"t": 0.1, "at": "0:00.1", "jpeg": JPEG}, {"t": 5.2, "at": "0:05.2", "jpeg": JPEG, "same_until": "0:10.5"}],
+    "frames": [{"t": 0.1, "at": "0:00.1", "jpeg": JPEG}, {"t": 5.2, "at": "0:05.2", "jpeg": JPEG, "alike_to": "0:10.5"}],
     "near_duplicates_folded": 4, "speech": [{"start": 0.0, "end": 6.83, "text": "And so my fellow Americans", "sure": True}],
     "language": "english", "speech_error": "", "audio": True, "sounds": [{"start": 7.0, "end": 9.0, "what": "quiet"}],
     "scene_changes": [5.0], "sampled_every_s": 0.9, "gaps_between_samples": [],
@@ -59,7 +59,7 @@ def test_a_look_is_a_timeline_in_time_order_and_every_frame_a_picture():
     text = out[0]["text"]
     order = [text.index(x) for x in ('said: "And so', 'frame 1', "cuts to something new", "frame 2", "quiet")]
     assert order == sorted(order), text
-    assert "the picture holds to 0:10.5" in text and "4 near-identical frames folded in" in text
+    assert "samples up to 0:10.5 looked the same" in text and "4 more samples looked the same as the frame before them" in text
     assert "about every 0.9 s with no wide gaps" in text and "The pictures below are what you looked at." in text
     assert json.loads(forge.requests[0].content) == {"url": VIDEO}, "the link goes on EXACTLY, signature kept"
 
@@ -161,7 +161,7 @@ def test_a_request_never_carries_more_than_the_models_100_pictures():
     blocks = _prompt_blocks(prompt)
     assert sum(b["type"] == "image" for b in blocks) == MODEL_MAX_PICTURES == 100
     text = "".join(b.get("text", "") for b in blocks if b["type"] == "text")
-    assert "21 of this result's pictures were left out" in text
+    assert "pictures 1-21 of this result were left out" in text and "the 39 picture(s) that follow are the last 39" in text
     i = next(n for n, b in enumerate(blocks) if b["type"] == "text" and "and this photo" in b["text"])
     assert blocks[i + 1]["type"] == "image", "his photo stays"
 
@@ -211,3 +211,18 @@ def test_the_action_graph_turns_the_video_note_on_only_with_the_tool_bound(monke
     build_agent_action_graph(AgentToolModels(m, (m, False), (m, False)), "soul",
                              [build_watch_video_tool(base_url="http://f", token="k")])
     assert seen.get("watch") is True
+
+
+def test_his_own_pictures_give_way_last_and_the_line_says_so():
+    """Codex 12/06 r2: no request ever carries more than 100 pictures, even from his own messages."""
+    from aerys_v2.oauth_model import _prompt_blocks
+    pic = {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": JPEG}}
+    prompt = [SystemMessage(content="soul"), HumanMessage(content=[{"type": "text", "text": "so many"}] + [pic] * 101)]
+    blocks = _prompt_blocks(prompt)
+    assert sum(b["type"] == "image" for b in blocks) == 100
+    assert "1 of his pictures here were left out" in "".join(b.get("text", "") for b in blocks)
+
+
+def test_a_window_past_the_end_and_an_empty_window_are_said():
+    assert "you asked past the end" in timeline({**LOOK, "window": [8.0, 11.0], "window_ran_past_the_end": True})
+    assert "No frame of the video falls inside this window" in timeline({**LOOK, "frames": [], "window": [0.98, 0.99]})
