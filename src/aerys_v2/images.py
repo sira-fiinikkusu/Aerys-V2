@@ -244,6 +244,11 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
     return out
 
 
+#: Lines in a tool result that speak of having looked at its pictures (watch_video's last line): taken out when the
+#: pictures are, so a text-only model is never told it saw them.
+_UNLOOKED = re.compile(r"[^\n]*\bThe pictures below are what you looked at\.[^\n]*")
+
+
 def without_images(messages: list[BaseMessage]) -> list[BaseMessage]:
     """MESSAGES with the inlined image blocks taken out and their "[image attached]"
     marker saying the image can't be seen: for the local lifeboat (a text model that
@@ -255,8 +260,11 @@ def without_images(messages: list[BaseMessage]) -> list[BaseMessage]:
                 isinstance(b, dict) and b.get("type") == "image" for b in m.content):
             # #305: a tool's pictures (watch_video's frames) are dropped the same way, and the text says so
             n = sum(isinstance(b, dict) and b.get("type") == "image" for b in m.content)
-            kept = [b for b in m.content if not (isinstance(b, dict) and b.get("type") == "image")]
-            kept.append({"type": "text", "text": f"[{n} pictures came with this result, but this model can't see them]"})
+            kept = [{**b, "text": _UNLOOKED.sub("", b.get("text", ""))} if isinstance(b, dict) and b.get("type") == "text" else b
+                    for b in m.content if not (isinstance(b, dict) and b.get("type") == "image")]
+            # first, so it is read before the text that speaks of the pictures (Codex 12/06)
+            kept.insert(0, {"type": "text", "text": f"[{n} pictures came with this result, but this model can't see them: "
+                                                     "you have NOT seen them. Only the times and words below are real.]"})
             m = m.model_copy(update={"content": kept})
         elif isinstance(m, HumanMessage) and isinstance(m.content, list) and any(
                 isinstance(b, dict) and b.get("type") == "image" for b in m.content):

@@ -157,6 +157,10 @@ def _rate_limit(event: Any) -> dict:
     }
 
 
+#: Pictures one request may carry (Anthropic vision docs, 200k-context models). See _flatten_parts.
+MODEL_MAX_PICTURES = 100
+
+
 def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     """_flatten's pieces: (head, lines, tail, last_human, images), last_human being the
     index in `lines` of the last user line (None without one) and images the image blocks
@@ -207,6 +211,21 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
                 # …the marker is OURS (built from the structured tool_calls), never neutralized
                 parts.append(f"<called tool {tc['name']} with {json.dumps(tc.get('args', {}), sort_keys=True)}>")
             lines.append("Aerys: " + " ".join(parts))
+    # The model takes at most MODEL_MAX_PICTURES pictures in one request (Anthropic vision docs; Codex 12/06: count
+    # across the whole request, not per look). Over it, the EARLIEST tool pictures (an earlier look's frames) give way,
+    # and their result line says so; his own photos are never the ones left out.
+    total = sum(len(v) for v in images.values())
+    tool_lines = sorted(i for i in images if lines[i].startswith("[Tool result "))
+    for i in tool_lines:
+        if total <= MODEL_MAX_PICTURES:
+            break
+        drop = min(len(images[i]), total - MODEL_MAX_PICTURES)
+        images[i] = images[i][drop:]
+        total -= drop
+        lines[i] += (f"\n[{drop} of this result's pictures were left out of this request (the model takes at most "
+                     f"{MODEL_MAX_PICTURES} at once): you have not seen those]")
+        if not images[i]:
+            del images[i]
     head = ("[System instructions]\n" + "\n\n".join(system_parts) + "\n\n") if system_parts else ""
     tail = ""
     if messages and isinstance(messages[-1], ToolMessage):
