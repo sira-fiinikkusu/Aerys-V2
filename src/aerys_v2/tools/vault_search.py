@@ -16,6 +16,7 @@ service sent unreadable are all stated in the answer; an answer with no readable
 from __future__ import annotations
 
 import logging
+import re
 
 import httpx
 from langchain_core.tools import tool
@@ -97,7 +98,9 @@ def build_vault_search_tool(url: str, token: str, *, transport=None, screen=None
                     excerpt = SCREENED_OUT
                 elif verdict != "clean":
                     log.info("search_vault: an excerpt passed unjudged (%s)", verdict)
-            lines.append(f"- {title} ({day}): {excerpt}")
+            path = " ".join(str(item.get("path") or "").split())[:300] if isinstance(item, dict) else ""
+            # the path is how she opens the whole note (read_vault_note; owner 12/06 21:45)
+            lines.append(f"- {title} ({day}){f' [{path}]' if path else ''}: {excerpt}")
         if not lines:
             log.warning("search_vault: %d result(s), none readable", unreadable)
             return "Couldn't search his notes: the vault service sent results that couldn't be read."
@@ -107,6 +110,99 @@ def build_vault_search_tool(url: str, token: str, *, transport=None, screen=None
         return VAULT_HEADER + "\n".join(lines) + ("\n" + note.strip() if note else "")
 
     return search_vault
+
+
+def _screen_page(text: str, screen) -> tuple[str, int, str]:
+    """TEXT with any passage Jev reads as instructions to an AI left out: (text, how many left out, verdict note).
+    The whole page is asked first (one call); only when it reads as instructions is each passage asked on its own, so
+    just that passage goes. Jev down or unsure: the page passes (his notes are his own words) and it is logged."""
+    from aerys_v2.report_screen import parts_of
+
+    if screen is None or not text.strip():
+        return text, 0, ""
+    try:
+        verdict = screen(text)[0]
+    except Exception:  # a screen that breaks never costs him the read
+        log.warning("read_vault_note: the Jev screen failed; the page passes", exc_info=True)
+        return text, 0, "unjudged"
+    if verdict != "instructions":
+        if verdict != "clean":
+            log.info("read_vault_note: a page passed unjudged (%s)", verdict)
+        return text, 0, "" if verdict == "clean" else "unjudged"
+    kept, out = [], 0
+    # paragraph by paragraph (a long one in PART_CHARS pieces), so only the passage that reads as orders goes
+    pieces = [q for para in re.split(r"\n\s*\n", text) if para.strip() for q in parts_of(para)]
+    for part in pieces:
+        try:
+            bad = screen(part)[0] == "instructions"
+        except Exception:
+            log.warning("read_vault_note: the Jev screen failed on one passage; it is left out to be safe", exc_info=True)
+            bad = True
+        if bad:
+            out += 1
+            kept.append(SCREENED_OUT)
+        else:
+            kept.append(part)
+    log.info("read_vault_note: %d passage(s) left out (read like instructions to an AI)", out)
+    return "\n\n".join(kept), out, ""
+
+
+def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
+    """read_vault_note (owner 12/06 21:45, "when you look it up its worth you looking into it. You dont have to be
+    delicate about it"): the WHOLE note at a path search_vault showed, in parts of about 12,000 characters. The same
+    reach, gates and Jev screen as search_vault; nothing is saved anywhere."""
+    base = (url or "").rstrip("/")
+
+    @tool
+    def read_vault_note(path: str, part: int = 1) -> str:
+        """Read one of Chris's notes (his Obsidian vault) in full: the path in [brackets] after a search_vault result,
+        like "home/2026-W49.md". A long note comes in parts; part 1 first, and the answer says how many there are.
+        Read it whenever an excerpt isn't enough: he wants you to look properly, not guess from a snippet."""
+        rel = str(path or "").strip().strip("[]").strip()
+        if not rel:
+            return "Couldn't read a note: give its path, as search_vault shows it in [brackets]."
+        try:
+            n = int(part)
+        except (TypeError, ValueError):
+            return "Couldn't read the note: the part must be a number, from 1."
+        try:
+            with httpx.Client(timeout=TIMEOUT_S, transport=transport, follow_redirects=False) as client:
+                r = client.post(f"{base}/read", json={"path": rel, "part": n},
+                                headers={"Authorization": f"Bearer {token}"})
+            if r.status_code == 400:
+                return f"Couldn't read that note: {r.json().get('error', 'refused')}."
+            if r.status_code != 200:
+                return f"Couldn't read the note: the vault service answered {r.status_code}."
+            got = r.json()
+            text = got["text"]
+            if not isinstance(text, str):
+                raise ValueError("no text")
+        except httpx.TransportError:
+            return "Couldn't read the note: his computer isn't answering right now."
+        except Exception:  # an honest string, never a raise inside the tool node
+            log.warning("read_vault_note failed", exc_info=True)
+            return "Couldn't read the note: the vault service gave an unreadable answer."
+        text, left_out, unjudged = _screen_page(text, screen)
+        parts = int(got.get("parts") or 1)
+        head = (f"{got.get('title', rel)} ({str(got.get('modified') or '')[:16]}) [{rel}], part {n} of {parts}"
+                + (f"; {left_out} passage(s) left out by the screen" if left_out else "") + ":\n\n")
+        tail = (f"\n\n(part {n} of {parts}: ask for part {n + 1} to keep reading)" if n < parts else "")
+        return VAULT_HEADER + head + text + tail
+
+    return read_vault_note
+
+
+def vault_tools_for(settings) -> list:
+    """search_vault and read_vault_note together (the same reach), or [] when the vault service isn't configured."""
+    search = vault_search_for(settings)
+    if search is None:
+        return []
+    url = getattr(settings, "vault_query_url", "") or ""
+    secret = getattr(settings, "vault_query_token", None)
+    token = secret.get_secret_value() if secret is not None and hasattr(secret, "get_secret_value") else (secret or "")
+    from aerys_v2.report_screen import report_screen_for
+
+    return [search, build_vault_read_tool(url, str(token), screen=report_screen_for(settings))]
 
 
 def vault_search_for(settings):

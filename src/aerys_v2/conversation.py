@@ -16,7 +16,8 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 #: The only tools conversation mode's graph may hold: reading, never writing, sending or acting.
-CONVERSATION_TOOLS = frozenset({"search_vault", "search_memory", "search_history", "search_web", "read_web_page"})
+CONVERSATION_TOOLS = frozenset({"search_vault", "read_vault_note", "search_memory", "search_history", "search_web",
+                                "read_web_page"})
 
 CUE_MAX = 160
 

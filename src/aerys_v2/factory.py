@@ -3173,10 +3173,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     from aerys_v2.vault_reach import vault_channels_for, vault_reach_middleware
     vault_channels = vault_channels_for(settings)
     if vault_channels and settings.owner_person_id is not None:
-        from aerys_v2.tools.vault_search import vault_search_for
-        vault_tool = vault_search_for(settings)
-        if vault_tool is not None:
-            main_tools = [*tools, vault_tool]
+        from aerys_v2.tools.vault_search import vault_tools_for
+        vault_tools = vault_tools_for(settings)
+        if vault_tools:
+            main_tools = [*tools, *vault_tools]
             vault_reach = vault_reach_middleware(vault_channels, settings.owner_person_id)
             log.info("vault search on her main graph | surfaces: %s | him only", ", ".join(sorted(vault_channels)))
     models, build = _action_engine(settings, main_tools)
@@ -3343,11 +3343,11 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     action_graph.conversation_graph = None
     if getattr(settings, "conversation_mode", False) and settings.owner_person_id is not None:
         from aerys_v2.conversation import CONVERSATION_OVERLAY, conversation_middleware, conversation_tools
-        from aerys_v2.tools.vault_search import vault_search_for
+        from aerys_v2.tools.vault_search import vault_tools_for
         from aerys_v2.wakeups import WakeGate
 
-        vault = vault_search_for(settings)
-        conv_list = conversation_tools(list(tools) + ([vault] if vault is not None else []))
+        vault = vault_tools_for(settings)
+        conv_list = conversation_tools(list(tools) + vault)
         conv_models, _ = _action_engine(settings, conv_list)
         action_graph.conversation_graph = build(
             conv_models, soul, conv_list,

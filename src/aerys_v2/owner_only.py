@@ -40,6 +40,7 @@ OWNER_ONLY = frozenset({
     "search_email", "read_email", "draft_email", "send_email",
     "show_card",          # her cards on HIS desktop: "mine and Aerys self starts" (owner 12/02)
     "search_vault",       # his vault: "my voice only" (owner 12/05 18:31; vault_reach.py)
+    "read_vault_note",    # a whole note of his vault: the same reach as search_vault (owner 12/06 21:45)
 })
 # Starts with "Not done: only Chris can" so the one-loop checks count it as a refusal, for a read as
 # well as for a write (service._ONE_LOOP_REFUSED_RE and _ONE_LOOP_READ_REFUSED).

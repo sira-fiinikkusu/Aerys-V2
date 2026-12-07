@@ -134,6 +134,22 @@ def test_the_main_graph_gets_it_only_with_the_switch_and_no_other_graph_does(mon
     assert set(off.nodes["tools"].bound.tools_by_name) == {"home_control"}
     _, on = factory.action_stack_for(settings(database_url=url, wakeups=True, conversation_mode=True,
                                               vault_search_channels="discord_dm,voice", **vault), "test")
-    assert set(on.nodes["tools"].bound.tools_by_name) == {"home_control", "search_vault"}
+    # owner 12/06 21:45: reading a whole note rides with searching, everywhere search goes
+    assert set(on.nodes["tools"].bound.tools_by_name) == {"home_control", "search_vault", "read_vault_note"}
     assert "search_vault" not in on.wake_graph.nodes["tools"].bound.tools_by_name
-    assert set(on.conversation_graph.nodes["tools"].bound.tools_by_name) == {"search_vault"}   # once, not twice
+    assert "read_vault_note" not in on.wake_graph.nodes["tools"].bound.tools_by_name
+    assert set(on.conversation_graph.nodes["tools"].bound.tools_by_name) == {"search_vault", "read_vault_note"}   # once each
+
+
+def test_reading_a_whole_note_has_exactly_the_same_fence():
+    """Owner 12/06 21:45: read_vault_note is his vault too: shown and run only where search_vault is, him only."""
+    fence = vault_reach_middleware(CH, OWNER)
+    offered = [SimpleNamespace(name="search_vault"), SimpleNamespace(name="read_vault_note"), SimpleNamespace(name="search_memory")]
+    names = lambda r: [t.name for t in r.tools]
+    assert fence.wrap_model_call(_Req(_dm(), f"person:{OWNER}", offered), names) == ["search_vault", "read_vault_note", "search_memory"]
+    guild = {"user_id": OWNER, "platform": "discord", "channel_kind": "guild"}
+    assert fence.wrap_model_call(_Req(guild, f"person:{OWNER}", offered), names) == ["search_memory"]
+    ran = []
+    out = fence.wrap_tool_call(_Req(guild, f"person:{OWNER}", call={"name": "read_vault_note", "id": "r"}), ran.append)
+    assert out.content == NOT_HERE and out.name == "read_vault_note" and ran == []
+    assert "read_vault_note" in OWNER_ONLY

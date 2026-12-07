@@ -261,6 +261,7 @@ WORDS = {
     "read_document": lambda a: "read a document he sent",
     "analyze_image": lambda a: "looked at an image",
     "youtube_summary": lambda a: "read a YouTube video's transcript",
+    "read_vault_note": lambda a: f"read his note '{_a(a, 'path')}' in full (part {_a(a, 'part') or 1})",
 }
 #: Calls that do nothing to report (no_action only words her answer).
 SILENT = frozenset({"no_action"})

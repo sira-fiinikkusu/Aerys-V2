@@ -19,6 +19,8 @@ import logging
 log = logging.getLogger(__name__)
 
 VAULT_TOOL = "search_vault"
+#: Every tool that reads his vault (owner 12/06 21:45: reading a whole note joins searching), shown and run the same way.
+VAULT_TOOLS = frozenset({"search_vault", "read_vault_note"})
 
 NOT_HERE = ("Not done: his vault isn't open here. It is open only in his direct messages and when he talks to you "
             "himself. Nothing was read. Say so plainly; do not try another way.")
@@ -104,17 +106,18 @@ def vault_reach_middleware(channels: frozenset[str], owner):
         identity, thread = _turn(request)
         if allowed(identity, thread, channels, owner):
             return request
-        return request.override(tools=[t for t in (request.tools or []) if name_of(t) != VAULT_TOOL])
+        return request.override(tools=[t for t in (request.tools or []) if name_of(t) not in VAULT_TOOLS])
 
     def refusal(request):
         call = getattr(request, "tool_call", None) or {}
-        if str(call.get("name") or "") != VAULT_TOOL:
+        name = str(call.get("name") or "")
+        if name not in VAULT_TOOLS:
             return None
         identity, thread = _turn(request)
         if allowed(identity, thread, channels, owner):
             return None
-        log.info("vault reach: search_vault refused on this surface")
-        return ToolMessage(content=NOT_HERE, tool_call_id=call.get("id") or "", name=VAULT_TOOL)
+        log.info("vault reach: %s refused on this surface", name)
+        return ToolMessage(content=NOT_HERE, tool_call_id=call.get("id") or "", name=name)
 
     class VaultReach(AgentMiddleware):
         def wrap_model_call(self, request, handler):
