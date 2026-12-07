@@ -21,7 +21,10 @@ MODEL = "jev-1.14.0"
 #: Off the turn (after her reply), so it can take longer than the in-turn judges; pictures make it slower.
 TIMEOUT_S = 15.0
 YES = 0.7
-#: Frames shown to Jev, spread across the look (each side 280..1568 px: TypeSafe's limits, never resized for us).
+#: Frames shown to Jev, spread evenly across the look (each side 280..1568 px: TypeSafe's limits, never resized for
+#: us). This bounds the JUDGE's request, not her: she watches every frame she asked for. Six spread frames judged all
+#: six real-Jev test cases right (12/07, ~1 s); every received frame is still checked to be a readable JPEG first,
+#: and how many were shown of how many is logged.
 MAX_FRAMES = 6
 MIN_SIDE, MAX_SIDE = 280, 1568
 #: The longest text Jev is shown WHOLE. Longer is refused, never cut: the judge must see every word it approves
@@ -134,16 +137,18 @@ class VideoJudge:
                 log.warning("video judge: the %s is %d characters, over the %d Jev is shown whole; not judged, "
                             "nothing changes", name, len(str(text)), limit)
                 return None
-        picked = spread(frames)
-        fitted = [fit_frame(b) for b in picked]
+        fitted = [fit_frame(b) for b in frames]                 # every frame she was given, before any sampling
         if MALFORMED in fitted:
             log.warning("video judge: %d of %d frames aren't readable JPEGs; not judged, nothing changes",
                         fitted.count(MALFORMED), len(fitted))
             return None
-        shown = [f for f in fitted if f]
-        if len(shown) < len(fitted):
-            log.info("video judge: %d of %d frames left out (outside %d..%d px)", len(fitted) - len(shown),
+        usable = [f for f in fitted if f]
+        if len(usable) < len(fitted):
+            log.info("video judge: %d of %d frames left out (outside %d..%d px)", len(fitted) - len(usable),
                      len(fitted), MIN_SIDE, MAX_SIDE)
+        shown = spread(usable)
+        if len(shown) < len(usable):
+            log.info("video judge: showing %d of %d frames, spread evenly across the look", len(shown), len(usable))
         if not shown:
             log.warning("video judge: no frame within Jev's size limits; not judged, nothing changes")
             return None

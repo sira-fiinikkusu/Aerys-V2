@@ -493,3 +493,60 @@ def test_the_clip_comes_from_the_kept_line_not_the_link(watched):
     _arm(db, w, Judge())
     video_memory._keep([look], REPLY, OWNER, 99)
     assert w.records == [] and _entry(db)["summary"] == "", "no entry for that clip: nothing written to another one"
+
+
+class _Unreachable:
+    """A connection that fails the test if triage ever gets far enough to use it."""
+
+    def execute(self, *a, **kw):
+        raise AssertionError("triage reached the database")
+
+
+@pytest.mark.parametrize("category", [None, ["trust:assistant", "remember"], ["source:portable"],
+                                      ["trust:owner", "remember", "from:video_library_lookalike"]])
+@pytest.mark.parametrize("key", [f"aerys.watched.video_{CID}", f"AERYS.Watched.Video_{CID}", "aerys.watched.video_x"])
+def test_no_other_writer_can_file_a_row_under_a_video_key(category, key, monkeypatch):
+    """Codex vmem r3 #1: the namespace is the library's alone, in the memory service itself, so no ordinary write can
+    land under a video key between the supersede's check and its write (no race left to win)."""
+    from aerys_v2.workers import extraction
+    monkeypatch.setattr(extraction, "memory_secret_kind", lambda *a, **kw: None)
+    out = extraction.triage_memory(_Unreachable(), person_id="00000000-0000-0000-0000-000000000001", key_label=key,
+                                   value_text="Aerys watched a video", content="Aerys watched a video", context=None,
+                                   event_date=None, embedding="[0]", source_platform="discord",
+                                   privacy_level="private", created_at="2026-12-07T10:00:00Z", category=category)
+    assert out == "skipped"
+
+
+def test_the_library_itself_passes_the_reservation(monkeypatch):
+    from aerys_v2.workers import extraction
+    monkeypatch.setattr(extraction, "memory_secret_kind", lambda *a, **kw: None)
+    with pytest.raises(AssertionError, match="reached the database"):
+        extraction.triage_memory(_Unreachable(), person_id="00000000-0000-0000-0000-000000000001",
+                                 key_label=f"aerys.watched.video_{CID}", value_text="Aerys watched a video",
+                                 content="Aerys watched a video", context=None, event_date=None, embedding="[0]",
+                                 source_platform="discord", privacy_level="private",
+                                 created_at="2026-12-07T10:00:00Z", category=["trust:assistant", "video_library"])
+
+
+def test_the_writers_prefix_is_the_reserved_one():
+    from aerys_v2 import factory
+    from aerys_v2.workers import extraction
+    assert factory.SUPERSEDE_KEY_PREFIX == extraction.VIDEO_KEY_PREFIX == "aerys.watched.video_"
+
+
+def test_a_malformed_frame_anywhere_stops_the_judgement_before_sampling(caplog):
+    """Codex vmem r3 #2: nine frames, the bad one at index 1 (which sampling would skip): still refused."""
+    c = Client()
+    bad = base64.b64encode(b"not a jpeg").decode()
+    frames = [FRAME] * 9
+    frames[1] = bad
+    assert video_judge.spread(list(range(9)))[1] != 1, "the sample really would have skipped it"
+    assert video_judge.VideoJudge(c)(frames, "t", REPLY) is None and c.calls == []
+
+
+def test_sampling_is_logged(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="aerys_v2.video_judge")
+    c = Client()
+    video_judge.VideoJudge(c)([FRAME] * 9, "t", REPLY)
+    assert "showing 6 of 9 frames" in caplog.text and len(c.calls[0]["extra_body"]["assets"]) == 6

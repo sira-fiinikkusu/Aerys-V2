@@ -1290,7 +1290,7 @@ def recall_tools_for(settings: Settings) -> list:
 
 
 #: The only keys a writer record may ask to supersede (video_memory.py: one memory per person and watched video).
-SUPERSEDE_KEY_PREFIX = "aerys.watched.video_"
+from aerys_v2.workers.extraction import VIDEO_KEY_PREFIX as SUPERSEDE_KEY_PREFIX  # noqa: E402  (reserved in triage)
 #: Any live row under the key that the video library did NOT write (then a supersede writes nothing).
 SUPERSEDE_FOREIGN_SQL = """\
 SELECT id FROM memories

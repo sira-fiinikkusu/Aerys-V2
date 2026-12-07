@@ -756,6 +756,12 @@ def triage_memory(
         return "skipped"
     if not value_text.strip():
         return "skipped"
+    if key_label.strip().lower().startswith(VIDEO_KEY_PREFIX) and "video_library" not in (category or []):
+        # #305 (Codex vmem r3 #1): these keys belong to the video library alone (video_memory.py supersedes them),
+        # so no other writer (the extractor, her remember tool, a portable body) may file a row under one, and a
+        # supersede can never meet, update or retire anyone else's memory.
+        log.warning("memory skipped: %s keys are the video library's own", VIDEO_KEY_PREFIX)
+        return "skipped"
 
     if question_shaped(value_text) or question_shaped(context) or question_shaped(source_text):
         log.warning("memory skipped: question-shaped observation")
@@ -966,6 +972,9 @@ APPEND_PREFIXES = ("event.", HER_PREFIX)
 HER_REPLY_HEAD = HER_REPLY_TAIL = 1500
 #: How many of the person's live memories the extractor is shown (the KNOWN list).
 KNOWN_LIMIT = 20
+#: Her memory of one watched video per person (video_memory.py): reserved for writes whose category holds
+#: video_library; triage refuses the prefix to every other writer.
+VIDEO_KEY_PREFIX = "aerys.watched.video_"
 #: Her capability claims are stale beliefs (#182): never kept as memories. The same pattern
 #: as service._EARLIER_CANT (tests/test_d97_her_words.py keeps the two identical).
 _HER_CANT = re.compile(
