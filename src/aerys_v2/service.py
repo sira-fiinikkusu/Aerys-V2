@@ -866,8 +866,10 @@ ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "save_contact
                              "grab_still"})   # #305: a still kept in her video library
 #: Reads that also keep a record of what was read (#305 step 2, Codex library r1 #6): watch_video keeps a whole look in
 #: her video library. The call still counts as a read (a repeat is harmless: the entry is upserted per person and clip,
-#: so a correction may look again), and it COMPLETES the record half only on its own words for it.
-ONE_LOOP_READ_AND_KEEP = {"watch_video": r"^\(Kept in your video library:"}
+#: so a correction may look again), and it COMPLETES the record half only when its answer's LAST line is exactly the
+#: tool's kept line (tools/video.py KEPT_LINE; Codex library r2 #1: never a match anywhere in what was said).
+ONE_LOOP_READ_AND_KEEP = {
+    "watch_video": "(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"}
 #: Tools that change something in the house, and nothing else.
 ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
@@ -2749,7 +2751,8 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
         if not first.strip() or _ONE_LOOP_READ_REFUSED.search(first):
             return frozenset()
         keep = ONE_LOOP_READ_AND_KEEP.get(name)
-        if keep and re.search(keep, text, re.M):
+        lines = [line for line in text.splitlines() if line.strip()]
+        if keep and lines and lines[-1].strip() == keep:
             return frozenset({"read", "record"})
         return frozenset({"read"})
     if name == "music":

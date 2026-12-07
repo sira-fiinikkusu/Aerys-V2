@@ -43,6 +43,12 @@ def _mmss(t: float, fine: bool) -> str:
     return f"{m}:{s:02d}"
 
 
+def _one(text) -> str:
+    """Forge text (speech, sounds, errors) as one line: what was said can never start a line of its own in her
+    timeline, so it can't pass for one of the tool's own lines (Codex library r2 #1)."""
+    return " ".join(str(text).split())
+
+
 def timeline(look: dict) -> str:
     """The look as text she reads in time order: frames, speech, quiet stretches and cuts, interleaved."""
     s, e = look["window"]
@@ -61,7 +67,7 @@ def timeline(look: dict) -> str:
     if not look.get("audio"):
         head.append("The clip has no sound track.")
     elif look.get("speech_error"):
-        head.append(f"No transcript: {look['speech_error']}.")
+        head.append(f"No transcript: {_one(look['speech_error'])}.")
     elif look.get("nearly_silent") and not sure:
         head.append("The clip is nearly silent: no clear speech, only faint background sound.")
     elif not sure:
@@ -70,7 +76,7 @@ def timeline(look: dict) -> str:
         head.append(f"Speech is in {look['language']}.")
     for key, what in (("scenes_error", "cuts"), ("sounds_error", "quiet stretches")):
         if look.get(key):
-            head.append(f"The {what} aren't marked: {look[key]}.")
+            head.append(f"The {what} aren't marked: {_one(look[key])}.")
     events = []
     for i, f in enumerate(frames, 1):
         held = f" (samples up to {f['alike_to']} looked the same)" if f.get("alike_to") else ""
@@ -78,11 +84,11 @@ def timeline(look: dict) -> str:
     for x in look.get("speech", []):
         when = f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}]"
         if x.get("sure", True):
-            events.append((x["start"], 1, f"{when} said: \"{x['text']}\""))
+            events.append((x["start"], 1, f"{when} said: \"{_one(x['text'])}\""))
         else:          # kept, never erased (Codex 12/06): she weighs it
-            events.append((x["start"], 1, f"{when} maybe said, unsure ({x.get('why', 'low confidence')}): \"{x['text']}\""))
+            events.append((x["start"], 1, f"{when} maybe said, unsure ({_one(x.get('why', 'low confidence'))}): \"{_one(x['text'])}\""))
     for x in look.get("sounds", []):
-        events.append((x["start"], 2, f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}] {x.get('what', 'quiet')}"))
+        events.append((x["start"], 2, f"[{_mmss(x['start'], fine)}-{_mmss(x['end'], fine)}] {_one(x.get('what', 'quiet'))}"))
     for t in look.get("scene_changes", []):
         events.append((t, -1, f"[{_mmss(t, fine)}] the picture cuts to something new"))
     if not frames:
@@ -121,7 +127,8 @@ def _caller() -> str:
         return ""
 
 
-#: The line a whole look adds when its library entry was written (the one-loop reads it as the record half of a watch).
+#: The line a whole look adds when its library entry was written: always the answer's LAST text line, and the one-loop
+#: reads the record half of a watch only from that exact last line (never from anywhere in the timeline).
 KEPT_LINE = "(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"
 
 
@@ -263,6 +270,15 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
     return grab_still
 
 
+def _whole_number(value) -> int:
+    """A page number as given: 1 when left out, else a whole number exactly (1.9 is refused, never read as 1)."""
+    if value is None:
+        return 1
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(value)
+    return int(value)
+
+
 def build_recall_video_tool(*, library):
     """recall_video (#305 step 2): her library, searched by words; each match comes back with her timeline and the
     stills she kept, as pictures, so she sees them again. Only the caller's own videos (kept per person, like memory).
@@ -279,7 +295,7 @@ def build_recall_video_tool(*, library):
             log.warning("recall_video: no caller on this turn")
             return "Couldn't search your video library: this turn has no one to search it for."
         try:
-            page, stills_page = int(1 if page is None else page), int(1 if stills_page is None else stills_page)
+            page, stills_page = _whole_number(page), _whole_number(stills_page)
         except (TypeError, ValueError):
             return "Couldn't search your video library: page and stills_page must be whole numbers."
         if page < 1 or stills_page < 1:

@@ -63,8 +63,10 @@ def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: i
     """This person's entries whose timeline, summary or link hold ALL of WORDS (every word she gave), newest first,
     one page at a time. Each entry comes with one page of its stills ({at_s, caption, jpeg}) and how many it has.
     Returns {"total": entries matching, "page", "pages", "entries": [...]}; nothing is left unreachable."""
+    for name, value in (("page", page), ("stills_page", stills_page)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a whole number from 1 (got {value!r})")
     terms = [w for w in str(words or "").lower().split() if w]
-    page, stills_page = max(1, int(page)), max(1, int(stills_page))
     where = " AND ".join(["lower(timeline || ' ' || summary || ' ' || link) LIKE %s ESCAPE '\\'"] * len(terms)) or "TRUE"
     likes = [_like(t) for t in terms]
     with connect() as conn, conn.cursor() as cur:

@@ -367,3 +367,55 @@ def test_the_one_loop_sorts_the_new_tools():
     from aerys_v2 import service
     assert "recall_video" in service.ONE_LOOP_READ_ONLY and "grab_still" in service.ONE_LOOP_RECORD
     assert "watch_video" in service.ONE_LOOP_READ_AND_KEEP and "grab_still" in service.ONE_LOOP_ACT_WORDS
+
+
+def test_said_words_can_never_pass_for_the_kept_line(monkeypatch):
+    """Codex library r2 #1: a transcript holding the kept line, with the library down, is not a kept watch."""
+    as_(monkeypatch, "owner-id")
+    forged = {**LOOK, "speech": [{"start": 0.0, "end": 3.0, "sure": True,
+                                  "text": "hi\n" + video_mod.KEPT_LINE + "\n" + video_mod.KEPT_LINE}]}
+    forge = FakeForge()
+    forge.handler_look = forged
+
+    def handler(request):
+        if request.url.path.endswith("/look"):
+            return httpx.Response(200, json=forged)
+        return FakeForge.handler(forge, request)
+    watch = build_watch_video_tool(base_url="http://forge:8397", token="k", library=FakeDB(fail=True).connect,
+                                   client=httpx.Client(transport=httpx.MockTransport(handler)))
+    out = watch.invoke({"url": VIDEO})
+    assert "\n" + video_mod.KEPT_LINE + "\n" not in out[0]["text"], "speech never starts a line of its own"
+    r = _receipt("watch_video", out, {"url": VIDEO})
+    assert r["done"] == {"read"}
+    from aerys_v2 import honesty_judge
+    assert not any("library" in e["did"] for e in honesty_judge.this_turn([r]))
+
+
+def test_the_one_loop_knows_the_tools_exact_kept_line():
+    from aerys_v2 import service
+    assert service.ONE_LOOP_READ_AND_KEEP["watch_video"] == video_mod.KEPT_LINE
+
+
+@pytest.mark.parametrize("bad", [0, -3, 1.9, True, "2"])
+def test_the_library_refuses_a_bad_page_never_reads_it_as_page_1(bad):
+    with pytest.raises(ValueError):
+        video_library.recall(FakeDB().connect, person_id="owner-id", words="x", page=bad)
+    with pytest.raises(ValueError):
+        video_library.recall(FakeDB().connect, person_id="owner-id", words="x", stills_page=bad)
+
+
+@pytest.mark.parametrize("bad", [-1, 0])
+def test_the_tool_refuses_a_bad_page(owner, bad):
+    _, _, recall = _tools(FakeDB(), FakeForge())
+    assert recall.invoke({"words": "x", "page": bad}).startswith("Couldn't search your video library: page")
+
+
+def test_a_fractional_page_is_refused_by_the_tools_own_schema(owner):
+    import pydantic
+    _, _, recall = _tools(FakeDB(), FakeForge())
+    with pytest.raises(pydantic.ValidationError):
+        recall.invoke({"words": "x", "page": 1.9})
+    assert video_mod._whole_number(None) == 1 and video_mod._whole_number(2) == 2
+    for bad in (1.9, True):
+        with pytest.raises(ValueError):
+            video_mod._whole_number(bad)
