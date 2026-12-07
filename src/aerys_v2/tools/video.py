@@ -440,9 +440,8 @@ def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | N
         notes = []
         if got.get("window_ran_past_the_end"):
             notes.append("You asked past the end: the video ends there.")
-        if got.get("every_raised_to_the_videos_frames"):
-            notes.append(f"That step was finer than the video's own frames, so every frame was read (one every "
-                         f"{got.get('every_s')} s).")
+        if got.get("every_raised_to_a_millisecond"):
+            notes.append("Times are read to the millisecond, so that step was read as one frame every 0.001 s.")
         if got.get("px_lowered_to_the_videos_size"):
             notes.append(f"The video itself is only {got.get('px')} px, so its frames were read at that size.")
         if got.get("scenes_error"):

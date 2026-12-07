@@ -133,15 +133,16 @@ def test_a_search_over_fewer_frames_than_asked_says_so():
     assert "4 frame(s) asked for landed outside the video" in out and "covers the 6 frames that were" in out
 
 
-def test_the_forge_reads_at_her_wait_and_says_when_the_video_set_the_step_or_size():
+def test_the_forge_reads_at_her_wait_and_says_what_set_the_step_or_size():
     """Owner 12/07 18:12: no frame count or pixel cap on the forge; it works while she waits (the same FORGE_WAIT_S as
-    her HTTP timeout) and says when the video's own frames or size decided the step or size."""
-    f = Forge(text={"window": [0, 10], "every_s": 0.033, "px": 720, "frames_read": 300, "spans": [],
-                    "every_raised_to_the_videos_frames": True, "px_lowered_to_the_videos_size": True})
+    her HTTP timeout) and says when the time resolution or the video's own size decided the step or size."""
+    f = Forge(text={"window": [0, 10], "every_s": 0.001, "px": 720, "frames_read": 300, "spans": [],
+                    "every_raised_to_a_millisecond": True, "px_lowered_to_the_videos_size": True})
     tool = build_video_text_tool(base_url="http://forge:8397", token="k", client=f.client())
-    out = tool.invoke({"url": VIDEO, "every": 0.001, "size": 8000})
-    assert "every frame was read (one every 0.033 s)" in out and "only 720 px, so its frames were read at that size" in out
+    out = tool.invoke({"url": VIDEO, "every": 0.0001, "size": 8000})
+    assert "read to the millisecond" in out and "only 720 px, so its frames were read at that size" in out
+    assert "every frame" not in out, "never claims every frame (a variable-rate video has frames between)"
     plain = Forge()
-    assert "every frame was read" not in build_video_text_tool(base_url="http://forge:8397", token="k",
-                                                               client=plain.client()).invoke({"url": VIDEO})
+    assert "millisecond" not in build_video_text_tool(base_url="http://forge:8397", token="k",
+                                                      client=plain.client()).invoke({"url": VIDEO})
     assert json.loads(f.requests[1].content)["wait_s"] == FORGE_WAIT_S == 900.0
