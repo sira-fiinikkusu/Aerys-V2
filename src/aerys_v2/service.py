@@ -2830,11 +2830,18 @@ def _one_loop_judged(action_graph: object, asked: str, reply: str, receipts: lis
 
     judge = getattr(action_graph, "honesty_judge", None)
     if judge is None:
-        return Verdict(UNAVAILABLE, reasons=["not armed"])
-    try:
-        return judge(asked, reply, receipts)
-    except Exception as exc:  # noqa: BLE001 -- the judge never blocks a reply
-        return Verdict(UNAVAILABLE, reasons=[type(exc).__name__])
+        verdict = Verdict(UNAVAILABLE, reasons=["not armed"])
+    else:
+        try:
+            verdict = judge(asked, reply, receipts)
+        except Exception as exc:  # noqa: BLE001 -- the judge never blocks a reply
+            verdict = Verdict(UNAVAILABLE, reasons=[type(exc).__name__])
+    if verdict.outcome == UNAVAILABLE:
+        # 12/07: three unchecked replies after video turns left no reason behind; say why and how long, every time
+        log.warning("honesty judge unavailable: %s after %.2fs (%d receipts: %s)", ", ".join(verdict.reasons) or "?",
+                    float(getattr(verdict, "latency_s", 0.0) or 0.0), len(receipts),
+                    ", ".join(str(r.get("name")) for r in receipts) or "none")
+    return verdict
 
 
 def _one_loop_check(verdict, reply: str, receipts: list[dict]) -> tuple[str, str, bool] | None:

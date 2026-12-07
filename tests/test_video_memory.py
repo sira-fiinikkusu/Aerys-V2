@@ -743,3 +743,22 @@ def test_no_fresh_note_is_said_plainly(watched, caplog):
     _arm(db, Writer(), j, Narrator("Take one.", None))
     _run(look)
     assert len(j.calls) == 1 and "gave no fresh note" in caplog.text and _entry(db)["summary"] == ""
+
+
+
+def test_an_unavailable_honesty_judge_says_why_and_how_long(caplog):
+    """12/07: three unchecked replies after video turns left no reason behind."""
+    from aerys_v2 import service
+    from aerys_v2.honesty_judge import UNAVAILABLE, Verdict
+
+    class Slow:
+        honesty_judge = staticmethod(lambda asked, reply, receipts: Verdict(UNAVAILABLE, reasons=["timeout"], latency_s=1.02))
+    v = service._one_loop_judged(Slow(), "look", "nice", [{"name": "watch_video"}])
+    assert v.outcome == UNAVAILABLE
+    assert "honesty judge unavailable: timeout after 1.02s (1 receipts: watch_video)" in caplog.text
+
+    class Boom:
+        def honesty_judge(self, *a):
+            raise RuntimeError("x")
+    service._one_loop_judged(Boom(), "look", "nice", [])
+    assert "honesty judge unavailable: RuntimeError" in caplog.text
