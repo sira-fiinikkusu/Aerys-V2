@@ -762,3 +762,19 @@ def test_an_unavailable_honesty_judge_says_why_and_how_long(caplog):
             raise RuntimeError("x")
     service._one_loop_judged(Boom(), "look", "nice", [])
     assert "honesty judge unavailable: RuntimeError" in caplog.text
+
+
+
+def test_a_pre_gist_note_is_replaced_like_a_first_look(watched):
+    """12/07: a long one-block note from before the gist format could never be beaten on as_detailed by a short gist-first
+    note (real Jev 0.36-0.5), so its memory could never be corrected. It is judged as a first look."""
+    db, look = watched
+    db.entries[("owner-id", CID)]["summary"] = "The clip shows a single-story house with pale stucco walls at night. " * 8
+    j, w = Judge(), Writer()
+    _arm(db, w, j)
+    _run(look)
+    assert j.calls[0]["earlier"] is None and _entry(db)["summary"] == NOTE and len(w.records) == 1
+    j2 = Judge(False)
+    _arm(db, Writer(), j2, Narrator("Shorter.\nLess."))
+    _run(look)
+    assert j2.calls[0]["earlier"] == NOTE, "a gist-format earlier note is still compared"

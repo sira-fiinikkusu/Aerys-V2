@@ -157,6 +157,12 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
             log.warning("video memory: NOT KEPT: %s no library entry for this person and clip", cid)
             return
         earlier = entry["summary"] or None
+        if earlier and len([ln for ln in earlier.splitlines() if ln.strip()]) < 2:
+            # 12/07: a note from before the gist format (one block, no gist line). Measured: a short gist-first note
+            # can never beat a long old note on "at least as detailed" (0.36-0.5), so that old note, and the memory
+            # holding its first sentence, could never be replaced. It is judged like a first look instead.
+            log.info("video memory: %s the earlier note predates the gist format; judged as a first look", cid)
+            earlier = None
         verdict = judge(look["frames"], look["timeline"], note, earlier)
         while verdict is not None and not verdict.keep and earlier is None and tries < FIRST_NOTE_TRIES:
             log.info("video memory: %s the judge turned down note %d (%s); writing a fresh one", cid, tries,
