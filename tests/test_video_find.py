@@ -57,7 +57,7 @@ def test_her_window_step_and_size_go_through():
 def test_no_text_is_said_plainly():
     f = Forge(text={"window": [0, 10], "every_s": 2, "px": 1280, "frames_read": 6, "spans": []})
     out = build_video_text_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke({"url": VIDEO})
-    assert out.endswith("No text was found on screen in that stretch.")
+    assert out.endswith("No text was found on screen in the frames read.")
 
 
 def test_find_lists_moments_and_points_her_to_zoom():
@@ -104,3 +104,20 @@ def test_wired_like_watch_video_a_read_and_outside_text():
     assert {"read_video_text", "find_in_video"} <= READERS, "what a video shows can't authorize a reach-out (D27/D28)"
     assert {"read_video_text", "find_in_video"} <= factory.HOUSEHOLD_TOOLS, "available wherever watch_video is"
     assert "read_video_text" in honesty_judge.WORDS and "find_in_video" in honesty_judge.WORDS
+
+
+def test_what_limited_a_text_read_is_said():
+    f = Forge(text={"window": [8, 10], "every_s": 2, "px": 1280, "frames_read": 2, "frames_outside_window": 1,
+                    "window_ran_past_the_end": True, "scenes_error": "scene scan failed", "spans": []})
+    out = build_video_text_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke({"url": VIDEO})
+    assert "You asked past the end" in out and "cuts couldn't be found (scene scan failed)" in out
+    assert "1 frame(s) asked for landed outside the window" in out and out.endswith("No text was found on screen in the frames read.")
+
+
+def test_an_unsearchable_transcript_is_never_a_confident_nothing():
+    f = Forge(find={"moments": [], "speech_searched": False, "speech_error": "whisper was unreachable",
+                    "screen_every_s": 2, "scenes_error": ""})
+    out = build_find_in_video_tool(base_url="http://forge:8397", token="k", client=f.client()).invoke(
+        {"url": VIDEO, "words": "porch"})
+    assert out.startswith("Searched what's shown on screen: nothing holds all of \"porch\".")
+    assert "What's said couldn't be searched (whisper was unreachable)." in out and "what's said and" not in out

@@ -431,8 +431,17 @@ def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | N
         w0, w1 = got.get("window", [0, 0])
         head = (f"On-screen text from {_mmss(float(w0), True)} to {_mmss(float(w1), True)}, read from "
                 f"{got.get('frames_read', '?')} frames (every {got.get('every_s')} s and at each cut, {got.get('px')} px).")
+        notes = []
+        if got.get("window_ran_past_the_end"):
+            notes.append("You asked past the end: the video ends there.")
+        if got.get("scenes_error"):
+            notes.append(f"Its cuts couldn't be found ({_one(got['scenes_error'])}), so only the every-{got.get('every_s')} s "
+                         "frames were read: text shown briefly between them may be missed.")
+        if got.get("frames_outside_window"):
+            notes.append(f"{got['frames_outside_window']} frame(s) asked for landed outside the window and weren't read.")
+        head = " ".join([head, *notes])
         if not spans:
-            return head + "\nNo text was found on screen in that stretch."
+            return head + "\nNo text was found on screen in the frames read."
         lines = [f"[{sp['at']}] on screen{'' if sp.get('sure', True) else ' (unsure reading)'}: \"{_one(sp['text'])}\""
                  for sp in spans]
         return "\n".join([head, SCREEN_NOTE, *lines])
@@ -461,19 +470,30 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
             r = http.post(f"{root}/clips/{cid}/find", headers=headers, json={"words": str(words)})
             if r.status_code != 200:
                 return f"Couldn't search the video: {_err(r)}."
-            moments = r.json()["moments"]
+            got = r.json()
+            moments = got["moments"]
         except httpx.HTTPError as err:
             return f"Couldn't reach the forge, where videos are watched: {err}."
         except (ValueError, KeyError) as err:
             return f"Couldn't read the forge's answer: {err}."
+        searched = ["what's shown on screen"]
+        limits = []
+        if got.get("speech_searched", True):
+            searched.insert(0, "what's said")
+        else:
+            limits.append(f"What's said couldn't be searched ({_one(got.get('speech_error') or 'no transcript')}).")
+        if got.get("scenes_error"):
+            limits.append(f"Its cuts couldn't be found, so on-screen text was read every {got.get('screen_every_s')} s "
+                          "only: text shown briefly between those frames may be missed.")
         if not moments:
-            return (f"Searched what's said and what's shown on screen: nothing holds all of \"{_one(words)}\". (Things "
-                    "seen but never said or written, like an object, aren't searchable yet: watch it to look.)")
+            return " ".join([f"Searched {' and '.join(searched)}: nothing holds all of \"{_one(words)}\".", *limits,
+                             "(Things seen but never said or written, like an object, aren't searchable yet: watch it to "
+                             "look.)"])
         lines = []
         for m in moments:
             unsure = "" if m.get("sure", True) else " (unsure)"
             lines.append(f"[{m['at']}] {m['kind']}{unsure}: \"{_one(m['text'])}\"")
-        return "\n".join([f"{len(moments)} moment(s) hold \"{_one(words)}\":", SCREEN_NOTE, *lines,
+        return "\n".join([f"{len(moments)} moment(s) hold \"{_one(words)}\":", SCREEN_NOTE, *limits, *lines,
                           "To look closer, call watch_video with start and end around a moment."])
 
     return find_in_video
