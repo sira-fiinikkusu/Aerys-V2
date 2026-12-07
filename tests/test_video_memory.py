@@ -314,7 +314,10 @@ def test_the_note_writer_shows_her_model_every_frame_and_the_timeline():
 
 
 @pytest.mark.parametrize("model", [Model(boom=True), Model(text="   "), Model(text=[{"type": "text", "text": None}]),
-                                   Model(text=None), Model(text=[{"type": "text", "text": 5}])])
+                                   Model(text=None), Model(text=[{"type": "text", "text": 5}]),
+                                   Model(text=[{"type": "text", "text": "The clip shows lights."}, None]),
+                                   Model(text=[{"type": "text", "text": "The clip shows lights."}, 5]),
+                                   Model(text=[{"type": "text", "text": "The clip shows lights."}, {"type": "tool_use"}])])
 def test_a_note_writer_that_fails_is_none(model):
     from aerys_v2.video_note import VideoNarrator
     assert VideoNarrator(model)([FRAME], "t") is None
@@ -629,3 +632,9 @@ def test_the_library_keeps_the_timeline_without_the_reply_guidance(watched):
     db, _ = watched
     stored = _entry(db)["timeline"]
     assert "Answer like a friend" not in stored and "nearly silent" in stored
+
+
+def test_her_models_reasoning_blocks_are_skipped_on_purpose():
+    from aerys_v2.video_note import VideoNarrator
+    m = Model(text=[{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "The clip shows lights."}])
+    assert VideoNarrator(m)([FRAME], "t") == "The clip shows lights."

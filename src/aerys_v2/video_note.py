@@ -12,6 +12,9 @@ import logging
 
 log = logging.getLogger(__name__)
 
+#: Blocks in a model answer that carry no note and are skipped on purpose (her model's reasoning).
+SKIPPED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
 PROMPT = (
     "You are Aerys. You just watched a short video someone sent you. Write yourself a private note for your own memory "
     "of what the video shows: the subject, the setting, colors, what happens in it and any words said. Plain first "
@@ -43,9 +46,17 @@ class VideoNarrator:
             if isinstance(body, str):
                 text = body
             elif isinstance(body, list):
-                parts = [b.get("text") for b in body if isinstance(b, dict) and b.get("type", "text") == "text"]
-                if any(not isinstance(p, str) for p in parts):
-                    raise ValueError("a text block without text")
+                parts = []
+                for block in body:                      # every element is checked; nothing is dropped unseen
+                    if not isinstance(block, dict):
+                        raise ValueError(f"a {type(block).__name__} in the answer")
+                    kind = block.get("type", "text")
+                    if kind == "text":
+                        if not isinstance(block.get("text"), str):
+                            raise ValueError("a text block without text")
+                        parts.append(block["text"])
+                    elif kind not in SKIPPED_BLOCKS:
+                        raise ValueError(f"an unexpected {kind!r} block")
                 text = " ".join(parts)
             else:
                 raise ValueError(f"unexpected answer type {type(body).__name__}")
