@@ -864,6 +864,10 @@ ONE_LOOP_READ_ONLY = frozenset({
 ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "save_contact_email", "draft_email",
                              "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file",
                              "grab_still"})   # #305: a still kept in her video library
+#: Reads that also keep a record of what was read (#305 step 2, Codex library r1 #6): watch_video keeps a whole look in
+#: her video library. The call still counts as a read (a repeat is harmless: the entry is upserted per person and clip,
+#: so a correction may look again), and it COMPLETES the record half only on its own words for it.
+ONE_LOOP_READ_AND_KEEP = {"watch_video": r"^\(Kept in your video library:"}
 #: Tools that change something in the house, and nothing else.
 ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
@@ -920,7 +924,8 @@ ONE_LOOP_ACT_WORDS = {
     "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
-    "show_card": "the card on his screen",
+    "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
+    "watch_video": "keeping the video in my library",
 }
 #: Policy outcomes, by the first line of a tool's answer (hands_gate, outside_guard, the tools' own refusals).
 _ONE_LOOP_PENDING_RE = re.compile(
@@ -2741,7 +2746,12 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
     kinds = _one_loop_call_kinds(name, args)
     if kinds == {"read"}:
         first = next((line for line in text.splitlines() if line.strip()), "")
-        return frozenset({"read"}) if first.strip() and not _ONE_LOOP_READ_REFUSED.search(first) else frozenset()
+        if not first.strip() or _ONE_LOOP_READ_REFUSED.search(first):
+            return frozenset()
+        keep = ONE_LOOP_READ_AND_KEEP.get(name)
+        if keep and re.search(keep, text, re.M):
+            return frozenset({"read", "record"})
+        return frozenset({"read"})
     if name == "music":
         if _ONE_LOOP_MUSIC_SENT.search(text):
             return frozenset({"send"})
@@ -2751,6 +2761,19 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
         if re.search(pattern, text.strip(), re.S):
             done |= completes
     return frozenset(done)
+
+
+def _one_loop_text(content) -> str:
+    """A tool answer as the text it said (#305: the video tools answer in blocks, text + pictures; their words are the
+    text blocks in order, one per line, and the pictures are not words)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b if isinstance(b, str) else b.get("text", "") for b in content
+                 if isinstance(b, str) or (isinstance(b, dict) and b.get("type") == "text")]
+        if parts or content:
+            return "\n".join(p for p in parts if p)
+    return str(content)
 
 
 def _one_loop_receipts(messages: list) -> list[dict]:
@@ -2770,7 +2793,7 @@ def _one_loop_receipts(messages: list) -> list[dict]:
             continue
         asked_name, args = requested.get(getattr(m, "tool_call_id", None), (None, {}))
         name = getattr(m, "name", None) or asked_name or "unknown"
-        content = m.content if isinstance(m.content, str) else str(m.content)
+        content = _one_loop_text(m.content)
         status = getattr(m, "status", None)
         outcome = _one_loop_outcome(content, status)
         done = _one_loop_done_kinds(name, args, content, status)

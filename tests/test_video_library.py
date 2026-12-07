@@ -1,16 +1,18 @@
-"""#305 step 2 (owner 12/06 23:01-23:03, "this works yes"): her video library and Grab. A whole look at a video writes
-its entry (per person, like her memory); grab_still keeps one full-size frame in that entry and shows it to her;
-recall_video brings an entry back with its stills as pictures. The database is faked here at the cursor; the SQL itself
-is checked against Postgres separately (see the commit's notes)."""
+"""#305 step 2 (owner 12/06 23:01-23:03, "this works yes"): her video library and Grab. A look that covers the whole video
+writes this person's entry (per person and clip, like her memory); grab_still keeps one full-size frame in that entry and
+shows it to her; recall_video brings entries back a page at a time with their stills as pictures. The database is faked
+here at the cursor; the SQL itself is run against Postgres separately (see the commit's notes)."""
 import base64
 import datetime as dt
 import json
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 
+from aerys_v2 import video_library
 from aerys_v2.tools import video as video_mod
-from aerys_v2.tools.video import build_grab_still_tool, build_recall_video_tool, build_watch_video_tool
+from aerys_v2.tools.video import build_grab_still_tool, build_recall_video_tool, build_watch_video_tool, covers_whole
 
 VIDEO = "https://cdn.discordapp.com/attachments/1/3/lights.mp4?ex=6b17&is=6b16&hm=8e9d"
 JPEG_BYTES = b"\xff\xd8\xff\xe0still"
@@ -25,10 +27,10 @@ LOOK = {
 
 
 class FakeDB:
-    """Just enough of v2_video_library / v2_video_stills, keyed the way the SQL is."""
+    """Just enough of v2_video_library / v2_video_stills, keyed the way the SQL is: (person_id, clip_id)."""
 
     def __init__(self, fail=False):
-        self.entries, self.stills, self.fail = {}, [], fail
+        self.entries, self.stills, self.fail, self.clock = {}, [], fail, 0
 
     def connect(self):
         if self.fail:
@@ -50,6 +52,12 @@ class _Conn:
         return _Cur(self.db)
 
 
+def _matches(e, likes):
+    hay = (e["timeline"] + " " + e["summary"] + " " + e["link"]).lower()
+    terms = [x[1:-1].replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\") for x in likes]
+    return all(t in hay for t in terms)
+
+
 class _Cur:
     def __init__(self, db):
         self.db, self.rows = db, []
@@ -63,33 +71,39 @@ class _Cur:
     def execute(self, sql, params):
         db, s = self.db, " ".join(sql.split())
         if s.startswith("INSERT INTO v2_video_library"):
-            vid, who, source, link, duration, tl = params
-            if vid in db.entries:
-                db.entries[vid].update(timeline=tl, link=link, last_seen=dt.datetime(2026, 12, 7, 1))
+            who, cid, source, link, duration, tl = params
+            db.clock += 1
+            key = (who, cid)
+            if key in db.entries:
+                db.entries[key].update(timeline=tl, link=link, last_seen=db.clock)
             else:
-                db.entries[vid] = dict(person_id=who, source=source, link=link, duration=duration, timeline=tl,
-                                       summary="", first_seen=dt.datetime(2026, 12, 6, 23), last_seen=dt.datetime(2026, 12, 6, 23))
+                db.entries[key] = dict(source=source, link=link, duration=duration, timeline=tl, summary="",
+                                       first_seen=dt.datetime(2026, 12, 6, 23), last_seen=db.clock)
             self.rows = []
         elif s.startswith("INSERT INTO v2_video_stills"):
-            at_s, caption, jpeg, vid, who = params
-            e = db.entries.get(vid)
-            if e and e["person_id"] == who:
-                db.stills.append(dict(id=len(db.stills) + 1, video_id=vid, at_s=at_s, caption=caption, jpeg=jpeg))
+            at_s, caption, jpeg, who, cid = params
+            if (who, cid) in db.entries:
+                db.stills.append(dict(id=len(db.stills) + 1, person_id=who, clip_id=cid, at_s=at_s, caption=caption, jpeg=jpeg))
                 self.rows = [(len(db.stills),)]
             else:
                 self.rows = []
-        elif s.startswith("SELECT id, source"):
-            who, *likes, limit = params
-            terms = [x[1:-1].replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\") for x in likes]
-            hits = [(vid, e) for vid, e in db.entries.items() if e["person_id"] == who
-                    and all(t in (e["timeline"] + " " + e["summary"] + " " + e["link"]).lower() for t in terms)]
-            hits.sort(key=lambda h: h[1]["last_seen"], reverse=True)
-            self.rows = [(vid, e["source"], e["duration"], e["timeline"], e["summary"], e["first_seen"], e["last_seen"])
-                         for vid, e in hits[:limit]]
+        elif s.startswith("SELECT count(*) FROM v2_video_library"):
+            who, *likes = params
+            self.rows = [(sum(1 for (w, _), e in db.entries.items() if w == who and _matches(e, likes)),)]
+        elif s.startswith("SELECT clip_id, source"):
+            who, *likes, limit, offset = params
+            hits = sorted(((c, e) for (w, c), e in db.entries.items() if w == who and _matches(e, likes)),
+                          key=lambda h: (-h[1]["last_seen"], h[0]))
+            self.rows = [(c, e["source"], e["duration"], e["timeline"], e["summary"], e["first_seen"], e["last_seen"])
+                         for c, e in hits[offset:offset + limit]]
+        elif s.startswith("SELECT count(*) FROM v2_video_stills"):
+            who, cid = params
+            self.rows = [(sum(1 for x in db.stills if x["person_id"] == who and x["clip_id"] == cid),)]
         elif s.startswith("SELECT at_s"):
-            vid, limit = params
-            self.rows = [(x["at_s"], x["caption"], x["jpeg"]) for x in sorted(db.stills, key=lambda x: x["at_s"])
-                         if x["video_id"] == vid][:limit]
+            who, cid, limit, offset = params
+            mine = sorted((x for x in db.stills if x["person_id"] == who and x["clip_id"] == cid),
+                          key=lambda x: (x["at_s"], x["id"]))
+            self.rows = [(x["at_s"], x["caption"], x["jpeg"]) for x in mine[offset:offset + limit]]
         else:
             raise AssertionError(f"unexpected SQL: {s}")
 
@@ -101,29 +115,38 @@ class _Cur:
 
 
 class FakeForge:
-    def __init__(self, still_status=200):
-        self.requests, self.still_status = [], still_status
+    """Answers a look with the window she asked for (the whole clip when none), like the forge does."""
+
+    def __init__(self, still_status=200, duration=11.0):
+        self.requests, self.still_status, self.duration = [], still_status, duration
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         assert request.headers["Authorization"] == "Bearer k"
         p = request.url.path
         if p == "/clips":
-            return httpx.Response(200, json={"id": CID, "duration": 11.0})
+            return httpx.Response(200, json={"id": CID, "duration": self.duration})
         if p == f"/clips/{CID}/still":
             if self.still_status != 200:
                 return httpx.Response(self.still_status, json={"error": "0:30 is past the end (0:11)"})
             at = json.loads(request.content)["at"]
-            return httpx.Response(200, json={"id": CID, "asked": at, "t": 5.04, "at": "0:05.0", "px": 1280, "jpeg": JPEG})
-        return httpx.Response(200, json=LOOK)
+            return httpx.Response(200, json={"id": CID, "asked": at, "t": at + 0.04, "at": f"0:{at:04.1f}", "px": 1280,
+                                             "jpeg": JPEG})
+        body = json.loads(request.content or b"{}")
+        w = [body.get("start", 0.0), min(body.get("end", self.duration), self.duration)]
+        return httpx.Response(200, json={**LOOK, "duration": self.duration, "window": w})
 
     def client(self):
         return httpx.Client(transport=httpx.MockTransport(self.handler))
 
 
+def as_(monkeypatch, who):
+    monkeypatch.setattr(video_mod, "_caller", lambda: who)
+
+
 @pytest.fixture
 def owner(monkeypatch):
-    monkeypatch.setattr(video_mod, "_caller", lambda: "owner-id")
+    as_(monkeypatch, "owner-id")
 
 
 def _tools(db, forge):
@@ -137,16 +160,30 @@ def test_a_whole_look_writes_the_entry_and_tells_her_it_is_kept(owner):
     db, forge = FakeDB(), FakeForge()
     watch, _, _ = _tools(db, forge)
     out = watch.invoke({"url": VIDEO})
-    e = db.entries[CID]
-    assert e["person_id"] == "owner-id" and e["link"] == VIDEO and e["duration"] == 11.0
-    assert "look at the lights" in e["timeline"] and "Kept in your video library" in out[0]["text"]
+    e = db.entries[("owner-id", CID)]
+    assert e["link"] == VIDEO and e["duration"] == 11.0 and "look at the lights" in e["timeline"]
+    assert out[0]["text"].endswith(video_mod.KEPT_LINE)
 
 
-def test_a_zoom_does_not_overwrite_the_entry(owner):
+@pytest.mark.parametrize("args", [{"start": "0"}, {"start": "0", "end": "0:11"}, {"end": "11"}])
+def test_whole_is_what_the_look_covered_not_how_she_asked(owner, args):
     db, forge = FakeDB(), FakeForge()
     watch, _, _ = _tools(db, forge)
-    watch.invoke({"url": VIDEO, "start": "0:02", "end": "0:04"})
-    assert db.entries == {}, "only a whole-clip look is the library's timeline"
+    watch.invoke({"url": VIDEO, **args})
+    assert ("owner-id", CID) in db.entries
+
+
+def test_a_zoom_does_not_write_the_entry(owner):
+    db, forge = FakeDB(), FakeForge()
+    watch, _, _ = _tools(db, forge)
+    out = watch.invoke({"url": VIDEO, "start": "0:02", "end": "0:04"})
+    assert db.entries == {} and "video library" not in out[0]["text"]
+
+
+def test_covers_whole_reads_the_window():
+    assert covers_whole({"window": [0.0, 11.0], "duration": 11.0}) and covers_whole({"window": [0.02, 10.97], "duration": 11.0})
+    assert not covers_whole({"window": [2.0, 11.0], "duration": 11.0}) and not covers_whole({"window": [0, 0], "duration": 0})
+    assert not covers_whole({"duration": 11.0})
 
 
 def test_a_library_that_is_down_never_stops_her_watching(owner):
@@ -156,13 +193,43 @@ def test_a_library_that_is_down_never_stops_her_watching(owner):
     assert [b["type"] for b in out] == ["text", "image"] and "couldn't be written just now" in out[0]["text"]
 
 
-def test_grab_keeps_the_real_frame_time_and_shows_the_still(owner):
+def test_no_caller_is_logged_and_told_never_silent(monkeypatch, caplog):
+    db, forge = FakeDB(), FakeForge()
+    watch, grab, recall = _tools(db, forge)
+    as_(monkeypatch, "")
+    out = watch.invoke({"url": VIDEO})
+    assert db.entries == {} and "couldn't be kept in your video library: this turn has no one" in out[0]["text"]
+    assert "no caller" in caplog.text
+    assert grab.invoke({"url": VIDEO, "at": "5"}).startswith("Couldn't keep a still: this turn has no one")
+    assert recall.invoke({"words": "x"}).startswith("Couldn't search your video library")
+
+
+def test_two_people_with_the_same_clip_each_keep_their_own_entry(monkeypatch):
+    db, forge = FakeDB(), FakeForge()
+    watch, grab, recall = _tools(db, forge)
+    as_(monkeypatch, "friend-id")
+    watch.invoke({"url": VIDEO})
+    db.entries[("friend-id", CID)]["summary"] = "her porch"
+    as_(monkeypatch, "owner-id")
+    out = watch.invoke({"url": VIDEO})
+    assert out[0]["text"].endswith(video_mod.KEPT_LINE)
+    assert set(db.entries) == {("friend-id", CID), ("owner-id", CID)}
+    assert db.entries[("friend-id", CID)]["summary"] == "her porch", "the other person's entry is untouched"
+    assert grab.invoke({"url": VIDEO, "at": "5", "caption": "mine"})[0]["text"].startswith("Kept still #1 from")
+    as_(monkeypatch, "friend-id")
+    assert grab.invoke({"url": VIDEO, "at": "6", "caption": "hers"})[0]["text"].startswith("Kept still #2 from")
+    texts = [b["text"] for b in recall.invoke({"words": "lights"}) if b["type"] == "text"]
+    assert any("hers" in t for t in texts) and not any("mine" in t for t in texts)
+
+
+def test_grab_keeps_the_real_frame_time_and_the_whole_caption(owner):
     db, forge = FakeDB(), FakeForge()
     watch, grab, _ = _tools(db, forge)
     watch.invoke({"url": VIDEO})
-    out = grab.invoke({"url": VIDEO, "at": "0:05", "caption": "the porch lights"})
+    caption = "the porch lights " * 40
+    out = grab.invoke({"url": VIDEO, "at": "0:05", "caption": caption})
     assert json.loads(forge.requests[-1].content) == {"at": 5.0}
-    assert db.stills == [dict(id=1, video_id=CID, at_s=5.04, caption="the porch lights", jpeg=JPEG_BYTES)]
+    assert db.stills[0]["at_s"] == 5.04 and db.stills[0]["caption"] == caption and db.stills[0]["jpeg"] == JPEG_BYTES
     assert out[0]["text"].startswith("Kept still #1 from 0:05.0") and out[1]["source"]["data"] == JPEG
 
 
@@ -171,16 +238,6 @@ def test_grab_before_a_whole_watch_is_refused_and_says_what_to_do(owner):
     _, grab, _ = _tools(db, forge)
     out = grab.invoke({"url": VIDEO, "at": "5"})
     assert out.startswith("Couldn't keep the still") and "Watch the whole video first" in out and db.stills == []
-
-
-def test_a_still_never_joins_another_persons_entry(monkeypatch):
-    db, forge = FakeDB(), FakeForge()
-    watch, grab, _ = _tools(db, forge)
-    monkeypatch.setattr(video_mod, "_caller", lambda: "friend-id")
-    watch.invoke({"url": VIDEO})
-    monkeypatch.setattr(video_mod, "_caller", lambda: "owner-id")
-    out = grab.invoke({"url": VIDEO, "at": "5"})
-    assert out.startswith("Couldn't keep the still") and db.stills == []
 
 
 @pytest.mark.parametrize("args,said", [
@@ -205,28 +262,92 @@ def test_recall_brings_back_the_timeline_and_the_stills_as_pictures(owner):
     watch.invoke({"url": VIDEO})
     grab.invoke({"url": VIDEO, "at": "5", "caption": "porch"})
     out = recall.invoke({"words": "Lights"})
-    assert out[0]["text"].startswith("Video first watched 2026-12-06 (11 s)") and "1 kept still(s) below." in out[0]["text"]
-    assert out[1]["text"] == "Still from 0:05.0: porch" and out[2]["source"]["data"] == JPEG
+    assert out[0]["text"] == "1 video(s) match; showing 1-1 (page 1 of 1)."
+    assert out[1]["text"].startswith("Video first watched 2026-12-06 (11 s)") and "Kept stills 1-1 of 1 below." in out[1]["text"]
+    assert out[2]["text"] == "Still from 0:05.0: porch" and out[3]["source"]["data"] == JPEG
     assert recall.invoke({"words": "fireworks"}) == "No video in your library matches those words."
+
+
+def test_every_still_is_reachable_and_the_count_is_said(owner):
+    db, forge = FakeDB(), FakeForge()
+    watch, grab, recall = _tools(db, forge)
+    watch.invoke({"url": VIDEO})
+    for i in range(7):
+        grab.invoke({"url": VIDEO, "at": str(i + 1), "caption": f"s{i + 1}"})
+    first = recall.invoke({"words": "lights"})
+    assert "Kept stills 1-6 of 7 below. More: stills_page=2." in first[1]["text"]
+    assert sum(b["type"] == "image" for b in first) == 6
+    second = recall.invoke({"words": "lights", "stills_page": 2})
+    assert "Kept stills 7-7 of 7 below." in second[1]["text"] and second[2]["text"].endswith(": s7")
+    past = recall.invoke({"words": "lights", "stills_page": 3})
+    assert "It has 7 kept still(s); stills_page 3 is past the end." in past[1]["text"]
+
+
+def test_every_entry_is_reachable_and_pages_are_said(owner):
+    db = FakeDB()
+    for i in range(4):
+        video_library.record_watch(db.connect, clip_id=f"{i:016x}", person_id="owner-id", source="discord",
+                                   link=VIDEO, duration=5.0, timeline=f"lights {i}")
+    _, _, recall = _tools(db, FakeForge())
+    p1 = recall.invoke({"words": "lights"})
+    assert p1[0]["text"] == "4 video(s) match; showing 1-3 (page 1 of 2). More: page=2."
+    p2 = recall.invoke({"words": "lights", "page": 2})
+    assert p2[0]["text"] == "4 video(s) match; showing 4-4 (page 2 of 2)." and "lights 0" in p2[1]["text"]
+    assert recall.invoke({"words": "lights", "page": 3}) == "Page 3 is past the end: 4 video(s) match, 2 page(s)."
+    assert recall.invoke({"words": "lights", "page": 0}).startswith("Couldn't search your video library: page")
+
+
+def test_every_word_she_gives_must_match_none_dropped(owner):
+    db = FakeDB()
+    video_library.record_watch(db.connect, clip_id="a" * 16, person_id="owner-id", source="discord", link=VIDEO,
+                               duration=5.0, timeline="one two three four five six seven eight")
+    _, _, recall = _tools(db, FakeForge())
+    assert recall.invoke({"words": "one two three four five six seven eight"})[0]["text"].startswith("1 video(s)")
+    assert recall.invoke({"words": "one two three four five six seven eight NINE"}) == \
+        "No video in your library matches those words."
+    assert recall.invoke({"words": "100%"}) == "No video in your library matches those words."
 
 
 def test_recall_is_per_person(monkeypatch):
     db, forge = FakeDB(), FakeForge()
     watch, _, recall = _tools(db, forge)
-    monkeypatch.setattr(video_mod, "_caller", lambda: "owner-id")
+    as_(monkeypatch, "owner-id")
     watch.invoke({"url": VIDEO})
-    monkeypatch.setattr(video_mod, "_caller", lambda: "friend-id")
+    as_(monkeypatch, "friend-id")
     assert recall.invoke({"words": "lights"}) == "No video in your library matches those words."
 
 
-def test_no_caller_no_library(monkeypatch):
+def _receipt(name, content, args=None):
+    from aerys_v2 import service
+    msgs = [AIMessage(content="", tool_calls=[{"id": "c1", "name": name, "args": args or {}}]),
+            ToolMessage(content=content, tool_call_id="c1", name=name)]
+    return service._one_loop_receipts(msgs)[0]
+
+
+def test_the_one_loop_reads_a_kept_watch_as_read_and_record_and_an_unkept_one_as_read(owner):
     db, forge = FakeDB(), FakeForge()
-    watch, grab, recall = _tools(db, forge)
-    monkeypatch.setattr(video_mod, "_caller", lambda: "")
-    watch.invoke({"url": VIDEO})
-    assert db.entries == {}
-    assert grab.invoke({"url": VIDEO, "at": "5"}).startswith("Couldn't keep a still: this turn has no one")
-    assert recall.invoke({"words": "x"}).startswith("Couldn't search your video library")
+    watch, grab, _ = _tools(db, forge)
+    kept = _receipt("watch_video", watch.invoke({"url": VIDEO}), {"url": VIDEO})
+    assert kept["kinds"] == {"read"} and kept["done"] == {"read", "record"} and kept["outcome"] == "completed"
+    zoom = _receipt("watch_video", watch.invoke({"url": VIDEO, "start": "2", "end": "4"}))
+    assert zoom["done"] == {"read"}
+    down = _receipt("watch_video", _tools(FakeDB(fail=True), forge)[0].invoke({"url": VIDEO}))
+    assert down["done"] == {"read"}
+    still = _receipt("grab_still", grab.invoke({"url": VIDEO, "at": "5"}))
+    assert still["done"] == {"record"} and still["outcome"] == "completed"
+    refused = _receipt("grab_still", "Couldn't keep a still: no link was given.")
+    assert refused["done"] == frozenset()
+
+
+def test_the_judge_hears_the_keeping_only_when_it_happened(owner):
+    from aerys_v2 import honesty_judge
+    db, forge = FakeDB(), FakeForge()
+    watch, _, _ = _tools(db, forge)
+    kept = _receipt("watch_video", watch.invoke({"url": VIDEO}), {"url": VIDEO})
+    did = [e["did"] for e in honesty_judge.this_turn([kept])]
+    assert any("kept the video in her video library" in d for d in did)
+    zoom = _receipt("watch_video", watch.invoke({"url": VIDEO, "start": "2", "end": "4"}))
+    assert not any("library" in e["did"] for e in honesty_judge.this_turn([zoom]))
 
 
 def test_the_factory_builds_the_library_tools_only_owner_side_and_with_her_database():
@@ -245,3 +366,4 @@ def test_the_factory_builds_the_library_tools_only_owner_side_and_with_her_datab
 def test_the_one_loop_sorts_the_new_tools():
     from aerys_v2 import service
     assert "recall_video" in service.ONE_LOOP_READ_ONLY and "grab_still" in service.ONE_LOOP_RECORD
+    assert "watch_video" in service.ONE_LOOP_READ_AND_KEEP and "grab_still" in service.ONE_LOOP_ACT_WORDS

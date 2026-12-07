@@ -3,6 +3,9 @@
 so on recall she can see them again. Rows live in aerys_v2 (migration 037), on the NAS with the nightly backup. The
 full clip stays on the forge only 30 days after her last look; the entry and its stills stay.
 
+Kept per person, like her memory: an entry is (person, clip), so two people who send the same clip each have their own,
+and a still joins only the entry of the person she is talking with.
+
 Plain functions over a connection factory (psycopg in life, a fake in tests). Nothing here decides what she may see:
 the tools that call it run behind her usual gates.
 """
@@ -13,8 +16,10 @@ from typing import Callable
 
 log = logging.getLogger(__name__)
 
-#: Stills one recall hands back with an entry (pictures add up in a request; the model's own limit is 100).
-RECALL_STILLS = 6
+#: Entries one recall page shows, and stills shown with an entry per page. A page size, not a limit: every entry and
+#: every still stays reachable by asking for the next page (the model takes at most 100 pictures in one request).
+ENTRIES_PER_PAGE = 3
+STILLS_PER_PAGE = 6
 
 
 def connector(database_url: str) -> Callable:
@@ -25,46 +30,60 @@ def connector(database_url: str) -> Callable:
     return connect
 
 
-def record_watch(connect, *, video_id: str, person_id: str, source: str, link: str, duration: float, timeline: str) -> None:
-    """The entry for a video she just looked over: made on first sight, its timeline and last-seen refreshed after."""
+def record_watch(connect, *, clip_id: str, person_id: str, source: str, link: str, duration: float, timeline: str) -> None:
+    """This person's entry for a video she just looked over whole: made on first sight, its timeline, link and
+    last-seen refreshed after. Another person's entry for the same clip is never touched."""
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO v2_video_library (id, person_id, source, link, duration, timeline)
+            """INSERT INTO v2_video_library (person_id, clip_id, source, link, duration, timeline)
                VALUES (%s, %s, %s, %s, %s, %s)
-               ON CONFLICT (id) DO UPDATE SET timeline = EXCLUDED.timeline, link = EXCLUDED.link, last_seen = now()""",
-            (video_id, person_id, source, link, float(duration), timeline))
+               ON CONFLICT (person_id, clip_id) DO UPDATE
+               SET timeline = EXCLUDED.timeline, link = EXCLUDED.link, last_seen = now()""",
+            (person_id, clip_id, source, link, float(duration), timeline))
 
 
-def keep_still(connect, *, video_id: str, person_id: str, at_s: float, caption: str, jpeg: bytes) -> int | None:
-    """A still she kept; returns its number, or None when this person has no entry for that video (she watched it
-    for someone else, or not yet): a still joins only the entry of the person she is talking with, so it never shows
-    up in another person's recall."""
+def keep_still(connect, *, clip_id: str, person_id: str, at_s: float, caption: str, jpeg: bytes) -> int | None:
+    """A still she kept; returns its number, or None when this person has no entry for that video yet."""
     with connect() as conn, conn.cursor() as cur:
-        cur.execute("""INSERT INTO v2_video_stills (video_id, at_s, caption, jpeg)
-                       SELECT id, %s, %s, %s FROM v2_video_library WHERE id = %s AND person_id = %s
+        cur.execute("""INSERT INTO v2_video_stills (person_id, clip_id, at_s, caption, jpeg)
+                       SELECT person_id, clip_id, %s, %s, %s FROM v2_video_library
+                       WHERE person_id = %s AND clip_id = %s
                        RETURNING id""",
-                    (float(at_s), caption, jpeg, video_id, person_id))
+                    (float(at_s), caption, jpeg, person_id, clip_id))
         row = cur.fetchone()
         return int(row[0]) if row else None
 
 
-def recall(connect, *, person_id: str, words: str, limit: int = 3) -> list[dict]:
-    """Entries of this person's videos whose timeline, summary or link match all of WORDS (newest first), each with
-    up to RECALL_STILLS of its kept stills ({at_s, caption, jpeg})."""
-    terms = [w for w in str(words or "").lower().split() if w][:8]
-    # her words are matched literally: % and _ in them are not wildcards
-    esc = lambda t: t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _like(term: str) -> str:
+    """Her words match literally: % and _ in them are not wildcards."""
+    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: int = 1) -> dict:
+    """This person's entries whose timeline, summary or link hold ALL of WORDS (every word she gave), newest first,
+    one page at a time. Each entry comes with one page of its stills ({at_s, caption, jpeg}) and how many it has.
+    Returns {"total": entries matching, "page", "pages", "entries": [...]}; nothing is left unreachable."""
+    terms = [w for w in str(words or "").lower().split() if w]
+    page, stills_page = max(1, int(page)), max(1, int(stills_page))
     where = " AND ".join(["lower(timeline || ' ' || summary || ' ' || link) LIKE %s ESCAPE '\\'"] * len(terms)) or "TRUE"
+    likes = [_like(t) for t in terms]
     with connect() as conn, conn.cursor() as cur:
-        cur.execute(f"""SELECT id, source, duration, timeline, summary, first_seen, last_seen FROM v2_video_library
-                        WHERE person_id = %s AND {where} ORDER BY last_seen DESC LIMIT %s""",
-                    (person_id, *[f"%{esc(t)}%" for t in terms], int(limit)))
+        cur.execute(f"SELECT count(*) FROM v2_video_library WHERE person_id = %s AND {where}", (person_id, *likes))
+        total = int(cur.fetchone()[0])
+        cur.execute(f"""SELECT clip_id, source, duration, timeline, summary, first_seen, last_seen FROM v2_video_library
+                        WHERE person_id = %s AND {where} ORDER BY last_seen DESC, clip_id LIMIT %s OFFSET %s""",
+                    (person_id, *likes, ENTRIES_PER_PAGE, (page - 1) * ENTRIES_PER_PAGE))
         rows = cur.fetchall()
-        out = []
-        for vid, source, duration, timeline, summary, first, last in rows:
-            cur.execute("SELECT at_s, caption, jpeg FROM v2_video_stills WHERE video_id = %s ORDER BY at_s LIMIT %s",
-                        (vid, RECALL_STILLS))
+        entries = []
+        for cid, source, duration, timeline, summary, first, last in rows:
+            cur.execute("SELECT count(*) FROM v2_video_stills WHERE person_id = %s AND clip_id = %s", (person_id, cid))
+            n_stills = int(cur.fetchone()[0])
+            cur.execute("""SELECT at_s, caption, jpeg FROM v2_video_stills WHERE person_id = %s AND clip_id = %s
+                           ORDER BY at_s, id LIMIT %s OFFSET %s""",
+                        (person_id, cid, STILLS_PER_PAGE, (stills_page - 1) * STILLS_PER_PAGE))
             stills = [{"at_s": float(a), "caption": c, "jpeg": bytes(j)} for a, c, j in cur.fetchall()]
-            out.append({"id": vid, "source": source, "duration": float(duration), "timeline": timeline,
-                        "summary": summary, "first_seen": first, "last_seen": last, "stills": stills})
-        return out
+            entries.append({"clip_id": cid, "source": source, "duration": float(duration), "timeline": timeline,
+                            "summary": summary, "first_seen": first, "last_seen": last,
+                            "stills": stills, "stills_total": n_stills})
+    pages = max(1, -(-total // ENTRIES_PER_PAGE))
+    return {"total": total, "page": page, "pages": pages, "entries": entries}

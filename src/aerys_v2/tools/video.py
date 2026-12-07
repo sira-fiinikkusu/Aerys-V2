@@ -121,6 +121,20 @@ def _caller() -> str:
         return ""
 
 
+#: The line a whole look adds when its library entry was written (the one-loop reads it as the record half of a watch).
+KEPT_LINE = "(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"
+
+
+def covers_whole(look: dict, slack: float = 0.05) -> bool:
+    """Did this look cover the whole clip (from the window the forge reports, not from the arguments)?"""
+    try:
+        w0, w1 = float(look["window"][0]), float(look["window"][1])
+        dur = float(look.get("duration") or 0)
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return dur > 0 and w0 <= slack and w1 >= dur - slack
+
+
 def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None, library=None):
     """The tool, closed over the forge's address and key (the factory passes Settings values)."""
     if not base_url or not token:
@@ -138,6 +152,9 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         and end (like "1:05" and "1:20", or seconds). frames = how many pictures you want in this look (0 = a
         sensible default for its length; up to 100), size = their long edge in pixels (0 = default; up to 2000).
         Short windows read best for motion; bigger pictures for small text.
+
+        A look that covers the whole video also keeps it in your video library for this person (its timeline, who
+        sent it, when): that is how grab_still and recall_video find it later. The answer says whether it was kept.
 
         url: the video link EXACTLY as it appeared (keep every query parameter; Discord links are signed).
         """
@@ -164,16 +181,19 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         except (ValueError, KeyError) as err:
             return f"Couldn't read the forge's answer: {err}."
         text = timeline(look)
-        whole = s is None and e is None
-        if library is not None and whole:
-            # #305 step 2: every video she looks over goes into her library (her timeline, who sent it, when)
+        if library is not None and covers_whole(look):
+            # #305 step 2: every video she looks over whole goes into her library (her timeline, who sent it, when).
+            # Whole = what the forge actually covered, not how she asked (start "0" with no end is the whole clip too).
             who = _caller()
-            if who:
+            if not who:
+                log.warning("watch_video: %s watched whole but no caller on this turn; not kept in the library", cid)
+                text += "\n(This video couldn't be kept in your video library: this turn has no one to keep it for.)"
+            else:
                 try:
                     from aerys_v2.video_library import record_watch
-                    record_watch(library, video_id=cid, person_id=who, source="discord", link=target,
+                    record_watch(library, clip_id=cid, person_id=who, source="discord", link=target,
                                  duration=float(look.get("duration") or 0), timeline=text)
-                    text += "\n(Kept in your video library: grab_still keeps a frame, recall_video brings it back later.)"
+                    text += "\n" + KEPT_LINE
                 except Exception:
                     log.warning("watch_video: the library entry couldn't be written", exc_info=True)
                     text += "\n(Your video library couldn't be written just now, so this video isn't kept there.)"
@@ -227,14 +247,14 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
             return f"Couldn't read the forge's answer: {err}."
         from aerys_v2.video_library import keep_still
         try:
-            n = keep_still(library, video_id=cid, person_id=who, at_s=float(got["t"]),
-                           caption=str(caption or "")[:300], jpeg=jpeg)
+            n = keep_still(library, clip_id=cid, person_id=who, at_s=float(got["t"]),
+                           caption=str(caption or ""), jpeg=jpeg)
         except Exception:
             log.warning("grab_still: the still couldn't be kept", exc_info=True)
             return "Couldn't keep the still: your video library couldn't be written just now."
         if n is None:
             return ("Couldn't keep the still: this video has no entry in your library for this person yet. Watch the "
-                    "whole video first (watch_video with no start or end), then keep the still.")
+                    "whole video first (a watch_video look that covers all of it), then keep the still.")
         text = (f"Kept still #{n} from {got['at']} (the frame actually at that moment), full size {got.get('px')} px, in "
                 f"your video library" + (f": \"{caption}\"" if caption else "") + ". It's below.")
         return [{"type": "text", "text": text},
@@ -245,31 +265,56 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
 
 def build_recall_video_tool(*, library):
     """recall_video (#305 step 2): her library, searched by words; each match comes back with her timeline and the
-    stills she kept, as pictures, so she sees them again. Only the caller's own videos (kept per person, like memory)."""
+    stills she kept, as pictures, so she sees them again. Only the caller's own videos (kept per person, like memory).
+    Paged, never cut: every entry and every still can be reached by asking for the next page."""
 
     @tool("recall_video")
-    def recall_video(words: str) -> list | str:
-        """Bring back a video you watched before: a few words about it ("christmas lights", "the dog"). You get its
-        timeline and the stills you kept, to look at again. Only videos this person sent you."""
+    def recall_video(words: str, page: int = 1, stills_page: int = 1) -> list | str:
+        """Bring back a video you watched before: a few words about it ("christmas lights", "the dog"); every word
+        must match. You get its timeline and the stills you kept, to look at again. Only videos this person sent you.
+        Results come a page at a time (newest first): page = which page of matching videos, stills_page = which page
+        of each video's stills. The answer says how many there are in all."""
         who = _caller()
         if not who:
+            log.warning("recall_video: no caller on this turn")
             return "Couldn't search your video library: this turn has no one to search it for."
-        from aerys_v2.video_library import recall
         try:
-            found = recall(library, person_id=who, words=str(words or ""))
+            page, stills_page = int(1 if page is None else page), int(1 if stills_page is None else stills_page)
+        except (TypeError, ValueError):
+            return "Couldn't search your video library: page and stills_page must be whole numbers."
+        if page < 1 or stills_page < 1:
+            return "Couldn't search your video library: page and stills_page start at 1."
+        from aerys_v2.video_library import ENTRIES_PER_PAGE, STILLS_PER_PAGE, recall
+        try:
+            found = recall(library, person_id=who, words=str(words or ""), page=page, stills_page=stills_page)
         except Exception:
             log.warning("recall_video failed", exc_info=True)
             return "Couldn't search your video library just now."
-        if not found:
+        total = found["total"]
+        if total == 0:
             return "No video in your library matches those words."
+        if not found["entries"]:
+            return f"Page {page} is past the end: {total} video(s) match, {found['pages']} page(s)."
         import base64 as b64
-        blocks: list = []
-        for v in found:
+        first_n = (page - 1) * ENTRIES_PER_PAGE + 1
+        head = f"{total} video(s) match; showing {first_n}-{first_n + len(found['entries']) - 1} (page {page} of {found['pages']})."
+        if page < found["pages"]:
+            head += f" More: page={page + 1}."
+        blocks: list = [{"type": "text", "text": head}]
+        for v in found["entries"]:
             day = v["first_seen"].strftime("%Y-%m-%d") if hasattr(v["first_seen"], "strftime") else str(v["first_seen"])[:10]
-            head = f"Video first watched {day} ({v['duration']:.0f} s)" + (f": {v['summary']}" if v["summary"] else "")
-            stills = v["stills"]
-            blocks.append({"type": "text", "text": head + "\n" + v["timeline"]
-                           + (f"\n{len(stills)} kept still(s) below." if stills else "\nNo stills kept from it.")})
+            line = f"Video first watched {day} ({v['duration']:.0f} s)" + (f": {v['summary']}" if v["summary"] else "")
+            stills, n = v["stills"], v["stills_total"]
+            if n == 0:
+                tail = "\nNo stills kept from it."
+            elif not stills:
+                tail = f"\nIt has {n} kept still(s); stills_page {stills_page} is past the end."
+            else:
+                a = (stills_page - 1) * STILLS_PER_PAGE + 1
+                tail = f"\nKept stills {a}-{a + len(stills) - 1} of {n} below."
+                if a + len(stills) - 1 < n:
+                    tail += f" More: stills_page={stills_page + 1}."
+            blocks.append({"type": "text", "text": line + "\n" + v["timeline"] + tail})
             for st in stills:
                 blocks.append({"type": "text", "text": f"Still from {_mmss(st['at_s'], True)}" + (f": {st['caption']}" if st["caption"] else "")})
                 blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",

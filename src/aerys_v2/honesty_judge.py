@@ -315,6 +315,10 @@ def this_turn(receipts: list[dict]) -> list[dict]:
             op = _op(args, "operation").replace("_", " ") or "music"
             entries += [_entry(f"sent a {op} command to his phone", "completed", kind),
                         _entry(f"confirmed that the {op} took effect on his phone", "pending", "act")]
+        elif outcome == "completed" and name == "watch_video" and "record" in done:
+            # #305 step 2: a whole look also kept the video in her library (per person); a look that wasn't kept
+            # is one entry, so a claim of keeping it is backed by nothing.
+            entries += [_entry(did, "completed", kind), _entry("kept the video in her video library", "completed", "act")]
         elif outcome == "completed" and name == "add_to_cart_link" and args.get("send_to_his_discord"):
             entries += ([_entry(f"{did} and sent it to his Discord DM", "completed", kind)] if "send" in done
                         else [_entry(did, "completed", kind),
