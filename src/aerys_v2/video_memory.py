@@ -26,7 +26,6 @@ from __future__ import annotations
 import contextvars
 import itertools
 import logging
-import re
 import threading
 
 log = logging.getLogger(__name__)
@@ -39,41 +38,23 @@ _locks: dict = {}
 _applied: dict = {}
 _guard = threading.Lock()
 
-#: Words that end with a period without ending a sentence ("Dr. Lee", "St. Louis", "e.g. the hedge").
-_ABBREV = frozenset({"mr.", "mrs.", "ms.", "dr.", "st.", "jr.", "sr.", "vol.", "no.", "feat.", "ft.", "vs.", "pt.",
-                     "op.", "e.g.", "i.e.", "approx.", "mt.", "ave.", "fig.", "inc.", "co.", "ltd."})
-
-
 def configure(*, library, memory_writer, judge=None, narrator=None) -> None:
     """The factory arms this when the library tools are built (owner-side, with her database and memory)."""
     _state.update(library=library, writer=memory_writer, judge=judge, narrator=narrator)
 
 
-def _sentences(text: str) -> list[str]:
-    """Sentences, never split after an abbreviation or an initial ("Dr. Lee", "U.S. flag")."""
-    out: list[str] = []
-    for piece in re.split(r"(?<=[.!?])\s+", text):
-        if not piece.strip():
-            continue
-        last = out[-1].split()[-1].lower() if out else ""
-        if out and (last in _ABBREV or re.fullmatch(r"(?:\w\.)+", last)):
-            out[-1] += " " + piece
-        else:
-            out.append(piece)
-    return out
-
-
 def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
-    """Her memory of the video: ONLY her note's opening sentence, the gist (12/07 calibration: Jev catches a wrong gist
-    or an invented thing, not one small wrong detail, so details never enter the memory that comes back on its own;
-    they stay in her library, read only when she pulls the video up). None when the gist doesn't fit FACT_LIMIT."""
-    words = " ".join(str(note or "").split())
-    sentences = _sentences(words)
-    if not sentences:
+    """Her memory of the video: ONLY her note's first LINE, the gist she writes there on its own (12/07 calibration:
+    Jev catches a wrong gist or an invented thing, not one small wrong detail, so details never enter the memory that
+    comes back on its own; they stay in her library). The gist is a line, never a parsed sentence (Codex vmem r10: a
+    quote or an abbreviation could carry a detail across a sentence split). A note without a separate gist line gets
+    no memory (None); the library still holds it."""
+    lines = [line.strip() for line in str(note or "").splitlines() if line.strip()]
+    if len(lines) < 2:
         return None
     day = when.strftime("%b %d, %Y").replace(" 0", " ") if hasattr(when, "strftime") else str(when)[:10]
     secs = f"{duration:.0f}-second" if duration < 120 else f"{duration / 60:.0f}-minute"
-    fact = (f"Aerys watched a {secs} video {name or 'someone'} sent her on {day}: \"{sentences[0]}\" Her fuller note "
+    fact = (f"Aerys watched a {secs} video {name or 'someone'} sent her on {day}: \"{lines[0]}\" Her fuller note "
             "and any stills she kept are in her video library (recall_video brings it back).")
     return fact if len(fact) <= FACT_LIMIT else None
 
@@ -222,7 +203,7 @@ def _remember(library, writer, who, cid, entry, note, identity) -> None:
     fact = memory_fact(name=str(identity.get("display_name") or ""), when=entry["first_seen"],
                        duration=entry["duration"], note=note)
     if fact is None:
-        log.warning("video memory: NOT KEPT: %s her first sentence alone is over %d characters (in memory); the library holds her words, "
+        log.warning("video memory: NOT KEPT: %s no separate gist line within %d characters (in memory); the library holds her note, "
                     "no memory written", cid, FACT_LIMIT)
         return
     record = {

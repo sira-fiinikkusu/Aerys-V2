@@ -68,8 +68,8 @@ class Narrator:
         return self.notes.pop(0) if len(self.notes) > 1 else self.notes[0]
 
 
-NOTE = ("The clip shows a house at night with the roofline lit in warm white and blue and white Christmas lights on "
-        "the hedge.")
+GIST = "A house at night with Christmas lights on the roofline and the hedge."
+NOTE = (GIST + "\nThe clip shows the roofline lit in warm white and blue and white Christmas lights on the hedge.")
 
 
 @pytest.fixture
@@ -152,7 +152,8 @@ def test_her_private_note_not_her_reply_is_what_gets_judged_and_kept(watched):
     assert j.calls[0]["description"] == NOTE and j.calls[0]["frames"] == [FRAME] * 9
     assert _entry(db)["summary"] == NOTE
     (r,) = w.records
-    assert r["fact"].startswith('Aerys watched a 11-second video Chris sent her on Dec 6, 2026: "') and NOTE in r["fact"]
+    assert r["fact"].startswith('Aerys watched a 11-second video Chris sent her on Dec 6, 2026: "') and GIST in r["fact"]
+    assert "roofline lit in warm white" not in r["fact"], "the detail line stays in the library"
     assert r["key_label"] == f"aerys.watched.video_{CID}" and r["trust"] == "assistant" and r["origin"] == "video_library"
     assert r["privacy_level"] == "private" and r["supersede_key"] is True and _entry(db)["memory_kept_at"] == "now"
 
@@ -193,10 +194,11 @@ def test_a_later_look_replaces_the_note_only_on_the_judges_yes(watched):
     _arm(db, w, j, Narrator("Same video as before."))
     _run(look)
     assert j.calls[0]["earlier"] == NOTE and _entry(db)["summary"] == NOTE and len(w.records) == 1
-    better = "The clip shows the house at night; the roofline is warm white and the hedge lights cycle blue and white."
+    better = "A house at night lit in warm white and blue.\nThe roofline is warm white and the hedge lights cycle blue and white."
     _arm(db, w, Judge(True), Narrator(better))
     _run(look)
-    assert _entry(db)["summary"] == better and len(w.records) == 2 and better in w.records[1]["fact"]
+    assert _entry(db)["summary"] == better and len(w.records) == 2
+    assert better.splitlines()[0] in w.records[1]["fact"] and "roofline" not in w.records[1]["fact"]
 
 
 @pytest.mark.parametrize("note,why", [
@@ -229,9 +231,9 @@ def test_the_turns_place_guard_reaches_the_worker(watched, caplog):
 def test_an_older_look_never_overwrites_a_newer_one(watched):
     db, look = watched
     w = Writer()
-    _arm(db, w, Judge(), Narrator("Newer: the hedge lights are blue."))
+    _arm(db, w, Judge(), Narrator("Newer: a house with blue hedge lights.\nThe hedge lights are blue."))
     _run(look, seq=5)
-    _arm(db, w, Judge(), Narrator("Older: the hedge lights are green."))
+    _arm(db, w, Judge(), Narrator("Older: a house with green hedge lights.\nThe hedge lights are green."))
     _run(look, seq=4)
     assert _entry(db)["summary"].startswith("Newer") and len(w.records) == 1
 
@@ -265,18 +267,25 @@ def test_another_persons_turn_finds_no_entry(watched, caplog):
     assert w.records == [] and _entry(db)["summary"] == "" and "no library entry" in caplog.text
 
 
-def test_her_memory_keeps_only_the_gist_whole_even_past_an_abbreviation():
+@pytest.mark.parametrize("gist,detail", [
+    ('A sign reads "Welcome home."', "The garage has three doors."),            # Codex vmem r10: a closing quote
+    ("A flag waves above the house in the U.S.", "The garage has three doors."),  # a sentence-final abbreviation
+    ("That is Dr. Lee's house on the corner, lit in warm white.", "The garage has three doors."),
+])
+def test_her_memory_keeps_exactly_the_gist_line_never_a_detail(gist, detail):
     when = dt.datetime(2026, 12, 6, 23)
-    s1 = "That is Dr. Lee's house on the corner, lit in warm white from end to end."
-    long = " ".join([s1] + [f"Detail {i}: the hedge has blue lights." for i in range(12)])
-    fact = video_memory.memory_fact(name="Chris", when=when, duration=11.0, note=long)
-    assert s1 in fact and "Detail 0" not in fact and len(fact) <= FACT_LIMIT
+    fact = video_memory.memory_fact(name="Chris", when=when, duration=11.0, note=gist + "\n" + detail)
+    assert gist in fact and "three doors" not in fact and len(fact) <= FACT_LIMIT
     assert fact.endswith("Her fuller note and any stills she kept are in her video library (recall_video brings it back).")
-    assert video_memory._sentences("Hi Dr. Lee. The U.S. flag is up. Done.") == ["Hi Dr. Lee.", "The U.S. flag is up.",
-                                                                               "Done."]
-    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 600) is None
+
+
+def test_a_note_without_a_gist_line_gets_no_memory():
+    when = dt.datetime(2026, 12, 6, 23)
+    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0,
+                                    note='A sign reads "Welcome home." The garage has three doors.') is None
     assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="   ") is None
-    assert "5-minute video" in video_memory.memory_fact(name="Chris", when=when, duration=300.0, note="Nice.")
+    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 600 + "\nmore") is None
+    assert "5-minute video" in video_memory.memory_fact(name="Chris", when=when, duration=300.0, note="Nice.\nMore.")
 
 
 def test_her_memory_is_labelled_as_her_own_words_in_recall():
@@ -648,16 +657,21 @@ def test_her_models_reasoning_blocks_are_skipped_on_purpose():
 
 
 def test_her_note_opens_with_the_gist_that_her_memory_keeps():
-    """Owner 12/07 11:25 ("may as well tweak it"): the memory kept a first sentence about the house, not the lights. The
-    note opens with a one-sentence gist, and (12/07 calibration) only that gist enters the memory."""
+    """Owner 12/07 11:25: the memory kept a first sentence about the house, not the lights. The note's first LINE is the
+    gist, and (12/07 calibration) only that line enters the memory."""
     from aerys_v2.video_note import PROMPT
-    assert "Open with ONE short sentence that says what the video is mostly about" in PROMPT
-    assert "under 450 characters" in PROMPT and "Christmas" not in PROMPT, "no example from his own clips"
+    assert "On the FIRST LINE, alone, write ONE short sentence" in PROMPT
+    assert "under 450" in PROMPT and "Christmas" not in PROMPT, "no example from his own clips"
     assert "say less rather than guess" in PROMPT
-    gist = "Christmas lights cycling through colors on the front of a house at night."
-    detail = "The garage door flashes green, red, blue and purple in turn, and a three-car garage sits on the right."
-    fact = video_memory.memory_fact(name="Chris", when=dt.datetime(2026, 12, 7, 11), duration=10.0, note=gist + " " + detail)
-    assert gist in fact and "three-car" not in fact, "a detail Jev can't vouch for never enters her memory"
+    fact = video_memory.memory_fact(name="Chris", when=dt.datetime(2026, 12, 7, 11), duration=10.0,
+                                    note=GIST + "\nA three-car garage sits on the right.")
+    assert GIST in fact and "three-car" not in fact, "a detail Jev can't vouch for never enters her memory"
+
+
+def test_the_note_writer_keeps_her_gist_line_and_tidies_each_line():
+    from aerys_v2.video_note import VideoNarrator
+    out = VideoNarrator(Model(text="  A house at night with lights.  \n\n  The  roofline   is warm white. \n"))([FRAME], "t")
+    assert out == "A house at night with lights.\nThe roofline is warm white."
 
 
 def test_a_first_note_jev_turns_down_gets_one_fresh_rewrite(watched, caplog):

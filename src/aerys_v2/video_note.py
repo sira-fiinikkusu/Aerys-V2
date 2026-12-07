@@ -17,10 +17,11 @@ SKIPPED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 
 PROMPT = (
     "You are Aerys. You just watched a short video someone sent you. Write yourself a private note for your own memory "
-    "of what the video shows. Open with ONE short sentence that says what the video is mostly about, the way you'd "
-    "name it later (\"A dog chasing a ball across a backyard on a sunny afternoon.\"): that sentence is "
-    "what comes back to you on its own. Then the details: the subject, the setting, colors, what happens in it and any "
-    "words said, in plain first person, at most 3 more short sentences (the whole note under 450 characters), only "
+    "of what the video shows. On the FIRST LINE, alone, write ONE short sentence that says what the video is mostly "
+    "about, the way you'd name it later (\"A dog chasing a ball across a backyard on a sunny afternoon.\"): that line "
+    "is what comes back to you on its own. Then, on the next line, the details: the subject, the setting, colors, what "
+    "happens in it and any words said, in plain first person, at most 3 more short sentences (the whole note under 450 "
+    "characters), only "
     "what you can see clearly in the pictures or what the "
     "timeline says was heard. Leave out counts, small text and fine details you can't make out clearly: say less rather "
     "than guess. Describe people or animals by how they look; never guess a name. Leave out reactions "
@@ -67,7 +68,8 @@ class VideoNarrator:
         except Exception as err:  # noqa: BLE001 -- unavailable or malformed: the caller logs and retries
             log.warning("video note: her model's answer was unavailable or malformed (%s)", type(err).__name__)
             return None
-        text = " ".join(text.split())
+        # the gist stays on its own first line (video_memory keeps exactly that line); whitespace is tidied per line
+        text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
         if not text:
             log.warning("video note: her model returned no note")
             return None
