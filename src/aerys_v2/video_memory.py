@@ -122,6 +122,10 @@ def after_watch(*, clip_id: str, frames: list[str], timeline: str, identity: dic
 #: frames and revision (a first watch must not be lost to one outage). A "no" is never retried: the same note gets the
 #: same answer. A restart forgets pending retries (logged when they were scheduled).
 RETRY_AFTER_S = (120, 900, 3600)
+#: Fresh notes written for a FIRST look when Jev turns one down (12/07, real Jev on his clip: correct notes' accuracy
+#: varies run to run, 0.48-0.81, so one refusal is often just that note). Each is new words, judged on its own; a later
+#: look never rewrites (her earlier note stays unless the new one is judged better).
+FIRST_NOTE_TRIES = 2
 
 
 def _retry(look, identity, seq, attempt, note) -> None:
@@ -179,6 +183,15 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None) -> Non
             return
         earlier = entry["summary"] or None
         verdict = judge(look["frames"], look["timeline"], note, earlier)
+        tries = 1
+        while verdict is not None and not verdict.keep and earlier is None and tries < FIRST_NOTE_TRIES:
+            log.info("video memory: %s the judge turned down note %d (%s); writing a fresh one", cid, tries,
+                     ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items()))
+            fresh = narrator(look["frames"], look["timeline"])
+            if fresh is None or refusal(fresh):
+                break
+            note, tries = fresh, tries + 1
+            verdict = judge(look["frames"], look["timeline"], note, earlier)
         if verdict is None:
             _unavailable("the judge", look, identity, seq, attempt, note)
             return

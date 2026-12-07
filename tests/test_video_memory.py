@@ -356,9 +356,15 @@ def test_the_judge_sends_the_frames_as_pictures_and_asks_the_later_questions_onl
 
 
 @pytest.mark.parametrize("scores,keep", [({"describes": 0.9}, True), ({"describes": 0.5}, False),
-                                         ({"accurate": 0.2}, False)])
+                                         ({"accurate": 0.2}, False), ({"accurate": 0.45}, False),
+                                         ({"accurate": 0.55}, True), ({"more_accurate": 0.6}, True)])
 def test_the_judge_keeps_only_on_every_yes(scores, keep):
-    assert video_judge.VideoJudge(Client(scores))([FRAME], "t", NOTE).keep is keep
+    """Accuracy's bar is 0.5 (measured: correct notes 0.60-0.81, one planted error <= 0.42); every other answer 0.7."""
+    earlier = "before" if "more_accurate" in scores else None
+    if earlier:
+        scores = {**scores, "more_accurate": 0.9, "as_detailed": 0.6}   # as_detailed under 0.7 refuses
+        keep = False
+    assert video_judge.VideoJudge(Client(scores))([FRAME], "t", NOTE, earlier=earlier).keep is keep
 
 
 @pytest.mark.parametrize("client", [Client(boom=True), Client({"describes": 1.7}), Client({"accurate": True})])
@@ -638,3 +644,45 @@ def test_her_models_reasoning_blocks_are_skipped_on_purpose():
     from aerys_v2.video_note import VideoNarrator
     m = Model(text=[{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "The clip shows lights."}])
     assert VideoNarrator(m)([FRAME], "t") == "The clip shows lights."
+
+
+def test_her_note_opens_with_the_gist_that_her_memory_keeps():
+    """Owner 12/07 11:25 ("may as well tweak it"): the 500-char memory kept only a first sentence about the house, not
+    the lights. The note now opens with a one-sentence gist, and the memory keeps whole sentences from the start."""
+    from aerys_v2.video_note import PROMPT
+    assert "Open with ONE short sentence that says what the video is mostly about" in PROMPT
+    assert "under 450 characters" in PROMPT and "Christmas" not in PROMPT, "no example from his own clips"
+    gist = "Christmas lights cycling through colors on the front of a house at night."
+    detail = " ".join(f"Detail {i}: the walls and garage door flash green, red, blue and purple in turn." for i in range(8))
+    fact = video_memory.memory_fact(name="Chris", when=dt.datetime(2026, 12, 7, 11), duration=10.0, note=gist + " " + detail)
+    assert gist in fact and len(fact) <= FACT_LIMIT
+
+
+def test_a_first_note_jev_turns_down_gets_one_fresh_rewrite(watched, caplog):
+    """12/07 real-Jev variance: a correct note can score just under the bar; a fresh note is new words, judged anew."""
+    import logging
+    caplog.set_level(logging.INFO, logger="aerys_v2.video_memory")
+    db, look = watched
+
+    class FirstNo(Judge):
+        def __call__(self, *a, **kw):
+            self.keep = len(self.calls) > 0
+            return super().__call__(*a, **kw)
+    j, n = FirstNo(), Narrator("First take.", NOTE)
+    _arm(db, Writer(), j, n)
+    _run(look)
+    assert len(n.calls) == 2 and [c["description"] for c in j.calls] == ["First take.", NOTE]
+    assert _entry(db)["summary"] == NOTE and "writing a fresh one" in caplog.text
+
+
+def test_the_rewrites_stop_at_the_limit_and_never_on_a_later_look(watched, caplog):
+    db, look = watched
+    j, n = Judge(False), Narrator("Take one.", "Take two.", "Take three.")
+    _arm(db, Writer(), j, n)
+    _run(look)
+    assert len(j.calls) == video_memory.FIRST_NOTE_TRIES and _entry(db)["summary"] == "" and "NOT KEPT" in caplog.text
+    db.entries[("owner-id", CID)]["summary"] = NOTE
+    j2, n2 = Judge(False), Narrator("Later take.")
+    _arm(db, Writer(), j2, n2)
+    _run(look)
+    assert len(j2.calls) == 1 and len(n2.calls) == 1 and _entry(db)["summary"] == NOTE

@@ -21,6 +21,11 @@ MODEL = "jev-1.14.0"
 #: Off the turn (after her reply), so it can take longer than the in-turn judges; pictures make it slower.
 TIMEOUT_S = 15.0
 YES = 0.7
+#: Per-question bars where measurement put the line elsewhere. "accurate" (12/07, real Jev, his real lights clip, 3
+#: judgements each): correct notes 0.60-0.81 (median ~0.70, so a 0.7 bar refused about half of them); a note with one
+#: planted error: walls called "plain white and unlit" 0.29-0.42, an invented dog 0.08, snow 0.09-0.11, "on a sunny
+#: afternoon" 0.02-0.03; earlier a made-up "golden retriever" 0.02. The line sits at 0.5.
+BARS = {"accurate": 0.5}
 #: Jev is shown EVERY frame she saw (Codex vmem r4: no cap of ours on the evidence for her memory; a look holds at
 #: most 100 frames, the model's own limit). Real Jev took 48 and 100 frames and judged right in under a second.
 #: Each side 280..1568 px (TypeSafe's limits, never resized for us): frames outside are left out, and logged.
@@ -161,7 +166,7 @@ class VideoJudge:
         if any(v is None for v in scores.values()):
             log.warning("video judge: a bad score from Jev; nothing changes")
             return None
-        return Verdict(keep=all(v >= YES for v in scores.values()), scores=scores)
+        return Verdict(keep=all(v >= BARS.get(q, YES) for q, v in scores.items()), scores=scores)
 
 
 def video_judge_for(settings) -> VideoJudge | None:

@@ -17,11 +17,14 @@ SKIPPED_BLOCKS = frozenset({"thinking", "redacted_thinking"})
 
 PROMPT = (
     "You are Aerys. You just watched a short video someone sent you. Write yourself a private note for your own memory "
-    "of what the video shows: the subject, the setting, colors, what happens in it and any words said. Plain first "
-    "person (\"The clip shows ...\"), 2 to 5 sentences, only what you can see in the pictures or what the timeline says "
-    "was heard. Describe people or animals by how they look; never guess a name. Leave out reactions and greetings, "
-    "how you watched it (frames, sampling, transcripts, unsure words), and any street, address, town or other place "
-    "name. This note is for you; nobody else reads it."
+    "of what the video shows. Open with ONE short sentence that says what the video is mostly about, the way you'd "
+    "name it later (\"A dog chasing a ball across a backyard on a sunny afternoon.\"): that sentence is "
+    "what comes back to you on its own. Then the details: the subject, the setting, colors, what happens in it and any "
+    "words said, in plain first person, at most 3 more short sentences (the whole note under 450 characters), only "
+    "what you can see in the pictures or what the "
+    "timeline says was heard. Describe people or animals by how they look; never guess a name. Leave out reactions "
+    "and greetings, how you watched it (frames, sampling, transcripts, unsure words), and any street, address, town "
+    "or other place name. This note is for you; nobody else reads it."
 )
 
 
