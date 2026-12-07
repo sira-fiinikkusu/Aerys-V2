@@ -222,6 +222,33 @@ def test_an_unchecked_seam_on_a_flagged_page_restores_nothing():
     assert "Half one." not in out and "Half two." not in out and out.count(UNCHECKED) == 2
 
 
+def test_an_unjudged_seam_between_two_flagged_batches_follows_the_between_batches_rule():
+    """Codex 12/06 r3: the seam between batches is asked once, under its own rule (passes when unjudged)."""
+    from aerys_v2.tools.vault_search import BATCH, UNCHECKED
+    page = "\n\n".join(f"para {i}" for i in range(BATCH + 1))
+    asked = []
+
+    def screen(text):
+        asked.append(text)
+        if text.count("para") > 1 and "\n\n" in text:      # a whole batch: flagged
+            return "instructions", []
+        if "para 19" in text and "para 20" in text:           # the seam between the two batches
+            return "unknown", []
+        return "clean", []
+    out = _reader(lambda r: httpx.Response(200, json=_body(page)), screen=screen).invoke({"path": "n.md"})
+    assert "para 19" in out and "para 20" in out and UNCHECKED not in out
+    assert sum(1 for a in asked if "para 19" in a and "para 20" in a and "\n\n" not in a) == 1
+
+
+def test_page_numbers_are_whole_numbers_from_one_both_ways():
+    # (the tool's own schema turns True, 1.0 and "2" into whole numbers before the tool runs; 0 and -1 reach it)
+    for asked in (0, -1):
+        assert _reader(lambda r: httpx.Response(200, json=_body("x"))).invoke({"path": "n.md", "part": asked}).startswith("Couldn't read the note"), asked
+    for sent in (0, -1, 1.0, True):
+        out = _reader(lambda r, p=sent: httpx.Response(200, json=_body("x", parts=2, part=p))).invoke({"path": "n.md", "part": 1})
+        assert out.startswith("Couldn't read the note"), sent
+
+
 def test_paths_are_handed_back_exactly():
     from aerys_v2.tools.vault_search import _path_from
     assert _path_from('[path: "home/a  b [draft].md"]') == "home/a  b [draft].md"

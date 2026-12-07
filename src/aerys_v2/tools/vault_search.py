@@ -161,6 +161,7 @@ def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
         elif seam != "clean":
             unjudged = True                  # like an unjudged batch: passes (his own words), and is logged below
             log.info("read_vault_note: the seam between two batches went unjudged (%s)", seam)
+    batch_of = {i: k for k, batch in enumerate(batches) for i in batch}
     alone = {}
     for i in sorted(flagged):
         alone[i] = _verdict(screen, pieces[i])
@@ -171,7 +172,9 @@ def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
     for i in sorted(flagged):
         # an order split across two passages: each reads clean alone, the seam doesn't -> both go. When one side
         # already reads as orders on its own, the seam says nothing new and its innocent neighbour stays.
-        if i + 1 in flagged and alone.get(i) == "clean" and alone.get(i + 1) == "clean":
+        # within ONE batch only: the seam between two batches was asked above, under its own rule (Codex 12/06 r3)
+        if (i + 1 in flagged and batch_of.get(i) == batch_of.get(i + 1)
+                and alone.get(i) == "clean" and alone.get(i + 1) == "clean"):
             seam = _verdict(screen, _seam(pieces[i], pieces[i + 1]))
             if seam == "instructions":
                 why[i] = why[i + 1] = "orders"
@@ -218,10 +221,9 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
         rel = _path_from(path)
         if not rel:
             return "Couldn't read a note: give its path, as search_vault shows it in [brackets]."
-        try:
-            n = int(part)
-        except (TypeError, ValueError):
-            return "Couldn't read the note: the part must be a number, from 1."
+        if isinstance(part, bool) or not isinstance(part, int) or part < 1:
+            return "Couldn't read the note: the part must be a whole number, from 1."
+        n = part
         try:
             with httpx.Client(timeout=TIMEOUT_S, transport=transport, follow_redirects=False) as client:
                 r = client.post(f"{base}/read", json={"path": rel, "part": n},
@@ -236,7 +238,7 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
             # page that came back must be the page asked for
             if (not isinstance(text, str) or not isinstance(title, str) or isinstance(parts, bool)
                     or not isinstance(parts, int) or parts < 1 or n > parts
-                    or isinstance(page, bool) or page != n):
+                    or isinstance(page, bool) or not isinstance(page, int) or not 1 <= page == n <= parts):
                 raise ValueError("an incomplete answer")
         except httpx.TransportError:
             return "Couldn't read the note: his computer isn't answering right now."
