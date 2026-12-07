@@ -3072,7 +3072,7 @@ def _text_one_loop_turn(
         try:
             from aerys_v2 import video_memory
             from aerys_v2.state import identity_from_config
-            video_memory.after_turn(_one_loop_receipts(this_run()), reply, identity_from_config(config))
+            video_memory.after_turn(this_run(), reply, identity_from_config(config))
         except Exception:
             log.warning("one loop: the video memory hand-off failed", exc_info=True)
     return finish(reply, raw)

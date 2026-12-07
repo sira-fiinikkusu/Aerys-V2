@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS v2_video_library (
     PRIMARY KEY (person_id, clip_id)
 );
 CREATE INDEX IF NOT EXISTS v2_video_library_recent ON v2_video_library (person_id, last_seen DESC);
+-- An install that ran an earlier draft of this migration gets the column too (Codex vmem r1 #6).
+ALTER TABLE v2_video_library ADD COLUMN IF NOT EXISTS memory_kept_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS v2_video_stills (
     id          BIGSERIAL PRIMARY KEY,

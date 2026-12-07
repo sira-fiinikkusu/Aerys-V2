@@ -1291,6 +1291,12 @@ def recall_tools_for(settings: Settings) -> list:
 
 #: The only keys a writer record may ask to supersede (video_memory.py: one memory per person and watched video).
 SUPERSEDE_KEY_PREFIX = "aerys.watched.video_"
+#: The rows a supersede may retire: this person's live rows under the key that the video library wrote.
+SUPERSEDE_SELECT_SQL = """\
+SELECT id FROM memories
+WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s AND deleted_at IS NULL
+  AND 'video_library' = ANY(COALESCE(category, ARRAY[]::text[]))
+"""
 
 
 def remember_writer_for(settings: Settings):
@@ -1316,7 +1322,7 @@ def remember_writer_for(settings: Settings):
         import psycopg
 
         from aerys_v2.services.memory import embedding_to_pgvector
-        from aerys_v2.workers.extraction import TRIAGE_RETIRE_SQL, TRIAGE_SELECT_ALL_SQL, triage_memory
+        from aerys_v2.workers.extraction import TRIAGE_RETIRE_SQL, triage_memory
 
         from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 
@@ -1326,13 +1332,16 @@ def remember_writer_for(settings: Settings):
         with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
             # #305 (12/07): her memory of one watched video follows her latest whole look. aerys.* keys add up for
             # every writer (D97), so a corrected description would sit BESIDE the wrong one; this one origin, on its
-            # own fixed per-video key only, retires that key's live rows in the same transaction as the new write
-            # (rolled back if the write isn't kept).
+            # own fixed per-video key only, retires that key's live rows WRITTEN BY THIS ORIGIN (never a row another
+            # writer filed under the key: Codex vmem r1 #4), under a per-(person, key) advisory lock so two writes
+            # can't both insert (#5), in the same transaction as the new write (rolled back if it isn't kept).
             supersede = (record.get("supersede_key") is True and record.get("origin") == "video_library"
                          and str(record["key_label"]).startswith(SUPERSEDE_KEY_PREFIX))
             if supersede:
-                for row in conn.execute(TRIAGE_SELECT_ALL_SQL, {"person_id": record["person_id"],
-                                                                "key_label": record["key_label"]}).fetchall():
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext(%(k)s))",
+                             {"k": f"{record['person_id']}|{record['key_label']}"})
+                for row in conn.execute(SUPERSEDE_SELECT_SQL, {"person_id": record["person_id"],
+                                                               "key_label": record["key_label"]}).fetchall():
                     conn.execute(TRIAGE_RETIRE_SQL, {"old_id": row[0], "person_id": record["person_id"]})
             action = triage_memory(
                 conn,
@@ -2834,7 +2843,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             tools.append(build_recall_video_tool(library=library))
             # owner 12/07 09:42: what she watched comes back on its own, like her other memory (video_memory.py)
             from aerys_v2 import video_memory
-            video_memory.configure(library=library, memory_writer=remember_writer_for(settings))
+            from aerys_v2.video_judge import video_judge_for
+            video_memory.configure(library=library, memory_writer=remember_writer_for(settings),
+                                   judge=video_judge_for(settings))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after
