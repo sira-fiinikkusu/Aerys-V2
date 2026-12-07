@@ -1,15 +1,15 @@
-"""#305 (owner 12/07 09:42 + 09:59; Codex vmem r1): what she watched comes back on its own, through a judge.
+"""#305 (owner 12/07 09:42, 09:59, 10:59; Codex vmem r1-r5): what she watched comes back on its own.
 
-After a turn with a whole watch kept in her library: her reply is refused outright if it holds a secret, a place (the
-turn's own location context, carried into the worker) or an "I can't" claim; otherwise Jev, shown the frames and the
-timeline, judges whether it describes the video and is accurate (and, on a later look, more accurate and at least as
-detailed than her earlier words). Only a clear yes writes the library summary and her one memory of the video."""
+Right after a whole watch is kept in her library, her own model writes a private note of what the video shows (not
+what she says to him); the note is refused outright if it holds a secret, a place (the turn's own location context,
+carried into the worker) or an "I can't" claim; otherwise Jev, shown every frame and the timeline, judges whether it
+describes the video and is accurate (and, on a later look, more accurate and at least as detailed than the earlier
+note). Only a clear yes writes the library summary and her one memory of the video."""
 import base64
 import datetime as dt
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
 
 from aerys_v2 import video_judge, video_memory
 from aerys_v2.services.location_guard import LOCATION_REFUSAL, LOCATION_TURN, mark_location_turn
@@ -31,8 +31,6 @@ def _jpeg(w=512, h=288):
 FRAME = _jpeg()
 SILENT = {**LOOK, "speech": [], "audio": True, "nearly_silent": True,
           "frames": [{"t": 0.1 * i, "at": f"0:0{i}", "jpeg": FRAME} for i in range(9)]}
-REPLY = ("Oh, these look so good! The whole roofline is lit in warm white, and the blue and white Christmas lights on "
-         "the hedge make it feel cozy.")
 OWNER = {"user_id": "owner-id", "display_name": "Chris", "privacy_context": "private", "platform": "discord",
          "channel_id": "dm-1"}
 
@@ -47,7 +45,7 @@ class Writer:
 
 
 class Judge:
-    """A fake judge: answers keep/not from `keep`; None = unavailable. Records what it was shown."""
+    """A fake judge: keep/not from `keep`; None = unavailable. Records what it was shown."""
 
     def __init__(self, keep=True):
         self.keep, self.calls = keep, []
@@ -59,11 +57,29 @@ class Judge:
         return video_judge.Verdict(keep=self.keep, scores={"describes": 0.9 if self.keep else 0.1})
 
 
+class Narrator:
+    """A fake note writer: returns each note in turn (None = unavailable). Records what it was shown."""
+
+    def __init__(self, *notes):
+        self.notes, self.calls = list(notes) or [NOTE], []
+
+    def __call__(self, frames, timeline, who=""):
+        self.calls.append({"frames": frames, "timeline": timeline, "who": who})
+        return self.notes.pop(0) if len(self.notes) > 1 else self.notes[0]
+
+
+NOTE = ("The clip shows a house at night with the roofline lit in warm white and blue and white Christmas lights on "
+        "the hedge.")
+
+
 @pytest.fixture
 def watched(monkeypatch):
-    """A silent phone clip watched whole; returns (db, the turn's messages)."""
-    monkeypatch.setattr(video_mod, "_caller", lambda: "owner-id")
+    """A silent phone clip watched whole through the real tool, with the memory spy in place of the worker start;
+    returns (db, the look the tool handed over)."""
+    monkeypatch.setattr(video_mod, "_identity", lambda: dict(OWNER))
     db = FakeDB()
+    handed = []
+    monkeypatch.setattr(video_memory, "after_watch", lambda **kw: handed.append(kw))
 
     def handler(request):
         if request.url.path.endswith("/look"):
@@ -72,19 +88,27 @@ def watched(monkeypatch):
     watch = video_mod.build_watch_video_tool(base_url="http://forge:8397", token="k", library=db.connect,
                                              client=httpx.Client(transport=httpx.MockTransport(handler)))
     out = watch.invoke({"url": PHONE_LINK})
-    msgs = [AIMessage(content="", tool_calls=[{"id": "w1", "name": "watch_video", "args": {"url": PHONE_LINK}}]),
-            ToolMessage(content=out, tool_call_id="w1", name="watch_video")]
-    return db, msgs
+    monkeypatch.undo()
+    monkeypatch.setattr(video_mod, "_identity", lambda: dict(OWNER))
+    (kw,) = handed
+    return db, {"clip_id": kw["clip_id"], "frames": kw["frames"], "timeline": kw["timeline"], "out": out,
+                "identity": kw["identity"]}
 
 
-def _arm(db, writer=None, judge=None):
-    video_memory.configure(library=db.connect, memory_writer=writer, judge=judge)
+def _arm(db, writer=None, judge=None, narrator=None):
+    video_memory.configure(library=db.connect, memory_writer=writer, judge=judge,
+                           narrator=narrator if narrator is not None else Narrator())
+
+
+def _run(look, identity=None, seq=None):
+    video_memory._keep({k: look[k] for k in ("clip_id", "frames", "timeline")}, dict(identity or OWNER),
+                       seq if seq is not None else next(video_memory._seq))
 
 
 @pytest.fixture(autouse=True)
 def _disarm():
     yield
-    video_memory.configure(library=None, memory_writer=None, judge=None)
+    video_memory.configure(library=None, memory_writer=None, judge=None, narrator=None)
     video_memory._applied.clear()
 
 
@@ -92,141 +116,167 @@ def _entry(db):
     return db.entries[("owner-id", CID)]
 
 
-def test_a_silent_phone_clip_is_found_by_her_judged_words(watched, monkeypatch):
-    db, msgs = watched
+def test_the_watch_hands_over_the_clip_its_frames_and_who(watched):
+    _, look = watched
+    assert look["clip_id"] == CID and look["frames"] == [FRAME] * 9 and look["identity"]["user_id"] == "owner-id"
+    assert "nearly silent" in look["timeline"] and "Answer like a friend" not in look["timeline"]
+    assert "Answer like a friend" in look["out"][0]["text"], "her reply gets the guidance; the note writer doesn't"
+
+
+def test_a_zoom_hands_nothing_over(monkeypatch):
+    monkeypatch.setattr(video_mod, "_identity", lambda: dict(OWNER))
+    handed = []
+    monkeypatch.setattr(video_memory, "after_watch", lambda **kw: handed.append(kw))
+    db = FakeDB()
+    watch = video_mod.build_watch_video_tool(base_url="http://forge:8397", token="k", library=db.connect,
+                                             client=FakeForge().client())
+    watch.invoke({"url": PHONE_LINK, "start": "2", "end": "4"})
+    assert handed == []
+
+
+def test_a_failed_start_never_breaks_the_watch(monkeypatch, caplog):
+    monkeypatch.setattr(video_mod, "_identity", lambda: dict(OWNER))
+    monkeypatch.setattr(video_memory, "after_watch", lambda **kw: 1 / 0)
+    watch = video_mod.build_watch_video_tool(base_url="http://forge:8397", token="k", library=FakeDB().connect,
+                                             client=FakeForge().client())
+    out = watch.invoke({"url": PHONE_LINK})
+    assert out[0]["text"].endswith(video_mod.KEPT_LINE.format(cid=CID)) and "private note couldn't be started" in caplog.text
+
+
+def test_her_private_note_not_her_reply_is_what_gets_judged_and_kept(watched):
+    db, look = watched
+    n, j, w = Narrator(), Judge(), Writer()
+    _arm(db, w, j, n)
+    _run(look)
+    assert n.calls[0]["frames"] == [FRAME] * 9 and n.calls[0]["who"] == "Chris"
+    assert j.calls[0]["description"] == NOTE and j.calls[0]["frames"] == [FRAME] * 9
+    assert _entry(db)["summary"] == NOTE
+    (r,) = w.records
+    assert r["fact"].startswith("Aerys watched a 11-second video Chris sent her on Dec 6, 2026; her note of what it "
+                                "shows:") and NOTE in r["fact"]
+    assert r["key_label"] == f"aerys.watched.video_{CID}" and r["trust"] == "assistant" and r["origin"] == "video_library"
+    assert r["privacy_level"] == "private" and r["supersede_key"] is True and _entry(db)["memory_kept_at"] == "now"
+
+
+def test_a_silent_phone_clip_is_found_by_her_note(watched):
+    db, look = watched
     from test_video_library import _tools
     _, _, recall = _tools(db, FakeForge())
     assert recall.invoke({"words": "christmas lights"}) == "No video in your library matches those words."
-    j = Judge()
-    _arm(db, Writer(), j)
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
-    assert _entry(db)["summary"] == REPLY
+    _arm(db, Writer(), Judge())
+    _run(look)
     assert recall.invoke({"words": "christmas lights"})[0]["text"].startswith("1 video(s) match")
-    (call,) = j.calls
-    assert call["frames"] == [FRAME] * 9 and call["description"] == REPLY and call["earlier"] is None
-    assert "nearly silent" in call["timeline"]
 
 
-def test_one_memory_of_hers_with_the_turns_privacy(watched):
-    db, msgs = watched
+def test_the_turns_privacy_reaches_the_memory(watched):
+    db, look = watched
     w = Writer()
     _arm(db, w, Judge())
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
-    (r,) = w.records
-    assert r["key_label"] == f"aerys.watched.video_{CID}" and r["trust"] == "assistant" and r["origin"] == "video_library"
-    assert r["privacy_level"] == "private" and r["supersede_key"] is True and r["owner_asked"] is False
-    assert r["fact"].startswith("Aerys watched a 11-second video Chris sent her on Dec 6, 2026") and REPLY in r["fact"]
-    assert len(r["fact"]) <= FACT_LIMIT and _entry(db)["memory_kept_at"] == "now"
-    video_memory.after_turn(msgs, REPLY, {**OWNER, "privacy_context": "public"}, wait=True)
-    assert w.records[-1]["privacy_level"] == "public"
+    _run(look, {**OWNER, "privacy_context": "public"})
+    assert w.records[0]["privacy_level"] == "public"
 
 
-@pytest.mark.parametrize("keep", [False, None])
-def test_a_take_the_judge_doesnt_back_stores_nothing(watched, keep):
-    db, msgs = watched
+@pytest.mark.parametrize("keep", [False])
+def test_a_note_the_judge_doesnt_back_stores_nothing(watched, keep):
+    db, look = watched
     w = Writer()
     _arm(db, w, Judge(keep))
-    video_memory.after_turn(msgs, "Oh nice!", OWNER, wait=True)
+    _run(look)
     assert w.records == [] and _entry(db)["summary"] == "" and _entry(db).get("memory_kept_at") is None
 
 
-def test_a_later_look_replaces_her_words_only_on_the_judges_yes(watched):
-    db, msgs = watched
+def test_a_later_look_replaces_the_note_only_on_the_judges_yes(watched):
+    db, look = watched
     w = Writer()
     _arm(db, w, Judge())
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
+    _run(look)
     j = Judge(False)
-    _arm(db, w, j)
-    video_memory.after_turn(msgs, "Yep, same video!", OWNER, wait=True)
-    assert j.calls[0]["earlier"] == REPLY, "the judge compares against what she said before"
-    assert _entry(db)["summary"] == REPLY and len(w.records) == 1, "a weaker take changes nothing"
-    better = "Looking again, those are the neighbour's lights across the street: warm white roofline, blue hedge."
-    _arm(db, w, Judge(True))
-    video_memory.after_turn(msgs, better, OWNER, wait=True)
+    _arm(db, w, j, Narrator("Same video as before."))
+    _run(look)
+    assert j.calls[0]["earlier"] == NOTE and _entry(db)["summary"] == NOTE and len(w.records) == 1
+    better = "The clip shows the house at night; the roofline is warm white and the hedge lights cycle blue and white."
+    _arm(db, w, Judge(True), Narrator(better))
+    _run(look)
     assert _entry(db)["summary"] == better and len(w.records) == 2 and better in w.records[1]["fact"]
 
 
-@pytest.mark.parametrize("reply,why", [
-    ("The code on the sign says 4417-2290-1183-5521, cute lights.", "secret"),
-    ("I can't see the frames of this video, sorry.", "I3"),
+@pytest.mark.parametrize("note,why", [
+    ("The clip shows a sign with the code 4417-2290-1183-5521 on it.", "secret"),
+    ("I can't see the frames of this video.", "I3"),
 ])
-def test_a_refused_reply_stores_nothing_anywhere(watched, caplog, reply, why):
-    db, msgs = watched
+def test_a_refused_note_stores_nothing_anywhere(watched, caplog, note, why):
+    db, look = watched
     j, w = Judge(), Writer()
-    _arm(db, w, j)
-    video_memory.after_turn(msgs, reply, OWNER, wait=True)
+    _arm(db, w, j, Narrator(note))
+    _run(look)
     assert j.calls == [] and w.records == [] and _entry(db)["summary"] == ""
-    assert "not stored" in caplog.text and reply not in caplog.text, "logged without her words"
+    assert "NOT KEPT" in caplog.text and note not in caplog.text, "logged without the note"
 
 
 def test_the_turns_place_guard_reaches_the_worker(watched, caplog):
-    db, msgs = watched
+    db, look = watched
     j, w = Judge(), Writer()
-    _arm(db, w, j)
+    _arm(db, w, j, Narrator("The clip shows the lights over at Elm Hollow."))
     token = LOCATION_TURN.set(set())
     try:
         mark_location_turn(["Elm Hollow"])
-        video_memory.after_turn(msgs, "Lovely lights over at Elm Hollow tonight.", OWNER, wait=True)
+        video_memory.after_watch(clip_id=look["clip_id"], frames=look["frames"], timeline=look["timeline"],
+                                 identity=OWNER, wait=True)
     finally:
         LOCATION_TURN.reset(token)
     assert j.calls == [] and _entry(db)["summary"] == "" and "a place" in caplog.text
 
 
 def test_an_older_look_never_overwrites_a_newer_one(watched):
-    db, msgs = watched
+    db, look = watched
     w = Writer()
-    _arm(db, w, Judge())
-    looks = video_memory.looks_in(msgs)
-    video_memory._keep(looks, "Newer: the hedge lights are blue.", OWNER, 5)
-    video_memory._keep(looks, "Older: the hedge lights are green.", OWNER, 4)
+    _arm(db, w, Judge(), Narrator("Newer: the hedge lights are blue."))
+    _run(look, seq=5)
+    _arm(db, w, Judge(), Narrator("Older: the hedge lights are green."))
+    _run(look, seq=4)
     assert _entry(db)["summary"].startswith("Newer") and len(w.records) == 1
 
 
-def test_only_a_kept_whole_watch_counts(watched):
-    db, msgs = watched
-    _arm(db, Writer(), Judge())
-    zoom_out = [{"type": "text", "text": "a zoom with no kept line"}]
-    zoom = [msgs[0], ToolMessage(content=zoom_out, tool_call_id="w1", name="watch_video")]
-    assert video_memory.after_turn(zoom, REPLY, OWNER, wait=True) is None
-    assert video_memory.after_turn(msgs, "   ", OWNER, wait=True) is None
-    video_memory.configure(library=None, memory_writer=None, judge=None)
-    assert video_memory.after_turn(msgs, REPLY, OWNER, wait=True) is None
+@pytest.mark.parametrize("missing", ["judge", "narrator"])
+def test_nothing_armed_keeps_nothing_and_says_so(watched, caplog, missing):
+    db, look = watched
+    video_memory.configure(library=db.connect, memory_writer=Writer(),
+                           judge=None if missing == "judge" else Judge(),
+                           narrator=None if missing == "narrator" else Narrator())
+    _run(look)
+    assert _entry(db)["summary"] == "" and "NOT KEPT" in caplog.text
 
 
-def test_no_judge_keeps_nothing_and_says_so(watched, caplog):
-    db, msgs = watched
-    _arm(db, Writer(), None)
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
-    assert _entry(db)["summary"] == "" and "no judge armed" in caplog.text
+def test_unarmed_after_watch_does_nothing():
+    assert video_memory.after_watch(clip_id=CID, frames=[FRAME], timeline="t", identity=OWNER, wait=True) is None
 
 
-def test_a_refused_memory_is_reported_and_retried_next_time(watched, caplog):
-    db, msgs = watched
+def test_a_refused_memory_is_reported(watched, caplog):
+    db, look = watched
     _arm(db, Writer(LOCATION_REFUSAL), Judge())
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
+    _run(look)
     assert "location guard" in caplog.text and _entry(db).get("memory_kept_at") is None
 
 
 def test_another_persons_turn_finds_no_entry(watched, caplog):
-    db, msgs = watched
+    db, look = watched
     w = Writer()
     _arm(db, w, Judge())
-    video_memory.after_turn(msgs, REPLY, {**OWNER, "user_id": "friend-id"}, wait=True)
+    _run(look, {**OWNER, "user_id": "friend-id"})
     assert w.records == [] and _entry(db)["summary"] == "" and "no library entry" in caplog.text
 
 
-def test_her_words_are_never_cut_mid_sentence_nor_at_an_abbreviation():
+def test_her_notes_are_never_cut_mid_sentence_nor_at_an_abbreviation():
     when = dt.datetime(2026, 12, 6, 23)
     s1 = "That is Dr. Lee's house on the corner, lit in warm white from end to end."
     long = " ".join([s1] + [f"Sentence number {i} goes on about the hedge and the blue lights for a while." for i in range(12)])
-    fact = video_memory.memory_fact(name="Chris", when=when, duration=11.0, reply=long)
+    fact = video_memory.memory_fact(name="Chris", when=when, duration=11.0, note=long)
     quoted = fact.split(': "', 1)[1].split(' ..."', 1)[0]
     assert len(fact) <= FACT_LIMIT and quoted.startswith(s1) and long.startswith(quoted) and quoted.endswith(".")
     assert video_memory._sentences("Hi Dr. Lee. The U.S. flag is up. Done.") == ["Hi Dr. Lee.", "The U.S. flag is up.",
                                                                                "Done."]
-    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, reply="x" * 600) is None
-    short = video_memory.memory_fact(name="Chris", when=when, duration=300.0, reply="Nice.")
-    assert "5-minute video" in short
+    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 600) is None
+    assert "5-minute video" in video_memory.memory_fact(name="Chris", when=when, duration=300.0, note="Nice.")
 
 
 def test_her_memory_is_labelled_as_her_own_words_in_recall():
@@ -235,29 +285,43 @@ def test_her_memory_is_labelled_as_her_own_words_in_recall():
     assert memory.source_mark(row)[0] == "hers"
 
 
-def test_a_real_one_loop_turn_hands_its_messages_and_final_reply_over(watched, monkeypatch):
-    from test_d79_text_one_loop import Action, run
-    _, msgs = watched
-    seen = []
-    monkeypatch.setattr(video_memory, "after_turn", lambda messages, reply, identity, **kw: seen.append(
-        (messages, reply, identity)))
-    out = run("look at my lights " + PHONE_LINK, action=Action([*msgs, AIMessage(content=REPLY)]))
-    assert out == REPLY
-    (messages, reply, identity), = seen
-    assert reply == REPLY and identity.get("user_id")
-    (look,) = video_memory.looks_in(messages)
-    assert look["url"] == PHONE_LINK and len(look["frames"]) == 9 and look["clip_id"] == CID
+def test_the_one_loop_no_longer_hands_anything_over():
+    from aerys_v2 import service
+    assert "video_memory" not in open(service.__file__).read()
 
 
-def test_a_blank_reply_hands_nothing_over(monkeypatch):
-    from test_d79_text_one_loop import Action, run
-    seen = []
-    monkeypatch.setattr(video_memory, "after_turn", lambda *a, **kw: seen.append(a))
-    run("hi", action=Action(""))
-    assert seen == []
+# ---- her note writer ---------------------------------------------------------------------------------------------
+
+class Model:
+    def __init__(self, text="The clip shows lights.", boom=False):
+        self.text, self.boom, self.calls = text, boom, []
+
+    def invoke(self, messages):
+        self.calls.append(messages)
+        if self.boom:
+            raise TimeoutError("slow")
+        return type("Out", (), {"content": self.text})()
 
 
-# ---- the judge itself --------------------------------------------------------------------------------------------
+def test_the_note_writer_shows_her_model_every_frame_and_the_timeline():
+    from aerys_v2.video_note import VideoNarrator
+    m = Model()
+    assert VideoNarrator(m)([FRAME] * 9, "nearly silent", "Chris") == "The clip shows lights."
+    system, human = m.calls[0]
+    assert "Chris sent you" in system.content and "nobody else reads it" in system.content
+    assert human.content[0]["text"].endswith("nearly silent") and sum(b["type"] == "image" for b in human.content) == 9
+
+
+@pytest.mark.parametrize("model", [Model(boom=True), Model(text="   ")])
+def test_a_note_writer_that_fails_is_none(model):
+    from aerys_v2.video_note import VideoNarrator
+    assert VideoNarrator(model)([FRAME], "t") is None
+
+
+def test_no_frames_no_note():
+    from aerys_v2.video_note import VideoNarrator
+    assert VideoNarrator(Model())([], "t") is None
+
 
 class Answers:
     def __init__(self, scores):
@@ -277,28 +341,28 @@ class Client:
 
 def test_the_judge_sends_the_frames_as_pictures_and_asks_the_later_questions_only_with_earlier_words():
     c = Client()
-    v = video_judge.VideoJudge(c)([FRAME] * 9, "timeline", REPLY)
+    v = video_judge.VideoJudge(c)([FRAME] * 9, "timeline", NOTE)
     call = c.calls[0]
     assert v.keep and set(call["questions"]) == {"describes", "accurate"}
     assert call["extra_headers"] == {"TypeSafe-Danger-Zone-Images": "true"}
     assert len(call["extra_body"]["assets"]) == 9 and call["state"]["frame_9"] == "frame-9", "every frame she saw"
-    video_judge.VideoJudge(c)([FRAME], "timeline", REPLY, earlier="before")
+    video_judge.VideoJudge(c)([FRAME], "timeline", NOTE, earlier="before")
     assert set(c.calls[1]["questions"]) == {"describes", "accurate", "more_accurate", "as_detailed"}
 
 
 @pytest.mark.parametrize("scores,keep", [({"describes": 0.9}, True), ({"describes": 0.5}, False),
                                          ({"accurate": 0.2}, False)])
 def test_the_judge_keeps_only_on_every_yes(scores, keep):
-    assert video_judge.VideoJudge(Client(scores))([FRAME], "t", REPLY).keep is keep
+    assert video_judge.VideoJudge(Client(scores))([FRAME], "t", NOTE).keep is keep
 
 
 @pytest.mark.parametrize("client", [Client(boom=True), Client({"describes": 1.7}), Client({"accurate": True})])
 def test_an_unavailable_or_bad_judge_is_none(client):
-    assert video_judge.VideoJudge(client)([FRAME], "t", REPLY) is None
+    assert video_judge.VideoJudge(client)([FRAME], "t", NOTE) is None
 
 
 def test_no_frames_no_judgement():
-    assert video_judge.VideoJudge(Client())([], "t", REPLY) is None
+    assert video_judge.VideoJudge(Client())([], "t", NOTE) is None
 
 
 def test_frames_outside_typesafes_limits_are_left_out_never_resized():
@@ -308,7 +372,7 @@ def test_frames_outside_typesafes_limits_are_left_out_never_resized():
     assert video_judge.fit_frame("not base64!") == video_judge.MALFORMED
     assert video_judge.fit_frame(base64.b64encode(b"png").decode()) == video_judge.MALFORMED
     c = Client()
-    assert video_judge.VideoJudge(c)([_jpeg(512, 219)], "t", REPLY) is None and c.calls == [], "no picture, no judge"
+    assert video_judge.VideoJudge(c)([_jpeg(512, 219)], "t", NOTE) is None and c.calls == [], "no picture, no judge"
 
 
 def test_a_real_forge_frame_is_read_correctly():
@@ -421,36 +485,38 @@ def test_a_key_another_writer_holds_is_never_touched(real_writer, monkeypatch):
     assert not any(s.startswith("UPDATE memories SET deleted_at") for s in sql) and conns[-1].rolled
 
 
-def test_an_unavailable_judge_is_tried_again_and_a_no_is_not(watched, monkeypatch, caplog):
-    db, msgs = watched
+def test_an_unavailable_judge_or_note_writer_is_tried_again_and_a_no_is_not(watched, monkeypatch, caplog):
+    db, look = watched
     monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.05, 0.05))
+    import time
 
     class Flaky(Judge):
         def __call__(self, *a, **kw):
             self.keep = None if len(self.calls) == 0 else True
             return super().__call__(*a, **kw)
     j = Flaky()
-    _arm(db, Writer(), j)
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
-    import time
-    for _ in range(100):
+    n = Narrator(None, NOTE)
+    _arm(db, Writer(), j, n)
+    _run(look)
+    for _ in range(150):
         if _entry(db)["summary"]:
             break
         time.sleep(0.02)
-    assert len(j.calls) == 2 and _entry(db)["summary"] == REPLY and "trying again" in caplog.text
+    assert len(n.calls) == 2 and len(j.calls) == 2 and _entry(db)["summary"] == NOTE
+    assert caplog.text.count("trying again") == 2
     no = Judge(False)
-    _arm(db, Writer(), no)
-    video_memory.after_turn(msgs, "Oh nice!", OWNER, wait=True)
+    _arm(db, Writer(), no, Narrator("Same video."))
+    _run(look)
     time.sleep(0.2)
     assert len(no.calls) == 1 and "NOT KEPT" in caplog.text
 
 
 def test_an_always_unavailable_judge_gives_up_loudly(watched, monkeypatch, caplog):
-    db, msgs = watched
+    db, look = watched
     monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02,))
     j = Judge(None)
     _arm(db, Writer(), j)
-    video_memory.after_turn(msgs, REPLY, OWNER, wait=True)
+    _run(look)
     import time
     for _ in range(100):
         if "unavailable 2 times" in caplog.text:
@@ -463,10 +529,10 @@ def test_the_judge_never_approves_words_it_didnt_see(caplog):
     c = Client()
     long = "The hedge lights are blue. " * 300
     assert video_judge.VideoJudge(c)([FRAME], "t", long) is None and c.calls == []
-    assert video_judge.VideoJudge(c)([FRAME], "t", REPLY, earlier=long) is None and c.calls == []
-    assert video_judge.VideoJudge(c)([FRAME], "x" * 12001, REPLY) is None and "Jev is shown whole" in caplog.text
-    video_judge.VideoJudge(c)([FRAME], "t", REPLY, earlier="before")
-    assert c.calls[0]["state"]["description"] == REPLY and c.calls[0]["state"]["earlier"] == "before"
+    assert video_judge.VideoJudge(c)([FRAME], "t", NOTE, earlier=long) is None and c.calls == []
+    assert video_judge.VideoJudge(c)([FRAME], "x" * 12001, NOTE) is None and "Jev is shown whole" in caplog.text
+    video_judge.VideoJudge(c)([FRAME], "t", NOTE, earlier="before")
+    assert c.calls[0]["state"]["description"] == NOTE and c.calls[0]["state"]["earlier"] == "before"
 
 
 def test_a_malformed_frame_stops_the_judgement(caplog):
@@ -474,24 +540,9 @@ def test_a_malformed_frame_stops_the_judgement(caplog):
     caplog.set_level(logging.INFO, logger="aerys_v2.video_judge")
     c = Client()
     bad = base64.b64encode(b"not a jpeg at all").decode()
-    assert video_judge.VideoJudge(c)([FRAME, bad], "t", REPLY) is None and c.calls == []
+    assert video_judge.VideoJudge(c)([FRAME, bad], "t", NOTE) is None and c.calls == []
     assert "aren't readable JPEGs" in caplog.text
-    assert video_judge.VideoJudge(c)([FRAME, _jpeg(512, 219)], "t", REPLY).keep and "left out" in caplog.text
-
-
-def test_the_clip_comes_from_the_kept_line_not_the_link(watched):
-    db, msgs = watched
-    other = "fedcba9876543210"
-    tool = msgs[1]
-    content = list(tool.content)
-    content[0] = {**content[0], "text": content[0]["text"].replace(CID, other)}
-    swapped = [msgs[0], ToolMessage(content=content, tool_call_id="w1", name="watch_video")]
-    (look,) = video_memory.looks_in(swapped)
-    assert look["clip_id"] == other
-    w = Writer()
-    _arm(db, w, Judge())
-    video_memory._keep([look], REPLY, OWNER, 99)
-    assert w.records == [] and _entry(db)["summary"] == "", "no entry for that clip: nothing written to another one"
+    assert video_judge.VideoJudge(c)([FRAME, _jpeg(512, 219)], "t", NOTE).keep and "left out" in caplog.text
 
 
 class _Unreachable:
@@ -539,10 +590,10 @@ def test_a_malformed_frame_anywhere_stops_the_judgement_before_sampling(caplog):
     bad = base64.b64encode(b"not a jpeg").decode()
     frames = [FRAME] * 9
     frames[1] = bad
-    assert video_judge.VideoJudge(c)(frames, "t", REPLY) is None and c.calls == []
+    assert video_judge.VideoJudge(c)(frames, "t", NOTE) is None and c.calls == []
 
 
 def test_jev_sees_every_frame_of_a_full_look():
     c = Client()
-    video_judge.VideoJudge(c)([FRAME] * 100, "t", REPLY)
+    video_judge.VideoJudge(c)([FRAME] * 100, "t", NOTE)
     assert len(c.calls[0]["extra_body"]["assets"]) == 100

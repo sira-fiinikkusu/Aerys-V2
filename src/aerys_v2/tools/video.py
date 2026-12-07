@@ -50,7 +50,7 @@ def _one(text) -> str:
     return " ".join(str(text).split())
 
 
-def timeline(look: dict) -> str:
+def timeline(look: dict, *, reply_guidance: bool = True) -> str:
     """The look as text she reads in time order: frames, speech, quiet stretches and cuts, interleaved."""
     s, e = look["window"]
     dur = look["duration"]
@@ -106,6 +106,11 @@ def timeline(look: dict) -> str:
                      + (f"; it did not check between {', '.join(gaps)}." if gaps else " with no wide gaps."))
     lines.append("To look closer, call watch_video again with start and end (frames and size too, if you want more or "
                  "bigger pictures). The pictures below are what you looked at.")
+    # owner 12/07 10:59: "when i send videos to you i get feedback not narration" (not shown to the note writer)
+    if reply_guidance:
+        lines.append("Answer like a friend who just watched it: your reaction and what stood out to you, not a "
+                     "scene-by-scene account, unless they ask what's in it. How you watched it (the frames, the "
+                     "sampling, the transcript's unsure words) is for you; mention it only if it matters to the answer.")
     return "\n".join(lines)
 
 
@@ -116,16 +121,21 @@ def _err(r: httpx.Response) -> str:
         return f"HTTP {r.status_code}"
 
 
-def _caller() -> str:
-    """Who this turn is for (the library is kept per person, like her memory); '' outside a run."""
+def _identity() -> dict:
+    """This turn's identity (who, their name, privacy, surface); {} outside a run."""
     try:
         from langgraph.config import get_config
 
         from aerys_v2.state import identity_from_config
 
-        return str(identity_from_config(get_config()).get("user_id") or "")
+        return dict(identity_from_config(get_config()) or {})
     except RuntimeError:
-        return ""
+        return {}
+
+
+def _caller() -> str:
+    """Who this turn is for (the library is kept per person, like her memory); '' outside a run."""
+    return str(_identity().get("user_id") or "")
 
 
 #: The line a whole look adds when its library entry was written: always the answer's LAST text line, and the one-loop
@@ -192,6 +202,7 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         except (ValueError, KeyError) as err:
             return f"Couldn't read the forge's answer: {err}."
         text = timeline(look)
+        kept = False
         if library is not None and covers_whole(look):
             # #305 step 2: every video she looks over whole goes into her library (her timeline, who sent it, when).
             # Whole = what the forge actually covered, not how she asked (start "0" with no end is the whole clip too).
@@ -204,10 +215,19 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
                     from aerys_v2.video_library import record_watch
                     record_watch(library, clip_id=cid, person_id=who, source="discord", link=target,
                                  duration=float(look.get("duration") or 0), timeline=text)
+                    kept = True
                     text += "\n" + KEPT_LINE.format(cid=cid)
                 except Exception:
                     log.warning("watch_video: the library entry couldn't be written", exc_info=True)
                     text += "\n(Your video library couldn't be written just now, so this video isn't kept there.)"
+        if kept:
+            # owner 12/07 10:59: her private note of what it shows is written now, for her memory, off the turn
+            try:
+                from aerys_v2 import video_memory
+                video_memory.after_watch(clip_id=cid, frames=[f["jpeg"] for f in look.get("frames", [])],
+                                         timeline=timeline(look, reply_guidance=False), identity=_identity())
+            except Exception:
+                log.warning("watch_video: the private note couldn't be started; not in memory", exc_info=True)
         blocks: list = [{"type": "text", "text": text}]
         for f in look.get("frames", []):
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f["jpeg"]}})

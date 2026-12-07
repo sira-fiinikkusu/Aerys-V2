@@ -2860,8 +2860,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             # owner 12/07 09:42: what she watched comes back on its own, like her other memory (video_memory.py)
             from aerys_v2 import video_memory
             from aerys_v2.video_judge import video_judge_for
+            from aerys_v2.video_note import video_narrator_for
             video_memory.configure(library=library, memory_writer=remember_writer_for(settings),
-                                   judge=video_judge_for(settings))
+                                   judge=video_judge_for(settings), narrator=video_narrator_for(settings))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after

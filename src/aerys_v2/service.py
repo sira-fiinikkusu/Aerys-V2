@@ -3067,15 +3067,6 @@ def _text_one_loop_turn(
         turn["degraded"].append(EMPTY_REPLY_MARKER)
         reply = BLANK_REPLY_LINE
         _log_empty_reply("one_loop", configurable.get("thread_id"), turn["messages"][-1])
-    else:
-        # #305 (owner 12/07 09:42): a video she watched whole goes into her library summary and her memory in her own
-        # words, after the reply and off this thread; it can't change the turn.
-        try:
-            from aerys_v2 import video_memory
-            from aerys_v2.state import identity_from_config
-            video_memory.after_turn(this_run(), reply, identity_from_config(config))
-        except Exception:
-            log.warning("one loop: the video memory hand-off failed", exc_info=True)
     return finish(reply, raw)
 
 
