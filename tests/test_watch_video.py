@@ -225,4 +225,6 @@ def test_his_own_pictures_give_way_last_and_the_line_says_so():
 
 def test_a_window_past_the_end_and_an_empty_window_are_said():
     assert "you asked past the end" in timeline({**LOOK, "window": [8.0, 11.0], "window_ran_past_the_end": True})
-    assert "No frame of the video falls inside this window" in timeline({**LOOK, "frames": [], "window": [0.98, 0.99]})
+    empty = timeline({**LOOK, "frames": [], "window": [0.98, 0.99]})
+    assert "returned no frames" in empty and "Nothing in this window was checked." in empty and "no wide gaps" not in empty
+    assert "you asked past the end" in timeline({**LOOK, "duration": 1.0, "window": [0.0, 1.0], "window_ran_past_the_end": True})

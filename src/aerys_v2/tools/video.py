@@ -53,7 +53,7 @@ def timeline(look: dict) -> str:
     whole = s <= 0.05 and e >= dur - 0.05
     past = " (you asked past the end: the clip ends there)" if look.get("window_ran_past_the_end") else ""
     head = [f"Watching a {_mmss(dur, dur <= 120)} video ({w}x{h}): "
-            + ("the whole clip" if whole else f"{_mmss(s, fine)} to {_mmss(e, fine)}{past}")
+            + ("the whole clip" if whole else f"{_mmss(s, fine)} to {_mmss(e, fine)}") + past
             + f". {len(frames)} frames below, in order, each with its time in the corner"
             + (f" ({look['near_duplicates_folded']} more samples looked the same as the frame before them)" if look.get("near_duplicates_folded") else "")
             + "."]
@@ -86,13 +86,17 @@ def timeline(look: dict) -> str:
     for t in look.get("scene_changes", []):
         events.append((t, -1, f"[{_mmss(t, fine)}] the picture cuts to something new"))
     if not frames:
-        head.append("No frame of the video falls inside this window (it is shorter than one frame): widen it.")
+        # Codex 12/06 r3: no frame came back from this look; that says nothing about the window's contents
+        head.append("This look returned no frames, so you haven't seen this window at all: try a wider window or ask again.")
     lines = head + [""] + [text for _, _, text in sorted(events, key=lambda x: (x[0], x[1]))]
     gaps = look.get("gaps_between_samples") or []
     lines.append("")
     every = look.get("sampled_every_s")
-    lines.append((f"This look checked the picture about every {every} s" if every else "This look checked the picture")
-                 + (f"; it did not check between {', '.join(gaps)}." if gaps else " with no wide gaps."))
+    if not frames:
+        lines.append("Nothing in this window was checked.")
+    else:
+        lines.append((f"This look checked the picture about every {every} s" if every else "This look checked the picture")
+                     + (f"; it did not check between {', '.join(gaps)}." if gaps else " with no wide gaps."))
     lines.append("To look closer, call watch_video again with start and end (frames and size too, if you want more or "
                  "bigger pictures). The pictures below are what you looked at.")
     return "\n".join(lines)
