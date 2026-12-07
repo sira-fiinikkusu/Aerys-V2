@@ -404,11 +404,15 @@ def test_analyze_image_on_a_video_says_so_without_a_vision_call():
     openrouter = FakeOpenRouter()
     out = make_vision(openrouter).invoke({"url": "https://cdn.discordapp.com/attachments/1/3/clip.mp4?ex=1&is=2&hm=3"})
     assert openrouter.requests == [], "no vision call for a video"
-    assert "video, not an image" in out and "what you saw in it stands" in out
+    assert "video, not an image" in out and "images that loaded" in out
     assert make_vision(FakeOpenRouter()).invoke({"url": "https://example.com/a.MOV"}).startswith("That link is a video")
 
 
-def test_an_image_url_with_mp4_in_its_query_is_still_an_image():
-    openrouter = FakeOpenRouter()
-    make_vision(openrouter).invoke({"url": "https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4z"})
-    assert len(openrouter.requests) == 1
+def test_an_image_url_with_mp4_in_its_name_or_query_is_still_an_image():
+    """Codex 12/06: only the path's FINAL extension decides."""
+    for url in ("https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4",
+                "https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1",
+                "https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4z"):
+        openrouter = FakeOpenRouter()
+        make_vision(openrouter).invoke({"url": url})
+        assert len(openrouter.requests) == 1, url

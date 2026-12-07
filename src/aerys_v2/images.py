@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+from urllib.parse import urlsplit
 from contextvars import ContextVar
 from typing import Callable
 
@@ -43,12 +44,23 @@ EARLIER = "[an image shared earlier]"
 #: link read to her as "something to look at": on an action turn she ran analyze_image on it, the vision call
 #: refused it, and she took that failure for "I never saw your lights" and took back what she HAD seen in the
 #: photo beside it. At the model boundary the link becomes a plain note (the stored message keeps the URL).
-VIDEO_URL_RE = re.compile(
-    r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/\S+?\.(?:mp4|mov|webm|mkv|m4v|avi)(?:\?\S*)?",
-    re.IGNORECASE,
-)
-VIDEO_NOTE = ("[a video was attached: you can't watch videos and no tool of yours can open one; any image "
-              "attached beside it you CAN see]")
+#: Any Discord CDN attachment link, whole (to its first whitespace). Whether it is a video is decided by its PATH's
+#: final extension only (Codex 12/06: "photo.mp4.jpg" or "photo.png?name=x.mp4" are images).
+CDN_URL_RE = re.compile(r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/\S+", re.IGNORECASE)
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi")
+
+
+def is_video_url(url: str) -> bool:
+    """True when URL's path (not its query or fragment) ends in a video extension."""
+    try:
+        path = urlsplit(url.strip()).path.lower()
+    except ValueError:
+        return False
+    return path.endswith(VIDEO_EXTENSIONS)
+
+
+VIDEO_NOTE = ("[a video was attached: you can't watch videos and no tool of yours can open one. An image attached "
+              "beside it that loaded is in front of you as usual]")
 VIDEO_EARLIER = "[a video shared earlier]"
 NOT_LOADED = "[an image was attached but didn't load]"
 #: A Telegram photo in the stored text (2026-09-29). Never its URL: a Telegram file URL
@@ -144,11 +156,14 @@ def _texts(content) -> list[str]:
 
 
 def _replace_videos(content, note: str):
-    """CONTENT with every CDN video link in its text replaced by NOTE; other blocks untouched."""
+    """CONTENT with every CDN video link in its text replaced by NOTE (the whole link, query and fragment too);
+    image links and other blocks untouched."""
+    def sub(text):
+        return CDN_URL_RE.sub(lambda m: note if is_video_url(m.group(0)) else m.group(0), text)
     if isinstance(content, str):
-        return VIDEO_URL_RE.sub(note, content)
+        return sub(content)
     return [
-        {**block, "text": VIDEO_URL_RE.sub(note, block.get("text", ""))}
+        {**block, "text": sub(block.get("text", ""))}
         if isinstance(block, dict) and block.get("type") == "text" else block
         for block in content
     ]
@@ -174,7 +189,7 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
         return prompt
     out = list(prompt)
     for i in range(last + 1):          # videos first: a plain note, never a link to "look at" (see VIDEO_NOTE)
-        if isinstance(out[i], HumanMessage) and any(VIDEO_URL_RE.search(t) for t in _texts(out[i].content)):
+        if isinstance(out[i], HumanMessage) and any(is_video_url(m.group(0)) for t in _texts(out[i].content) for m in CDN_URL_RE.finditer(t)):
             out[i] = out[i].model_copy(update={"content": _replace_videos(out[i].content, VIDEO_NOTE if i == last else VIDEO_EARLIER)})
     for i in range(last):
         if isinstance(out[i], HumanMessage) and any(carries_image(t) for t in _texts(out[i].content)):

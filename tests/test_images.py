@@ -231,4 +231,30 @@ def test_a_video_alone_is_noted_and_an_earlier_video_is_named():
 
 
 def test_an_image_link_is_never_mistaken_for_a_video():
-    assert not images.VIDEO_URL_RE.search(URL) and images.VIDEO_URL_RE.search(VIDEO)
+    """Codex 12/06: the path's final extension decides, never a query string or an inner '.mp4'."""
+    assert not images.is_video_url(URL) and images.is_video_url(VIDEO)
+    assert not images.is_video_url("https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1")
+    assert not images.is_video_url("https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4")
+    assert images.is_video_url("https://media.discordapp.net/attachments/1/2/CLIP.MOV?ex=1#frag")
+
+
+def test_an_image_whose_name_or_query_says_mp4_is_still_inlined():
+    jpg = "https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1"
+    png = "https://cdn.discordapp.com/attachments/1/2/image.png?name=x.mp4"
+    got = lambda url: ("image/png", PNG)
+    out = inline_current_images([HumanMessage(content=f"look {jpg} {png}")], fetch=got)
+    text = out[-1].content[0]["text"]
+    assert images.VIDEO_NOTE not in text and text.count(ATTACHED) == 2
+    assert sum(b.get("type") == "image" for b in out[-1].content) == 2
+
+
+def test_a_video_link_is_replaced_whole_with_no_dangling_fragment():
+    out = inline_current_images([HumanMessage(content=f"x {VIDEO}#t=3 y")], fetch=fetched)
+    assert out[-1].content == f"x {images.VIDEO_NOTE} y"
+
+
+def test_a_photo_that_did_not_load_is_still_named_as_not_loaded_beside_a_video():
+    """Codex 12/06: the video note never certifies an image that failed to load."""
+    out = inline_current_images([HumanMessage(content=f"{URL}\n{VIDEO}")], fetch=lambda url: None)
+    text = out[-1].content if isinstance(out[-1].content, str) else out[-1].content[0]["text"]
+    assert NOT_LOADED in text and images.VIDEO_NOTE in text and "that loaded" in images.VIDEO_NOTE

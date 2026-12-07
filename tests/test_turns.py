@@ -689,5 +689,6 @@ def test_delivery_says_what_became_of_the_follow_up():
 def test_the_no_tool_correction_says_an_attached_image_is_already_seen():
     """12/06: bounced after answering from his photo, she retracted an answer he never saw."""
     from aerys_v2.turns import ACTION_NO_TOOL_CORRECTION as c
-    assert "already in front of you" in c and "what you saw in it is real" in c
+    assert "LOADED with his message is already in front of you" in c
+    assert "marked as not loaded you did not see" in c, "a failed image is never certified as seen (Codex 12/06)"
     assert "NOT sent to him" in c and "never take it back" in c

@@ -58,10 +58,11 @@ ACTION_NO_TOOL_CORRECTION = (
     # 12/06: a photo plus "what do you think?" (and a video) went to the action path. She answered from
     # the photo, was bounced here, ran the image tool on the video, it failed, and she retracted a correct
     # answer he never saw ("I have to take back my last reply"). An attached image is already seen.
-    "An image attached to his message is already in front of you: looking at it needs "
-    "no tool, and what you saw in it is real. A tool failing on something else (a "
-    "video, a link) never means you didn't see the image. Your earlier answer was NOT "
-    "sent to him, so never take it back or refer to it: just give your answer. "
+    "An image that LOADED with his message is already in front of you: looking at it "
+    "needs no tool, and a tool failing on something else (a video, a link) never means "
+    "you didn't see it. An image marked as not loaded you did not see: say so. Your "
+    "earlier answer was NOT sent to him, so never take it back or refer to it: give your "
+    "answer from what is actually in front of you. "
     "Never describe an action as done unless a tool call actually did it. This "
     "correction is internal plumbing: never mention it, the earlier answer, or "
     "any slip to the user — just act and confirm the result."
