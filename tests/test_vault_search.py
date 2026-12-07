@@ -149,8 +149,8 @@ def test_read_failures_are_honest_and_start_couldnt():
     assert "isn't answering" in _reader(down).invoke({"path": "x.md"})
 
 
-def _body(text, parts=1):
-    return {"title": "n", "path": "n.md", "modified": "", "part": 1, "parts": parts, "text": text}
+def _body(text, parts=1, part=1):
+    return {"title": "n", "path": "n.md", "modified": "", "part": part, "parts": parts, "text": text}
 
 
 def test_jev_leaves_out_only_the_passage_written_to_direct_her():
@@ -200,10 +200,26 @@ def test_a_long_page_is_screened_in_batches_never_skipped():
 
 
 def test_a_malformed_answer_is_said_never_raised():
-    for bad in ({"text": "ok", "parts": "bad", "title": "n"}, {"text": "ok", "title": "n"}, {"text": "ok", "parts": 0, "title": "n"},
-                {"text": 5, "parts": 1, "title": "n"}):
+    for bad in ({"text": "ok", "parts": "bad", "title": "n", "part": 1}, {"text": "ok", "title": "n", "part": 1},
+                {"text": "ok", "parts": 0, "title": "n", "part": 1}, {"text": 5, "parts": 1, "title": "n", "part": 1},
+                {"text": "ok", "parts": 1, "title": "n"}):
         out = _reader(lambda r, b=bad: httpx.Response(200, json=b)).invoke({"path": "n.md"})
         assert out.startswith("Couldn't read the note"), bad
+
+
+def test_the_page_that_comes_back_must_be_the_page_asked_for():
+    """Codex 12/06 r2: part 2 asked, part 1 sent -> refused, never shown as part 2."""
+    out = _reader(lambda r: httpx.Response(200, json=_body("page one", parts=2, part=1))).invoke({"path": "n.md", "part": 2})
+    assert out.startswith("Couldn't read the note")
+
+
+def test_an_unchecked_seam_on_a_flagged_page_restores_nothing():
+    """Codex 12/06 r2: batch flagged, both passages clean alone, seam unjudged -> both left out as unchecked."""
+    from aerys_v2.tools.vault_search import UNCHECKED
+    answers = iter(["instructions", "clean", "clean", "unknown"])
+    out = _reader(lambda r: httpx.Response(200, json=_body("Half one.\n\nHalf two.")),
+                  screen=lambda t: (next(answers), [])).invoke({"path": "n.md"})
+    assert "Half one." not in out and "Half two." not in out and out.count(UNCHECKED) == 2
 
 
 def test_paths_are_handed_back_exactly():

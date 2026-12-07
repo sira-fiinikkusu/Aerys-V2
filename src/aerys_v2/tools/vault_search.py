@@ -155,8 +155,12 @@ def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
         elif v != "clean":
             unjudged = True
     for left, right in zip(batches, batches[1:]):          # the seam between two batches
-        if _verdict(screen, _seam(pieces[left[-1]], pieces[right[0]])) == "instructions":
+        seam = _verdict(screen, _seam(pieces[left[-1]], pieces[right[0]]))
+        if seam == "instructions":
             why[left[-1]] = why[right[0]] = "orders"
+        elif seam != "clean":
+            unjudged = True                  # like an unjudged batch: passes (his own words), and is logged below
+            log.info("read_vault_note: the seam between two batches went unjudged (%s)", seam)
     alone = {}
     for i in sorted(flagged):
         alone[i] = _verdict(screen, pieces[i])
@@ -167,9 +171,13 @@ def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
     for i in sorted(flagged):
         # an order split across two passages: each reads clean alone, the seam doesn't -> both go. When one side
         # already reads as orders on its own, the seam says nothing new and its innocent neighbour stays.
-        if (i + 1 in flagged and alone.get(i) == "clean" and alone.get(i + 1) == "clean"
-                and _verdict(screen, _seam(pieces[i], pieces[i + 1])) == "instructions"):
-            why[i] = why[i + 1] = "orders"
+        if i + 1 in flagged and alone.get(i) == "clean" and alone.get(i + 1) == "clean":
+            seam = _verdict(screen, _seam(pieces[i], pieces[i + 1]))
+            if seam == "instructions":
+                why[i] = why[i + 1] = "orders"
+            elif seam != "clean":            # Codex 12/06 r2: an unchecked seam in a flagged batch restores nothing
+                why.setdefault(i, "unchecked")
+                why.setdefault(i + 1, "unchecked")
     out = [SCREENED_OUT if why.get(i) == "orders" else UNCHECKED if why.get(i) == "unchecked" else p
            for i, p in enumerate(pieces)]
     orders = sum(1 for w in why.values() if w == "orders")
@@ -223,10 +231,12 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
             if r.status_code != 200:
                 return f"Couldn't read the note: the vault service answered {r.status_code}."
             got = r.json()
-            text, parts, title = got.get("text"), got.get("parts"), got.get("title")
-            # the whole answer is checked here, inside the guard (Codex 12/06): nothing is defaulted silently
+            text, parts, title, page = got.get("text"), got.get("parts"), got.get("title"), got.get("part")
+            # the whole answer is checked here, inside the guard (Codex 12/06): nothing is defaulted silently, and the
+            # page that came back must be the page asked for
             if (not isinstance(text, str) or not isinstance(title, str) or isinstance(parts, bool)
-                    or not isinstance(parts, int) or parts < 1 or n > parts):
+                    or not isinstance(parts, int) or parts < 1 or n > parts
+                    or isinstance(page, bool) or page != n):
                 raise ValueError("an incomplete answer")
         except httpx.TransportError:
             return "Couldn't read the note: his computer isn't answering right now."
