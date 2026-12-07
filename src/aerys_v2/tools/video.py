@@ -57,6 +57,8 @@ def timeline(look: dict) -> str:
             + "."]
     if not look.get("audio"):
         head.append("The clip has no sound track.")
+    elif look.get("nearly_silent"):
+        head.append("The clip is nearly silent: no speech, only faint background sound.")
     elif look.get("speech_error"):
         head.append(f"No transcript: {look['speech_error']}.")
     elif not look.get("speech"):

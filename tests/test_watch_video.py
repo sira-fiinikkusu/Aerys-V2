@@ -85,6 +85,7 @@ def test_failures_are_said_plainly_never_as_unseen_pictures():
 def test_no_sound_and_no_speech_are_told_apart():
     assert "no sound track" in timeline({**LOOK, "audio": False, "speech": []})
     assert "No speech heard" in timeline({**LOOK, "speech": []})
+    assert "nearly silent" in timeline({**LOOK, "speech": [], "nearly_silent": True})
     assert "No transcript: the transcript failed" in timeline({**LOOK, "speech": [], "speech_error": "the transcript failed: boom"})
 
 
