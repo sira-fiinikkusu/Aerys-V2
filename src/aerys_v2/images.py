@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from typing import Callable
 
 import httpx
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 
 log = logging.getLogger(__name__)
 
@@ -56,11 +56,18 @@ def is_video_url(url: str) -> bool:
     return urlsplit(url.strip()).path.lower().endswith(VIDEO_EXTENSIONS)
 
 
-def _video_or_keep(link: str, note: str) -> str:
-    """The boundary's decision for one CDN link: a video becomes NOTE; an image stays; a link that can't be parsed
-    stays as it is and is logged (the image path then fetches or marks it, as for any link)."""
+def _video_or_keep(link: str, note: str, watch: bool = False) -> str:
+    """The boundary's decision for one CDN link: a video becomes NOTE (with watch_video, the current turn's note
+    carries the link); an image stays; a link that can't be parsed stays as it is and is logged (the image path then
+    fetches or marks it, as for any link)."""
     try:
-        return note if is_video_url(link) else link
+        if not is_video_url(link):
+            return link
+        if note == VIDEO_NOTE:
+            return video_note(link, watch)
+        if watch:                  # the forge keeps a watched clip, so an earlier one can be looked at again
+            return f"[a video shared earlier (watch_video can look at it again), link: {link} ]"
+        return note
     except ValueError as e:
         log.warning("images: a CDN link could not be parsed, left as it is (%s): %.120s", e, link)
         return link
@@ -69,6 +76,12 @@ def _video_or_keep(link: str, note: str) -> str:
 VIDEO_NOTE = ("[a video was attached: you can't watch videos and no tool of yours can open one. An image attached "
               "beside it that loaded is in front of you as usual]")
 VIDEO_EARLIER = "[a video shared earlier]"
+def video_note(link: str, watch: bool) -> str:
+    """#305: with watch_video on her side (WATCH), the current turn's video link stays IN the note, for the tool (Codex
+    12/06: the URL must reach the video tool), and the note says how to watch it."""
+    if watch:
+        return f"[a video was attached: watch it yourself with watch_video, link: {link} ]"
+    return VIDEO_NOTE
 NOT_LOADED = "[an image was attached but didn't load]"
 #: A Telegram photo in the stored text (2026-09-29). Never its URL: a Telegram file URL
 #: carries the bot token. The gateway downloads the bytes and hands them to THIS turn
@@ -162,11 +175,11 @@ def _texts(content) -> list[str]:
     return [block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"]
 
 
-def _replace_videos(content, note: str):
+def _replace_videos(content, note: str, watch: bool = False):
     """CONTENT with every CDN video link in its text replaced by NOTE (the whole link, query and fragment too);
     image links and other blocks untouched."""
     def sub(text):
-        return CDN_URL_RE.sub(lambda m: _video_or_keep(m.group(0), note), text)
+        return CDN_URL_RE.sub(lambda m: _video_or_keep(m.group(0), note, watch), text)
     if isinstance(content, str):
         return sub(content)
     return [
@@ -187,8 +200,8 @@ def _replace_urls(content, replacement: Callable[[re.Match], str]):
     ]
 
 
-def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], tuple[str, bytes] | None] = fetch_image
-                          ) -> list[BaseMessage]:
+def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], tuple[str, bytes] | None] = fetch_image,
+                          watch: bool = False) -> list[BaseMessage]:
     """The prompt for this call, with the last human message's images inlined (see the
     module docstring). Returns the prompt unchanged when there is nothing to do."""
     last = max((i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)), default=None)
@@ -196,8 +209,8 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
         return prompt
     out = list(prompt)
     for i in range(last + 1):          # videos first: a plain note, never a link to "look at" (see VIDEO_NOTE)
-        if isinstance(out[i], HumanMessage) and any(_video_or_keep(m.group(0), VIDEO_NOTE) == VIDEO_NOTE for t in _texts(out[i].content) for m in CDN_URL_RE.finditer(t)):
-            out[i] = out[i].model_copy(update={"content": _replace_videos(out[i].content, VIDEO_NOTE if i == last else VIDEO_EARLIER)})
+        if isinstance(out[i], HumanMessage) and any(CDN_URL_RE.search(t) for t in _texts(out[i].content)):
+            out[i] = out[i].model_copy(update={"content": _replace_videos(out[i].content, VIDEO_NOTE if i == last else VIDEO_EARLIER, watch)})
     for i in range(last):
         if isinstance(out[i], HumanMessage) and any(carries_image(t) for t in _texts(out[i].content)):
             content = _replace_urls(out[i].content, lambda _m: EARLIER)
@@ -238,7 +251,14 @@ def without_images(messages: list[BaseMessage]) -> list[BaseMessage]:
     of the error apology."""
     out = []
     for m in messages:
-        if isinstance(m, HumanMessage) and isinstance(m.content, list) and any(
+        if isinstance(m, ToolMessage) and isinstance(m.content, list) and any(
+                isinstance(b, dict) and b.get("type") == "image" for b in m.content):
+            # #305: a tool's pictures (watch_video's frames) are dropped the same way, and the text says so
+            n = sum(isinstance(b, dict) and b.get("type") == "image" for b in m.content)
+            kept = [b for b in m.content if not (isinstance(b, dict) and b.get("type") == "image")]
+            kept.append({"type": "text", "text": f"[{n} pictures came with this result, but this model can't see them]"})
+            m = m.model_copy(update={"content": kept})
+        elif isinstance(m, HumanMessage) and isinstance(m.content, list) and any(
                 isinstance(b, dict) and b.get("type") == "image" for b in m.content):
             kept = [{**b, "text": b.get("text", "").replace(ATTACHED, UNSEEN)}
                     if isinstance(b, dict) and b.get("type") == "text" else b

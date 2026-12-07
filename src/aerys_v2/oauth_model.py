@@ -189,6 +189,12 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
             lines.append(f"User: {_neutralize(_text(m.content))}")
         elif isinstance(m, ToolMessage):
             name = names.get(m.tool_call_id, "tool")
+            # A tool may hand back pictures (watch_video's frames, #305): they ride right after its result line,
+            # like a user's images after theirs. Only image blocks; the text stays quoted and neutralized.
+            if isinstance(m.content, list):
+                pictures = [b for b in m.content if isinstance(b, dict) and b.get("type") == "image"]
+                if pictures:
+                    images[len(lines)] = pictures
             # Delimited AND neutralized: the model sees a quoted block, not a speaker.
             lines.append(f"[Tool result {name}] <<<\n{_neutralize(_text(m.content))}\n>>> end of tool result {name}")
         elif isinstance(m, AIMessage):

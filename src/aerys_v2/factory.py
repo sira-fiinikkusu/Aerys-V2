@@ -2278,6 +2278,7 @@ def _action_prompt_builder(
     context_trailing: bool,
     conversational_context_fn: ContextFn | None = None,
     home_progress_fn=None,
+    watch_video: bool = False,
 ):
     """The action mind's prompt for one create_agent model pass. Returns
     fn(messages, config) -> (prompt, specialist, fast).
@@ -2443,12 +2444,13 @@ def _action_prompt_builder(
         # a tool ("search where to buy this") was invisible here. Same inlining as chat.
         from aerys_v2.images import inline_current_images
 
+        watch = watch_video      # #305: the tool is bound on this side
         if memo is None:
-            prompt = inline_current_images(prompt)
+            prompt = inline_current_images(prompt, watch=watch)
         else:
             from aerys_v2.images import fetch_image
 
-            prompt = inline_current_images(prompt, fetch=memoized(fetch_image, memo))
+            prompt = inline_current_images(prompt, fetch=memoized(fetch_image, memo), watch=watch)
         return prompt, specialist, fast
 
     def build(messages: list, config: RunnableConfig) -> tuple[list, bool, bool]:
@@ -2794,8 +2796,15 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             build_media_tools(
                 api_key=settings.embeddings_api_key.get_secret_value(),
                 base_url=settings.embeddings_base_url,
+                watch_video=bool(settings.eyes_url and settings.eyes_token is not None),
             )
         )
+
+    if settings.eyes_url and settings.eyes_token is not None:
+        # #305: she watches videos herself (frames + what is said), the heavy work on the forge.
+        from aerys_v2.tools.video import build_watch_video_tool
+
+        tools.append(build_watch_video_tool(base_url=settings.eyes_url, token=settings.eyes_token.get_secret_value()))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after
@@ -3433,7 +3442,7 @@ def guest_action_graph_for(settings: Settings, soul: str, room_context_fn: RoomC
 HOUSEHOLD_TOOLS = frozenset({
     "home_control", "search_entities", "timer", "get_weather", "music",
     "calendar_events", "dinners",
-    "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page",
+    "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "watch_video",
     "no_action",
 })
 
