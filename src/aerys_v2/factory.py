@@ -2776,6 +2776,20 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
+        if settings.ha_fridge_album.strip():
+            # THE FRIDGE (#292, owner 12/07 20:43): a photo sent to her goes up on the hallway planner's photo spot,
+            # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
+            # the rest of the house is.
+            from aerys_v2.tools.fridge import build_fridge_tool
+
+            tools.append(
+                build_fridge_tool(
+                    base_url=settings.ha_base_url,
+                    token=settings.ha_token.get_secret_value(),
+                    album=settings.ha_fridge_album.strip(),
+                )
+            )
+
         if getattr(settings, "panel_mirror_url", None):
             # HER CARDS (owner 12/02, step 3): she composes pop-up cards on his desktop ("Jarvis level"), sent
             # to the same listener her voice state uses. His turns only: guests never get it, and a household
