@@ -21,6 +21,8 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
+import time
 from urllib.parse import urlsplit
 from contextvars import ContextVar
 from typing import Callable
@@ -115,6 +117,43 @@ def with_turn_images(images, fn, *args, **kwargs):
         return fn(*args, **kwargs)
     finally:
         TURN_IMAGES.reset(token)
+#: #292 (Codex fridge r1 #2, r2): the Discord photo links PEOPLE sent, by thread, so a tool can tell a photo sent to her
+#: from a CDN-shaped link that reached her any other way (a web page, a tool's answer, a note, a wake's seed). Recorded
+#: only by service.ask, the one door a person's turn comes in by; each link is kept until its own signed expiry (its
+#: "ex" parameter, Discord's), so nothing here is a count or a size of ours. A restart forgets them: "send it again".
+_SENT_LOCK = threading.Lock()
+_SENT: dict[str, dict[str, float]] = {}
+
+
+def _expiry_of(link: str) -> float:
+    """The link's own expiry (Discord signs ex=<hex epoch>); a link without one is kept a day."""
+    try:
+        q = dict(p.split("=", 1) for p in urlsplit(link).query.split("&") if "=" in p)
+        return float(int(q["ex"], 16))
+    except (KeyError, ValueError):
+        return time.time() + 86400.0
+
+
+def note_sent_photos(thread_id: str, text: str) -> None:
+    """A person's turn on THREAD_ID said TEXT: keep the Discord photo links in it."""
+    links = IMAGE_URL_RE.findall(text or "")
+    now = time.time()
+    with _SENT_LOCK:
+        for tid in [t for t, kept in _SENT.items() if not any(exp > now for exp in kept.values())]:
+            del _SENT[tid]
+        if links:
+            kept = _SENT.setdefault(thread_id, {})
+            for link in links:
+                kept[link] = _expiry_of(link)
+
+
+def was_sent(thread_id: str, link: str) -> bool:
+    """Did a person send LINK on THREAD_ID (and has it not expired)?"""
+    with _SENT_LOCK:
+        exp = _SENT.get(thread_id, {}).get(link)
+    return exp is not None and exp > time.time()
+
+
 UNSEEN = "[an image was attached, but this model can't see it]"
 
 _MAGIC = (

@@ -7,9 +7,9 @@ The planner's photo spot shows the NAS folder "Fridge Photos", which Home Assist
 (media-source://media_source/local/fridge_photos). She puts a photo there through Home Assistant's own media upload
 (POST /api/media_source/local_source/upload with the house token she already has), so nothing new reaches her body.
 
-The photo is one that was SENT to her: a Discord image link that appears in a person's message in this conversation
-(Codex fridge r1 #2: a CDN-shaped link from anywhere else, a web page or a tool's answer, is never fetched), fetched
-from Discord's CDN only, the way her eyes fetch; or, with no link, the Telegram photo in the message she is answering
+The photo is one that was SENT to her: a Discord image link a person sent on this thread (recorded where a person's
+turn comes in, images.note_sent_photos; Codex fridge r1 #2: a CDN-shaped link that reached her any other way, a web
+page, a tool's answer, a note, a wake's seed, is never fetched), fetched from Discord's CDN only, the way her eyes fetch; or, with no link, the Telegram photo in the message she is answering
 (the gateway hands this turn's photos to the tool, never their URL). It goes up exactly as sent, as a photo dropped in the folder
 does (the wall's browser turns it upright from its own EXIF); it must be a PNG, JPEG, GIF or WebP by its first bytes.
 Its file name is the date and time, the words given for it, and the photo's own short fingerprint (Codex fridge r1 #1:
@@ -31,7 +31,7 @@ import httpx
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
 
-from aerys_v2.images import IMAGE_URL_RE, TURN_IMAGES, media_type_of
+from aerys_v2.images import IMAGE_URL_RE, TURN_IMAGES, media_type_of, was_sent
 
 EXTENSION = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
 
@@ -56,21 +56,6 @@ def fetch_sent_photo(url: str) -> bytes | None:
         log.warning("fridge: the photo fetch answered HTTP %s", r.status_code)
         return None
     return r.content
-
-
-def sent_links(state) -> set[str]:
-    """Every Discord image link in a PERSON's message in this conversation: what was sent to her. Tool answers, web
-    pages and her own words never count."""
-    links = set()
-    for m in (state or {}).get("messages", []) or []:
-        if getattr(m, "type", None) != "human":
-            continue
-        content = m.content
-        parts = [content] if isinstance(content, str) else [
-            c if isinstance(c, str) else c.get("text", "") for c in content or [] if isinstance(c, (str, dict))]
-        for text in parts:
-            links.update(IMAGE_URL_RE.findall(text or ""))
-    return links
 
 
 def file_name(words: str, now: datetime, ext: str, digest: str) -> tuple[str, bool]:
@@ -117,9 +102,10 @@ def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Cl
             if not IMAGE_URL_RE.fullmatch(link):
                 return ("NOT DONE: that isn't a photo sent on Discord (a cdn.discordapp.com image attachment). Only "
                         "photos sent to you can go on the fridge; ask them to send it as an attachment.")
-            if link not in sent_links(getattr(runtime, "state", None)):
-                return ("NOT DONE: that photo link isn't in anyone's message to you in this conversation. Only a photo "
-                        "someone sent you goes on the fridge: pass its link exactly as it appears in their message.")
+            thread = ((getattr(runtime, "config", None) or {}).get("configurable") or {}).get("thread_id") or ""
+            if not was_sent(thread, link):
+                return ("NOT DONE: that photo link wasn't sent to you by anyone in this conversation (or it has expired). "
+                        "Only a photo someone sent you goes on the fridge: ask them to send it again.")
             data = fetch(link)
             if data is None:
                 return "NOT DONE: the photo didn't load from Discord (the link may have expired). Ask them to send it again."

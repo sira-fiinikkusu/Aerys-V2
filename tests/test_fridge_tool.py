@@ -9,8 +9,9 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt import ToolRuntime
 
-from aerys_v2.images import TURN_IMAGES, with_turn_images
-from aerys_v2.tools.fridge import NAME_MAX, build_fridge_tool, file_name, sent_links
+from aerys_v2 import images
+from aerys_v2.images import TURN_IMAGES, note_sent_photos, was_sent, with_turn_images
+from aerys_v2.tools.fridge import NAME_MAX, build_fridge_tool, file_name
 
 ALBUM = "media-source://media_source/local/fridge_photos"
 NOW = datetime(2026, 12, 8, 14, 15, 3, tzinfo=ZoneInfo("America/New_York"))
@@ -46,10 +47,18 @@ class FakeHA:
         return httpx.Response(200, json={"media_content_id": ALBUM + "/" + parts["file"][0]})
 
 
-def rt(*messages):
-    """The conversation the tool runs in (what was sent to her)."""
+@pytest.fixture(autouse=True)
+def _sent(monkeypatch):
+    """Each test starts with nothing sent; LINK was sent on thread 't' (as service.ask records a person's turn)."""
+    monkeypatch.setattr(images, "_SENT", {})
+    monkeypatch.setattr(images, "_expiry_of", lambda link: 4102444800.0)     # 2100: not expired
+    note_sent_photos("t", f"put this on the fridge {LINK}")
+
+
+def rt(*messages, thread="t"):
+    """The conversation the tool runs in."""
     return ToolRuntime(state={"messages": list(messages)}, context=None, stream_writer=lambda *_: None, store=None,
-                       config={"configurable": {"thread_id": "t"}}, tool_call_id="c1")
+                       config={"configurable": {"thread_id": thread}}, tool_call_id="c1")
 
 
 SENT = rt(HumanMessage(content=f"put this on the fridge {LINK}"))
@@ -94,7 +103,8 @@ def test_a_telegram_photo_in_this_message_goes_up_without_a_link():
 def test_only_a_photo_sent_on_discord_is_fetched(url):
     ha = FakeHA()
     t = tool(ha, fetch=lambda u: pytest.fail("must not fetch " + u))
-    out = run(t, runtime=rt(HumanMessage(content=f"look {url}")), url=url)
+    note_sent_photos("t", f"look {url}")
+    out = run(t, url=url)
     assert out.startswith("NOT DONE:") and not ha.uploads
 
 
@@ -144,20 +154,33 @@ def test_long_words_are_kept_whole_until_a_file_name_cannot_hold_them_and_then_i
 
 
 def test_a_link_nobody_sent_is_never_fetched():
-    """Codex fridge r1 #2: a CDN-shaped link from a tool's answer, a web page or her own words is not a photo sent to
-    her; only a link in a person's message is."""
+    """Codex fridge r1 #2: only a link a person sent on THIS thread counts. One that is merely in the conversation's
+    messages (her words, a tool's answer, a note stored as a message, a wake's seed) or sent on another thread is not."""
     ha = FakeHA()
     t = tool(ha, fetch=lambda u: pytest.fail("must not fetch " + u))
-    for runtime in (rt(), rt(HumanMessage(content="put the beach one on the fridge"),
-                              AIMessage(content=f"here it is {LINK}"), ToolMessage(content=f"page text {LINK}", tool_call_id="x"))):
-        out = run(t, runtime=runtime, url=LINK)
-        assert out.startswith("NOT DONE: that photo link isn't in anyone's message") and not ha.uploads
-    assert sent_links({"messages": [HumanMessage(content=[{"type": "text", "text": f"see {LINK}"}])]}) == {LINK}
+    other = LINK.replace("beach", "sunset")
+    for runtime, link in ((rt(AIMessage(content=f"here it is {other}"), ToolMessage(content=f"page {other}", tool_call_id="x"),
+                                 HumanMessage(content=f"[Kael's note] {other}")), other),
+                          (rt(thread="another"), LINK)):
+        out = run(t, runtime=runtime, url=link)
+        assert out.startswith("NOT DONE: that photo link wasn't sent to you") and not ha.uploads
+
+
+def test_only_a_persons_turn_records_a_link_and_it_lasts_until_its_own_expiry(monkeypatch):
+    import inspect
+    from aerys_v2 import service
+    assert "note_sent_photos(thread_id, text)" in inspect.getsource(service.ask)
+    monkeypatch.setattr(images, "_expiry_of", lambda link: 1000.0)       # long expired
+    note_sent_photos("old", f"x {LINK}")
+    assert not was_sent("old", LINK)
+    monkeypatch.undo()
+    assert images._expiry_of(LINK) == float(int("6756a1b2", 16)), "Discord's own ex= expiry"
 
 
 def test_a_link_that_is_not_a_url_is_said_never_raised():
     """Codex fridge r1 #3: a CDN-shaped link with a NUL in it."""
     ha = FakeHA()
     bad = LINK.replace("beach", "be\x00ach")
-    out = run(tool(ha, fetch=lambda u: pytest.fail("no fetch")), runtime=rt(HumanMessage(content=bad)), url=bad)
+    note_sent_photos("t", bad)
+    out = run(tool(ha, fetch=lambda u: pytest.fail("no fetch")), url=bad)
     assert out.startswith("NOT DONE:") and not ha.uploads

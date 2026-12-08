@@ -1452,6 +1452,9 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
     # Voice and the lens answer inside HA's 15 s (VOICE_HANDOFF_S): they wait only briefly behind another turn on the
     # same thread, then go on as before #209 (logged), never into an 'unreachable' (Codex review of 3ddd2ba).
     hurry = is_voice_turn(identity, thread_id) or is_lens_surface(identity)
+    # #292: the photo links a person sent on this thread (only here, the door a person's turn comes in by)
+    from aerys_v2.images import note_sent_photos
+    note_sent_photos(thread_id, text)
     with thread_lock(thread_id, what="a voice turn" if hurry else "a turn",
                      wait_s=VOICE_LOCK_WAIT_S if hurry else TURN_LOCK_WAIT_S):
         return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
