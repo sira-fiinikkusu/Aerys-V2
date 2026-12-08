@@ -25,11 +25,12 @@ OPEN_TO_HER = ["calendar_events", "home_control", "message_kael", "remember", "s
 #: His 12/02 ruling on her cards ("whose turn can put up a card: mine and Aerys self starts"): his too.
 HIS_CARDS = ["show_card"]
 #: His 12/05 18:31 ruling on his vault ("my voice only"; vault_reach.py): his too.
+HIS_DESKTOP = ["desktop"]                            # owner 12/08 17:16: her hands on his desktop, "1. (a) only me"
 HIS_VAULT = ["search_vault", "read_vault_note"]      # owner 12/06 21:45: reading a whole note is his vault too
 
 
 def test_the_nine_are_exactly_his_ruling():
-    assert OWNER_ONLY == frozenset(NINE + HIS_CARDS + HIS_VAULT)
+    assert OWNER_ONLY == frozenset(NINE + HIS_CARDS + HIS_VAULT + HIS_DESKTOP)
     assert not OWNER_ONLY & set(OPEN_TO_HER)
 
 

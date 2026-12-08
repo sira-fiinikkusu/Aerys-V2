@@ -304,7 +304,7 @@ def _fire_turn_record(
             room_context=(configurable.get("room_sink") or {}).get("room"),
             reflex=reflex if isinstance(reflex, dict) else None,
             recalled=RECALLED.get(None),
-            keep_seen=_his_own_turn(configurable.get("identity") or {}),
+            keep_seen=_keeps_seen(configurable.get("identity") or {}, configurable.get("thread_id")),
             **fields,  # type: ignore[arg-type]
         )
     except Exception:
@@ -353,6 +353,11 @@ def _his_own_turn(identity: dict) -> bool:
 
     owner = str(getattr(factory, "_OWNER_ID", "") or "")
     return bool(owner) and str(identity.get("user_id") or "") == owner and not str(identity.get("sealed_room") or "").strip()
+
+
+def _keeps_seen(identity: dict, thread_id) -> bool:
+    """_his_own_turn, and not the health probe (12/08: the sentinel's heartbeat wrote one; its turns are never read)."""
+    return _his_own_turn(identity) and derive_channel(str(thread_id or "")) != "sentinel"
 
 
 def _record_turn_failure(
@@ -894,6 +899,7 @@ ONE_LOOP_BY_OPERATION = {
               "record": {"like", "add_to_library", "new_playlist", "add_to_playlist"},
               "default": {"device"}},
     "timer": {"arg": "action", "reads": set(), "default": {"device"}},
+    "desktop": {"arg": "action", "reads": {"list"}, "default": {"device"}},     # #270: her hands on his desktop
     "control_alarm": {"arg": "action", "reads": {"status"}, "default": {"device"}},
     "kael_tickets": {"arg": "action", "reads": {"check", "list"}, "default": {"send", "record"}},
     "manage_list": {"arg": "action", "reads": {"show"}, "default": {"record"}},
@@ -940,7 +946,7 @@ ONE_LOOP_ACT_WORDS = {
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
-    "put_on_fridge": "the photo on the fridge",
+    "put_on_fridge": "the photo on the fridge", "desktop": "the change on his desktop",
     "watch_video": "keeping the video in my library",
 }
 #: Policy outcomes, by the first line of a tool's answer (hands_gate, outside_guard, the tools' own refusals).
@@ -977,6 +983,7 @@ _ONE_LOOP_DONE_WORDS = {
               (r"^Done:", {"device"}), (r"^Cancelled the background timer\b", {"device"})),
     "control_alarm": ((r"^Alarm \w+ sent\b", {"device"}),),
     "home_control": ((r"^Done:", {"device"}),),
+    "desktop": ((r"^DONE:", {"device"}),),
     "manage_list": ((r"^(?:Added to|Removed from|Checked off on) the\b", {"record"}),),
     "chores": ((r"^(?:Added to|Removed from|Checked off for today on|Unticked on) [^:\n]+'s chores\b", {"record"}),),
     "dinners": ((r"^(?:Set|Changed|Cleared) dinner for\b", {"record"}),),

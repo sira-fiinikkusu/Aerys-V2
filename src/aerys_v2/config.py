@@ -687,6 +687,10 @@ class Settings(BaseSettings):
     # remap. His desktop uses it to react when he talks to her on the office satellite and
     # to print her words. Needs panel_state_url; None = no mirror. A LAN address: env only.
     panel_mirror_url: str | None = None
+    # #270 (owner 12/08 17:11 "yes to all 6"): her key for her desktop hands, the named actions her ear on his desktop
+    # does (tools/desk_hands.py). The ear checks the same key from its own file, then his settings switch. None = the
+    # desktop tool isn't armed.
+    desk_hands_key: SecretStr | None = None
     # With the mirror, also tell it where her real voice is playing from (the short-lived
     # address Home Assistant hands the satellite), so the desktop can read her actual voice
     # level. Asked of Home Assistant on the pusher's thread, only when she speaks; needs

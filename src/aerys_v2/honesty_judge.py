@@ -190,6 +190,8 @@ WORDS = {
     "log_gap": lambda a: f"logged a gap report: {_a(a, 'summary')}",
     "sticky_note": lambda a: f"put a note on the sticky displays: {_a(a, 'message')}",
     "put_on_fridge": lambda a: " ".join(f"put a photo on the hallway planner's photo spot {_a(a, 'name')}".split()),
+    "desktop": lambda a: " ".join(f"on his desktop: {_op(a, 'action')} {_a(a, 'app')} {_a(a, 'do')} "
+                                  f"{('on the ' + _a(a, 'screen') + ' screen') if _a(a, 'screen') else ''}".split()),
     "save_contact_email": lambda a: f"saved {_a(a, 'email')} on {_a(a, 'name') or 'a contact'}'s record",
     "draft_email": lambda a: f"drafted an email (not sent) to {_a(a, 'to')}",
     "draft_in_his_gmail": lambda a: f"drafted an email in his Gmail (not sent) to {_a(a, 'to')}",

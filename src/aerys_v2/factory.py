@@ -2799,6 +2799,15 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
             tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url),
                                               home_file=home_file_reader_for(settings)))
+            key = getattr(settings, "desk_hands_key", None)
+            if key is not None and key.get_secret_value().strip():
+                # HER HANDS ON HIS DESKTOP (#270, owner 12/08 17:11 "yes to all 6"; 17:16 "only me", straight through,
+                # his switch on by default): the same listener, a fixed list of named actions, her key. Who: as her
+                # cards (owner_only.OWNER_ONLY).
+                from aerys_v2.tools.desk_hands import build_desk_hands_tool
+
+                tools.append(build_desk_hands_tool(mirror_url=str(settings.panel_mirror_url),
+                                                   key=key.get_secret_value().strip()))
 
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
