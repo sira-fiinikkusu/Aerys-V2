@@ -2397,11 +2397,11 @@ def _action_reply(content, config, messages=(), *, id=None):
     the seed: each new reply would inherit, and one web read would hold her skill writes forever.
     So the hold lasts while the reply that read the page is in her context (Kael, 11/14).
     """
-    from aerys_v2.outside_guard import READERS
+    from aerys_v2.outside_guard import HOLDING_READERS
 
     outside = (config.get('configurable') or {}).get('outside_text') or {}
     marked = outside.get('outside_read') or any(
-        isinstance(m, ToolMessage) and m.name in READERS for m in messages
+        isinstance(m, ToolMessage) and m.name in HOLDING_READERS for m in messages
     )
     return AIMessage(content=content, id=id,
                      additional_kwargs={'outside_read': True} if marked else {})
@@ -2558,9 +2558,9 @@ def _human_index(seed: list) -> int | None:
 def _carried_sources(messages: list) -> tuple:
     """The outside readers that ran in MESSAGES (an earlier pass of this turn), for the guard on a rerun that
     starts from his turn again (Codex review of 45ea17c #2). Names only, never what they read."""
-    from aerys_v2.outside_guard import READERS
+    from aerys_v2.outside_guard import HOLDING_READERS
 
-    return tuple(sorted({m.name for m in messages if isinstance(m, ToolMessage) and m.name in READERS}))
+    return tuple(sorted({m.name for m in messages if isinstance(m, ToolMessage) and m.name in HOLDING_READERS}))
 
 
 def _invoke_collecting(action_graph: object, messages: list, config: dict, sink: list) -> dict:

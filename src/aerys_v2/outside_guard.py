@@ -23,6 +23,13 @@ READERS = frozenset({'search_web', 'read_web_page', 'analyze_image', 'read_docum
                      # #305 (12/07): a video's speech, frames and on-screen text are outside text like a web page or
                      # an image; a kept still and a recalled video bring the same content back (D27/D28 unchanged)
                      'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video'})
+#: Readers whose answers stay LABELED as outside text (wrapped: she knows the words came from the video, not from him)
+#: but never hold her next action for a tap (owner 12/07 20:11 "with Jev gating this, i really dont think i should
+#: need to tap these"; 20:16 "yeah please. im trying to give her autonomy"). Kael flagged once that Jev checks her
+#: video MEMORY, not a message she sends in the same turn; his call stands, as with D98 below.
+UNHELD_READERS = frozenset({'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video'})
+#: The readers that DO hold a remember or a reach-out for his tap (and mark the turn untrusted_read).
+HOLDING_READERS = READERS - UNHELD_READERS
 # search_history is deliberately absent (D98, Chris 11/25 11:30: "i dont need her asking for permission
 # for this at all"): her own past conversations never hold her next action for a tap.
 # draft_in_his_gmail is deliberately absent: a draft reaches no one; the owner
@@ -160,10 +167,10 @@ def sources_for(request):
         prior = messages[human - 1]
         if isinstance(prior, AIMessage) and prior.additional_kwargs.get('reach_source') == 'relay':
             sources.add('relay')
-    sources.update(m.name for m in messages if isinstance(m, ToolMessage) and m.name in READERS)
+    sources.update(m.name for m in messages if isinstance(m, ToolMessage) and m.name in HOLDING_READERS)
     # D79 (#2): a correction rerun starts from his turn again; the earlier pass's outside reads ride along
     # (code-owned reader names), so what they read still can't authorize a reach-out on the rerun.
-    sources.update(str(s) for s in (config.get('carried_sources') or ()) if str(s) in READERS)
+    sources.update(str(s) for s in (config.get('carried_sources') or ()) if str(s) in HOLDING_READERS)
     return tuple(sorted(sources))
 
 
@@ -295,9 +302,9 @@ def _decide(request, gate):
         for m in request.state['messages']
     ):
         sources = (*sources, 'earlier outside text')
-    if holder is not None and name in READERS:
+    if holder is not None and name in HOLDING_READERS:
         holder['outside_read'] = True
-    if holder is not None and (sources or name in READERS):
+    if holder is not None and (sources or name in HOLDING_READERS):
         holder['untrusted_read'] = True
     reaches = name in REACH_OUT or (name == 'kael_tickets' and
                                    args.get('action', '').strip().lower() in ('update', 'cancel'))

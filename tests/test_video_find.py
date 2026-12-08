@@ -103,7 +103,7 @@ def test_wired_like_watch_video_a_read_and_outside_text():
                                                                    eyes_url="http://forge:8397", eyes_token="k"))}
     assert {"watch_video", "read_video_text", "find_in_video"} <= names
     assert {"read_video_text", "find_in_video"} <= service.ONE_LOOP_READ_ONLY
-    assert {"read_video_text", "find_in_video"} <= READERS, "what a video shows can't authorize a reach-out (D27/D28)"
+    assert {"read_video_text", "find_in_video"} <= READERS, "labeled as outside text (never held: owner 12/07 20:16)"
     assert {"read_video_text", "find_in_video"} <= factory.HOUSEHOLD_TOOLS, "available wherever watch_video is"
     assert "read_video_text" in honesty_judge.WORDS and "find_in_video" in honesty_judge.WORDS
 

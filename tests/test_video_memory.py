@@ -815,11 +815,13 @@ def test_a_pre_gist_note_is_replaced_like_a_first_look(watched):
     assert j2.calls[0]["earlier"] == NOTE, "a gist-format earlier note is still compared"
 
 
-def test_what_a_video_says_cannot_authorize_a_reach_out():
-    """D27/D28 (outside text informs, never authorizes): watch_video, grab_still and recall_video carry a video's
-    speech, frames and text, so they are readers like analyze_image and read_web_page (12/07: they were missing)."""
-    from aerys_v2.outside_guard import READERS
-    assert {"watch_video", "grab_still", "recall_video", "analyze_image"} <= READERS
+def test_a_videos_words_are_labeled_but_never_hold_her():
+    """The video tools' answers are labeled outside text (she knows the words came from the clip), but they never hold
+    a remember or a reach-out for his tap (owner 12/07 20:11/20:16: "im trying to give her autonomy")."""
+    from aerys_v2.outside_guard import HOLDING_READERS, READERS, UNHELD_READERS
+    video = {"watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video"}
+    assert video <= READERS and video == UNHELD_READERS and not (video & HOLDING_READERS)
+    assert {"analyze_image", "read_web_page"} <= HOLDING_READERS
 
 
 def test_a_scheduled_fresh_note_that_passes_is_kept(watched, monkeypatch):
