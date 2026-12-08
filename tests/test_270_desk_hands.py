@@ -116,3 +116,9 @@ def test_armed_without_home_assistant_and_never_for_a_guest():
     assert "desktop" in {t.name for t in factory._action_tools_armed(s)}
     assert "desktop" not in {t.name for t in factory._action_tools_armed(s, guest=True)}
     assert "desktop" not in {t.name for t in factory._action_tools_armed(Settings(anthropic_api_key="x", panel_mirror_url=URL))}
+
+
+def test_when_the_desktop_couldnt_read_back_she_says_not_sure():
+    out = tool(FakeEar(answer={"done": False, "unknown": True,
+                               "why": "Firefox was started, but no window of it appeared in 8 seconds"})).func(action="open_app", app="firefox")
+    assert out == "NOT SURE: Firefox was started, but no window of it appeared in 8 seconds."

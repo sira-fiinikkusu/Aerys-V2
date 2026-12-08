@@ -91,6 +91,8 @@ def build_desk_hands_tool(*, mirror_url: str, key: str, post: Callable[..., http
             log.warning("desktop: her ear refused the key")
             return "NOT DONE: his desktop didn't accept my key, so nothing was done."
         saw = answer.get("saw") if isinstance(answer.get("saw"), str) and answer.get("saw").strip() else ""
+        if answer.get("unknown") is True:          # the desktop was asked, and couldn't read back what happened
+            return f"NOT SURE: {str(answer.get('why') or 'his desktop could not read back what happened')[:300]}."
         if r.status_code == 200 and answer.get("done") is True:
             if act == "list":
                 if isinstance(answer.get("apps"), dict):
