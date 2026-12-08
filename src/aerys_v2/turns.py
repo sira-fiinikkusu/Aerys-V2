@@ -458,9 +458,22 @@ MEMORY_TEXT_TOOLS = frozenset({"search_memory", "promises", "remember"})
 
 
 def _outside_readers() -> frozenset:
+    """Readers whose answers are words from outside her (outside_guard.READERS) plus the readers of quoted files
+    (Codex #291 r4 #2: her vault and skill-shelf readers). For her reflection only: approval policy (READERS,
+    HOLDING_READERS) is untouched, so nothing here holds her for a tap."""
     from aerys_v2.outside_guard import READERS
 
-    return READERS
+    return READERS | QUOTED_FILE_READERS
+
+
+def _unwrapped(content: str) -> str:
+    from aerys_v2.outside_guard import unwrap_outside
+
+    return unwrap_outside(content)
+
+
+#: Tools that return a file's own words (Codex #291 r4 #2), fenced in her reflection like outside text.
+QUOTED_FILE_READERS = frozenset({"search_vault", "read_vault_note", "read_file"})
 
 
 def seen_record(messages: list, recalled: list | None) -> dict | None:
@@ -478,6 +491,7 @@ def seen_record(messages: list, recalled: list | None) -> dict | None:
         if getattr(m, "type", "") != "tool" or is_repair_receipt(m, repairs):
             continue
         content = m.content if isinstance(getattr(m, "content", None), str) else str(getattr(m, "content", ""))
+        content = _unwrapped(content)        # Codex #291 r4 #1: the live fence comes off; the reflection fences again
         name = getattr(m, "name", None) or id_to_name.get(getattr(m, "tool_call_id", None)) or "unknown"
         if name in MEMORY_TEXT_TOOLS:
             tools.append({"name": name, "said": None, "memory": True})
