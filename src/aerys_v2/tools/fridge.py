@@ -58,17 +58,22 @@ def fetch_sent_photo(url: str) -> bytes | None:
     return r.content
 
 
-def file_name(words: str, now: datetime, ext: str, digest: str) -> tuple[str, bool]:
-    """('2026-12-08 141503 beach day 3f9a1c2e.jpg', shortened): the date and time, the words given (letters, digits,
-    spaces, dashes), the photo's fingerprint. Only when the whole would pass the file system's own NAME_MAX are the words
-    shortened, at a word, and SHORTENED says so (Codex fridge r1 #4: never cut silently)."""
-    clean = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 \-]+", "", words or "")).strip()
+def file_name(words: str, now: datetime, ext: str, digest: str) -> tuple[str, bool, bool]:
+    """('2026-12-08 141503 Café Montréal 3f9a1c2e.jpg', shortened, altered): the date and time, the words given (every
+    letter and digit in any script, spaces, dashes), the photo's fingerprint. Characters a file name shouldn't hold
+    (slashes, quotes, punctuation) are left out and ALTERED says so; only when the whole would pass the file system's
+    own NAME_MAX, counted in UTF-8 bytes, are the words shortened, at a character and a word, and SHORTENED says so
+    (Codex fridge r1 #4, r2b #1: never changed silently)."""
+    said = re.sub(r"\s+", " ", words or "").strip()
+    clean = re.sub(r"\s+", " ", "".join(ch for ch in said if ch.isalnum() or ch in " -")).strip()
+    altered = clean != said
     head, tail = f"{now:%Y-%m-%d %H%M%S}", f" {digest}.{ext}"
     room = NAME_MAX - len((head + " " + tail).encode())
     shortened = len(clean.encode()) > room
     if shortened:
-        clean = clean[:room].rsplit(" ", 1)[0].strip() or clean[:room].strip()
-    return head + (f" {clean}" if clean else "") + tail, shortened
+        cut = clean.encode()[:room].decode("utf-8", "ignore")             # never half a character
+        clean = cut.rsplit(" ", 1)[0].strip() or cut.strip()
+    return head + (f" {clean}" if clean else "") + tail, shortened, altered
 
 
 def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Client | None = None,
@@ -118,7 +123,7 @@ def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Cl
         kind = media_type_of(data)
         if kind is None:
             return "NOT DONE: that file isn't a photo the wall can show (a JPEG, PNG, GIF or WebP)."
-        name_on_disk, shortened = file_name(name, now(), EXTENSION[kind], hashlib.sha256(data).hexdigest()[:8])
+        name_on_disk, shortened, altered = file_name(name, now(), EXTENSION[kind], hashlib.sha256(data).hexdigest()[:8])
         try:
             r = http.post(upload_url, headers=headers, data={"media_content_id": album},
                           files={"file": (name_on_disk, data, kind)})
@@ -130,7 +135,9 @@ def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Cl
             log.warning("fridge: Home Assistant refused the upload: HTTP %s %s", r.status_code, said)
             return f"NOT DONE: Home Assistant refused it (HTTP {r.status_code}{': ' + said if said else ''})."
         log.info("fridge: a photo went up (%d bytes, %s)", len(data), kind)
-        note = " (the words were shortened to fit a file name)" if shortened else ""
+        notes = (["some characters a file name can't hold were left out"] if altered else []) + (
+            ["the words were shortened to fit a file name"] if shortened else [])
+        note = f" ({'; '.join(notes)})" if notes else ""
         return (f"ON THE FRIDGE: '{name_on_disk}' is in the Fridge Photos folder{note}; the wall shows it within about "
                 "ten minutes.")
 

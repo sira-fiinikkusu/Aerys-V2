@@ -131,8 +131,9 @@ def test_home_assistant_refusing_or_unreachable_is_never_on_the_fridge():
 
 
 def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
-    assert file_name("../../etc/passwd", NOW, "jpg", "abcd1234") == ("2026-12-08 141503 etcpasswd abcd1234.jpg", False)
-    assert file_name("  Sam's   birthday  ", NOW, "png", "abcd1234") == ("2026-12-08 141503 Sams birthday abcd1234.png", False)
+    assert file_name("../../etc/passwd", NOW, "jpg", "abcd1234") == ("2026-12-08 141503 etcpasswd abcd1234.jpg", False, True)
+    assert file_name("  Sam's   birthday  ", NOW, "png", "abcd1234") == ("2026-12-08 141503 Sams birthday abcd1234.png", False, True)
+    assert file_name("beach day", NOW, "png", "abcd1234") == ("2026-12-08 141503 beach day abcd1234.png", False, False)
     # Codex fridge r1 #1: the same second, the same words, two different photos: two names, neither replaces the other
     ha = FakeHA()
     t1, t2 = tool(ha, fetch=lambda u: JPEG), tool(ha, fetch=lambda u: JPEG + b"another photo")
@@ -143,10 +144,10 @@ def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
 
 def test_long_words_are_kept_whole_until_a_file_name_cannot_hold_them_and_then_it_says_so():
     # Codex fridge r1 #4: no cut of my own; only the file system's limit, and the answer says when it applied
-    ok, short = file_name("x" * 61, NOW, "jpg", "abcd1234")
+    ok, short, _ = file_name("x" * 61, NOW, "jpg", "abcd1234")
     assert "x" * 61 in ok and not short
     words = " ".join(["birthday"] * 40)
-    name, short = file_name(words, NOW, "jpg", "abcd1234")
+    name, short, _ = file_name(words, NOW, "jpg", "abcd1234")
     assert short and len(name.encode()) <= NAME_MAX and name.endswith(" abcd1234.jpg") and "birthday birthday" in name
     ha = FakeHA()
     out = run(tool(ha), url=LINK, name=words)
@@ -184,3 +185,16 @@ def test_a_link_that_is_not_a_url_is_said_never_raised():
     note_sent_photos("t", bad)
     out = run(tool(ha, fetch=lambda u: pytest.fail("no fetch")), url=bad)
     assert out.startswith("NOT DONE:") and not ha.uploads
+
+
+def test_letters_in_any_script_are_kept_and_anything_left_out_is_said():
+    """Codex fridge r2b #1: 'Café Montréal' kept whole; a label in another script kept; a cut counted in UTF-8 bytes,
+    never half a character; anything left out is said."""
+    assert file_name("Café Montréal", NOW, "jpg", "abcd1234") == ("2026-12-08 141503 Café Montréal abcd1234.jpg", False, False)
+    assert file_name("海边的一天", NOW, "jpg", "abcd1234")[0] == "2026-12-08 141503 海边的一天 abcd1234.jpg"
+    long_name, short, _ = file_name("海边" * 60, NOW, "jpg", "abcd1234")
+    assert short and len(long_name.encode()) <= NAME_MAX and long_name.encode().decode("utf-8") == long_name
+    ha = FakeHA()
+    out = run(tool(ha), url=LINK, name="Café / Montréal!")
+    assert "Café  Montréal" not in out and "Café Montréal" in out and "(some characters a file name can't hold were left out)" in out
+    assert "left out" not in run(tool(FakeHA()), url=LINK, name="Café Montréal")
