@@ -646,12 +646,6 @@ REACH_BASIS = {
     "check-in": "what the check-in was about",
 }
 
-#: #291 (owner 12/08 15:07, "1 is fine"): what the code does with an unasked message once it is said aloud in a room,
-#: which she can't see from here (12/07: "I've put the full schedule on your screen" was true, desk_cards.py, and a
-#: replay of her reflection called it a delivery with no receipt).
-REACH_CARD = {"evening": "said aloud in a room, it also went to his desktop as a card by itself (desk cards; not "
-                         "while he has company set)"}
-
 #: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).
 KAEL_NOTES_SQL = """\
 SELECT created_at, note FROM v2_kael_notes
@@ -820,9 +814,6 @@ def _reach_entry(r: dict) -> str:
         built = "\n  It was built from these facts:\n" + "\n".join("    " + ln for ln in facts.splitlines() if ln.strip())
     else:
         built = f"\n  It was built from facts you can't see here: {basis}." if basis else ""
-    card = REACH_CARD.get(str(r.get("source") or "")) if r.get("spoken") and str(r.get("surface") or "").startswith("room:") else None
-    if card:
-        built += f"\n  Once {card}."
     return f"{at} (your {label}, {how}) You told him, without being asked: {text}{built}"
 
 

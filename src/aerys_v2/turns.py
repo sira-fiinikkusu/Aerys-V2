@@ -504,6 +504,7 @@ def build_turn_row(
     room_context: str | None = None,
     reflex: dict | None = None,
     recalled: list | None = None,
+    keep_seen: bool = True,
 ) -> dict:
     """Assemble the parameter dict for INSERT_TURN_SQL — the whole row, one place.
 
@@ -577,7 +578,7 @@ def build_turn_row(
         "started_at": (datetime.now(timezone.utc) - timedelta(milliseconds=latency_ms)
                        if latency_ms is not None else None),
         "trace_id": trace_id,
-        "seen": (lambda s: json.dumps(s) if s else None)(seen_record(messages, recalled)),
+        "seen": (lambda s: json.dumps(s) if s else None)(seen_record(messages, recalled)) if keep_seen else None,
     }
 
 

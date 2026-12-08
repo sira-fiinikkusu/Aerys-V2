@@ -304,6 +304,7 @@ def _fire_turn_record(
             room_context=(configurable.get("room_sink") or {}).get("room"),
             reflex=reflex if isinstance(reflex, dict) else None,
             recalled=RECALLED.get(None),
+            keep_seen=_his_own_turn(configurable.get("identity") or {}),
             **fields,  # type: ignore[arg-type]
         )
     except Exception:
@@ -343,6 +344,15 @@ def _fire_turn_record(
     except RuntimeError:  # can't start new thread — fail open, never crash the turn
         _audit_inflight.release()
         log.warning("v2_turns audit thread could not start — turn not audited", exc_info=True)
+
+
+def _his_own_turn(identity: dict) -> bool:
+    """#291 (side note 12/08 15:19): what she saw is kept only for the turns her nightly reflection reads: the
+    owner's own, never in a sealed room. another household member's, a guest's or a group chat's turns keep none of it."""
+    from aerys_v2 import factory          # imported here, as elsewhere in this module: factory imports service
+
+    owner = str(getattr(factory, "_OWNER_ID", "") or "")
+    return bool(owner) and str(identity.get("user_id") or "") == owner and not str(identity.get("sealed_room") or "").strip()
 
 
 def _record_turn_failure(

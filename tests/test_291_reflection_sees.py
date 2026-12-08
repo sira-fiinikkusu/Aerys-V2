@@ -292,13 +292,17 @@ def test_a_recalled_memory_is_shown_whole():
     assert long.strip() in text
 
 
-def test_a_spoken_evening_heads_up_says_it_also_went_up_as_a_card():
-    """Owner 12/08 15:07: 12/07's "I've put the full schedule on your screen" was true (desk_cards puts a spoken evening
-    heads-up on his desktop), and her reflection had no way to know."""
-    from aerys_v2 import desk_cards
-    r = {"at": AT, "source": "evening", "headline": "I've put the full schedule on your screen.", "spoken": True,
-         "dm": False, "surface": "room:office"}
-    assert "Once said aloud in a room, it also went to his desktop as a card by itself" in sl._reach_entry(r)
-    assert "desktop as a card" not in sl._reach_entry({**r, "surface": "discord", "spoken": False, "dm": True})
-    assert "desktop as a card" not in sl._reach_entry({**r, "source": "brief"})
-    assert set(sl.REACH_CARD) == set(desk_cards.SHOWN)              # the note follows what the code really shows
+def test_what_she_saw_is_kept_only_on_his_own_turns_outside_sealed_rooms(monkeypatch):
+    """Side note 12/08 15:19: only his turns are read at night, so only his keep it (not another household member's, a guest's, a group
+    chat's, or a sealed room's)."""
+    from aerys_v2 import factory, service
+    monkeypatch.setattr(factory, "_OWNER_ID", ME)
+    assert service._his_own_turn({"user_id": ME})
+    assert not service._his_own_turn({"user_id": "00000000-0000-4000-8000-0000000000b7"})
+    assert not service._his_own_turn({"user_id": ME, "sealed_room": "123"})
+    assert not service._his_own_turn({})
+    monkeypatch.setattr(factory, "_OWNER_ID", None)
+    assert not service._his_own_turn({"user_id": ME})
+    row = build_turn_row(thread_id="person:x", identity={"user_id": ME}, input_text="weather?", latency_ms=10,
+                         messages=tool_loop("Sunny, 82."), recalled=["m9"], keep_seen=False)
+    assert row["seen"] is None
