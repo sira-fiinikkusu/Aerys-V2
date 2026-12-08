@@ -796,6 +796,10 @@ def test_d54_a_house_write_after_outside_text_waits_and_reads_dont():
     clean = SimpleNamespace(tool_call={"name": "home_control", "args": {"operation": "turn_on", "entity_id": "light.x"},
                                        "id": "c4"}, state={"messages": []})
     assert fence.wrap_tool_call(clean, lambda r: "ran") == "ran"
+    video = {"messages": [ToolMessage(content="a clip", tool_call_id="v1", name="watch_video")]}
+    after_video = SimpleNamespace(tool_call={"name": "home_control", "args": {"operation": "turn_on", "entity_id": "light.x"},
+                                             "id": "c5"}, state=video)
+    assert fence.wrap_tool_call(after_video, lambda r: "ran") == "ran", "a video never holds her (owner 12/07 20:16)"
 
 
 def test_d54_the_wrapped_tool_enforces_the_blocklist_too():

@@ -958,7 +958,8 @@ def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None
     from langchain_core.messages import ToolMessage
 
     def read_outside(request) -> bool:
-        from aerys_v2.outside_guard import READERS
+        # the readers that hold her (a video's words never do: owner 12/07 20:16, "im trying to give her autonomy")
+        from aerys_v2.outside_guard import HOLDING_READERS as READERS
 
         conf = ((getattr(getattr(request, "runtime", None), "config", None) or {}).get("configurable") or {})
         if (conf.get("outside_text") or {}).get("seed_outside"):        # D92: seeded with outside text
