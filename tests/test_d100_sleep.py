@@ -692,7 +692,7 @@ def test_kaels_notes_to_her_sit_in_her_day_at_their_time():
 def test_she_is_told_a_message_built_from_unseen_facts_or_an_unkept_tool_result_is_backed():
     p = sl.REFLECT_PROMPT
     for said in ("a note from Kael", "built from facts listed beside it", "a detail in it that fits those is backed",
-                 "A tool's full result isn't kept", "Some voice turns are left out"):
+                 "Where only\n  a receipt is shown", "Some voice turns are left out"):
         assert said in p, said
 
 

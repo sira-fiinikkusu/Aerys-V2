@@ -356,7 +356,8 @@ def format_memory_context_flagged(rows: list[dict], *, now: datetime | None = No
     return block, "hers" in marks
 
 
-def format_memory_context_marked(rows: list[dict], *, now: datetime | None = None) -> tuple[str, frozenset]:
+def format_memory_context_marked(rows: list[dict], *, now: datetime | None = None,
+                                  shown: list | None = None) -> tuple[str, frozenset]:
     """Build the prompt-ready memory block — the "Format Memory Context" Code node.
 
     Pipeline preserved exactly:
@@ -414,6 +415,8 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
         created = row["created_at"]
         parts.append(f"({created.date().isoformat()}, {_age_days(created, now)}d ago)")
         lines.append(" ".join(parts))
+        if shown is not None and row.get("id") is not None:
+            shown.append(str(row["id"]))         # #291: which memories this block showed, by id (never a copy)
 
         if len(lines) >= CONTEXT_CAP:
             break

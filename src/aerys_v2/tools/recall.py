@@ -13,6 +13,7 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
 
 from aerys_v2.rooms import runtime_identity
+from aerys_v2.services.context import note_recalled
 from aerys_v2.services.memory import Embedder, search_memories
 from aerys_v2.services.recall_search import (
     HISTORY_DEFAULT,
@@ -81,6 +82,7 @@ def build_search_memory_tool(memories_db: ConnFactory, *, turns_db: ConnFactory 
             log.warning("search_memory failed for person %s", scope.person_id, exc_info=True)
             return MEMORY_FAILED
         kept = [r for r in rows if memory_allowed(r, scope, people)]
+        note_recalled(r.get("id") for r in kept)            # #291: re-read by id at night, never kept as text
         if any(str(r.get("person_id") or "") != scope.person_id for r in kept):
             _other_peoples_words(runtime)          # Codex 11/25: facts about others count like their words
         return format_memories(kept, q, scope)

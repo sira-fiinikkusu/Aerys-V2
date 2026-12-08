@@ -82,14 +82,14 @@ INSERT INTO v2_turns
   (thread_id, channel, channel_id, display_name, person_id, platform_identity,
    resolver_version, classifier_intent, tier, tier_override_source, guard_verdict,
    input_text, raw_reply, emitted_reply, tool_calls, degraded,
-   error, latency_ms, trace_id, room_context, reflex, sealed_room, started_at)
+   error, latency_ms, trace_id, room_context, reflex, sealed_room, started_at, seen)
 VALUES
   (%(thread_id)s, %(channel)s, %(channel_id)s, %(display_name)s, %(person_id)s::uuid,
    %(platform_identity)s, %(resolver_version)s, %(classifier_intent)s, %(tier)s,
    %(tier_override_source)s, %(guard_verdict)s, %(input_text)s, %(raw_reply)s,
    %(emitted_reply)s, %(tool_calls)s::jsonb, %(degraded)s::jsonb, %(error)s,
    %(latency_ms)s, %(trace_id)s, %(room_context)s, %(reflex)s::jsonb, %(sealed_room)s,
-   %(started_at)s)
+   %(started_at)s, %(seen)s::jsonb)
 """
 
 
@@ -447,6 +447,43 @@ def _clip_room(room: str | None) -> str | None:
     return (cut[newline + 1:] if newline != -1 else cut).lstrip() or None
 
 
+#: #291 (owner 12/08 13:15, "this is okay"): what she saw on a turn, kept 14 days for her nightly reflection, then
+#: cleared (sleep.forget_seen): each tool's answer, trimmed, and the ids of the memories she was shown.
+SEEN_RESULT_MAX = 600
+SEEN_KEEP_DAYS = 14
+#: Tools whose answers hold stored memories (Codex #291 r1 #1): their words are never kept, so a memory forgotten later
+#: stays forgotten. search_memory's rows join the recalled ids instead (re-read by id at night); the others keep their
+#: receipt only.
+MEMORY_TEXT_TOOLS = frozenset({"search_memory", "promises", "remember"})
+
+
+def seen_record(messages: list, recalled: list | None) -> dict | None:
+    """{"tools": [{"name", "said"}], "recalled": [memory ids]} for this turn, or None when there was nothing."""
+    id_to_name = {}
+    for m in messages:
+        for tc in (getattr(m, "tool_calls", None) or []):
+            tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+            name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+            if tid and name:
+                id_to_name[tid] = name
+    repairs = invalid_call_ids(messages)
+    tools = []
+    for m in messages:
+        if getattr(m, "type", "") != "tool" or is_repair_receipt(m, repairs):
+            continue
+        content = m.content if isinstance(getattr(m, "content", None), str) else str(getattr(m, "content", ""))
+        name = getattr(m, "name", None) or id_to_name.get(getattr(m, "tool_call_id", None)) or "unknown"
+        if name in MEMORY_TEXT_TOOLS:
+            tools.append({"name": name, "said": None, "memory": True})
+            continue
+        said = " ".join(content.split())
+        tools.append({"name": name, "said": said[:SEEN_RESULT_MAX] + ("…" if len(said) > SEEN_RESULT_MAX else "")})
+    ids = [str(i) for i in (recalled or []) if i]
+    if not tools and not ids:
+        return None
+    return {"tools": tools, "recalled": ids}
+
+
 def build_turn_row(
     *,
     thread_id: str,
@@ -466,6 +503,7 @@ def build_turn_row(
     resolver_version: str | None = None,
     room_context: str | None = None,
     reflex: dict | None = None,
+    recalled: list | None = None,
 ) -> dict:
     """Assemble the parameter dict for INSERT_TURN_SQL — the whole row, one place.
 
@@ -539,6 +577,7 @@ def build_turn_row(
         "started_at": (datetime.now(timezone.utc) - timedelta(milliseconds=latency_ms)
                        if latency_ms is not None else None),
         "trace_id": trace_id,
+        "seen": (lambda s: json.dumps(s) if s else None)(seen_record(messages, recalled)),
     }
 
 

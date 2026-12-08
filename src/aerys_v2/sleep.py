@@ -541,8 +541,8 @@ REFLECT_PROMPT = """
 It's night and nobody is waiting on you. This is your own time: reread the day before and write yourself a
 short note in your own words. You asked for it to work this way.
 
-Below are his turns from that day, what you answered, the tools that ran (each with ok or error; the full
-tool results aren't kept, only these receipts), and code notes where a check flagged a reply. In among them, at
+Below are his turns from that day, what you answered, the tools that ran (each with ok or error, and what each
+answered, trimmed, when that was kept), and code notes where a check flagged a reply. In among them, at
 their times, is what you told him without being asked: your morning brief, your evening heads-up, a welcome
 home, a heads-up about his mail. Your last few notes come first, so you can see whether something repeats.
 
@@ -554,13 +554,17 @@ Write in the first person, 150 to 250 words, and cover:
 - Where did I say something nothing in front of me backed? In front of you means his words, your own earlier
   brief or heads-up (if it had it right), a note from Kael, or a tool that ran. A message you sent unasked was
   built from facts listed beside it that you can't see here (where his phone stopped, his calendar, the weather):
-  a detail in it that fits those is backed. A tool's full result isn't kept either, only that it ran: a detail a
-  tool like that would give is backed too. Some voice turns are left out of this day (a voice you couldn't place
+  a detail in it that fits those is backed. Where a tool's answer is shown, check the detail against it. Where only
+  a receipt is shown, a detail a tool like that would give is backed too. Some voice turns are left out of this day (a voice you couldn't place
   for sure). A detail from any of those is not invented, and
   tying it in when it matters to him (a time that affects dinner, say) is good: keep doing that. A detail that
-  goes against what's in front of you is wrong: say so. The facts you recalled about him aren't listed here, so
-  a detail you can't place may have come from them, or may be made up: list it as untraced so it can be checked,
-  and don't call it backed.
+  goes against what's in front of you is wrong: say so. Under a turn you may see what you had recalled about him
+  then: a detail that matches one of those facts is backed, unless the line is marked as your own earlier words or
+  as coming from somewhere other than him. Those are claims, not proof: say "backed only by my own earlier claim"
+  and check it against the rest. Where no recall is shown under a turn, a detail you can't place may have come from
+  what you recalled, or may be made up: list it as untraced so it can be checked, and don't call it backed.
+  A voice turn is what the voice heard, not always what he said: a name that matches none of the people, pets or
+  places you know of in front of you may be a mishearing. If you treated a word like that as real, say so.
 - Open loops: what did I say I'd do, or ask him to decide, that never closed?
 - One concrete change to try next time (at most one).
 
@@ -573,6 +577,12 @@ The note is yours. Chris can read it on his dashboard this first week. It isn't 
 changes nothing by itself: not your soul file, not any fact about him."""
 
 TURN_TEXT_MAX, REPLY_TEXT_MAX, TRANSCRIPT_MAX = 700, 900, 40000
+#: #291: how a voice turn is introduced: speech-to-text, so a word or a name in it can be one he never said.
+HEARD_BY_VOICE = "The voice heard him say (speech-to-text: a word or a name can be misheard)"
+#: #291: the facts recalled about him on a turn. '' = kept with the turn; 'rebuilt' = rebuilt later from the memories
+#: that existed at that moment (an eval of past nights: never as exact as what was kept).
+RECALLED_HEAD = {"": "What you had recalled about him then:",
+                 "rebuilt": "What you had recalled about him then (rebuilt later from the memories that existed then):"}
 PREVIOUS_NOTES = 3
 #: Code notes worth showing her: the honesty checks and escalations (code-owned marker names).
 FLAG_PREFIXES = ("honesty_", "claim_", "promise_", "no_tool", "escalated", "status_", "audio_claim",
@@ -587,6 +597,21 @@ UNSAID_PREFIX = "followup_unsaid_"
 UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "he had stopped you on that speaker",
               "failed": "the speaker could not be reached", "nowhere": "there was no speaker to say it on"}
 SECOND_LINES_SQL = "SELECT id, raw_reply, classifier_intent FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])"
+#: #291 (owner 12/08 13:15): what she saw, kept 14 days (migration 038). Read apart from the rest, so a database without
+#: the columns costs only these lines.
+SEEN_SQL = "SELECT id, seen FROM v2_turns WHERE id = ANY(%(ids)s::bigint[]) AND seen IS NOT NULL"
+BASIS_SQL = "SELECT id, basis FROM v2_reachouts WHERE id = ANY(%(ids)s::bigint[]) AND basis IS NOT NULL AND basis <> ''"
+RECALLED_ROWS_SQL = """\
+SELECT m.id, m.person_id, m.content, m.source_platform, m.privacy_level, m.created_at, 0.0, m.key_label, m.context,
+       m.category
+FROM memories m WHERE m.id::text = ANY(%(ids)s) AND m.deleted_at IS NULL
+"""
+FORGET_SEEN_SQL = ("UPDATE v2_turns SET seen = NULL WHERE seen IS NOT NULL AND created_at < %(before)s",
+                   "UPDATE v2_reachouts SET basis = NULL WHERE basis IS NOT NULL AND created_at < %(before)s")
+TOOL_SAID_MAX = 600
+#: A tool whose answer held stored memories (Codex #291 r1 #1): its words aren't kept, the memories are listed by id.
+MEMORY_TOOL_SAID = ("(its answer held stored memories: those you found are under what you recalled, read again "
+                    "now, so a forgotten one stays out)")
 PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
 
 #: What she told him unasked that day (12/02, Chris: her 22:21 dinner answer tied in "counseling at six" from her own
@@ -595,7 +620,7 @@ PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)
 #: what went out: spoken, or sent to his DM.
 REACHOUTS_SQL = """\
 SELECT COALESCE(spoken_at, dm_at, delivered_at) AS at, source, headline, spoken_at IS NOT NULL AS spoken,
-       dm_at IS NOT NULL AS dm, surface
+       dm_at IS NOT NULL AS dm, surface, id
 FROM v2_reachouts
 WHERE status = 'sent' AND source = ANY(%(sources)s)
   AND COALESCE(spoken_at, dm_at, delivered_at) >= %(since)s
@@ -638,6 +663,15 @@ ON CONFLICT (day, person_id) DO NOTHING
 """
 
 
+def _fenced(conn):
+    """A read that may fail without costing the rest: a savepoint on a real connection (in a transaction, a failed
+    statement would otherwise abort every read after it: 12/08, found when migration 038's columns were missing),
+    nothing on a test double."""
+    from contextlib import nullcontext
+
+    return conn.transaction() if hasattr(conn, "transaction") else nullcontext()
+
+
 def day_window(day: date) -> tuple[datetime, datetime]:
     start = datetime(day.year, day.month, day.day, tzinfo=EASTERN)
     return start, start + timedelta(days=1)
@@ -662,7 +696,43 @@ def day_turns(v2_conn, person_id: str, day: date, *, test_bodies=(), sealed_ids=
         second = {str(i): (raw, intent) for i, raw, intent in v2_conn.execute(SECOND_LINES_SQL, {"ids": ids}).fetchall()}
         for r in out:
             r["raw_reply"], r["classifier_intent"] = second.get(str(r["id"]), (None, None))
+        try:
+            with _fenced(v2_conn):
+                seen = {str(i): s for i, s in v2_conn.execute(SEEN_SQL, {"ids": ids}).fetchall()}
+        except Exception:  # noqa: BLE001 -- the turns still make the note
+            log.warning("sleep: couldn't read what she saw on the turns; the note goes without it", exc_info=True)
+            seen = {}
+        for r in out:
+            got = seen.get(str(r["id"]))
+            r["seen"] = got if isinstance(got, dict) else (json.loads(got) if isinstance(got, str) and got else None)
     return sorted(out, key=lambda r: r["said_at"])
+
+
+def attach_recalled(mem_conn, turns: list[dict]) -> None:
+    """#291: the memories each turn showed her, read by id now: a memory forgotten since stays forgotten (said as a
+    count, never its words). A read that fails leaves the turns as they were (their recall then reads as untraced)."""
+    from aerys_v2.services.memory import _COLUMNS, format_memory_context_marked, source_notes
+
+    wanted = [t for t in turns if isinstance(t.get("seen"), dict) and t["seen"].get("recalled")]
+    if not wanted:
+        return
+    try:
+        ids = sorted({str(i) for t in wanted for i in t["seen"]["recalled"]})
+        with _fenced(mem_conn):
+            rows = {str(r[0]): dict(zip(_COLUMNS, r)) for r in mem_conn.execute(RECALLED_ROWS_SQL, {"ids": ids}).fetchall()}
+    except Exception:  # noqa: BLE001
+        log.warning("sleep: couldn't read the memories she recalled; the note goes without them", exc_info=True)
+        return
+    for t in wanted:
+        kept = [rows[str(i)] for i in t["seen"]["recalled"] if str(i) in rows]
+        gone = len(t["seen"]["recalled"]) - len(kept)
+        block, marks = format_memory_context_marked(kept, now=t.get("said_at")) if kept else ("", frozenset())
+        lines = [ln.lstrip("* ").strip() for ln in block.splitlines() if ln.strip()]
+        if marks:
+            lines.append(" ".join(source_notes(marks).split()))
+        if gone:
+            lines.append(f"({gone} more recalled then, forgotten since)")
+        t["recalled"], t["recalled_from"] = lines, ""
 
 
 def second_line(turn: dict) -> tuple[str, str] | None:
@@ -691,20 +761,41 @@ def day_reachouts(v2_conn, day: date) -> list[dict]:
     """What she told him unasked on his Eastern day, oldest first. A read that fails costs only these lines."""
     start, end = day_window(day)
     try:
-        rows = v2_conn.execute(REACHOUTS_SQL, {"since": start, "until": end, "sources": list(REACH_LABEL)}).fetchall()
+        with _fenced(v2_conn):
+            rows = v2_conn.execute(REACHOUTS_SQL, {"since": start, "until": end, "sources": list(REACH_LABEL)}).fetchall()
     except Exception:  # noqa: BLE001 -- the turns still make the note
         log.warning("sleep: couldn't read her reach-outs; the note goes without them", exc_info=True)
         return []
-    return [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4]),
-             "surface": (r[5] if len(r) > 5 else "") or ""}
-            for r in rows if r and r[0] is not None and str(r[2] or "").strip() and r[1] in REACH_LABEL]
+    out = [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4]),
+            "surface": (r[5] if len(r) > 5 else "") or "", "id": r[6] if len(r) > 6 else None}
+           for r in rows if r and r[0] is not None and str(r[2] or "").strip() and r[1] in REACH_LABEL]
+    ids = [int(r["id"]) for r in out if r.get("id") is not None]
+    if ids:
+        try:
+            with _fenced(v2_conn):
+                basis = {str(i): b for i, b in v2_conn.execute(BASIS_SQL, {"ids": ids}).fetchall()}
+        except Exception:  # noqa: BLE001
+            log.warning("sleep: couldn't read what her reach-outs were built from", exc_info=True)
+            basis = {}
+        for r in out:
+            r["facts"] = basis.get(str(r.get("id")), "")
+    return out
+
+
+def forget_seen(v2_conn, now: datetime) -> None:
+    """#291: what she saw is kept SEEN_KEEP_DAYS (owner 12/08 13:15), then cleared."""
+    from aerys_v2.turns import SEEN_KEEP_DAYS
+
+    for sql in FORGET_SEEN_SQL:
+        v2_conn.execute(sql, {"before": now - timedelta(days=SEEN_KEEP_DAYS)})
 
 
 def day_kael_notes(v2_conn, person_id: str, day: date) -> list[dict]:
     """Kael's notes to her on his thread that day. A read that fails costs only these lines."""
     start, end = day_window(day)
     try:
-        rows = v2_conn.execute(KAEL_NOTES_SQL, {"thread": f"person:{person_id}", "since": start, "until": end}).fetchall()
+        with _fenced(v2_conn):
+            rows = v2_conn.execute(KAEL_NOTES_SQL, {"thread": f"person:{person_id}", "since": start, "until": end}).fetchall()
     except Exception:  # noqa: BLE001
         log.warning("sleep: couldn't read Kael's notes; the note goes without them", exc_info=True)
         return []
@@ -718,7 +809,11 @@ def _reach_entry(r: dict) -> str:
     label = REACH_LABEL.get(str(r.get("source") or ""), str(r.get("source") or "note"))
     text = " ".join(str(r.get("headline") or "").split())[:REPLY_TEXT_MAX]
     basis = REACH_BASIS.get(str(r.get("source") or ""))
-    built = f"\n  It was built from facts you can't see here: {basis}." if basis else ""
+    facts = str(r.get("facts") or "").strip()
+    if facts:      # #291: the facts it was built from, as they were handed to you then
+        built = "\n  It was built from these facts:\n" + "\n".join("    " + ln for ln in facts.splitlines() if ln.strip())
+    else:
+        built = f"\n  It was built from facts you can't see here: {basis}." if basis else ""
     return f"{at} (your {label}, {how}) You told him, without being asked: {text}{built}"
 
 
@@ -727,8 +822,10 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
     lines = []
     if previous:
         lines.append("Your last notes, newest first:")
-        for day, note in previous:
-            lines.append(f"[{day}] {' '.join(str(note).split())}")
+        # #291 (12/08): this loop once reused the name `day`, so the day line below read the OLDEST previous note's
+        # date: from 12/06 every night was told it was three days earlier (her 12/07 note: "Friday Dec 4").
+        for noted, note in previous:
+            lines.append(f"[{noted}] {' '.join(str(note).split())}")
         lines.append("")
     # 12/06: she writes this at 03:30 the NEXT morning; without the date she read "Saturday" in a Friday message as
     # wrong. The day, by name.
@@ -751,10 +848,12 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
         calls = [c for c in _listed(t.get("tool_calls")) if isinstance(c, dict)]
         flags = [m for m in _listed(t.get("degraded")) if isinstance(m, str) and m.startswith(FLAG_PREFIXES)]
         two = second_line(t)
+        # #291: a voice turn is what the voice HEARD (11/30: "Cortana" was a mishearing she took for a cat).
+        heard = HEARD_BY_VOICE if t.get("channel") == "voice" else "He said"
         if two is None:
-            entry = [f"{at} ({t.get('channel') or '?'}) He said: {said}", f"  You answered: {reply or '(nothing)'}"]
+            entry = [f"{at} ({t.get('channel') or '?'}) {heard}: {said}", f"  You answered: {reply or '(nothing)'}"]
         else:
-            entry = [f"{at} ({t.get('channel') or '?'}) He said: {said}",
+            entry = [f"{at} ({t.get('channel') or '?'}) {heard}: {said}",
                      f"  You said first, while you worked: {reply or '(nothing)'}",
                      (f"  Then your full answer, spoken when the work was done: {two[0]}" if not two[1]
                       else f"  Your full answer was written but NOT spoken ({two[1]}): {two[0]}")]
@@ -768,8 +867,20 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                                     for x in c["layout"] if isinstance(x, dict))
                    if isinstance(c.get("layout"), list) and c["layout"] else "") + ")"
                 for c in calls))
+        kept_tools = [x for x in ((t.get("seen") or {}).get("tools") or []) if isinstance(x, dict)]
+        answers = [x for x in kept_tools if x.get("said") or x.get("memory")]
+        if answers:   # #291: what each tool answered, trimmed as it was kept
+            entry.append("  What the tools answered (trimmed):" + "".join(
+                f"\n    {x.get('name') or '?'}: " + (MEMORY_TOOL_SAID if x.get("memory") else
+                                                   ' '.join(str(x['said']).split())[:TOOL_SAID_MAX]) for x in answers))
         if flags:
             entry.append("  Flagged by a check: " + ", ".join(flags))
+        recalled = [" ".join(str(x).split()) for x in (t.get("recalled") or ()) if str(x).strip()]
+        if t.get("recalled") is not None:
+            # #291: the facts she had recalled about him on this turn, as they were then (11/29: "you keep creamer
+            # stocked" was a memory from 8/14 she couldn't see at night, so she called it unbacked).
+            entry.append(f"  {RECALLED_HEAD.get(t.get('recalled_from') or '', RECALLED_HEAD[''])}"
+                         + ("".join("\n    " + x for x in recalled) if recalled else " (none)"))
         timed.append((t.get("said_at"), "\n".join(entry)))
     floor = datetime.min.replace(tzinfo=timezone.utc)
     body = [e for _, e in sorted(timed, key=lambda x: x[0] or floor)]
@@ -796,7 +907,8 @@ def pattern_of(note: str) -> str:
 
 
 def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: str = "",
-            test_bodies=(), sealed_ids=(), file_gap: Callable[[str, str], None] | None = None) -> dict:
+            test_bodies=(), sealed_ids=(), file_gap: Callable[[str, str], None] | None = None,
+            mem_db: Callable | None = None) -> dict:
     """Her note for `day`, once: an existing note is never redone. A day with no turns gets no note."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -810,6 +922,12 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
     if not turns:
         log.info("sleep: no turns on %s; no note", day)
         return {"status": "quiet"}
+    if mem_db is not None:
+        try:
+            with mem_db() as mem:
+                attach_recalled(mem, turns)
+        except Exception:  # noqa: BLE001 -- the note goes without them
+            log.warning("sleep: the memory database couldn't be read for her recall", exc_info=True)
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
                           HumanMessage(content=transcript(turns, previous, reached, day=day, kael=kael))])
     from aerys_v2.service import _reply_text
@@ -898,6 +1016,12 @@ class HerSleep:
                 except Exception:
                     log.warning("sleep: reflect failed", exc_info=True)
                     outcome.append("reflect: failed")
+            try:
+                if self.v2_db is not None:
+                    with self.v2_db() as v2:
+                        forget_seen(v2, self.clock())
+            except Exception:
+                log.warning("sleep: clearing what she saw past its keep failed; next night tries again", exc_info=True)
             self.done = today          # once a night, whatever happened: never a model call a minute
             log.info("sleep %s: %s", today, "; ".join(outcome))
             return "; ".join(outcome)
@@ -948,7 +1072,7 @@ def her_sleep_for(settings) -> HerSleep | None:
                        model_name=str(getattr(settings, "model", "") or ""),
                        test_bodies=patterns_for(settings),
                        sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
-                       file_gap=gap_filer_for(v2_db))
+                       file_gap=gap_filer_for(v2_db), mem_db=mem_db)
 
     return HerSleep(person_id=str(owner), v2_db=v2_db, mem_db=mem_db, judge_for=lambda: judge_for(settings),
                     reflect_with=reflect_with)

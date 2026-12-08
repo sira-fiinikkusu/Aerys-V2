@@ -38,7 +38,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
 from aerys_v2.followups import CHECK_IN_TOPICS
-from aerys_v2.reach import EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, muted_topics, told_quietly
+from aerys_v2.reach import EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, basis_of, muted_topics, told_quietly
 
 log = logging.getLogger(__name__)
 
@@ -333,7 +333,8 @@ class MorningBrief:
         report_house(self.desk, getattr(self.compose, "house", None), source=SOURCE, topic=TOPIC, key=key)
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=self.room,
-            brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff))
+            brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff,
+            basis=basis_of(facts_text, facts)))
         tell_closed_promises(self.desk, facts, self.promises_told, key=key)   # D101: never left to her words
         self.done = day        # whatever the desk said, once a day: never a model call a minute
         log.info("brief %s: %s (%d held, %d quiet)", day, outcome, len(held), len(quiet))
@@ -474,7 +475,7 @@ class EveningHeadsUp:
                      key=key)
         outcome = self.desk.reach_out(ReachEvent(
             source=EVENING_SOURCE, topic=EVENING_TOPIC, headline=text, room=reading.room, brief=True,
-            dedupe_key=key, expires_at=cutoff))
+            dedupe_key=key, expires_at=cutoff, basis=basis_of(evening_facts_text, facts)))
         self.done = day
         log.info("evening %s: %s", day, outcome)
         return outcome

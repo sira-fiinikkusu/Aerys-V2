@@ -114,6 +114,17 @@ class ReachEvent:
     folds: tuple = ()                 # ids of held items it carries (marked 'folded' when it goes)
     text_only: bool = False           # never spoken, wherever he is (email)
     text_to: str | None = None        # a text_only message's surface (discord | telegram); None = the desk's default
+    basis: str = ""                   # #291: the facts it was built from, for her nightly reflection (kept 14 days)
+
+
+def basis_of(text_of, facts) -> str:
+    """#291: the facts a message was built from, as text, for her nightly reflection; "" if that fails (it must never
+    cost the message)."""
+    try:
+        return str(text_of(facts) or "")
+    except Exception:  # noqa: BLE001
+        log.warning("reach: the facts behind a message couldn't be kept", exc_info=True)
+        return ""
 
 
 #: T-7 (the owner, 11/11): "she can say 'Kael got back to you on that; the full answer is on Discord.' outloud
@@ -540,11 +551,11 @@ class PostgresReachStore:
         with self._connect() as conn:
             row = conn.execute(
                 "INSERT INTO v2_reachouts (created_at, updated_at, source, topic, urgency, owed, headline, detail, "
-                "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to) VALUES "
-                f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
+                "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to, basis) VALUES "
+                f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
                 (now, now, event.source, event.topic, event.urgency, event.owed, event.headline, event.detail,
                  event.dedupe_key, status, not_before, event.expires_at, reason, event.room, event.brief,
-                 list(event.folds), event.text_only, event.text_to)).fetchone()
+                 list(event.folds), event.text_only, event.text_to, getattr(event, "basis", "") or None)).fetchone()
         return self._row(row)
 
     def enqueue_relay(self, event, now):

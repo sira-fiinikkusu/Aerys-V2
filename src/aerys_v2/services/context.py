@@ -24,6 +24,7 @@ import json
 import logging
 import urllib.request
 import uuid
+from contextvars import ContextVar
 from typing import Any
 
 from aerys_v2.services.memory import (
@@ -38,6 +39,22 @@ from aerys_v2.services.memory import (
 from aerys_v2.services.profile import get_profile
 
 log = logging.getLogger(__name__)
+
+
+#: #291 (owner 12/08 13:15): the ids of the memories shown to her on this turn, for her nightly reflection. service.ask
+#: sets a fresh list at the start of each turn (the turn recorder reads it at the end); on a context where no turn ever
+#: started it is None and nothing is collected. Ids only, never a copy: a memory forgotten later stays forgotten.
+RECALLED: ContextVar[list | None] = ContextVar("recalled_memory_ids", default=None)
+
+
+def note_recalled(ids) -> None:
+    """Add memory ids shown to her on this turn (deduped, in order); nothing outside a turn."""
+    sink = RECALLED.get()
+    if sink is None:
+        return
+    for i in ids:
+        if i is not None and str(i) not in sink:
+            sink.append(str(i))
 
 
 def _is_uuid(value: str) -> bool:
@@ -104,7 +121,9 @@ def build_context(
                 embed=embed,
                 privacy_context=privacy_context,
             )
-            memory_block, marks = format_memory_context_marked(rows)
+            shown: list = []
+            memory_block, marks = format_memory_context_marked(rows, shown=shown)
+            note_recalled(shown)
             if memory_block and marks:
                 # D97: her own earlier words are claims she made (a guess stays a guess). D105: and every other
                 # line that isn't their words says where it came from.

@@ -69,6 +69,7 @@ from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
 )
+from aerys_v2.services.context import RECALLED
 from aerys_v2.reflex import REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE, error_result
 
 
@@ -302,6 +303,7 @@ def _fire_turn_record(
             # What the graph read of the room for THIS turn, via the shared holder.
             room_context=(configurable.get("room_sink") or {}).get("room"),
             reflex=reflex if isinstance(reflex, dict) else None,
+            recalled=RECALLED.get(None),
             **fields,  # type: ignore[arg-type]
         )
     except Exception:
@@ -1632,6 +1634,7 @@ def _ask_turn(
         # any record left by an earlier turn on this context.
         REFLEX_SURFACE.set(_reflex_surface(identity, thread_id))
         LAST_REFLEX.set(None)
+        RECALLED.set([])                     # #291: the memories this turn shows her, for her nightly reflection
         recent = _recent_exchanges(graph, config["configurable"]) if router is not None else []
         REFLEX_RECENT.set(recent)
         REFLEX_LAST_REPLY.set((recent[-1].get("assistant_full") or recent[-1]["assistant"]) if recent else "")

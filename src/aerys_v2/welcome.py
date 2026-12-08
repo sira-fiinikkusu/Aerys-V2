@@ -54,7 +54,7 @@ from aerys_v2.followups import (CHECK_IN_TOPICS, CHECKIN_FOR, CHECKIN_LOCK, DATA
 from aerys_v2.followups import SOURCE as FOLLOWUP_SOURCE
 from aerys_v2.followups import TOPIC as FOLLOWUP_TOPIC
 from aerys_v2.places import coords, places_near_for
-from aerys_v2.reach import EASTERN, ReachEvent, local_day_start, muted_topics, next_local, told_quietly
+from aerys_v2.reach import EASTERN, ReachEvent, basis_of, local_day_start, muted_topics, next_local, told_quietly
 
 log = logging.getLogger(__name__)
 
@@ -916,7 +916,7 @@ class WelcomeHome:
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=None if by_text else room,
             brief=True, folds=folds, dedupe_key=key, expires_at=expires, text_only=by_text,
-            text_to=TEXT_SURFACE if by_text else None))
+            text_to=TEXT_SURFACE if by_text else None, basis=basis_of(welcome_facts_text, facts)))
         for v in visits:
             if v.claim is None or outcome in ("queued", "duplicate"):   # queued: settled by _reconcile
                 continue
