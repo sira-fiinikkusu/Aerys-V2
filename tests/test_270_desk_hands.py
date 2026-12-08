@@ -85,3 +85,34 @@ def test_a_health_probe_turn_keeps_no_record_of_what_she_saw(monkeypatch):
     monkeypatch.setattr(factory, "_OWNER_ID", me)
     assert service._keeps_seen({"user_id": me}, "person:" + me)
     assert not service._keeps_seen({"user_id": me}, "sentinel")
+
+
+def test_done_without_what_the_desktop_saw_is_never_done():
+    """Codex #270 r1 #1: {"done": true} with no read-back used to come back as "DONE: lock."."""
+    for answer in ({"done": True}, {"done": True, "saw": ""}, {"done": True, "saw": 7}):
+        out = tool(FakeEar(answer=answer)).func(action="lock")
+        assert out.startswith("NOT SURE:") and not out.startswith("DONE")
+    assert tool(FakeEar(answer={"done": True})).func(action="list").startswith("NOT SURE:")
+
+
+def test_a_reply_that_isnt_an_answer_is_said_never_raised():
+    """Codex #270 r1 #3: [] used to raise AttributeError; bad JSON used to read as an empty answer."""
+    class Raw(FakeEar):
+        def __init__(self, content):
+            super().__init__(); self.raw = content
+        def __call__(self, url, body, headers):
+            return httpx.Response(200, content=self.raw)
+    for content in (b"[]", b"not json", b'"done"', b"null"):
+        out = tool(Raw(content)).func(action="lock")
+        assert out.startswith("NOT SURE:"), content
+
+
+def test_armed_without_home_assistant_and_never_for_a_guest():
+    """Codex #270 r1 #2: it sat inside the Home Assistant block; the desktop needs no Home Assistant."""
+    from aerys_v2 import factory
+    from aerys_v2.config import Settings
+    s = Settings(anthropic_api_key="x", panel_mirror_url=URL, desk_hands_key=SecretStr("k" * 40))
+    assert s.ha_token is None
+    assert "desktop" in {t.name for t in factory._action_tools_armed(s)}
+    assert "desktop" not in {t.name for t in factory._action_tools_armed(s, guest=True)}
+    assert "desktop" not in {t.name for t in factory._action_tools_armed(Settings(anthropic_api_key="x", panel_mirror_url=URL))}

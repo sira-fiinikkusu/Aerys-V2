@@ -80,18 +80,29 @@ def build_desk_hands_tool(*, mirror_url: str, key: str, post: Callable[..., http
         try:
             answer = r.json() if r.content else {}
         except ValueError:
-            answer = {}
+            answer = None
+        if not isinstance(answer, dict):           # Codex #270 r1 #3: checked where it enters, said, never raised
+            log.warning("desktop: her ear answered HTTP %s with something that isn't an answer", r.status_code)
+            return (f"NOT SURE: his desktop answered (HTTP {r.status_code}) but not in a way I can read, so I can't say "
+                    "whether it happened. Ask him to look, or try again.")
         if r.status_code == 423:
             return SWITCHED_OFF
         if r.status_code == 403:
             log.warning("desktop: her ear refused the key")
             return "NOT DONE: his desktop didn't accept my key, so nothing was done."
+        saw = answer.get("saw") if isinstance(answer.get("saw"), str) and answer.get("saw").strip() else ""
         if r.status_code == 200 and answer.get("done") is True:
             if act == "list":
-                return "DONE: what I can use on his desktop." + _choices(answer)
-            return f"DONE: {answer.get('saw') or act}."
+                if isinstance(answer.get("apps"), dict):
+                    return "DONE: what I can use on his desktop." + _choices(answer)
+            elif saw:
+                return f"DONE: {saw.strip()[:300]}."
+            # Codex #270 r1 #1: "done" without what the desktop read back is never a DONE
+            log.warning("desktop: her ear said done without a read-back (%s)", act)
+            return ("NOT SURE: his desktop said it was done but didn't say what it saw afterwards, so I can't confirm "
+                    "it. Ask him to look, or try again.")
         why = str(answer.get("why") or f"his desktop answered HTTP {r.status_code}")[:200]
-        saw = f" It shows: {answer['saw']}." if answer.get("saw") else ""
-        return f"NOT DONE: {why}.{saw}{_choices(answer)}"
+        seen = f" It shows: {saw.strip()[:300]}." if saw else ""
+        return f"NOT DONE: {why}.{seen}{_choices(answer)}"
 
     return desktop

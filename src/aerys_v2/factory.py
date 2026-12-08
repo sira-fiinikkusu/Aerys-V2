@@ -2799,15 +2799,6 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
             tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url),
                                               home_file=home_file_reader_for(settings)))
-            key = getattr(settings, "desk_hands_key", None)
-            if key is not None and key.get_secret_value().strip():
-                # HER HANDS ON HIS DESKTOP (#270, owner 12/08 17:11 "yes to all 6"; 17:16 "only me", straight through,
-                # his switch on by default): the same listener, a fixed list of named actions, her key. Who: as her
-                # cards (owner_only.OWNER_ONLY).
-                from aerys_v2.tools.desk_hands import build_desk_hands_tool
-
-                tools.append(build_desk_hands_tool(mirror_url=str(settings.panel_mirror_url),
-                                                   key=key.get_secret_value().strip()))
 
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
@@ -2853,6 +2844,16 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     phone_spotify_source=settings.ha_phone_spotify_source,
                 )
             )
+
+    hands_key = getattr(settings, "desk_hands_key", None)
+    if not guest and getattr(settings, "panel_mirror_url", None) and hands_key is not None and hands_key.get_secret_value().strip():
+        # HER HANDS ON HIS DESKTOP (#270, owner 12/08 17:11 "yes to all 6"; 17:16 "only me", straight through, his
+        # switch on by default): her ear on his desktop, a fixed list of named actions, her key. Who: as her cards
+        # (owner_only.OWNER_ONLY); never a guest. Needs no Home Assistant (Codex #270 r1 #2).
+        from aerys_v2.tools.desk_hands import build_desk_hands_tool
+
+        tools.append(build_desk_hands_tool(mirror_url=str(settings.panel_mirror_url),
+                                           key=hands_key.get_secret_value().strip()))
 
     if settings.embeddings_api_key is not None:
         from aerys_v2.tools.media import build_media_tools
