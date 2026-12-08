@@ -840,3 +840,41 @@ def test_a_scheduled_fresh_note_that_passes_is_kept(watched, monkeypatch):
             break
         time.sleep(0.02)
     assert _entry(db)["summary"] == NOTE and len(n.calls) == 3
+
+
+def test_jevs_limit_is_read_from_the_sdks_own_error():
+    """Codex vmem57 #2: the SDK renders the message ('400 Input exceeds model context'), not the code."""
+    import httpx2
+    from typesafe_sdk._core.errors import TypeSafeBadRequestError
+    err = TypeSafeBadRequestError(400, {"detail": {"error_type": "max_tokens_exceeded",
+                                                   "message": "Input exceeds model context"}}, httpx2.Headers())
+    assert "max_tokens_exceeded" not in str(err)
+
+    class Full(Client):
+        def system_one(self, **kw):
+            self.calls.append(kw)
+            raise err
+    with pytest.raises(video_judge.TooLong):
+        video_judge.VideoJudge(Full())([FRAME], "t", NOTE)
+    other = TypeSafeBadRequestError(400, {"detail": {"error_type": "invalid_image"}}, httpx2.Headers())
+
+    class Bad(Client):
+        def system_one(self, **kw):
+            raise other
+    assert video_judge.VideoJudge(Bad())([FRAME], "t", NOTE) is None, "any other refusal stays 'unavailable'"
+
+
+def test_the_note_count_carries_through_a_note_writer_outage(watched, caplog, monkeypatch):
+    """Codex vmem57 #1: refusals, then her note-writer down on a scheduled step, then more refusals: one count."""
+    import time
+    db, look = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02, 0.02, 0.02))
+    j, n = Judge(False), Narrator("Take one.", "Take two.", None, "Take three.", "Take four.")
+    _arm(db, Writer(), j, n)
+    _run(look)
+    for _ in range(150):
+        if "NOT KEPT" in caplog.text:
+            break
+        time.sleep(0.02)
+    assert len(n.calls) == 5 and [c["description"] for c in j.calls] == ["Take one.", "Take two.", "Take three.", "Take four."]
+    assert "all 4 of her notes out" in caplog.text and _entry(db)["summary"] == ""

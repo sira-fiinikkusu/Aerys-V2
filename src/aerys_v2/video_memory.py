@@ -121,7 +121,9 @@ def _unavailable(what, look, identity, seq, attempt, note, tries=1) -> None:
                     RETRY_AFTER_S[attempt], attempt + 2, len(RETRY_AFTER_S) + 1)
         _retry(look, identity, seq, attempt + 1, note, tries)
     else:
-        log.warning("video memory: NOT KEPT: %s %s was unavailable %d times; nothing changes", cid, what, attempt + 1)
+        # the steps are shared with turned-down notes (owner 12/07, 7), so no count of outages is claimed (vmem57 #3)
+        log.warning("video memory: NOT KEPT: %s %s was unavailable and the %d retry steps are used up; nothing changes",
+                    cid, what, len(RETRY_AFTER_S))
 
 
 def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries: int = 1) -> None:
@@ -141,7 +143,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
     if note is None:
         note = narrator(look["frames"], look["timeline"])
         if note is None:
-            _unavailable("her note-writing model", look, identity, seq, attempt, None)
+            _unavailable("her note-writing model", look, identity, seq, attempt, None, tries)   # the count carries (vmem57 #1)
             return
     why = refusal(note)
     if why:

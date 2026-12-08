@@ -36,12 +36,25 @@ MIN_SIDE, MAX_SIDE = 280, 1568
 #: No length of ours (owner 12/07 19:42: "(a) would be nice", after Kael found his own 12,000-character cap meant a
 #: 10-15 minute talky video was never judged, so never remembered). Jev is shown the whole timeline, her whole note and
 #: her whole earlier words, never cut (Codex vmem r2 #1: the judge sees every word it approves); its own ceiling is
-#: the only one. Measured 12/07 with 12 real frames: 97,212 characters (~90 minutes of talk) judged in 0.3 s;
-#: 130,027 refused by Jev itself ("max_tokens_exceeded"), which is TooLong here: said, not retried.
+#: the only one, and frames and words SHARE it. Measured 12/07 (real frames at the look's 512 px, made-up speech):
+#: 12 frames: 97,212 characters (~90 min of talk) judged, 130,027 refused; 43 frames: 33,033 (~30 min) judged;
+#: 65 frames: 10,720 (~10 min) judged, 21,713 (~20 min) refused. A long video's overview look is at most 48 frames.
+#: Jev's refusal ("max_tokens_exceeded") is TooLong here: said, not retried. Judging in pieces (owner's option b) is
+#: not built; it waits on his call if real watches hit this.
 
 
 class TooLong(Exception):
     """Jev's own limit: the timeline (with the frames) is more than it reads in one look."""
+
+
+def _too_long(exc: BaseException) -> bool:
+    """Jev's 'max_tokens_exceeded', read from the SDK error's own body (Codex vmem57 #2: the rendered text can carry
+    only the message, e.g. '400 Input exceeds model context'), with the text as a fallback."""
+    body = getattr(exc, "body", None)
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict) and detail.get("error_type") == "max_tokens_exceeded":
+        return True
+    return "max_tokens_exceeded" in str(exc)
 
 
 def _noul(instructions: str, true: str, false: str) -> dict:
@@ -163,7 +176,7 @@ class VideoJudge:
                                               extra_body={"assets": assets})
             scores = {q: _score(response.answers[q].noul) for q in questions}
         except Exception as exc:  # noqa: BLE001 -- unavailable means nothing changes
-            if "max_tokens_exceeded" in str(exc):
+            if _too_long(exc):
                 log.warning("video judge: more than Jev reads in one look (%d characters of timeline, %d frames)",
                             len(str(timeline or "")), len(shown))
                 raise TooLong from None
