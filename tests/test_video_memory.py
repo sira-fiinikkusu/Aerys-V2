@@ -578,7 +578,7 @@ def test_jevs_own_limit_is_said_and_never_retried(watched, caplog, monkeypatch):
     import time
     time.sleep(0.1)
     assert len(j.calls) == 1 and len(n.calls) == 1 and _entry(db)["summary"] == ""
-    assert "longer than Jev reads in one look" in caplog.text
+    assert "more than Jev reads in one look" in caplog.text and "90 minutes" not in caplog.text
 
 
 def test_a_malformed_frame_stops_the_judgement(caplog):

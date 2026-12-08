@@ -173,8 +173,8 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
         try:
             verdict = judge(look["frames"], look["timeline"], note, earlier)
         except video_judge.TooLong:
-            log.warning("video memory: NOT KEPT: %s the video's timeline is longer than Jev reads in one look (its own "
-                        "limit, about 90 minutes of talk); her library entry stays", cid)
+            log.warning("video memory: NOT KEPT: %s the video's timeline and frames are more than Jev reads in one look "
+                        "(its own limit); her library entry stays", cid)
             return
         while verdict is not None and not verdict.keep and earlier is None and tries < FIRST_NOTE_TRIES:
             log.info("video memory: %s the judge turned down note %d (%s); writing a fresh one", cid, tries,
