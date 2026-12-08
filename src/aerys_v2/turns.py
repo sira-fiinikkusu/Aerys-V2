@@ -457,6 +457,12 @@ SEEN_KEEP_DAYS = 14
 MEMORY_TEXT_TOOLS = frozenset({"search_memory", "promises", "remember"})
 
 
+def _outside_readers() -> frozenset:
+    from aerys_v2.outside_guard import READERS
+
+    return READERS
+
+
 def seen_record(messages: list, recalled: list | None) -> dict | None:
     """{"tools": [{"name", "said"}], "recalled": [memory ids]} for this turn, or None when there was nothing."""
     id_to_name = {}
@@ -477,7 +483,10 @@ def seen_record(messages: list, recalled: list | None) -> dict | None:
             tools.append({"name": name, "said": None, "memory": True})
             continue
         said = " ".join(content.split())
-        tools.append({"name": name, "said": said[:SEEN_RESULT_MAX] + ("…" if len(said) > SEEN_RESULT_MAX else "")})
+        kept = {"name": name, "said": said[:SEEN_RESULT_MAX] + ("…" if len(said) > SEEN_RESULT_MAX else "")}
+        if name in _outside_readers():
+            kept["outside"] = True       # labeled as outside text when her reflection reads it (side note 12/08 16:14)
+        tools.append(kept)
     ids = [str(i) for i in (recalled or []) if i]
     if not tools and not ids:
         return None
