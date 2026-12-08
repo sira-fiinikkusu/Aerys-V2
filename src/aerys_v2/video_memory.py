@@ -32,6 +32,7 @@ import threading
 log = logging.getLogger(__name__)
 
 from aerys_v2.tools.remember import FACT_LIMIT  # noqa: E402  -- the store's own limit, not ours
+from aerys_v2 import video_judge  # noqa: E402  -- TooLong: Jev's own limit
 
 _state: dict = {"library": None, "writer": None, "judge": None, "narrator": None}
 _seq = itertools.count(1)
@@ -97,9 +98,11 @@ def after_watch(*, clip_id: str, frames: list[str], timeline: str, identity: dic
 #: frames and revision (a first watch must not be lost to one outage). A "no" is never retried: the same note gets the
 #: same answer. A restart forgets pending retries (logged when they were scheduled).
 RETRY_AFTER_S = (120, 900, 3600)
-#: Fresh notes written for a FIRST look when Jev turns one down (12/07, real Jev on his clip: correct notes' accuracy
-#: varies run to run, 0.48-0.81, so one refusal is often just that note). Each is new words, judged on its own; a later
-#: look never rewrites (her earlier note stays unless the new one is judged better), except an earlier note in the old
+#: Fresh notes written at once for a FIRST look when Jev turns one down (12/07, real Jev on his clip: correct notes'
+#: accuracy varies run to run, 0.48-0.81, so one refusal is often just that note). Each is new words, judged on its
+#: own. If those are turned down too, she writes a fresh one again on the RETRY_AFTER_S schedule (owner 12/07 19:45,
+#: "7. ah, still approved": retry rather than give up after two; every kept note still passes the judge). A later look
+#: never rewrites (her earlier note stays unless the new one is judged better), except an earlier note in the old
 #: one-block format (no gist line), which is judged as a first look (12/07).
 FIRST_NOTE_TRIES = 2
 
@@ -165,7 +168,12 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
             # holding its first sentence, could never be replaced. It is judged like a first look instead.
             log.info("video memory: %s the earlier note predates the gist format; judged as a first look", cid)
             earlier = None
-        verdict = judge(look["frames"], look["timeline"], note, earlier)
+        try:
+            verdict = judge(look["frames"], look["timeline"], note, earlier)
+        except video_judge.TooLong:
+            log.warning("video memory: NOT KEPT: %s the video's timeline is longer than Jev reads in one look (its own "
+                        "limit, about 90 minutes of talk); her library entry stays", cid)
+            return
         while verdict is not None and not verdict.keep and earlier is None and tries < FIRST_NOTE_TRIES:
             log.info("video memory: %s the judge turned down note %d (%s); writing a fresh one", cid, tries,
                      ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items()))
@@ -180,14 +188,23 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
                 log.warning("video memory: NOT KEPT: %s the fresh note was not stored (%s)", cid, why)
                 return
             note = fresh
-            verdict = judge(look["frames"], look["timeline"], note, earlier)
+            try:
+                verdict = judge(look["frames"], look["timeline"], note, earlier)
+            except video_judge.TooLong:
+                log.warning("video memory: NOT KEPT: %s the timeline is longer than Jev reads in one look", cid)
+                return
         if verdict is None:
             _unavailable("the judge", look, identity, seq, attempt, note, tries)
             return
         if not verdict.keep:
+            scores = ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items())
+            if earlier is None and attempt < len(RETRY_AFTER_S):
+                log.info("video memory: %s the judge turned down note %d (%s); a fresh note in %d s (retry %d of %d)",
+                         cid, tries, scores, RETRY_AFTER_S[attempt], attempt + 1, len(RETRY_AFTER_S))
+                _retry(look, identity, seq, attempt + 1, None, tries + 1)    # the next note's number
+                return
             log.warning("video memory: NOT KEPT: %s the judge kept %s (%s)", cid,
-                        "her earlier note" if earlier else "this note out",
-                        ", ".join(f"{k}={v:.2f}" for k, v in verdict.scores.items()))
+                        "her earlier note" if earlier else f"all {tries} of her notes out", scores)
             return
         try:
             video_library.describe(library, person_id=who, clip_id=cid, summary=note)

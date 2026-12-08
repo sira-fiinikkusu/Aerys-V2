@@ -33,10 +33,15 @@ BARS = {"accurate": 0.5}
 #: most 100 frames, the model's own limit). Real Jev took 48 and 100 frames and judged right in under a second.
 #: Each side 280..1568 px (TypeSafe's limits, never resized for us): frames outside are left out, and logged.
 MIN_SIDE, MAX_SIDE = 280, 1568
-#: The longest text Jev is shown WHOLE. Longer is refused, never cut: the judge must see every word it approves
-#: (Codex vmem r2 #1). Her description and her earlier words, and the timeline it is judged against.
-TEXT_MAX = 6000
-TIMELINE_MAX = 12000
+#: No length of ours (owner 12/07 19:42: "(a) would be nice", after Kael found his own 12,000-character cap meant a
+#: 10-15 minute talky video was never judged, so never remembered). Jev is shown the whole timeline, her whole note and
+#: her whole earlier words, never cut (Codex vmem r2 #1: the judge sees every word it approves); its own ceiling is
+#: the only one. Measured 12/07 with 12 real frames: 97,212 characters (~90 minutes of talk) judged in 0.3 s;
+#: 130,027 refused by Jev itself ("max_tokens_exceeded"), which is TooLong here: said, not retried.
+
+
+class TooLong(Exception):
+    """Jev's own limit: the timeline (with the frames) is more than it reads in one look."""
 
 
 def _noul(instructions: str, true: str, false: str) -> dict:
@@ -130,12 +135,6 @@ class VideoJudge:
     def __call__(self, frames: list[str], timeline: str, description: str, earlier: str | None = None) -> Verdict | None:
         if not str(description or "").strip():
             return None
-        for name, text, limit in (("description", description, TEXT_MAX), ("earlier words", earlier or "", TEXT_MAX),
-                                  ("timeline", timeline or "", TIMELINE_MAX)):
-            if len(str(text)) > limit:
-                log.warning("video judge: the %s is %d characters, over the %d Jev is shown whole; not judged, "
-                            "nothing changes", name, len(str(text)), limit)
-                return None
         fitted = [fit_frame(b) for b in frames]                 # every frame she was given, before any sampling
         if MALFORMED in fitted:
             log.warning("video judge: %d of %d frames aren't readable JPEGs; not judged, nothing changes",
@@ -163,7 +162,11 @@ class VideoJudge:
                                               extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
                                               extra_body={"assets": assets})
             scores = {q: _score(response.answers[q].noul) for q in questions}
-        except Exception:  # noqa: BLE001 -- unavailable means nothing changes
+        except Exception as exc:  # noqa: BLE001 -- unavailable means nothing changes
+            if "max_tokens_exceeded" in str(exc):
+                log.warning("video judge: more than Jev reads in one look (%d characters of timeline, %d frames)",
+                            len(str(timeline or "")), len(shown))
+                raise TooLong from None
             log.warning("video judge: Jev unavailable", exc_info=True)
             return None
         if any(v is None for v in scores.values()):

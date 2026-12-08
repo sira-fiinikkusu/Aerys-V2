@@ -546,14 +546,39 @@ def test_an_always_unavailable_judge_gives_up_loudly(watched, monkeypatch, caplo
     assert len(j.calls) == 2 and "NOT KEPT" in caplog.text and _entry(db)["summary"] == ""
 
 
-def test_the_judge_never_approves_words_it_didnt_see(caplog):
+def test_the_judge_sees_every_word_whatever_its_length():
+    """Owner 12/07 19:42 (a): no length of ours; long notes, earlier words and timelines go to Jev whole, never cut."""
     c = Client()
     long = "The hedge lights are blue. " * 300
-    assert video_judge.VideoJudge(c)([FRAME], "t", long) is None and c.calls == []
-    assert video_judge.VideoJudge(c)([FRAME], "t", NOTE, earlier=long) is None and c.calls == []
-    assert video_judge.VideoJudge(c)([FRAME], "x" * 12001, NOTE) is None and "Jev is shown whole" in caplog.text
-    video_judge.VideoJudge(c)([FRAME], "t", NOTE, earlier="before")
-    assert c.calls[0]["state"]["description"] == NOTE and c.calls[0]["state"]["earlier"] == "before"
+    timeline = "0:01 said: \"we finally got the lights up\"\n" * 2000              # ~90k characters
+    assert video_judge.VideoJudge(c)([FRAME], timeline, long, earlier=long) is not None
+    state = c.calls[0]["state"]
+    assert state["timeline"] == timeline and state["description"] == long and state["earlier"] == long
+    assert not hasattr(video_judge, "TIMELINE_MAX") and not hasattr(video_judge, "TEXT_MAX")
+
+
+def test_jevs_own_limit_is_said_and_never_retried(watched, caplog, monkeypatch):
+    """Past Jev's own ceiling ('max_tokens_exceeded', ~90 min of talk measured 12/07): TooLong, NOT KEPT, no retry."""
+    class Full(Client):
+        def system_one(self, **kw):
+            self.calls.append(kw)
+            raise RuntimeError('400 {"detail":{"error_type":"max_tokens_exceeded"}}')
+    with pytest.raises(video_judge.TooLong):
+        video_judge.VideoJudge(Full())([FRAME], "t" * 200_000, NOTE)
+    db, look = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.01, 0.01, 0.01))
+
+    class TooLongJudge(Judge):
+        def __call__(self, *a, **kw):
+            super().__call__(*a, **kw)
+            raise video_judge.TooLong
+    j, n = TooLongJudge(), Narrator("Take one.", "Take two.")
+    _arm(db, Writer(), j, n)
+    _run(look)
+    import time
+    time.sleep(0.1)
+    assert len(j.calls) == 1 and len(n.calls) == 1 and _entry(db)["summary"] == ""
+    assert "longer than Jev reads in one look" in caplog.text
 
 
 def test_a_malformed_frame_stops_the_judgement(caplog):
@@ -691,12 +716,22 @@ def test_a_first_note_jev_turns_down_gets_one_fresh_rewrite(watched, caplog):
     assert _entry(db)["summary"] == NOTE and "writing a fresh one" in caplog.text
 
 
-def test_the_rewrites_stop_at_the_limit_and_never_on_a_later_look(watched, caplog):
+def test_turned_down_notes_are_retried_on_the_schedule_then_said(watched, caplog, monkeypatch):
+    """Owner 12/07 19:45 (7): after the fresh notes at once, a fresh note again on each RETRY_AFTER_S step; when every
+    one is turned down, NOT KEPT names them all. A later look still never rewrites."""
+    import time
     db, look = watched
-    j, n = Judge(False), Narrator("Take one.", "Take two.", "Take three.")
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02, 0.02))
+    j, n = Judge(False), Narrator("Take one.", "Take two.", "Take three.", "Take four.", "Take five.")
     _arm(db, Writer(), j, n)
     _run(look)
-    assert len(j.calls) == video_memory.FIRST_NOTE_TRIES and _entry(db)["summary"] == "" and "NOT KEPT" in caplog.text
+    for _ in range(100):
+        if "NOT KEPT" in caplog.text:
+            break
+        time.sleep(0.02)
+    assert len(j.calls) == video_memory.FIRST_NOTE_TRIES + 2 == len(n.calls)
+    assert [c["description"] for c in j.calls] == ["Take one.", "Take two.", "Take three.", "Take four."]
+    assert _entry(db)["summary"] == "" and "all 4 of her notes out" in caplog.text
     db.entries[("owner-id", CID)]["summary"] = NOTE
     j2, n2 = Judge(False), Narrator("Later take.")
     _arm(db, Writer(), j2, n2)
@@ -785,3 +820,23 @@ def test_what_a_video_says_cannot_authorize_a_reach_out():
     speech, frames and text, so they are readers like analyze_image and read_web_page (12/07: they were missing)."""
     from aerys_v2.outside_guard import READERS
     assert {"watch_video", "grab_still", "recall_video", "analyze_image"} <= READERS
+
+
+def test_a_scheduled_fresh_note_that_passes_is_kept(watched, monkeypatch):
+    """Owner 12/07 19:45: retry until the judge passes one (on the existing schedule)."""
+    import time
+    db, look = watched
+    monkeypatch.setattr(video_memory, "RETRY_AFTER_S", (0.02, 0.02, 0.02))
+
+    class ThirdYes(Judge):
+        def __call__(self, *a, **kw):
+            self.keep = len(self.calls) >= 2
+            return super().__call__(*a, **kw)
+    j, n = ThirdYes(), Narrator("Take one.", "Take two.", NOTE)
+    _arm(db, Writer(), j, n)
+    _run(look)
+    for _ in range(100):
+        if _entry(db)["summary"]:
+            break
+        time.sleep(0.02)
+    assert _entry(db)["summary"] == NOTE and len(n.calls) == 3
