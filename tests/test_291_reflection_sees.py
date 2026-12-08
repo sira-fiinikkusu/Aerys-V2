@@ -290,3 +290,15 @@ def test_a_recalled_memory_is_shown_whole():
     long = "Uses creamer regularly, but only oat creamer since the dairy issue, " + "and more " * 60
     text = sl.transcript([turn(recalled=[long], recalled_from="")], [])
     assert long.strip() in text
+
+
+def test_a_spoken_evening_heads_up_says_it_also_went_up_as_a_card():
+    """Owner 12/08 15:07: 12/07's "I've put the full schedule on your screen" was true (desk_cards puts a spoken evening
+    heads-up on his desktop), and her reflection had no way to know."""
+    from aerys_v2 import desk_cards
+    r = {"at": AT, "source": "evening", "headline": "I've put the full schedule on your screen.", "spoken": True,
+         "dm": False, "surface": "room:office"}
+    assert "Once said aloud in a room, it also went to his desktop as a card by itself" in sl._reach_entry(r)
+    assert "desktop as a card" not in sl._reach_entry({**r, "surface": "discord", "spoken": False, "dm": True})
+    assert "desktop as a card" not in sl._reach_entry({**r, "source": "brief"})
+    assert set(sl.REACH_CARD) == set(desk_cards.SHOWN)              # the note follows what the code really shows
