@@ -23,7 +23,8 @@ from langchain_core.tools import tool
 
 log = logging.getLogger(__name__)
 
-ACTIONS = ("list", "open_app", "move_window", "focus_window", "media", "screens_off", "screens_on", "lock")
+ACTIONS = ("list", "open_app", "move_window", "focus_window", "close_window", "media", "screens_off", "screens_on",
+           "lock")         # close_window: his 12/08 19:00 "yeah she can close windows"
 TIMEOUT_S = 15.0          # opening an app waits up to 8 s for its window; the lock up to 5 s
 SWITCHED_OFF = ("NOT DONE: Chris has switched my desktop hands off in my settings pane, so I can't do that right "
                 "now. He can switch them back on there.")
@@ -54,15 +55,16 @@ def build_desk_hands_tool(*, mirror_url: str, key: str, post: Callable[..., http
         """Do one named thing on Chris's desktop (Leviathan), the way he would with his hands, and say what happened.
 
         action: one of "list" (his apps, the screen names and the media actions), "open_app", "move_window",
-          "focus_window", "media", "screens_off", "screens_on", "lock".
-        app: for open_app, the app's id from "list" (e.g. "firefox"); for move_window / focus_window, a word from the
-          window's name (e.g. "firefox").
+          "focus_window", "close_window", "media", "screens_off", "screens_on", "lock".
+        app: for open_app, the app's id from "list" (e.g. "firefox"); for move_window / focus_window / close_window, a
+          word from the window's name (e.g. "firefox").
         screen: "left", "top", "bottom" or "right" (open_app and move_window; screens_off/on: one screen, or all
           when empty).
         do: for media, one of play, pause, toggle, next, previous, volume_up, volume_down, mute, unmute.
 
         Returns DONE with what the desktop saw after doing it, or NOT DONE with the reason (and the choices when a name
-        wasn't on the list). Say what it says; never say it happened unless it says DONE. Lock never unlocks.
+        wasn't on the list). Say what it says; never say it happened unless it says DONE. Lock never unlocks. A window
+        asked to close that is still open (it may be asking to save) is NOT DONE: tell him.
         """
         act = (action or "").strip()
         if act not in ACTIONS:

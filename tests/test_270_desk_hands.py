@@ -122,3 +122,14 @@ def test_when_the_desktop_couldnt_read_back_she_says_not_sure():
     out = tool(FakeEar(answer={"done": False, "unknown": True,
                                "why": "Firefox was started, but no window of it appeared in 8 seconds"})).func(action="open_app", app="firefox")
     assert out == "NOT SURE: Firefox was started, but no window of it appeared in 8 seconds."
+
+
+def test_she_can_close_a_window_and_only_a_closed_one_is_done():
+    """His 12/08 19:00 "yeah she can close windows"."""
+    from aerys_v2.tools.desk_hands import ACTIONS
+    assert "close_window" in ACTIONS
+    ear = FakeEar(answer={"done": True, "saw": "Spotify is closed"})
+    assert tool(ear).func(action="close_window", app="spotify") == "DONE: Spotify is closed."
+    assert ear.got[0][1] == {"act": {"name": "close_window", "app": "spotify"}}
+    still = tool(FakeEar(409, {"done": False, "saw": "Kate is still open (it may be asking something first)"})).func(action="close_window", app="kate")
+    assert still.startswith("NOT DONE:") and "still open" in still
