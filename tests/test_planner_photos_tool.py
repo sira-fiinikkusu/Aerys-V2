@@ -10,13 +10,13 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt import ToolRuntime
 
 from aerys_v2 import images
-from aerys_v2.images import TURN_IMAGES, note_sent_photos, was_sent, with_turn_images
+from aerys_v2.images import TURN_IMAGES, inline_current_images, latest_sent, note_sent_photos, was_sent, with_turn_images
 from aerys_v2.tools.planner_photos import NAME_MAX, build_planner_photo_tool, file_name
 
 ALBUM = "media-source://media_source/local/hallway_photos"
 NOW = datetime(2026, 12, 8, 14, 15, 3, tzinfo=ZoneInfo("America/New_York"))
 LINK = ("https://cdn.discordapp.com/attachments/1000/2000/beach.jpg"
-        "?ex=6756a1b2&is=67555032&hm=0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        "?ex=6756a1b2&is=67555032&hm=0f1e2d3c4b5a69788796a5b4c3d2e1f0&")             # Discord's real shape, trailing & kept
 
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 4096 + b"a phone photo"     # recognised by its first bytes, sent as is
@@ -77,9 +77,10 @@ def tool(ha, fetch=lambda url: JPEG):
 def test_a_discord_photo_goes_up_exactly_as_sent_and_named():
     ha, asked = FakeHA(), []
     t = tool(ha, fetch=lambda url: asked.append(url) or JPEG)
-    out = run(t, url=LINK, name="beach day!!")
+    out = run(t, name="beach day!!")
     digest = __import__("hashlib").sha256(JPEG).hexdigest()[:8]
-    assert out.startswith(f"ON THE PLANNER: '2026-12-08 141503 beach day {digest}.jpg'")
+    assert out.startswith("ON THE PLANNER: the newest photo sent to you here, at ")
+    assert f"as '2026-12-08 141503 beach day {digest}.jpg'" in out
     assert asked == [LINK], "the link exactly as sent, signature kept"
     up = ha.uploads[0]
     assert up["media_content_id"] == (None, ALBUM.encode()) and ha.auth == ["Bearer house-token"]
@@ -91,7 +92,7 @@ def test_a_telegram_photo_in_this_message_goes_up_without_a_link():
     t = tool(ha, fetch=lambda url: pytest.fail("no fetch for a Telegram photo"))
     out = with_turn_images([("image/png", PNG)], run, t, runtime=rt(HumanMessage(content="[a photo] for the planner")))
     digest = __import__("hashlib").sha256(PNG).hexdigest()[:8]
-    assert out.startswith(f"ON THE PLANNER: '2026-12-08 141503 {digest}.png'") and ha.uploads[0]["file"] == (f"2026-12-08 141503 {digest}.png", PNG)
+    assert out.startswith(f"ON THE PLANNER: the photo in this message, as '2026-12-08 141503 {digest}.png'") and ha.uploads[0]["file"] == (f"2026-12-08 141503 {digest}.png", PNG)
 
 
 @pytest.mark.parametrize("url", [
@@ -100,34 +101,79 @@ def test_a_telegram_photo_in_this_message_goes_up_without_a_link():
     "https://cdn.discordapp.com/attachments/1/2/clip.mp4?ex=1",          # a video
     "https://cdn.discordapp.com.evil.example/attachments/1/2/beach.jpg",
 ])
-def test_only_a_photo_sent_on_discord_is_fetched(url):
+def test_only_a_photo_sent_on_discord_is_ever_picked(url):
     ha = FakeHA()
     t = tool(ha, fetch=lambda u: pytest.fail("must not fetch " + u))
-    note_sent_photos("t", f"look {url}")
-    out = run(t, url=url)
-    assert out.startswith("NOT DONE:") and not ha.uploads
+    note_sent_photos("web", f"look {url}")
+    out = run(t, runtime=rt(HumanMessage(content=f"put that on the planner {url}"), thread="web"))
+    assert out.startswith("NOT DONE: no one has sent you a photo") and not ha.uploads
 
 
 def test_nothing_to_put_up_is_said():
     ha = FakeHA()
     assert TURN_IMAGES.get() == ()
-    out = run(tool(ha), runtime=rt(HumanMessage(content="put it on the planner")))
-    assert out.startswith("NOT DONE: there's no photo") and not ha.uploads
+    out = run(tool(ha), runtime=rt(HumanMessage(content="put it on the planner"), thread="nobody"))
+    assert out.startswith("NOT DONE: no one has sent you a photo") and not ha.uploads
+
+
+def test_she_never_passes_a_link_the_tool_picks_the_photo():
+    """12/08 19:35: her prompt shows a sent photo as a marker, never its link, so asking her for the link made her
+    invent one. The tool takes no link at all."""
+    t = tool(FakeHA())
+    assert set(t.args) == {"name"}
+    seen = inline_current_images([HumanMessage(content=f"put this on the planner {LINK}")], fetch=lambda u: ("image/jpeg", JPEG))
+    assert LINK not in str(seen[-1].content), "what she sees carries no link to pass"
+
+
+def test_a_photo_sent_in_an_earlier_message_goes_up_when_asked_after():
+    """His 12/08 19:34-19:45: the photo, then "could you put that on the hallway planner?" with no photo, worked never."""
+    ha, asked = FakeHA(), []
+    note_sent_photos("p", f"{LINK}")
+    out = run(tool(ha, fetch=lambda u: asked.append(u) or JPEG),
+              runtime=rt(HumanMessage(content="[image attached]"), AIMessage(content="what a cat"),
+                         HumanMessage(content="could you put that on the hallway planner?"), thread="p"))
+    assert out.startswith("ON THE PLANNER: the newest photo sent to you here") and asked == [LINK]
+
+
+def test_the_newest_photo_is_the_one_and_a_photo_sent_again_becomes_the_newest(monkeypatch):
+    first, second, third = (LINK.replace("beach", w) for w in ("first", "second", "third"))
+    clock = iter([100.0, 200.0, 300.0])
+    monkeypatch.setattr(images.time, "time", lambda: next(clock, 400.0))
+    note_sent_photos("n", f"two at once {first} {second}")
+    assert latest_sent("n")[0] == second, "the last one in a message that carried several"
+    note_sent_photos("n", f"and {third}")
+    note_sent_photos("n", f"this one again {first}")
+    assert latest_sent("n")[0] == first
+
+
+def test_an_expired_photo_is_skipped_for_the_newest_one_still_good(monkeypatch):
+    old, new = LINK.replace("beach", "old"), LINK.replace("beach", "new")
+    monkeypatch.setattr(images, "_expiry_of", lambda link: 4102444800.0 if "old" in link else 1000.0)
+    note_sent_photos("x", f"{old}")
+    note_sent_photos("x", f"{new}")
+    assert latest_sent("x")[0] == old, "the newer one expired; the older one is still good"
+
+
+def test_a_telegram_photo_in_this_message_comes_before_an_earlier_discord_one():
+    ha = FakeHA()
+    t = tool(ha, fetch=lambda url: pytest.fail("the photo in this message is the one"))
+    out = with_turn_images([("image/png", PNG)], run, t, runtime=rt(HumanMessage(content="[a photo] this one")))
+    assert out.startswith("ON THE PLANNER: the photo in this message") and ha.uploads[0]["file"][1] == PNG
 
 
 def test_a_photo_that_did_not_load_or_is_not_a_photo_is_said():
     ha = FakeHA()
-    assert run(tool(ha, fetch=lambda u: None), url=LINK).startswith("NOT DONE: the photo didn't load")
-    assert run(tool(ha, fetch=lambda u: b"not a picture at all"), url=LINK).startswith("NOT DONE: that file isn't a photo")
+    assert run(tool(ha, fetch=lambda u: None)).startswith("NOT DONE: the photo didn't load")
+    assert run(tool(ha, fetch=lambda u: b"not a picture at all")).startswith("NOT DONE: that file isn't a photo")
     assert not ha.uploads
 
 
 def test_home_assistant_refusing_or_unreachable_is_never_on_the_planner():
     refused = FakeHA(status=401)
-    out = run(tool(refused), url=LINK)
+    out = run(tool(refused))
     assert out.startswith("NOT DONE: Home Assistant refused it (HTTP 401: not allowed)") and len(refused.uploads) == 1
     down = FakeHA(down=True)
-    assert run(tool(down), url=LINK).startswith("NOT DONE: Home Assistant couldn't be reached")
+    assert run(tool(down)).startswith("NOT DONE: Home Assistant couldn't be reached")
 
 
 def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
@@ -137,7 +183,7 @@ def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
     # Codex fridge r1 #1: the same second, the same words, two different photos: two names, neither replaces the other
     ha = FakeHA()
     t1, t2 = tool(ha, fetch=lambda u: JPEG), tool(ha, fetch=lambda u: JPEG + b"another photo")
-    a, b = run(t1, url=LINK), run(t2, url=LINK)
+    a, b = run(t1), run(t2)
     assert a.startswith("ON THE PLANNER") and b.startswith("ON THE PLANNER")
     assert ha.uploads[0]["file"][0] != ha.uploads[1]["file"][0]
 
@@ -150,7 +196,7 @@ def test_long_words_are_kept_whole_until_a_file_name_cannot_hold_them_and_then_i
     name, short, _ = file_name(words, NOW, "jpg", "abcd1234")
     assert short and len(name.encode()) <= NAME_MAX and name.endswith(" abcd1234.jpg") and "birthday birthday" in name
     ha = FakeHA()
-    out = run(tool(ha), url=LINK, name=words)
+    out = run(tool(ha), name=words)
     assert out.startswith("ON THE PLANNER") and "(the words were shortened to fit a file name)" in out
 
 
@@ -160,11 +206,11 @@ def test_a_link_nobody_sent_is_never_fetched():
     ha = FakeHA()
     t = tool(ha, fetch=lambda u: pytest.fail("must not fetch " + u))
     other = LINK.replace("beach", "sunset")
-    for runtime, link in ((rt(AIMessage(content=f"here it is {other}"), ToolMessage(content=f"page {other}", tool_call_id="x"),
-                                 HumanMessage(content=f"[Kael's note] {other}")), other),
-                          (rt(thread="another"), LINK)):
-        out = run(t, runtime=runtime, url=link)
-        assert out.startswith("NOT DONE: that photo link wasn't sent to you") and not ha.uploads
+    for runtime in (rt(AIMessage(content=f"here it is {other}"), ToolMessage(content=f"page {other}", tool_call_id="x"),
+                       HumanMessage(content=f"[Kael's note] {other}"), thread="quiet"),
+                    rt(thread="another")):
+        out = run(t, runtime=runtime)
+        assert out.startswith("NOT DONE: no one has sent you a photo") and not ha.uploads
 
 
 def test_only_a_persons_turn_records_a_link_and_it_lasts_until_its_own_expiry(monkeypatch):
@@ -182,8 +228,10 @@ def test_a_link_that_is_not_a_url_is_said_never_raised():
     """Codex fridge r1 #3: a CDN-shaped link with a NUL in it."""
     ha = FakeHA()
     bad = LINK.replace("beach", "be\x00ach")
-    note_sent_photos("t", bad)
-    out = run(tool(ha, fetch=lambda u: pytest.fail("no fetch")), url=bad)
+    note_sent_photos("nul", bad)
+    from aerys_v2.tools.planner_photos import fetch_sent_photo
+    assert fetch_sent_photo(bad) is None
+    out = run(tool(ha, fetch=fetch_sent_photo), runtime=rt(thread="nul"))
     assert out.startswith("NOT DONE:") and not ha.uploads
 
 
@@ -195,6 +243,44 @@ def test_letters_in_any_script_are_kept_and_anything_left_out_is_said():
     long_name, short, _ = file_name("海边" * 60, NOW, "jpg", "abcd1234")
     assert short and len(long_name.encode()) <= NAME_MAX and long_name.encode().decode("utf-8") == long_name
     ha = FakeHA()
-    out = run(tool(ha), url=LINK, name="Café / Montréal!")
+    out = run(tool(ha), name="Café / Montréal!")
     assert "Café  Montréal" not in out and "Café Montréal" in out and "(some characters a file name can't hold were left out)" in out
-    assert "left out" not in run(tool(FakeHA()), url=LINK, name="Café Montréal")
+    assert "left out" not in run(tool(FakeHA()), name="Café Montréal")
+
+
+def test_through_ask_a_photo_sent_first_goes_up_when_asked_after():
+    """The real door, not a hand-made record: ask() records the photo a person sent, and the action route hands the tool
+    the same thread, so "put that on the planner" a message later finds it (his 12/08 19:34-19:36, in this shape)."""
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from aerys_v2.factory import build_graph
+    from aerys_v2.router import RouteDecision
+    from aerys_v2.service import ask
+
+    ha, asked = FakeHA(), []
+    t = tool(ha, fetch=lambda u: asked.append(u) or JPEG)
+
+    class ToolRunningActionGraph:                    # runs the real tool with the config ask() hands the action route
+        def __init__(self):
+            self.said = []
+
+        def invoke(self, inp, config):
+            words = inp["messages"][-1].content
+            if "planner" not in str(words):
+                return {"messages": [AIMessage(content="what a lovely photo")]}
+            out = t.func(runtime=ToolRuntime(state=inp, context=None, stream_writer=lambda *_: None, store=None,
+                                             config=config, tool_call_id="c1"))
+            self.said.append(out)
+            return {"messages": [AIMessage(content=out)]}
+
+    graph = build_graph(GenericFakeChatModel(messages=iter([AIMessage(content="never spoken")] * 4)), soul="s")
+    action = ToolRunningActionGraph()
+    route = lambda _text: RouteDecision(route="action", ack="")
+    who = {"user_id": "person-1", "display_name": "Chris"}
+    photo = LINK.replace("beach", "tree")
+    import contextvars                               # ask() sets its turn's context vars: keep them out of other tests
+    turn = contextvars.copy_context()
+    turn.run(ask, graph, photo, identity=who, thread_id="person:p1", router=route, action_graph=action)
+    turn.run(ask, graph, "could you put that on the hallway planner?", identity=who, thread_id="person:p1",
+             router=route, action_graph=action)
+    assert action.said and action.said[0].startswith("ON THE PLANNER: the newest photo sent to you here"), action.said
+    assert asked == [photo] and len(ha.uploads) == 1

@@ -122,7 +122,7 @@ def with_turn_images(images, fn, *args, **kwargs):
 #: only by service.ask, the one door a person's turn comes in by; each link is kept until its own signed expiry (its
 #: "ex" parameter, Discord's), so nothing here is a count or a size of ours. A restart forgets them: "send it again".
 _SENT_LOCK = threading.Lock()
-_SENT: dict[str, dict[str, float]] = {}
+_SENT: dict[str, dict[str, tuple[float, float]]] = {}      # thread -> link -> (its expiry, when it was sent), oldest first
 
 
 def _expiry_of(link: str) -> float:
@@ -135,23 +135,36 @@ def _expiry_of(link: str) -> float:
 
 
 def note_sent_photos(thread_id: str, text: str) -> None:
-    """A person's turn on THREAD_ID said TEXT: keep the Discord photo links in it."""
+    """A person's turn on THREAD_ID said TEXT: keep the Discord photo links in it (a link sent again becomes the newest)."""
     links = IMAGE_URL_RE.findall(text or "")
     now = time.time()
     with _SENT_LOCK:
-        for tid in [t for t, kept in _SENT.items() if not any(exp > now for exp in kept.values())]:
+        for tid in [t for t, kept in _SENT.items() if not any(exp > now for exp, _ in kept.values())]:
             del _SENT[tid]
         if links:
             kept = _SENT.setdefault(thread_id, {})
             for link in links:
-                kept[link] = _expiry_of(link)
+                kept.pop(link, None)
+                kept[link] = (_expiry_of(link), now)
 
 
 def was_sent(thread_id: str, link: str) -> bool:
     """Did a person send LINK on THREAD_ID (and has it not expired)?"""
     with _SENT_LOCK:
-        exp = _SENT.get(thread_id, {}).get(link)
-    return exp is not None and exp > time.time()
+        got = _SENT.get(thread_id, {}).get(link)
+    return got is not None and got[0] > time.time()
+
+
+def latest_sent(thread_id: str) -> tuple[str, float] | None:
+    """#292 (his 12/08 19:45): the newest Discord photo a person sent on THREAD_ID that hasn't expired, as (link, when it
+    was sent), or None. Her prompt never shows her a photo's link (it reads "[image attached]"), so a tool that needs a
+    sent photo takes it from here, never from her: the last one in a message that carried several is the newest."""
+    now = time.time()
+    with _SENT_LOCK:
+        for link, (exp, sent_at) in reversed(list(_SENT.get(thread_id, {}).items())):
+            if exp > now:
+                return link, sent_at
+    return None
 
 
 UNSEEN = "[an image was attached, but this model can't see it]"
