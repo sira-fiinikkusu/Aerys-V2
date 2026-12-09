@@ -150,6 +150,10 @@ def test_media_overlay_names_the_real_tools_and_url_sanctity():
     # #311: a sent photo is never a link she can see: the overlay names the markers she does see and the empty url
     from aerys_v2.images import ATTACHED, EARLIER
     assert ATTACHED.lower() in lowered and EARLIER.lower() in lowered and "url empty" in lowered
+    # his 12/09 12:37 "its worth updating the prompt to be honest about what she has": photos in the current message
+    # are attached to her turn (since 9/28), so the overlay never claims she can't see; the honesty core stays
+    assert "zero ability" not in lowered and "you see them yourself" in lowered
+    assert "never describe media you did not actually see, read or watch" in lowered
 
 
 # ---- ask() tier plumbing: the chat node answers on the tier's model ---------------

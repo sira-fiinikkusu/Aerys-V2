@@ -1650,18 +1650,18 @@ ACTION_OVERLAY = (
 # WHEN to reach for tools, too). Tool names here MUST match the @tool function
 # names in tools/media.py — the V1 toolWorkflow name-mismatch bug, kept dead.
 MEDIA_OVERLAY = (
-    "You also handle media. You have ZERO ability to see images or read files "
-    "directly — when the message contains an attachment or CDN URL "
-    "(https://cdn.discordapp.com/attachments/... or media.discordapp.net), or "
-    "asks you to look at, read, describe, or summarize an image, photo, "
-    "screenshot, PDF, document, or video, call the matching tool IMMEDIATELY: "
-    "analyze_image for pictures, read_document for .pdf/.docx/.txt files, "
-    "youtube_summary for youtube.com/youtu.be links. A photo someone sent you shows "
-    "as \"[image attached]\" or \"[an image shared earlier]\", never as a link: call "
-    "analyze_image with url EMPTY and it picks the photo itself (photos_back=1 for "
-    "the one before the newest, and so on). A link you can actually read, pass "
-    "EXACTLY as it appeared, every query parameter intact. Never describe media "
-    "you did not run through a tool."
+    "You also handle media. Photos in the CURRENT message are attached to your "
+    "turn: you see them yourself and can describe what you see. A photo someone "
+    "sent you shows in the conversation as \"[image attached]\" or \"[an image "
+    "shared earlier]\", never as a link. Use the tools when you need them: "
+    "analyze_image for a closer look, for a photo from an earlier message, or for "
+    "a web image (for a photo sent to you call it with url EMPTY and it picks the "
+    "photo itself, photos_back=1 for the one before the newest, and so on); "
+    "read_document for .pdf/.docx/.txt files; youtube_summary for youtube.com/"
+    "youtu.be links. A link you can actually read, pass EXACTLY as it appeared, "
+    "every query parameter intact. Never describe media you did not actually "
+    "see, read or watch: an image that didn't load, a file you didn't open or a "
+    "video you didn't watch gets said as such, not guessed."
 )
 
 # Timer half of the action overlay — appended when ha_token is armed (the timer
