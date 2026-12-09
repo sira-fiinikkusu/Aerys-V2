@@ -374,3 +374,23 @@ def test_recording_and_picking_are_one_step(monkeypatch):
     assert b_ran, "B ran"
     assert picked and picked[0] == photo_a, picked
     assert latest_sent("both")[0] == photo_b, "B is recorded once A's step is done"
+
+
+def test_an_earlier_photo_goes_up_only_within_ten_minutes(monkeypatch):
+    """Chris 12/08 20:30: "maybe a recency limit? like the last 5-10 minutes?" A forgotten attachment must not put an
+    older photo on the hallway wall; one sent nine minutes ago still goes up."""
+    from aerys_v2.tools import planner_photos
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr(images.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(planner_photos.time, "time", lambda: clock["now"])
+    note_sent_photos("w", f"{LINK}")
+    ha = FakeHA()
+    clock["now"] += 11 * 60
+    out = run(tool(ha), runtime=rt(HumanMessage(content="put that on the planner"), thread="w"))
+    assert out.startswith("NOT DONE: the newest photo sent to you here is from") and "more than ten minutes" in out
+    assert not ha.uploads
+    clock["now"] -= 2 * 60                          # nine minutes after it was sent
+    assert run(tool(ha), runtime=rt(thread="w")).startswith("ON THE PLANNER") and len(ha.uploads) == 1
+    # a photo in the message she is answering is never too old
+    clock["now"] += 60 * 60
+    assert with_turn_images([("image/png", PNG)], run, tool(ha), runtime=rt(thread="w")).startswith("ON THE PLANNER")

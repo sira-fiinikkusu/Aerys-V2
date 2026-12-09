@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -45,6 +46,10 @@ FETCH_TIMEOUT_S = 30.0
 UPLOAD_TIMEOUT_S = 60.0
 HOUSE = ZoneInfo("America/New_York")
 NAME_MAX = 255                   # the file system's own limit on one file name, in bytes
+# Chris 12/08 20:30 ("maybe a recency limit? like the last 5-10 minutes?"): a photo from an earlier message goes up only
+# if it was sent in the last ten minutes, so a forgotten attachment never puts an older (or private) photo on the
+# shared hallway wall. His limit; one number to change.
+RECENT_S = 10 * 60
 
 
 def fetch_sent_photo(url: str) -> bytes | None:
@@ -96,7 +101,8 @@ def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: h
         note, sticky_note, which shows words, not photos.)
 
         The photo is picked for you: the one in the message you are answering, otherwise the newest photo someone sent
-        you in this conversation. The answer says when that photo was sent, so you can tell them which one went up.
+        you in this conversation in the last ten minutes. The answer says when that photo was sent, so you can tell them
+        which one went up.
 
         name: a few words for the photo (they become its file name), e.g. "beach day". Optional.
 
@@ -112,6 +118,10 @@ def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: h
                 return ("NOT DONE: no one has sent you a photo in this conversation that can still be loaded (a "
                         "photo's link lasts about a day, and a restart of mine forgets them). Ask them to send it again.")
             link, sent_at = got
+            if time.time() - sent_at > RECENT_S:
+                when = datetime.fromtimestamp(sent_at, HOUSE).strftime("%-I:%M %p")
+                return (f"NOT DONE: the newest photo sent to you here is from {when}, more than ten minutes ago, so it "
+                        "isn't put up on its own. Ask them to send the photo they mean again.")
             if not IMAGE_URL_RE.fullmatch(link):                     # only ever a Discord CDN photo (Codex fridge r1 #2)
                 return "NOT DONE: the newest photo sent here isn't one I can load from Discord. Ask them to send it again."
             data = fetch(link)
