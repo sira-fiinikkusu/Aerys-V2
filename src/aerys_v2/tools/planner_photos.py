@@ -12,7 +12,7 @@ The photo is one that was SENT to her, and the tool picks it, never her (his 12/
 pass a link: her prompt shows a Discord photo as "[image attached]", never its link, so a link parameter could only be
 invented). It is the photo in the message she is answering when there is one (a Telegram photo, whose bytes the gateway
 hands this turn's tools), otherwise the newest Discord photo a person sent on this thread, in this message or an
-earlier one (recorded where a person's turn comes in, images.note_sent_photos; Codex fridge r1 #2: a CDN-shaped link
+earlier one, as it stood when this turn entered (images.TURN_SENT_PHOTO; recorded where a person's turn comes in, images.note_sent_photos; Codex fridge r1 #2: a CDN-shaped link
 that reached her any other way, a web page, a tool's answer, a note, a wake's seed, is never recorded, so never
 fetched), fetched from Discord's CDN only, the way her eyes fetch. It goes up exactly as sent, as a photo dropped in the folder
 does (the wall's browser turns it upright from its own EXIF); it must be a PNG, JPEG, GIF or WebP by its first bytes.
@@ -35,7 +35,7 @@ import httpx
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
 
-from aerys_v2.images import IMAGE_URL_RE, TURN_IMAGES, latest_sent, media_type_of
+from aerys_v2.images import IMAGE_URL_RE, TURN_IMAGES, TURN_SENT_PHOTO, media_type_of
 
 EXTENSION = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
 
@@ -107,8 +107,7 @@ def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: h
         if sent:
             data, which = sent[0], "the photo in this message"
         else:
-            thread = ((getattr(runtime, "config", None) or {}).get("configurable") or {}).get("thread_id") or ""
-            got = latest_sent(thread)
+            got = TURN_SENT_PHOTO.get()                              # fixed when this turn entered (Codex r1 of fce0ad8)
             if got is None:
                 return ("NOT DONE: no one has sent you a photo in this conversation that can still be loaded (a "
                         "photo's link lasts about a day, and a restart of mine forgets them). Ask them to send it again.")

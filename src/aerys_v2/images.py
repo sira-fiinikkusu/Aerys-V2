@@ -155,6 +155,11 @@ def was_sent(thread_id: str, link: str) -> bool:
     return got is not None and got[0] > time.time()
 
 
+#: #292 Codex r1 (fce0ad8): the photo THIS turn may put up, fixed when the turn enters (inside its thread's lock), so a
+#: message still waiting its turn can never swap in its own photo. Unset outside a person's turn: no photo.
+TURN_SENT_PHOTO: ContextVar[tuple | None] = ContextVar("aerys_turn_sent_photo", default=None)
+
+
 def latest_sent(thread_id: str) -> tuple[str, float] | None:
     """#292 (his 12/08 19:45): the newest Discord photo a person sent on THREAD_ID that hasn't expired, as (link, when it
     was sent), or None. Her prompt never shows her a photo's link (it reads "[image attached]"), so a tool that needs a

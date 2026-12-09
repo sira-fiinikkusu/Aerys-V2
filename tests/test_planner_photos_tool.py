@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt import ToolRuntime
 
 from aerys_v2 import images
-from aerys_v2.images import TURN_IMAGES, inline_current_images, latest_sent, note_sent_photos, was_sent, with_turn_images
+from aerys_v2.images import TURN_IMAGES, TURN_SENT_PHOTO, inline_current_images, latest_sent, note_sent_photos, was_sent, with_turn_images
 from aerys_v2.tools.planner_photos import NAME_MAX, build_planner_photo_tool, file_name
 
 ALBUM = "media-source://media_source/local/hallway_photos"
@@ -65,7 +65,12 @@ SENT = rt(HumanMessage(content=f"put this on the planner {LINK}"))
 
 
 def run(t, runtime=SENT, **args):
-    return t.func(runtime=runtime, **args)
+    """The tool as a turn runs it: ask() fixes the turn's photo as the turn enters (TURN_SENT_PHOTO)."""
+    token = TURN_SENT_PHOTO.set(latest_sent(runtime.config["configurable"]["thread_id"]))
+    try:
+        return t.func(runtime=runtime, **args)
+    finally:
+        TURN_SENT_PHOTO.reset(token)
 
 
 def tool(ha, fetch=lambda url: JPEG):
@@ -284,3 +289,50 @@ def test_through_ask_a_photo_sent_first_goes_up_when_asked_after():
              router=route, action_graph=action)
     assert action.said and action.said[0].startswith("ON THE PLANNER: the newest photo sent to you here"), action.said
     assert asked == [photo] and len(ha.uploads) == 1
+
+
+def test_a_message_waiting_behind_the_turn_never_swaps_in_its_photo():
+    """Codex r1 of fce0ad8: turn A ("put this on the planner" + photo A) is running when message B (photo B) arrives
+    and waits for the thread. A puts up photo A, never B's; then B's own turn puts up B."""
+    import contextvars
+    import threading
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from aerys_v2.factory import build_graph
+    from aerys_v2.router import RouteDecision
+    from aerys_v2.service import ask
+
+    ha, asked = FakeHA(), []
+    t = tool(ha, fetch=lambda u: asked.append(u) or JPEG)
+    a_running, b_waiting = threading.Event(), threading.Event()
+
+    class SlowActionGraph:
+        def invoke(self, inp, config):
+            if "first" in str(inp["messages"][-1].content):
+                a_running.set()
+                assert b_waiting.wait(5)
+                time_for_b = __import__("time")
+                time_for_b.sleep(0.3)                # B is now inside ask(), held at the thread's lock
+            out = t.func(runtime=ToolRuntime(state=inp, context=None, stream_writer=lambda *_: None, store=None,
+                                             config=config, tool_call_id="c1"))
+            return {"messages": [AIMessage(content=out)]}
+
+    graph = build_graph(GenericFakeChatModel(messages=iter([AIMessage(content="never spoken")] * 4)), soul="s")
+    action, route = SlowActionGraph(), (lambda _text: RouteDecision(route="action", ack=""))
+    who = {"user_id": "person-1", "display_name": "Chris"}
+    photo_a, photo_b = LINK.replace("beach", "photoa"), LINK.replace("beach", "photob")
+    outs = {}
+
+    def turn(key, text):
+        outs[key] = contextvars.copy_context().run(ask, graph, text, identity=who, thread_id="person:race",
+                                                   router=route, action_graph=action)
+
+    first = threading.Thread(target=turn, args=("a", f"first: put this on the planner {photo_a}"))
+    first.start()
+    assert a_running.wait(5)
+    second = threading.Thread(target=turn, args=("b", f"and this one on the planner {photo_b}"))
+    second.start()
+    b_waiting.set()
+    first.join(10); second.join(10)
+    # (the stub's reply carries no tool receipt, so her honesty retry may run each turn's tool twice: order is the point)
+    assert asked and set(asked) == {photo_a, photo_b}, asked
+    assert asked == sorted(asked, key=lambda u: u == photo_b), "A's turn put up only A, before B's turn began: %s" % asked
