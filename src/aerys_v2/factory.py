@@ -2777,13 +2777,13 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             )
 
         if settings.ha_fridge_album.strip():
-            # THE FRIDGE (#292, owner 12/07 20:43): a photo sent to her goes up on the hallway planner's photo spot,
+            # THE HALLWAY PLANNER'S PHOTOS (#292, owner 12/07 20:43; "fridge" until his 12/08 18:42): a photo sent to her goes up on the hallway planner's photo spot,
             # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
             # the rest of the house is.
-            from aerys_v2.tools.fridge import build_fridge_tool
+            from aerys_v2.tools.planner_photos import build_planner_photo_tool
 
             tools.append(
-                build_fridge_tool(
+                build_planner_photo_tool(
                     base_url=settings.ha_base_url,
                     token=settings.ha_token.get_secret_value(),
                     album=settings.ha_fridge_album.strip(),

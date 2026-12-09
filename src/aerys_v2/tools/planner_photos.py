@@ -1,10 +1,11 @@
-"""put_on_fridge: a photo someone sends her goes up on the hallway planner (#292).
+"""put_on_planner: a photo someone sends her goes up on the hallway planner (#292; named put_on_fridge until his 12/08
+18:42 "the planner is in the hallway, not the fridge": "the fridge" is the e-ink sticky note's surface, sticky_note).
 
 Owner 12/07 20:43: "sending them to Aerys to upload them is neat, but also dropping them into the NAS ... would allow
 bulk additions and allow for me to clean the folder out as needed" (the household contributes both ways).
 
-The planner's photo spot shows the NAS folder "Fridge Photos", which Home Assistant mounts as media
-(media-source://media_source/local/fridge_photos). She puts a photo there through Home Assistant's own media upload
+The planner's photo spot shows the NAS folder "Hallway Photos", which Home Assistant mounts as media
+(media-source://media_source/local/hallway_photos). She puts a photo there through Home Assistant's own media upload
 (POST /api/media_source/local_source/upload with the house token she already has), so nothing new reaches her body.
 
 The photo is one that was SENT to her: a Discord image link a person sent on this thread (recorded where a person's
@@ -16,7 +17,7 @@ Its file name is the date and time, the words given for it, and the photo's own 
 two different photos never share a name, so one never replaces another; the same photo twice lands on the same name).
 
 Open to the household as the rest of the house is (wired beside the dinners tool). Honest by construction: ON THE
-FRIDGE only after Home Assistant accepted the file; anything else is NOT DONE with the reason. Never raises.
+PLANNER only after Home Assistant accepted the file; anything else is NOT DONE with the reason. Never raises.
 """
 from __future__ import annotations
 
@@ -50,10 +51,10 @@ def fetch_sent_photo(url: str) -> bytes | None:
         with httpx.Client(timeout=FETCH_TIMEOUT_S, follow_redirects=False) as client:
             r = client.get(url, headers={"User-Agent": "Mozilla/5.0 (aerys)"})
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
-        log.warning("fridge: the photo could not be fetched (%s)", type(exc).__name__)
+        log.warning("planner photos: the photo could not be fetched (%s)", type(exc).__name__)
         return None
     if r.status_code != 200:
-        log.warning("fridge: the photo fetch answered HTTP %s", r.status_code)
+        log.warning("planner photos: the photo fetch answered HTTP %s", r.status_code)
         return None
     return r.content
 
@@ -76,41 +77,41 @@ def file_name(words: str, now: datetime, ext: str, digest: str) -> tuple[str, bo
     return head + (f" {clean}" if clean else "") + tail, shortened, altered
 
 
-def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Client | None = None,
+def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: httpx.Client | None = None,
                       fetch: Callable[[str], bytes | None] = fetch_sent_photo, now_fn: Callable[[], datetime] | None = None):
-    """Close over Home Assistant's address, the house token and the album; return put_on_fridge."""
+    """Close over Home Assistant's address, the house token and the album; return put_on_planner."""
     upload_url = f"{base_url.rstrip('/')}/api/media_source/local_source/upload"
     headers = {"Authorization": f"Bearer {token}"}
     http = client or httpx.Client(timeout=UPLOAD_TIMEOUT_S)
     now = now_fn or (lambda: datetime.now(HOUSE))
 
     @tool
-    def put_on_fridge(runtime: ToolRuntime, url: str = "", name: str = "") -> str:
-        """Put a photo someone sent you on the hallway planner's photo spot (the "fridge"): it joins the pictures the
-        wall shows, one every few minutes. Use it when the sender asks you to put a photo on the fridge, the wall or
-        the planner.
+    def put_on_planner(runtime: ToolRuntime, url: str = "", name: str = "") -> str:
+        """Put a photo someone sent you on the hallway planner's photo spot: it joins the pictures the planner shows,
+        one every few minutes. Use it when the sender asks you to put a photo on the planner, in the hallway, or on the
+        wall. (Not "the fridge": that is the e-ink sticky note, sticky_note, which shows words, not photos.)
 
         url: the Discord image link from their message EXACTLY as it appeared (every query parameter kept). Leave it
         empty for a photo sent on Telegram: the photo in the message you are answering is used.
         name: a few words for the photo (they become its file name), e.g. "beach day". Optional.
 
-        Returns ON THE FRIDGE with the file's name, or NOT DONE with the reason. Say what it says; never say a photo
-        is on the fridge unless it says ON THE FRIDGE.
+        Returns ON THE PLANNER with the file's name, or NOT DONE with the reason. Say what it says; never say a photo
+        is on the planner unless it says ON THE PLANNER.
         """
         link = (url or "").strip()
         if link:
             try:
                 httpx.URL(link)
             except httpx.InvalidURL as exc:                          # Codex fridge r1 #3: said, never raised
-                log.warning("fridge: a link that can't be read as a URL (%s)", type(exc).__name__)
+                log.warning("planner photos: a link that can't be read as a URL (%s)", type(exc).__name__)
                 return "NOT DONE: that link can't be read as a URL. Ask them to send the photo again."
             if not IMAGE_URL_RE.fullmatch(link):
                 return ("NOT DONE: that isn't a photo sent on Discord (a cdn.discordapp.com image attachment). Only "
-                        "photos sent to you can go on the fridge; ask them to send it as an attachment.")
+                        "photos sent to you can go on the planner; ask them to send it as an attachment.")
             thread = ((getattr(runtime, "config", None) or {}).get("configurable") or {}).get("thread_id") or ""
             if not was_sent(thread, link):
                 return ("NOT DONE: that photo link wasn't sent to you by anyone in this conversation (or it has expired). "
-                        "Only a photo someone sent you goes on the fridge: ask them to send it again.")
+                        "Only a photo someone sent you goes on the planner: ask them to send it again.")
             data = fetch(link)
             if data is None:
                 return "NOT DONE: the photo didn't load from Discord (the link may have expired). Ask them to send it again."
@@ -128,17 +129,17 @@ def build_fridge_tool(*, base_url: str, token: str, album: str, client: httpx.Cl
             r = http.post(upload_url, headers=headers, data={"media_content_id": album},
                           files={"file": (name_on_disk, data, kind)})
         except httpx.HTTPError as exc:
-            log.warning("fridge: the upload did not reach Home Assistant (%s)", type(exc).__name__)
+            log.warning("planner photos: the upload did not reach Home Assistant (%s)", type(exc).__name__)
             return "NOT DONE: Home Assistant couldn't be reached to store it. Try again in a bit."
         if r.status_code != 200:
             said = (r.text or "").strip()[:200]
-            log.warning("fridge: Home Assistant refused the upload: HTTP %s %s", r.status_code, said)
+            log.warning("planner photos: Home Assistant refused the upload: HTTP %s %s", r.status_code, said)
             return f"NOT DONE: Home Assistant refused it (HTTP {r.status_code}{': ' + said if said else ''})."
-        log.info("fridge: a photo went up (%d bytes, %s)", len(data), kind)
+        log.info("planner photos: a photo went up (%d bytes, %s)", len(data), kind)
         notes = (["some characters a file name can't hold were left out"] if altered else []) + (
             ["the words were shortened to fit a file name"] if shortened else [])
         note = f" ({'; '.join(notes)})" if notes else ""
-        return (f"ON THE FRIDGE: '{name_on_disk}' is in the Fridge Photos folder{note}; the wall shows it within about "
-                "ten minutes.")
+        return (f"ON THE PLANNER: '{name_on_disk}' is in the Hallway Photos folder{note}; the hallway planner shows it "
+                "within about ten minutes.")
 
-    return put_on_fridge
+    return put_on_planner

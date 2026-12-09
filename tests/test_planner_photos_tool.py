@@ -1,4 +1,4 @@
-"""put_on_fridge (#292, owner 12/07 20:43): a photo sent to her goes up on the hallway planner's photo spot through
+"""put_on_planner (#292, named put_on_fridge until 12/08 18:42, owner 12/07 20:43): a photo sent to her goes up on the hallway planner's photo spot through
 Home Assistant's own media upload. The fake below is Home Assistant's upload endpoint: it records exactly what landed,
 so every test reads back the file, its name and the folder it was put in."""
 from datetime import datetime
@@ -11,9 +11,9 @@ from langgraph.prebuilt import ToolRuntime
 
 from aerys_v2 import images
 from aerys_v2.images import TURN_IMAGES, note_sent_photos, was_sent, with_turn_images
-from aerys_v2.tools.fridge import NAME_MAX, build_fridge_tool, file_name
+from aerys_v2.tools.planner_photos import NAME_MAX, build_planner_photo_tool, file_name
 
-ALBUM = "media-source://media_source/local/fridge_photos"
+ALBUM = "media-source://media_source/local/hallway_photos"
 NOW = datetime(2026, 12, 8, 14, 15, 3, tzinfo=ZoneInfo("America/New_York"))
 LINK = ("https://cdn.discordapp.com/attachments/1000/2000/beach.jpg"
         "?ex=6756a1b2&is=67555032&hm=0f1e2d3c4b5a69788796a5b4c3d2e1f0")
@@ -52,7 +52,7 @@ def _sent(monkeypatch):
     """Each test starts with nothing sent; LINK was sent on thread 't' (as service.ask records a person's turn)."""
     monkeypatch.setattr(images, "_SENT", {})
     monkeypatch.setattr(images, "_expiry_of", lambda link: 4102444800.0)     # 2100: not expired
-    note_sent_photos("t", f"put this on the fridge {LINK}")
+    note_sent_photos("t", f"put this on the planner {LINK}")
 
 
 def rt(*messages, thread="t"):
@@ -61,7 +61,7 @@ def rt(*messages, thread="t"):
                        config={"configurable": {"thread_id": thread}}, tool_call_id="c1")
 
 
-SENT = rt(HumanMessage(content=f"put this on the fridge {LINK}"))
+SENT = rt(HumanMessage(content=f"put this on the planner {LINK}"))
 
 
 def run(t, runtime=SENT, **args):
@@ -69,7 +69,7 @@ def run(t, runtime=SENT, **args):
 
 
 def tool(ha, fetch=lambda url: JPEG):
-    return build_fridge_tool(base_url="http://ha.local:8123", token="house-token", album=ALBUM,
+    return build_planner_photo_tool(base_url="http://ha.local:8123", token="house-token", album=ALBUM,
                              client=httpx.Client(transport=httpx.MockTransport(ha.handler)), fetch=fetch,
                              now_fn=lambda: NOW)
 
@@ -79,7 +79,7 @@ def test_a_discord_photo_goes_up_exactly_as_sent_and_named():
     t = tool(ha, fetch=lambda url: asked.append(url) or JPEG)
     out = run(t, url=LINK, name="beach day!!")
     digest = __import__("hashlib").sha256(JPEG).hexdigest()[:8]
-    assert out.startswith(f"ON THE FRIDGE: '2026-12-08 141503 beach day {digest}.jpg'")
+    assert out.startswith(f"ON THE PLANNER: '2026-12-08 141503 beach day {digest}.jpg'")
     assert asked == [LINK], "the link exactly as sent, signature kept"
     up = ha.uploads[0]
     assert up["media_content_id"] == (None, ALBUM.encode()) and ha.auth == ["Bearer house-token"]
@@ -89,9 +89,9 @@ def test_a_discord_photo_goes_up_exactly_as_sent_and_named():
 def test_a_telegram_photo_in_this_message_goes_up_without_a_link():
     ha = FakeHA()
     t = tool(ha, fetch=lambda url: pytest.fail("no fetch for a Telegram photo"))
-    out = with_turn_images([("image/png", PNG)], run, t, runtime=rt(HumanMessage(content="[a photo] for the fridge")))
+    out = with_turn_images([("image/png", PNG)], run, t, runtime=rt(HumanMessage(content="[a photo] for the planner")))
     digest = __import__("hashlib").sha256(PNG).hexdigest()[:8]
-    assert out.startswith(f"ON THE FRIDGE: '2026-12-08 141503 {digest}.png'") and ha.uploads[0]["file"] == (f"2026-12-08 141503 {digest}.png", PNG)
+    assert out.startswith(f"ON THE PLANNER: '2026-12-08 141503 {digest}.png'") and ha.uploads[0]["file"] == (f"2026-12-08 141503 {digest}.png", PNG)
 
 
 @pytest.mark.parametrize("url", [
@@ -111,7 +111,7 @@ def test_only_a_photo_sent_on_discord_is_fetched(url):
 def test_nothing_to_put_up_is_said():
     ha = FakeHA()
     assert TURN_IMAGES.get() == ()
-    out = run(tool(ha), runtime=rt(HumanMessage(content="put it on the fridge")))
+    out = run(tool(ha), runtime=rt(HumanMessage(content="put it on the planner")))
     assert out.startswith("NOT DONE: there's no photo") and not ha.uploads
 
 
@@ -122,7 +122,7 @@ def test_a_photo_that_did_not_load_or_is_not_a_photo_is_said():
     assert not ha.uploads
 
 
-def test_home_assistant_refusing_or_unreachable_is_never_on_the_fridge():
+def test_home_assistant_refusing_or_unreachable_is_never_on_the_planner():
     refused = FakeHA(status=401)
     out = run(tool(refused), url=LINK)
     assert out.startswith("NOT DONE: Home Assistant refused it (HTTP 401: not allowed)") and len(refused.uploads) == 1
@@ -138,7 +138,7 @@ def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
     ha = FakeHA()
     t1, t2 = tool(ha, fetch=lambda u: JPEG), tool(ha, fetch=lambda u: JPEG + b"another photo")
     a, b = run(t1, url=LINK), run(t2, url=LINK)
-    assert a.startswith("ON THE FRIDGE") and b.startswith("ON THE FRIDGE")
+    assert a.startswith("ON THE PLANNER") and b.startswith("ON THE PLANNER")
     assert ha.uploads[0]["file"][0] != ha.uploads[1]["file"][0]
 
 
@@ -151,7 +151,7 @@ def test_long_words_are_kept_whole_until_a_file_name_cannot_hold_them_and_then_i
     assert short and len(name.encode()) <= NAME_MAX and name.endswith(" abcd1234.jpg") and "birthday birthday" in name
     ha = FakeHA()
     out = run(tool(ha), url=LINK, name=words)
-    assert out.startswith("ON THE FRIDGE") and "(the words were shortened to fit a file name)" in out
+    assert out.startswith("ON THE PLANNER") and "(the words were shortened to fit a file name)" in out
 
 
 def test_a_link_nobody_sent_is_never_fetched():

@@ -419,8 +419,8 @@ class Settings(BaseSettings):
     # One entity, never a list: no other calendar can be written.
     ha_dinner_calendar: str = ""
     # The hallway planner's photo album as a Home Assistant media folder (#292, owner 12/07 20:43: "sending them to
-    # Aerys to upload them is neat"): put_on_fridge uploads a photo sent to her there, e.g.
-    # "media-source://media_source/local/fridge_photos". Empty = the tool doesn't exist. One folder, never a list.
+    # Aerys to upload them is neat"): put_on_planner uploads a photo sent to her there, e.g.
+    # "media-source://media_source/local/hallway_photos" (the env name keeps "fridge" from before his 12/08 rename). Empty = the tool doesn't exist. One folder, never a list.
     ha_fridge_album: str = ""
     # csv of calendar entities the calendar_events tool may read (gap #27,
     # owner-blessed 2026-08-07). Empty = the tool doesn't exist. An explicit
