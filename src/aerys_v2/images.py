@@ -139,9 +139,10 @@ def note_sent_photos(thread_id: str, text: str) -> None:
     note_and_pick(thread_id, text)
 
 
-def note_and_pick(thread_id: str, text: str) -> tuple[str, float] | None:
+def note_and_pick(thread_id: str, text: str) -> tuple[str, float, bool] | None:
     """note_sent_photos then latest_sent as ONE step under one lock (Codex r2 of 4c06bb0): a turn that went on without
-    its thread's lock (voice) can never record its photo between this turn's record and its pick."""
+    its thread's lock (voice) can never record its photo between this turn's record and its pick. Returns (link, when
+    it was sent, whether it came with TEXT itself), or None."""
     links = IMAGE_URL_RE.findall(text or "")
     now = time.time()
     with _SENT_LOCK:
@@ -154,7 +155,7 @@ def note_and_pick(thread_id: str, text: str) -> tuple[str, float] | None:
                 kept[link] = (_expiry_of(link), now)
         for link, (exp, sent_at) in reversed(list(_SENT.get(thread_id, {}).items())):
             if exp > now:
-                return link, sent_at
+                return link, sent_at, link in links
     return None
 
 
@@ -167,7 +168,7 @@ def was_sent(thread_id: str, link: str) -> bool:
 
 #: #292 Codex r1 (fce0ad8): the photo THIS turn may put up, fixed when the turn enters (inside its thread's lock), so a
 #: message still waiting its turn can never swap in its own photo. Unset outside a person's turn: no photo.
-TURN_SENT_PHOTO: ContextVar[tuple | None] = ContextVar("aerys_turn_sent_photo", default=None)
+TURN_SENT_PHOTO: ContextVar[tuple | None] = ContextVar("aerys_turn_sent_photo", default=None)   # note_and_pick's answer
 
 
 def latest_sent(thread_id: str) -> tuple[str, float] | None:

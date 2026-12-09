@@ -66,7 +66,8 @@ SENT = rt(HumanMessage(content=f"put this on the planner {LINK}"))
 
 def run(t, runtime=SENT, **args):
     """The tool as a turn runs it: ask() fixes the turn's photo as the turn enters (TURN_SENT_PHOTO)."""
-    token = TURN_SENT_PHOTO.set(latest_sent(runtime.config["configurable"]["thread_id"]))
+    got = latest_sent(runtime.config["configurable"]["thread_id"])
+    token = TURN_SENT_PHOTO.set(got and (*got, False))           # as an earlier message's photo
     try:
         return t.func(runtime=runtime, **args)
     finally:
@@ -394,3 +395,22 @@ def test_an_earlier_photo_goes_up_only_within_ten_minutes(monkeypatch):
     # a photo in the message she is answering is never too old
     clock["now"] += 60 * 60
     assert with_turn_images([("image/png", PNG)], run, tool(ha), runtime=rt(thread="w")).startswith("ON THE PLANNER")
+
+
+def test_a_discord_photo_in_this_message_never_ages_even_on_a_slow_turn(monkeypatch):
+    """Codex r4 of c8f79fd: the photo that came with the message she is answering goes up however long the turn took."""
+    from aerys_v2.tools import planner_photos
+    clock = {"now": 2_000_000.0}
+    monkeypatch.setattr(images.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(planner_photos.time, "time", lambda: clock["now"])
+    picked = images.note_and_pick("slow", f"put this on the planner {LINK}")
+    assert picked[2] is True
+    assert images.note_and_pick("slow", "and now?")[2] is False, "a later message without it: an earlier photo"
+    clock["now"] += 11 * 60
+    ha = FakeHA()
+    token = TURN_SENT_PHOTO.set(picked)
+    try:
+        out = tool(ha).func(runtime=rt(thread="slow"))
+    finally:
+        TURN_SENT_PHOTO.reset(token)
+    assert out.startswith("ON THE PLANNER") and len(ha.uploads) == 1

@@ -117,8 +117,8 @@ def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: h
             if got is None:
                 return ("NOT DONE: no one has sent you a photo in this conversation that can still be loaded (a "
                         "photo's link lasts about a day, and a restart of mine forgets them). Ask them to send it again.")
-            link, sent_at = got
-            if time.time() - sent_at > RECENT_S:
+            link, sent_at, in_this_message = got
+            if not in_this_message and time.time() - sent_at > RECENT_S:     # Codex r4: this message's photo never ages
                 when = datetime.fromtimestamp(sent_at, HOUSE).strftime("%-I:%M %p")
                 return (f"NOT DONE: the newest photo sent to you here is from {when}, more than ten minutes ago, so it "
                         "isn't put up on its own. Ask them to send the photo they mean again.")
