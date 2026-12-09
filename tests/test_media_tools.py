@@ -474,3 +474,27 @@ def test_a_web_image_link_she_can_read_still_works_as_before():
 def test_the_tool_takes_no_required_link():
     assert make_vision(FakeOpenRouter()).args["url"].get("default") == ""
     assert "photos_back" in make_vision(FakeOpenRouter()).args
+
+
+def test_photos_back_true_or_false_is_refused_and_a_number_as_text_is_that_number():
+    """#311 Codex r1: pydantic would turn True into 1 (a photo she didn't mean). Refused with a reason; "1" and 1.0
+    are the count she meant."""
+    import pydantic
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    newest, older = SIGNED_IMAGE_URL.replace("png", "jpg"), SIGNED_IMAGE_URL
+    token = _sent((newest, 1765230000.0), (older, 1765229000.0))
+    try:
+        for bad in (True, False):
+            router = FakeOpenRouter()
+            try:
+                make_vision(router).invoke({"photos_back": bad})
+                raised = False
+            except (pydantic.ValidationError, ValueError) as e:
+                raised = "not true/false" in str(e)
+            assert raised and router.requests == [], bad
+        for good in ("1", 1.0):
+            router = FakeOpenRouter(reply="ok")
+            out = make_vision(router).invoke({"photos_back": good})
+            assert "1 before the newest" in out and router.sent_json()["messages"][0]["content"][0]["image_url"]["url"] == older
+    finally:
+        TURN_SENT_PHOTOS.reset(token)

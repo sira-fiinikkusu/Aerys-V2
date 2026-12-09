@@ -12,9 +12,9 @@ always has. Only the prompt for THIS call changes, at the model boundary:
   measured on 9/28), and the URL in the text becomes "[image attached]";
 - earlier human messages: a CDN image URL becomes "[an image shared earlier]" (the
   signed URL has expired by then anyway, and old images stay out of the prompt).
-A fetch that fails becomes a note that the image didn't load, so she can say so or hand
-off to the action path (which reads the stored message, URL intact, with analyze_image)
-instead of guessing.
+A fetch that fails becomes a note that the image didn't load, so she can say so or call
+analyze_image with an EMPTY url: the link never reaches her prompt, so the tool picks the
+photo itself from the ones people sent on the thread (TURN_SENT_PHOTOS, newest first; #311).
 """
 from __future__ import annotations
 

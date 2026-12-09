@@ -31,6 +31,9 @@ from typing import Callable
 import httpx
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from typing import Annotated
+
+from pydantic import BeforeValidator
 from langchain_core.tools import tool
 
 from aerys_v2.channels.media_detect import filename_from_url, find_youtube_id
@@ -93,6 +96,17 @@ def _default_transcript_fetcher(video_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _not_true_or_false(v):
+    """#311 Codex r1: photos_back is a count. A number given as text ("1") or as 1.0 means that count and is kept;
+    true/false would quietly become 1/0 (a photo she didn't mean), so it is refused with a reason she can read."""
+    if isinstance(v, bool):
+        raise ValueError("photos_back is a count (0 = the newest photo, 1 = the one before it), not true/false")
+    return v
+
+
+PhotosBack = Annotated[int, BeforeValidator(_not_true_or_false)]
+
+
 def build_analyze_image_tool(
     *,
     api_key: str,
@@ -111,7 +125,7 @@ def build_analyze_image_tool(
     http = client or httpx.Client(timeout=60.0)
 
     @tool
-    def analyze_image(url: str = "", question: str = "", photos_back: int = 0) -> str:
+    def analyze_image(url: str = "", question: str = "", photos_back: PhotosBack = 0) -> str:
         """Look closely at an image.
 
         The images in his current message are already attached to your turn: you can see
@@ -143,7 +157,7 @@ def build_analyze_image_tool(
                 return ("No photo has been sent to you in this conversation that can still be loaded, so there is "
                         "nothing to look at (a photo's link lasts about a day, and a restart of mine forgets them). "
                         "Ask them to send it again.")
-            k = photos_back if isinstance(photos_back, int) and not isinstance(photos_back, bool) else -1
+            k = photos_back if isinstance(photos_back, int) and not isinstance(photos_back, bool) else -1   # direct calls
             if not 0 <= k < len(sent):
                 return (f"There {'is only 1 photo' if len(sent) == 1 else f'are {len(sent)} photos'} sent here that "
                         f"I can still load: photos_back can be 0 (the newest)"
