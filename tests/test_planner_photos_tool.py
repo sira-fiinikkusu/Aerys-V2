@@ -222,7 +222,7 @@ def test_a_link_nobody_sent_is_never_fetched():
 def test_only_a_persons_turn_records_a_link_and_it_lasts_until_its_own_expiry(monkeypatch):
     import inspect
     from aerys_v2 import service
-    assert "note_and_pick(thread_id, text)" in inspect.getsource(service.ask)
+    assert "turn_photos(thread_id, text)" in inspect.getsource(service.ask)
     monkeypatch.setattr(images, "_expiry_of", lambda link: 1000.0)       # long expired
     note_sent_photos("old", f"x {LINK}")
     assert not was_sent("old", LINK)

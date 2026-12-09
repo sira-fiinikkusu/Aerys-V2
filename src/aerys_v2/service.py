@@ -1471,17 +1471,19 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
     # Voice and the lens answer inside HA's 15 s (VOICE_HANDOFF_S): they wait only briefly behind another turn on the
     # same thread, then go on as before #209 (logged), never into an 'unreachable' (Codex review of 3ddd2ba).
     hurry = is_voice_turn(identity, thread_id) or is_lens_surface(identity)
-    from aerys_v2.images import TURN_SENT_PHOTO, note_and_pick
+    from aerys_v2.images import TURN_SENT_PHOTO, TURN_SENT_PHOTOS, turn_photos
     with thread_lock(thread_id, what="a voice turn" if hurry else "a turn",
                      wait_s=VOICE_LOCK_WAIT_S if hurry else TURN_LOCK_WAIT_S):
         # #292: the photo links a person sent on this thread (only here, the door a person's turn comes in by), recorded
         # as the turn enters, and the photo this turn may put up fixed now (Codex r1 of fce0ad8: a message waiting
         # behind this turn must not swap in its photo; a turn's own context, so a turn that went on without the lock
         # keeps its own too).
-        token = TURN_SENT_PHOTO.set(note_and_pick(thread_id, text))       # one step (Codex r2 of 4c06bb0)
+        newest, every = turn_photos(thread_id, text)                     # one step (Codex r2 of 4c06bb0)
+        token, token_all = TURN_SENT_PHOTO.set(newest), TURN_SENT_PHOTOS.set(every)
         try:
             return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
         finally:
+            TURN_SENT_PHOTOS.reset(token_all)
             TURN_SENT_PHOTO.reset(token)
 
 def _ask_turn(

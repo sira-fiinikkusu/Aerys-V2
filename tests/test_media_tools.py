@@ -382,8 +382,11 @@ def test_build_media_tools_names_match_what_prompts_call():
     # V1's hidden toolWorkflow `name` property caused hallucinated tool calls.
     tools = build_media_tools(api_key="or-key")
     assert [t.name for t in tools] == ["analyze_image", "read_document", "youtube_summary"]
-    # descriptions keep the concrete CDN trigger string (load-bearing for invocation)
-    assert "cdn.discordapp.com/attachments" in tools[0].description
+    # descriptions keep the concrete trigger she actually SEES (load-bearing for invocation). Until 12/09 this was
+    # the CDN link string, but her prompt replaces every sent photo's link with a marker (images.ATTACHED /
+    # images.EARLIER), so the markers are what she can match (#311).
+    from aerys_v2.images import ATTACHED, EARLIER
+    assert ATTACHED in tools[0].description and EARLIER in tools[0].description
 
 
 
@@ -423,3 +426,51 @@ def test_analyze_image_refuses_a_link_it_cannot_parse_without_a_vision_call():
     openrouter = FakeOpenRouter()
     out = make_vision(openrouter).invoke({"url": "https://[invalid]/clip.mp4"})
     assert openrouter.requests == [] and "can't be read as a URL" in out
+
+
+# ---- #311 (his 12/09 11:25 "your pick"): a photo sent to her, picked by the tool, newest first ---------------------
+
+def _sent(*links_and_times):
+    """As ask() fixes it when the turn enters: every photo sent on the thread, (link, when), newest first."""
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    return TURN_SENT_PHOTOS.set(tuple(links_and_times))
+
+
+def test_a_sent_photo_needs_no_link_from_her_newest_first_then_by_order():
+    """Her prompt shows a sent photo as "[image attached]" / "[an image shared earlier]", never its link (the 12/08 root
+    cause: all 4 analyze_image calls since 10/05 failed). With url empty the tool picks it: 0 = newest, 1 = before it."""
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    newest = SIGNED_IMAGE_URL.replace("png", "jpg")
+    older = SIGNED_IMAGE_URL
+    token = _sent((newest, 1765230000.0), (older, 1765229000.0))
+    try:
+        router = FakeOpenRouter(reply="a cat in a garland")
+        out = make_vision(router).invoke({"question": "who is this?"})
+        assert out.startswith("(The photo sent at ") and "the newest sent here" in out and out.endswith("a cat in a garland")
+        out1 = make_vision(router).invoke({"photos_back": 1})
+        assert "1 before the newest" in out1
+        sent_urls = [router.sent_json(i)["messages"][0]["content"][0]["image_url"]["url"] for i in range(len(router.requests))]
+        assert sent_urls == [newest, older], "the link exactly as sent, signature kept"
+        far = make_vision(FakeOpenRouter()).invoke({"photos_back": 2})
+        assert far.startswith("There are 2 photos sent here") and "0 (the newest) to 1" in far
+    finally:
+        TURN_SENT_PHOTOS.reset(token)
+
+
+def test_no_photo_sent_says_so_without_a_vision_call():
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    assert TURN_SENT_PHOTOS.get() == ()
+    router = FakeOpenRouter()
+    out = make_vision(router).invoke({})
+    assert out.startswith("No photo has been sent to you") and "nothing to look at" in out and router.requests == []
+
+
+def test_a_web_image_link_she_can_read_still_works_as_before():
+    router = FakeOpenRouter(reply="a sunset")
+    out = make_vision(router).invoke({"url": "https://example.com/sunset.png"})
+    assert out == "a sunset", "no 'which photo' line for a web image"
+
+
+def test_the_tool_takes_no_required_link():
+    assert make_vision(FakeOpenRouter()).args["url"].get("default") == ""
+    assert "photos_back" in make_vision(FakeOpenRouter()).args

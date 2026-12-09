@@ -1656,10 +1656,12 @@ MEDIA_OVERLAY = (
     "asks you to look at, read, describe, or summarize an image, photo, "
     "screenshot, PDF, document, or video, call the matching tool IMMEDIATELY: "
     "analyze_image for pictures, read_document for .pdf/.docx/.txt files, "
-    "youtube_summary for youtube.com/youtu.be links. Pass URLs EXACTLY as they "
-    "appeared — every query parameter intact (Discord CDN URLs are signed; "
-    "trimming them breaks the link). Never describe media you did not run "
-    "through a tool."
+    "youtube_summary for youtube.com/youtu.be links. A photo someone sent you shows "
+    "as \"[image attached]\" or \"[an image shared earlier]\", never as a link: call "
+    "analyze_image with url EMPTY and it picks the photo itself (photos_back=1 for "
+    "the one before the newest, and so on). A link you can actually read, pass "
+    "EXACTLY as it appeared, every query parameter intact. Never describe media "
+    "you did not run through a tool."
 )
 
 # Timer half of the action overlay — appended when ha_token is armed (the timer

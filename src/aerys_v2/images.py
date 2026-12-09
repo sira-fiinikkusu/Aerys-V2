@@ -139,10 +139,11 @@ def note_sent_photos(thread_id: str, text: str) -> None:
     note_and_pick(thread_id, text)
 
 
-def note_and_pick(thread_id: str, text: str) -> tuple[str, float, bool] | None:
-    """note_sent_photos then latest_sent as ONE step under one lock (Codex r2 of 4c06bb0): a turn that went on without
-    its thread's lock (voice) can never record its photo between this turn's record and its pick. Returns (link, when
-    it was sent, whether it came with TEXT itself), or None."""
+def turn_photos(thread_id: str, text: str) -> tuple[tuple[str, float, bool] | None, tuple[tuple[str, float], ...]]:
+    """Record the Discord photo links in a person's TEXT on THREAD_ID and read back, in ONE hold of the lock (Codex r2
+    of 4c06bb0: a turn that went on without its thread's lock (voice) can never record between another turn's record
+    and its read): the newest photo as (link, when it was sent, whether it came with TEXT itself), or None, and every
+    unexpired photo sent on the thread as (link, when), newest first (#311: her image tool looks back by order)."""
     links = IMAGE_URL_RE.findall(text or "")
     now = time.time()
     with _SENT_LOCK:
@@ -153,10 +154,15 @@ def note_and_pick(thread_id: str, text: str) -> tuple[str, float, bool] | None:
             for link in links:
                 kept.pop(link, None)
                 kept[link] = (_expiry_of(link), now)
-        for link, (exp, sent_at) in reversed(list(_SENT.get(thread_id, {}).items())):
-            if exp > now:
-                return link, sent_at, link in links
-    return None
+        alive = tuple((link, sent_at) for link, (exp, sent_at) in reversed(list(_SENT.get(thread_id, {}).items()))
+                      if exp > now)
+    newest = (alive[0][0], alive[0][1], alive[0][0] in links) if alive else None
+    return newest, alive
+
+
+def note_and_pick(thread_id: str, text: str) -> tuple[str, float, bool] | None:
+    """The newest photo from turn_photos: (link, when it was sent, whether it came with TEXT itself), or None."""
+    return turn_photos(thread_id, text)[0]
 
 
 def was_sent(thread_id: str, link: str) -> bool:
@@ -169,6 +175,9 @@ def was_sent(thread_id: str, link: str) -> bool:
 #: #292 Codex r1 (fce0ad8): the photo THIS turn may put up, fixed when the turn enters (inside its thread's lock), so a
 #: message still waiting its turn can never swap in its own photo. Unset outside a person's turn: no photo.
 TURN_SENT_PHOTO: ContextVar[tuple | None] = ContextVar("aerys_turn_sent_photo", default=None)   # note_and_pick's answer
+#: #311 (his 12/09 11:25 "your pick"): every photo sent on the thread as this turn entered, (link, when), newest first.
+#: Her image tool looks back by order from it; fixed at entry for the same reason as TURN_SENT_PHOTO.
+TURN_SENT_PHOTOS: ContextVar[tuple] = ContextVar("aerys_turn_sent_photos", default=())
 
 
 def latest_sent(thread_id: str) -> tuple[str, float] | None:

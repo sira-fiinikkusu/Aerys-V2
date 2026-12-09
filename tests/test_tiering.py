@@ -146,7 +146,10 @@ def test_media_overlay_names_the_real_tools_and_url_sanctity():
     assert "analyze_image" in lowered
     assert "read_document" in lowered
     assert "youtube_summary" in lowered
-    assert "query parameter" in lowered  # signed-CDN-URL sanctity rule
+    assert "query parameter" in lowered  # a link she can read is passed whole
+    # #311: a sent photo is never a link she can see: the overlay names the markers she does see and the empty url
+    from aerys_v2.images import ATTACHED, EARLIER
+    assert ATTACHED.lower() in lowered and EARLIER.lower() in lowered and "url empty" in lowered
 
 
 # ---- ask() tier plumbing: the chat node answers on the tier's model ---------------
