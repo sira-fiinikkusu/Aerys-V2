@@ -136,6 +136,12 @@ def _expiry_of(link: str) -> float:
 
 def note_sent_photos(thread_id: str, text: str) -> None:
     """A person's turn on THREAD_ID said TEXT: keep the Discord photo links in it (a link sent again becomes the newest)."""
+    note_and_pick(thread_id, text)
+
+
+def note_and_pick(thread_id: str, text: str) -> tuple[str, float] | None:
+    """note_sent_photos then latest_sent as ONE step under one lock (Codex r2 of 4c06bb0): a turn that went on without
+    its thread's lock (voice) can never record its photo between this turn's record and its pick."""
     links = IMAGE_URL_RE.findall(text or "")
     now = time.time()
     with _SENT_LOCK:
@@ -146,6 +152,10 @@ def note_sent_photos(thread_id: str, text: str) -> None:
             for link in links:
                 kept.pop(link, None)
                 kept[link] = (_expiry_of(link), now)
+        for link, (exp, sent_at) in reversed(list(_SENT.get(thread_id, {}).items())):
+            if exp > now:
+                return link, sent_at
+    return None
 
 
 def was_sent(thread_id: str, link: str) -> bool:

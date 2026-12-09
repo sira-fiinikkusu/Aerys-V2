@@ -221,7 +221,7 @@ def test_a_link_nobody_sent_is_never_fetched():
 def test_only_a_persons_turn_records_a_link_and_it_lasts_until_its_own_expiry(monkeypatch):
     import inspect
     from aerys_v2 import service
-    assert "note_sent_photos(thread_id, text)" in inspect.getsource(service.ask)
+    assert "note_and_pick(thread_id, text)" in inspect.getsource(service.ask)
     monkeypatch.setattr(images, "_expiry_of", lambda link: 1000.0)       # long expired
     note_sent_photos("old", f"x {LINK}")
     assert not was_sent("old", LINK)
@@ -291,27 +291,35 @@ def test_through_ask_a_photo_sent_first_goes_up_when_asked_after():
     assert asked == [photo] and len(ha.uploads) == 1
 
 
-def test_a_message_waiting_behind_the_turn_never_swaps_in_its_photo():
-    """Codex r1 of fce0ad8: turn A ("put this on the planner" + photo A) is running when message B (photo B) arrives
-    and waits for the thread. A puts up photo A, never B's; then B's own turn puts up B."""
+def test_a_message_waiting_behind_the_turn_never_swaps_in_its_photo(monkeypatch):
+    """Codex r1/r2 of fce0ad8: turn A ("put this on the planner" + photo A) is running when message B (photo B) arrives
+    and waits at the thread's lock. A puts up photo A, never B's; then B's own turn puts up B. B signals from the
+    lock itself, so the race is certain, not a matter of timing."""
     import contextvars
     import threading
     from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from aerys_v2 import thread_lock as tl
     from aerys_v2.factory import build_graph
     from aerys_v2.router import RouteDecision
     from aerys_v2.service import ask
 
     ha, asked = FakeHA(), []
     t = tool(ha, fetch=lambda u: asked.append(u) or JPEG)
-    a_running, b_waiting = threading.Event(), threading.Event()
+    a_running, b_at_lock = threading.Event(), threading.Event()
+    real_lock = tl.thread_lock
+
+    def watched_lock(thread_id, **kw):
+        if a_running.is_set():
+            b_at_lock.set()                          # B has arrived at the lock A holds
+        return real_lock(thread_id, **kw)
+
+    monkeypatch.setattr(tl, "thread_lock", watched_lock)
 
     class SlowActionGraph:
         def invoke(self, inp, config):
-            if "first" in str(inp["messages"][-1].content):
+            if "first" in str(inp["messages"][-1].content) and not a_running.is_set():
                 a_running.set()
-                assert b_waiting.wait(5)
-                time_for_b = __import__("time")
-                time_for_b.sleep(0.3)                # B is now inside ask(), held at the thread's lock
+                assert b_at_lock.wait(5), "B never reached the lock"
             out = t.func(runtime=ToolRuntime(state=inp, context=None, stream_writer=lambda *_: None, store=None,
                                              config=config, tool_call_id="c1"))
             return {"messages": [AIMessage(content=out)]}
@@ -320,19 +328,49 @@ def test_a_message_waiting_behind_the_turn_never_swaps_in_its_photo():
     action, route = SlowActionGraph(), (lambda _text: RouteDecision(route="action", ack=""))
     who = {"user_id": "person-1", "display_name": "Chris"}
     photo_a, photo_b = LINK.replace("beach", "photoa"), LINK.replace("beach", "photob")
-    outs = {}
+    errors = []
 
-    def turn(key, text):
-        outs[key] = contextvars.copy_context().run(ask, graph, text, identity=who, thread_id="person:race",
-                                                   router=route, action_graph=action)
+    def turn(text):
+        try:
+            contextvars.copy_context().run(ask, graph, text, identity=who, thread_id="person:race", router=route,
+                                           action_graph=action)
+        except BaseException as exc:                 # a worker's failure fails the test
+            errors.append(exc)
 
-    first = threading.Thread(target=turn, args=("a", f"first: put this on the planner {photo_a}"))
+    first = threading.Thread(target=turn, args=(f"first: put this on the planner {photo_a}",))
     first.start()
     assert a_running.wait(5)
-    second = threading.Thread(target=turn, args=("b", f"and this one on the planner {photo_b}"))
+    second = threading.Thread(target=turn, args=(f"and this one on the planner {photo_b}",))
     second.start()
-    b_waiting.set()
     first.join(10); second.join(10)
+    assert not first.is_alive() and not second.is_alive() and not errors, errors
     # (the stub's reply carries no tool receipt, so her honesty retry may run each turn's tool twice: order is the point)
     assert asked and set(asked) == {photo_a, photo_b}, asked
     assert asked == sorted(asked, key=lambda u: u == photo_b), "A's turn put up only A, before B's turn began: %s" % asked
+
+
+def test_recording_and_picking_are_one_step(monkeypatch):
+    """Codex r2 of 4c06bb0: a turn that went on without the thread's lock (voice) records its photo; it must never land
+    between another turn's record and its pick. The moment A first lets go of the photo record, B records in full;
+    A's pick must still be A's photo (it is when record and pick are one step under one hold of the lock)."""
+    import threading
+    photo_a, photo_b = LINK.replace("beach", "pa"), LINK.replace("beach", "pb")
+    inner, b_ran = threading.Lock(), []
+
+    class LetBInOnFirstRelease:
+        def __enter__(self):
+            inner.acquire()
+
+        def __exit__(self, *exc):
+            inner.release()
+            if not b_ran and threading.current_thread() is threading.main_thread():
+                b_ran.append(1)
+                b = threading.Thread(target=images.note_sent_photos, args=("both", f"b {photo_b}"))
+                b.start(); b.join(5)
+            return False
+
+    monkeypatch.setattr(images, "_SENT_LOCK", LetBInOnFirstRelease())
+    picked = images.note_and_pick("both", f"a {photo_a}")
+    assert b_ran, "B ran"
+    assert picked and picked[0] == photo_a, picked
+    assert latest_sent("both")[0] == photo_b, "B is recorded once A's step is done"
