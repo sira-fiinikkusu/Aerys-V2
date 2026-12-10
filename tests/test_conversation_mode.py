@@ -196,3 +196,22 @@ def test_a_cue_check_carries_her_soul_but_not_the_action_overlay(monkeypatch):
     main = [v for k, v in seen.items() if k != "conversation"]
     assert main and all(not str(v).startswith(CONVERSATION_OVERLAY) for v in main)   # her main graph keeps its full overlay
     assert len(CONVERSATION_OVERLAY) < 400
+
+
+def test_the_cue_rules_are_a_wingman_with_his_bar_kept():
+    """Owner 12/09 19:14 ('a + c + d'; his Conversate instructions as the aim): her own knowledge counts (a), the web backs
+    anything current (c), the bar is unchanged ('most of the time nothing'), garbled speech means quiet."""
+    from aerys_v2.conversation import CUE_CONTRACT, CUE_KINDS
+    low = CUE_CONTRACT.lower()
+    assert CUE_KINDS == ("recall", "fact", "explain", "idea") and all(f"- {k}:" in low for k in CUE_KINDS)
+    assert "otherwise from what you know" in low, "her own knowledge counts for recall (a)"
+    assert "comes from search_web, never from what you remember alone" in low, "anything current is web-backed (c)"
+    assert "check it with search_web before you flag it" in low and "let small slips go" in low
+    assert "garbled" in low and "stay quiet" in low
+    assert "most of the time the answer is nothing" in low, "his bar, unchanged"
+    assert "never act, never message anyone, never speak" in low
+
+
+def test_a_tagged_cue_keeps_its_tag_for_his_lens():
+    assert parse_cue("I checked.\nCUE: [recall] Ori and the Will of the Wisps") == "[recall] Ori and the Will of the Wisps"
+    assert parse_cue("CUE: [fact] The Moon landing was 1969, not 1968") == "[fact] The Moon landing was 1969, not 1968"
