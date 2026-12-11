@@ -340,3 +340,37 @@ def test_t17_a_guest_conversation_is_a_session_per_device_and_resets_after_quiet
     now["t"] += GUEST_SESSION_IDLE_S + 1
     later = guest("office")
     assert later != first and later.startswith("person:voice-guest:office:")
+
+
+# --- #315: one verdict line per scored clip (numbers and the door's verdict, never audio or words) ----------
+
+def test_315_speaker_verdict_line(caplog):
+    import logging
+    from types import SimpleNamespace
+    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+    from aerys_v2.transports.http_api import _log_speaker_verdict
+
+    spk = SimpleNamespace(id="unknown", confidence=0.36, scores={"chris": 0.36, "avery": 0.21})
+    cases = [
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {SPEAKER_LEANS_OWNER: True}}, None, True, None,
+         "top=0.360 margin=0.150 -> his by default (leans him)"),
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {}}, None, True, None, "-> his by default (unsure)"),
+        ({"speaker": {}}, None, True, None, "-> his (named match)"),
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {"carried": True}}, None, False, 4.0,
+         "-> his by default (moments after him)"),
+        ({"speaker": {"household": True}}, ("household", "Household"), False, None, "-> household (placed nowhere)"),
+        ({"speaker": {"demoted": True}}, ("guest", "Guest"), False, None, "-> guest"),
+        ({"speaker": {"unsure": True}}, ("avery-id", "Avery"), False, None, "-> another enrolled voice (unsure)"),
+    ]
+    for identity, who, owner_turn, carried, expected in cases:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="aerys_v2.transports.http_api"):
+            _log_speaker_verdict("office-1", spk, identity, who, owner_turn, carried)
+        line = " ".join(r.getMessage() for r in caplog.records)
+        assert "speaker on office-1" in line and expected in line, (expected, line)
+        assert "Avery" not in line and "avery" not in line           # no names: the verdict only
+
+
+def test_315_speaker_verdict_line_never_raises():
+    from aerys_v2.transports.http_api import _log_speaker_verdict
+    _log_speaker_verdict("x", object(), {"speaker": "garbage"}, None, False, None)

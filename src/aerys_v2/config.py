@@ -313,6 +313,11 @@ class Settings(BaseSettings):
     voice_speaker_persons: str = ""
     voice_unknown_speaker: Literal["guest", "owner"] = "guest"
     voice_speaker_min_confidence: float = Field(default=0.0, ge=0, le=1)
+    # #315 (owner 12/11 00:33, "C is fine and only loosen the office speaker"): on these voice devices (csv of
+    # HA device ids), a voice the door marked as unsure but clearly leaning him (SPEAKER_LEANS_OWNER) may message
+    # a contact he has already confirmed without his button. A first message to anyone still waits for it; every
+    # other device keeps D28 #5 (an unsure voice counts as outside text). Default: the office satellite only.
+    voice_lean_send_devices: str = "185bd720dd074d798a6094ad4f22e525"
     # 2026-09-22: an UNCERTAIN match must not demote the owner to a guest. Chris was
     # enrolled from a clean phone clip; satellite audio across a room scores far lower
     # (his live turns: 0.62 / 0.77 / 0.44 against a 0.40 cutoff), and on 9/22 08:15 a

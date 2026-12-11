@@ -69,7 +69,7 @@ PEOPLE = {
 class Box:
     """A gate over in-memory stores, with a clock and executors that record what they did."""
 
-    def __init__(self, *, executors=None, read_only=("home-readonly",), people=None):
+    def __init__(self, *, executors=None, read_only=("home-readonly",), people=None, lean=()):
         self.clock = {"now": NOW}
         self.approval_store = MemoryApprovalStore()
         self.pinged = []
@@ -82,7 +82,7 @@ class Box:
         lookup = people if people is not None else (lambda platform, to: PEOPLE.get((platform, to.lower()), []))
         self.gate = HandsGate(self.approvals, self.store, owner_person_id=OWNER, people=lookup,
                               executors=default if executors is None else executors,
-                              read_only_agents=read_only, clock=lambda: self.clock["now"])
+                              read_only_agents=read_only, clock=lambda: self.clock["now"], lean_send_devices=lean)
         self.notes = []
         self.watcher = HandsWatcher(self.gate, note=lambda thread, text: self.notes.append((thread, text)))
 
@@ -1295,3 +1295,62 @@ def test_an_unrecorded_result_that_was_swept_meanwhile_is_never_announced():
     assert row.status == "failed" and row.outcome == hands_gate.INTERRUPTED
     assert [text for _, text in b.notes if "has started" in text] == []
     assert len([text for _, text in b.notes if "may have run" in text]) == 1
+
+
+# --- #315: on the office speaker, a voice that leans him messages a confirmed contact untapped ---------------
+
+OFFICE = "office-satellite-1"
+LEANS = {"user_id": OWNER, "display_name": "Chris", "voice": True, VOICE_OWNER_ASSUMED_KEY: True,
+         "device_id": OFFICE,
+         "speaker": {"id": "unknown", "confidence": 0.36, "demoted": False, "leans_owner": True}}
+SPEAKER_ONLY = ("outside speaker",)
+
+
+def _confirmed_sam(b):
+    b.gate.message(OWNER_THREAD, "discord", "sam_42", "hi")          # his typed first message: the button
+    b.tap()
+    b.watcher.tick()
+    return len(b.approval_store.rows)
+
+
+def test_315_office_lean_messages_a_confirmed_contact_without_a_button():
+    b = Box(lean=(OFFICE,))
+    n = _confirmed_sam(b)
+    v = b.gate.message(OWNER_THREAD, "discord", "sam_42", "running late", LEANS, tainted=SPEAKER_ONLY)
+    assert v.go and v.basis == "confirmed_contact_office_lean"
+    assert len(b.approval_store.rows) == n                              # no new button
+    v2 = b.gate.message(OWNER_THREAD, "discord", "sam_42", "see you soon", LEANS,
+                        tainted=("outside speaker", "unsure voice"))
+    assert v2.go and v2.basis == "confirmed_contact_office_lean"
+
+
+def test_315_a_first_message_from_the_office_lean_still_waits_for_him():
+    b = Box(lean=(OFFICE,))
+    v = b.gate.message(OWNER_THREAD, "discord", "sam_42", "hi", LEANS, tainted=SPEAKER_ONLY)
+    assert not v.go and len(b.approval_store.rows) == 1
+    row = list(b.approval_store.rows.values())[-1]
+    assert row.summary.startswith("Message to Sam") or row.summary.startswith("First message to Sam")
+
+
+@pytest.mark.parametrize("identity,tainted,lean", [
+    ({**LEANS, "device_id": "kitchen-satellite"}, SPEAKER_ONLY, (OFFICE,)),          # another speaker: D28 #5 stays
+    (LEANS, ("outside speaker", "read_web_page"), (OFFICE,)),                       # she read something too
+    (LEANS, ("outside speaker", "relay"), (OFFICE,)),
+    ({**LEANS, "speaker": {"id": "unknown", "confidence": 0.3, "demoted": False}}, SPEAKER_ONLY, (OFFICE,)),  # no lean
+    ({**LEANS, "speaker": {**LEANS["speaker"], "household": True}}, SPEAKER_ONLY, (OFFICE,)),
+    ({**LEANS, "speaker": {**LEANS["speaker"], "demoted": True}}, SPEAKER_ONLY, (OFFICE,)),
+    ({k: v for k, v in LEANS.items() if k != VOICE_OWNER_ASSUMED_KEY}, SPEAKER_ONLY, (OFFICE,)),
+    ({**LEANS, "user_id": "household-voice"}, SPEAKER_ONLY, (OFFICE,)),
+    (LEANS, SPEAKER_ONLY, ()),                                                        # not configured: no loosening
+])
+def test_315_everything_else_keeps_the_button(identity, tainted, lean):
+    b = Box(lean=lean)
+    n = _confirmed_sam(b)
+    v = b.gate.message(OWNER_THREAD, "discord", "sam_42", "running late", identity, tainted=tainted)
+    assert not v.go
+    assert len(b.approval_store.rows) == n + 1                          # his button, as before
+
+
+def test_315_the_office_satellite_is_the_default_lean_device():
+    from aerys_v2.config import Settings
+    assert "185bd720dd074d798a6094ad4f22e525" in Settings.model_fields["voice_lean_send_devices"].default

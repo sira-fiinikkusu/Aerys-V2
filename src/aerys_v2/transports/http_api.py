@@ -201,6 +201,32 @@ JUST_STOPPED_S = 3.0
 STOPPED_STALE_S = 10.0
 
 
+def _log_speaker_verdict(device_id, speaker, identity, who, owner_turn, carried) -> None:
+    """#315: one INFO line per scored voice clip: the device, the top score, its margin over the runner-up,
+    and what the door made of it. Telemetry only: it never changes the turn, and a failure here is swallowed."""
+    try:
+        scores = sorted((float(v) for v in (getattr(speaker, "scores", None) or {}).values()), reverse=True)
+        top = scores[0] if scores else float(getattr(speaker, "confidence", 0.0) or 0.0)
+        margin = (scores[0] - scores[1]) if len(scores) > 1 else None
+        spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+        if spk.get("household"):
+            verdict = "household (placed nowhere)"
+        elif carried is not None:
+            verdict = "his by default (moments after him)"
+        elif who is None and owner_turn and identity.get(VOICE_OWNER_ASSUMED_KEY):
+            verdict = "his by default (leans him)" if spk.get(SPEAKER_LEANS_OWNER) else "his by default (unsure)"
+        elif who is None and owner_turn:
+            verdict = "his (named match)"
+        elif spk.get("demoted"):
+            verdict = "guest"
+        else:
+            verdict = "another enrolled voice" + (" (unsure)" if spk.get("unsure") else "")
+        log.info("voice: speaker on %s: top=%.3f margin=%s -> %s", device_id, top,
+                 "n/a" if margin is None else f"{margin:.3f}", verdict)
+    except Exception:
+        log.debug("voice: the speaker verdict line failed", exc_info=True)
+
+
 def _open_mic(settings, satellite: str) -> None:
     """Open a satellite's mic as if he'd said her name (the keep-listening reopen, on demand)."""
     import httpx
@@ -734,6 +760,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     identity["speaker"]["unsure"] = True
                     log.info("voice: an unknown clip on %s leans %s; answered as theirs (unsure)",
                              body.device_id, who[1])
+                # #315 (owner 12/11 "C"): one line per scored clip, so how sure the recognizer was can be read
+                # back per speaker. Numbers and the door's verdict only: never the audio, never the words.
+                _log_speaker_verdict(body.device_id, body.speaker, identity, who, owner_turn, carried)
                 if who is not None:
                     identity["user_id"], identity["display_name"] = who
                     thread_id = (guest_thread(body.device_id, who[0]) if who[0] in (GUEST_VOICE_ID, HOUSEHOLD_VOICE_ID)

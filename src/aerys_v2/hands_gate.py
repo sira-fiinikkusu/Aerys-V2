@@ -61,6 +61,8 @@ OWNER_TEXT, OWNER_VOICE, VOICE_UNSURE, OWNER_ASK, OTHER = (
 MEMBER, MEMBER_VOICE = "member", "member_voice"
 #: Whoever this is, it's him raising it himself: never held by an earlier no (D17 Q5).
 HIMSELF = (OWNER_TEXT, OWNER_VOICE)
+#: #315: the outside sources that come from WHO was speaking, not from anything she read (outside_guard.origin_sources).
+SPEAKER_TAINTS = frozenset({"outside speaker", "unsure voice"})
 TEXT_PLATFORMS = ("discord", "telegram")
 
 # deepagents' async-subagent tools (AsyncSubAgentMiddleware): the two that set a home job working
@@ -367,8 +369,9 @@ class HandsGate:
     def __init__(self, approvals, store, *, owner_person_id, people=None,
                  executors: dict[str, Callable[[GatedAction], tuple[bool, str]]] | None = None,
                  read_only_agents=(), clock: Callable[[], datetime] | None = None,
-                 ask_for: timedelta = DEFAULT_FOR, members=None, discord_id=None):
+                 ask_for: timedelta = DEFAULT_FOR, members=None, discord_id=None, lean_send_devices=()):
         self.approvals, self.store, self.owner = approvals, store, owner_person_id
+        self.lean_send_devices = frozenset(str(d).strip() for d in lean_send_devices if str(d).strip())
         self.members = dict(members or {})
         self.discord_id = discord_id or (lambda person: None)
         self.people = people
@@ -578,6 +581,12 @@ class HandsGate:
         except Exception:
             log.warning("hands gate: couldn't read the contact's confirmations; nothing sent", exc_info=True)
             return Verdict(False, GATE_DOWN, infra=True)
+        # #315 (owner 12/11 00:33): on the office speaker, his voice on the unsure band that clearly leans him is
+        # not outside text for a message to someone he has ALREADY confirmed. Only the speaker taint is lifted:
+        # anything she read (a page, an email, a relay) still holds the message, and a first message still waits.
+        lean = bool(approved) and self._office_lean(identity, thread_id, tainted)
+        if lean:
+            tainted = ()
         if tainted:
             from aerys_v2.outside_guard import notice
             what = f"your message to {name} after reading outside text"
@@ -605,7 +614,7 @@ class HandsGate:
                                  summary=f"Send again to {name} · {label}: {handle} (the last try may have gone through)",
                                  detail=f"{to_line}\nThe last try may have gone through; this sends the same "
                                         f"words again.\n\nWhat she'd send again:\n{text}", what=what)
-            return Verdict(True, basis="confirmed_contact")
+            return Verdict(True, basis="confirmed_contact_office_lean" if lean else "confirmed_contact")
         what = f"your first message to {name} ({label}: {handle})"
         return self._ask(MESSAGE, base_key, str(thread_id or ""),
                          {"platform": platform, "address": address, "person_id": str(pid), "name": name,
@@ -613,6 +622,26 @@ class HandsGate:
                          himself=asker(identity, thread_id, self.owner) in HIMSELF,
                          kind="first message", summary=f"First message to {name} · {label}: {handle}",
                          detail=f"{to_line}\n\nWhat she'd send:\n{text}", what=what)
+
+    def _office_lean(self, identity, thread_id, tainted) -> bool:
+        """#315: True when the ONLY outside sources are the speaker's own uncertainty, on a device he named, and
+        the door marked the clip as his by default AND clearly leaning him. Never for a household or other voice."""
+        from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+
+        if not self.lean_send_devices or not tainted:
+            return False
+        if not set(tainted) <= SPEAKER_TAINTS:
+            return False
+        ident = identity if isinstance(identity, dict) else {}
+        if str(ident.get("device_id") or "").strip() not in self.lean_send_devices:
+            return False
+        if asker(ident, thread_id, self.owner, self.members) != VOICE_UNSURE:
+            return False
+        if str(ident.get("user_id") or "") != str(self.owner):
+            return False
+        speaker = ident.get("speaker") if isinstance(ident.get("speaker"), dict) else {}
+        return bool(ident.get(VOICE_OWNER_ASSUMED_KEY) and speaker.get(SPEAKER_LEANS_OWNER)
+                    and not speaker.get("demoted") and not speaker.get("household"))
 
     # the button --------------------------------------------------------------------------
 
@@ -1031,7 +1060,8 @@ def hands_gate_for(settings, *, executors: dict[str, Callable[[GatedAction], tup
                      owner_person_id=str(settings.owner_person_id), people=people_lookup_for(settings),
                      executors=executors, read_only_agents=read_only,
                      members=home_job_member_map(settings),
-                     discord_id=lambda person: person_id_for(settings, person))
+                     discord_id=lambda person: person_id_for(settings, person),
+                     lean_send_devices=str(getattr(settings, "voice_lean_send_devices", "") or "").split(","))
 
     if getattr(settings, "messages_as_herself", False):
         from aerys_v2.tools.send_message import message_sender_for
