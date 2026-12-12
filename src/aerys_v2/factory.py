@@ -2482,6 +2482,9 @@ def _action_prompt_builder(
         # What this satellite has heard lately — owner's voice turns only; the helper
         # owns that fence (Chris asked for it and asked that guests not get it).
         voice_room = voice_room_block(identity, memoized(voice_room_fn, memo))
+        # #304: her introduction, on his own sure turn saying "introduce yourself", for a few minutes (intro.py)
+        from aerys_v2.intro import intro_block
+        intro = intro_block(identity, thread, messages, _OWNER_ID)
         # Helpers run every pass; only exact raw reads share the per-invoke memo.
         # Context attaches to a fresh copy, never accumulating in tool-loop state.
         # The spoken-ack overlay quotes THIS turn's generated ack, so it is
@@ -2493,13 +2496,13 @@ def _action_prompt_builder(
         if context_trailing:
             prompt = prompt_with_context(
                 f"{persona}\n\n{turn_overlay}{static_ack}", messages,
-                f"{dynamic_ack}{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{jobs}{family}{shared}",
+                f"{dynamic_ack}{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}",
             )
         else:
             # The pre-2026-09-19 layout, byte for byte: every block in the
             # system prompt, ahead of the history.
             system = SystemMessage(
-                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{jobs}{family}{shared}"
+                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}"
             )
             prompt = [system, *messages]
         # The current turn's image, for her tool-using side too (board #28, 2026-09-29):
