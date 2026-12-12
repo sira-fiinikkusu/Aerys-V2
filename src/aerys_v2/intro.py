@@ -16,9 +16,12 @@ side gets no block. It adds no limit of its own; the beats are hers and his.
 """
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
+
+log = logging.getLogger(__name__)
 
 INTRO_MINUTES = 15
 TRIGGER = re.compile(r"\bintroduce\s+yourself\b", re.I)
@@ -47,7 +50,33 @@ INTRO_BLOCK = (
 )
 
 _open: dict[str, float] = {}
+_told: dict[str, float] = {}      # when the desk was last told, per thread: the prompt is built on every tool pass
 _lock = threading.Lock()
+
+#: piece79 (12/12): her desk plays its opener when this ear (PANEL_MIRROR_URL, her desk on Leviathan) hears {"intro": true}.
+_desk_url: str | None = None
+
+
+def set_desk_url(url: str | None) -> None:
+    global _desk_url
+    _desk_url = str(url) if url else None
+
+
+def _tell_desk() -> None:
+    """Fire and forget: the desk's opener is colour, never a reason to slow or fail his turn."""
+    url = _desk_url
+    if not url:
+        return
+
+    def go():
+        try:
+            import httpx
+
+            httpx.post(url, json={"intro": True}, timeout=3.0)
+        except Exception as e:  # noqa: BLE001
+            log.info("intro: her desk didn't take the opener (%s)", type(e).__name__)
+
+    threading.Thread(target=go, name="intro-desk", daemon=True).start()
 
 
 def _text(message) -> str:
@@ -82,12 +111,19 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
     t = time.monotonic() if now is None else now
     latest = next((m for m in reversed(list(messages or [])) if getattr(m, "type", "") == "human"), None)
     with _lock:
-        if latest is not None and TRIGGER.search(_current(_text(latest))):
+        opened = latest is not None and bool(TRIGGER.search(_current(_text(latest))))
+        tell = False
+        if opened:
             _open[thread] = t + INTRO_MINUTES * 60
+            tell = t - _told.get(thread, -1e9) > 60
+            if tell:
+                _told[thread] = t
         until = _open.get(thread)
         if until is None:
             return ""
         if t >= until:
             _open.pop(thread, None)
             return ""
+    if tell:
+        _tell_desk()          # his words just now: the desk plays its opener (piece79), once per ask
     return INTRO_BLOCK

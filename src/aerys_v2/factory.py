@@ -3777,6 +3777,8 @@ def presence_fn_for(settings: Settings):
     never something a turn may block on.
     """
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
+    from aerys_v2.intro import set_desk_url
+    set_desk_url(getattr(settings, "panel_mirror_url", None))   # #304 piece79: where her desk's opener is told to play
     if not settings.presence_context or settings.ha_token is None:
         return None
     import httpx

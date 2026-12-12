@@ -11,9 +11,9 @@ GUEST = "22222222-2222-4222-8222-222222222222"
 
 @pytest.fixture(autouse=True)
 def _clean():
-    I._open.clear()
+    I._open.clear(); I._told.clear(); I.set_desk_url(None)
     yield
-    I._open.clear()
+    I._open.clear(); I._told.clear(); I.set_desk_url(None)
 
 
 def voice(user=OWNER, **extra):
@@ -109,3 +109,23 @@ def test_his_earlier_requests_folded_into_a_voice_turn_never_reopen_it():
     assert I._open == {}
     now_folded = folded.replace("turn off the office light", "okay, introduce yourself")
     assert I.intro_block(voice(), "person:x", say(now_folded), OWNER, now=0) == I.INTRO_BLOCK
+
+
+def test_his_ask_tells_her_desk_once_and_nothing_else_does(monkeypatch):
+    """piece79: the desk plays its opener when his own turn opens the intro; once per ask (the prompt is rebuilt on
+    every tool pass); never for a follow-up turn, a guest, or with no desk configured."""
+    import threading
+    posts = []
+    monkeypatch.setattr("httpx.post", lambda url, **kw: posts.append((url, kw.get("json"))))
+    monkeypatch.setattr(threading, "Thread", lambda target, **kw: type("T", (), {"start": lambda self: target()})())
+    I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0)
+    assert posts == [], "no desk configured: nothing sent"
+    I.set_desk_url("http://desk.example:8377/state")
+    I._told.clear()
+    for k in range(3):                                   # three tool passes of the same turn
+        I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=k)
+    I.intro_block(voice(), "person:x", say("the office light, please"), OWNER, now=10)
+    I.intro_block(voice(GUEST), "person:g", say("Aerys, introduce yourself"), OWNER, now=11)
+    assert posts == [("http://desk.example:8377/state", {"intro": True})]
+    I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=200)
+    assert len(posts) == 2, "asked again later: the opener plays again"
