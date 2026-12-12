@@ -357,7 +357,8 @@ def _voice_prompt(build, owner_room="Bedroom"):
     graph = build(model, reader)
     identity = {"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT}
     graph.invoke({"messages": [HumanMessage(content="I'm winding down", id="h")]},
-                 {"configurable": {"thread_id": "voice:room-check", "identity": identity}})
+                 {"configurable": {"thread_id": "voice:room-check", "identity": identity,
+                                   "action_context_memo": {}}})   # the memoized call site (review 12/12)
     return model.prompts[0][0].content
 
 
@@ -369,3 +370,19 @@ def test_both_minds_hear_the_room_he_speaks_from_through_the_real_call_sites():
     for system in (chat, tools):
         assert "He is speaking from the office." in system
         assert "bedroom" not in system.lower()
+
+
+def test_a_failed_house_read_stays_silent_even_with_a_remembered_satellite_room():
+    """Review 12/12: HA down = an empty snapshot; a cached room must not turn that into 'no room is showing occupancy'."""
+    from aerys_v2.factory import PresenceSnapshot
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          lambda: PresenceSnapshot([]), satellite_room_fn=lambda d: "office")
+    assert text == ""
+
+
+def test_a_house_satellite_means_he_is_home_even_while_his_phone_lags_as_away():
+    from aerys_v2.factory import PresenceSnapshot
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          lambda: PresenceSnapshot([], whereabouts=("not_home", None)),
+                          satellite_room_fn=lambda d: "office")
+    assert "He is speaking from the office." in text and "away" not in text.lower()

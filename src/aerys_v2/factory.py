@@ -1818,12 +1818,17 @@ ASK_DONT_FILL = (
 # outdoors, "the bedroom lights" while he sat in the office): "i dont want her to be like 'im guessing' all the time ...
 # maybe something that encourages her to call the right tooling more frequently (like my location, or details about
 # the location she named)". So no hedging habit: the line points her at checking, and leaves small talk alone.
+# Review (Gemini, 12/12): his side only (a guest's or a household voice's turn is not about "him" and has no presence
+# lines); the chat side can't look anything up, so it hands the lookup to the tool side; and how his time somewhere
+# went is never searchable, so that part is "ask", not "look it up".
 CHECK_BEFORE_PLACING = (
-    "Where he is and what a place is like are things you can check, so don't fill them in. Before you state which "
-    "room he's in, where he's been, or a detail about a place (what it's like, how busy it was, who was there), take "
-    "it from what's in front of you (the house's presence lines, his own words) or look it up. Asking how it was "
-    "needs no lookup; telling him how it was does."
+    "Where he is and what a place is are things you can check, so don't fill them in. Before you state which room "
+    "he's in, where he's been, or a fact about a place (what it is, where it is, whether it's indoors or out), take "
+    "it from what's in front of you (the house's presence lines, his own words) or look it up. How his time there "
+    "went is his to tell: ask, don't describe it."
 )
+CHECK_BEFORE_PLACING_CHAT = CHECK_BEFORE_PLACING.replace(
+    "or look it up.", "or hand it to your tool side to look up.")
 
 
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
@@ -3235,7 +3240,8 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
         parts.append(VOLUNTEERED_RECALL_GUEST)
     parts.append(ASK_DONT_FILL)               # every tool side, owner and guest (her gap 209)
-    parts.append(CHECK_BEFORE_PLACING)        # Chris 12/12: check where he is / a place's details, don't fill them in
+    if not guest:
+        parts.append(CHECK_BEFORE_PLACING)    # Chris 12/12: check where he is / a place's details (his side only)
     if not guest and settings.kael_desk_url and settings.kael_desk_token is not None:
         parts.append(MESSAGE_KAEL_OVERLAY)
     if not guest and settings.database_url:
@@ -3890,14 +3896,21 @@ def satellite_room_fn_for(settings: Settings):
         return None
     base = settings.ha_base_url.rstrip("/")
     token = settings.ha_token.get_secret_value()
+    import threading
+
     known: dict[str, str] = {}
     failed: dict[str, float] = {}
+    lock = threading.Lock()    # one lookup per satellite even when two turns start at once (review 12/12)
     FAIL_RETRY_S = 300.0
 
     def satellite_room(device_id) -> str | None:
         device_id = str(device_id or "")
         if device_id not in devices or not re.fullmatch(r"[0-9a-f]{32}", device_id):
             return None
+        with lock:
+            return _look(device_id)
+
+    def _look(device_id: str) -> str | None:
         if device_id in known:
             return known[device_id]
         if time.monotonic() - failed.get(device_id, -1e9) < FAIL_RETRY_S:
@@ -4007,16 +4020,19 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None, 
         # 12/12: the room of the satellite he is talking to. Wired here at last: spoken_from existed since 9/21 but no
         # caller ever passed it, so from 10/03 (phone room dropped on voice) a voice turn knew no room at all and she
         # offered "the bedroom lights" while he sat in the office.
-        if spoken_from is None and identity.get("voice") and satellite_room_fn is not None:
+        # Only on a real read (whereabouts present): a failed HA read stays silence, never "no room is showing
+        # occupancy" next to a remembered satellite room (Gemini review 12/12).
+        if spoken_from is None and identity.get("voice") and satellite_room_fn is not None and whereabouts:
             try:
                 spoken_from = satellite_room_fn(identity.get("device_id"))
             except Exception:  # noqa: BLE001
                 spoken_from = None
         if whereabouts and identity.get("voice"):
             # He is talking to a satellite, which is where he is; his phone's room lags by minutes and could
-            # contradict it (10/03). The satellite's room stands in for his (so his room's climate follows it);
-            # unknown (an unmapped device, HA unreachable), home/away only, exactly as before.
-            whereabouts = (whereabouts[0], spoken_from or None)
+            # contradict it (10/03): home/away only, and the satellite's room is said on its own line. A satellite in
+            # the house also means he is home, even while his phone still lags as away (review 12/12). His room's
+            # climate stays off on voice, as before: its line speaks of where his PHONE settled.
+            whereabouts = ("home" if spoken_from else whereabouts[0], None)
         from aerys_v2.services.location_guard import mark_location_turn
 
         if getattr(snapshot, "city", None) and not identity.get("voice"):
@@ -4366,8 +4382,10 @@ def build_graph(
             " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
             # its own lead-in (review 12/01): it is about the message in front of her, not earlier talks
             + " About the message in front of you: " + ASK_DONT_FILL
-            + " " + CHECK_BEFORE_PLACING
         )
+        # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
+        if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
+            capability += " " + CHECK_BEFORE_PLACING_CHAT
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is
             # actually wired, so she never promises a recall she doesn't have.
