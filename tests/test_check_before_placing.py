@@ -24,10 +24,10 @@ def test_the_words_whole():
     assert CHECK_BEFORE_PLACING == (
         "Where he is and what a place is are things you can check, so don't fill them in. Before you state which room "
         "he's in, where he's been, or a fact about a place (what it is, where it is, whether it's indoors or out), take "
-        "it from what's in front of you (the house's presence lines, his own words) or look it up. How his time there "
-        "went is his to tell: ask, don't describe it.")
-    assert CHECK_BEFORE_PLACING_CHAT.endswith("or hand it to your tool side to look up. How his time there went is his "
-                                              "to tell: ask, don't describe it."), "the chat side can't look up itself"
+        "it from what's in front of you (the house's presence lines, his own words) or look it up.")
+    assert CHECK_BEFORE_PLACING_CHAT.endswith("or hand it to your tool side to look up."), "the chat side can't look up"
+    for line in (CHECK_BEFORE_PLACING, CHECK_BEFORE_PLACING_CHAT):
+        assert "describe" not in line and "ask," not in line, "riffing on what he told her stays hers (12/12 14:31)"
     for line in (CHECK_BEFORE_PLACING, CHECK_BEFORE_PLACING_CHAT):
         assert "guess" not in line.lower(), "no hedging habit (Chris 12/12)"
 

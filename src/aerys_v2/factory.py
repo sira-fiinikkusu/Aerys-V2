@@ -1820,12 +1820,12 @@ ASK_DONT_FILL = (
 # the location she named)". So no hedging habit: the line points her at checking, and leaves small talk alone.
 # Review (Gemini, 12/12): his side only (a guest's or a household voice's turn is not about "him" and has no presence
 # lines); the chat side can't look anything up, so it hands the lookup to the tool side; and how his time somewhere
-# went is never searchable, so that part is "ask", not "look it up".
+# went is never searchable. 12/12 14:31 (a side agent, then Chris): "ask, don't describe it" was stricter than his ask
+# (riffing on what he told her is fine); the line is about his location and a place's facts only.
 CHECK_BEFORE_PLACING = (
     "Where he is and what a place is are things you can check, so don't fill them in. Before you state which room "
     "he's in, where he's been, or a fact about a place (what it is, where it is, whether it's indoors or out), take "
-    "it from what's in front of you (the house's presence lines, his own words) or look it up. How his time there "
-    "went is his to tell: ask, don't describe it."
+    "it from what's in front of you (the house's presence lines, his own words) or look it up."
 )
 CHECK_BEFORE_PLACING_CHAT = CHECK_BEFORE_PLACING.replace(
     "or look it up.", "or hand it to your tool side to look up.")
