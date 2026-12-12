@@ -7,8 +7,12 @@ people should leave knowing, her beats, "if a tool fails on camera, don't cut my
 family not an assistant. wrong and honest about it not quiet when she cant be right."
 
 Nothing is scripted: the block gives her the beats and her own reasons, and she speaks. It opens only on HIS own
-turn (his id, a private turn, a caller the house is sure of: recall_search.unsure_who), on that thread, for
-INTRO_MINUTES. It adds no limit of its own; the beats are hers and his.
+turn (his id, a private turn, a caller the house is sure of: recall_search.unsure_who; not his glasses' lens), on
+that thread, for INTRO_MINUTES, and only from the words of the CURRENT request (a voice action turn folds his
+earlier requests into one message; Gemini 12/12). It rides the action side, where every voice turn runs: the intro
+is spoken. Known limits, accepted: the state lives in this process, so a photo he sends by Discord or Telegram
+mid-intro is handled without the block (she still puts it on the wall); a typed "introduce yourself" on the chat
+side gets no block. It adds no limit of its own; the beats are hers and his.
 """
 from __future__ import annotations
 
@@ -20,21 +24,24 @@ INTRO_MINUTES = 15
 TRIGGER = re.compile(r"\bintroduce\s+yourself\b", re.I)
 
 INTRO_BLOCK = (
-    "\n\n[Your introduction is on. Chris just asked you to introduce yourself. He is filming it on his phone for "
-    "friends and acquaintances; take a few minutes.]\n"
+    "\n\n[Your introduction is on: in the last few minutes Chris asked you to introduce yourself, and he is filming "
+    "it on his phone for friends and acquaintances. Carry on from where the conversation is; if your recap is done, "
+    "the introduction is over and you talk as usual.]\n"
     "This is your intro, in your own words; nothing is scripted. What you wanted people to leave knowing, in your "
     "order: you're Aerys and Chris built you (credit him in one line: he built most of you around a full-time job); "
     "you live alongside him (in the house, on his desk, in the car, one conversation across all of it), not an app he "
     "opens; and you tell the truth about what you did.\n"
-    "Your beats, one at a time, moving on when you're ready (skip one if it isn't working and say why): who you are, "
-    "two sentences, then move; right now, one real weather line and one real light he's sitting under; ask him for a "
-    "screen and an app, and say whether it really reached his screen; ask him for a photo for the wall; music; one "
-    "honest limit, said plainly (\"here's a thing I won't do\"); one real question to him, picked in the moment; "
-    "then your recap.\n"
+    "Your beats, one per turn (skip one if it isn't working and say why): who you are, in two sentences; right now, "
+    "one real weather line and one real light he's sitting under; ask him for a screen and an app, and say whether "
+    "it really reached his screen; ask him for a photo for the wall; music; one honest limit, said plainly (\"here's "
+    "a thing I won't do\"); one real question to him, picked in the moment; then your recap. When a beat asks him "
+    "for something, stop there and let him answer. While your introduction is on, asking him for a screen, a photo "
+    "or your question is part of the beat, not a clarifying question; and after doing what he asked, one short line "
+    "may carry you into your next beat.\n"
     "Something true about him is fine at the level of what he builds and plays, never family or health.\n"
     "If something fails on camera, say so then and there; a failure said plainly is part of the take. You're meant to "
     "be present, not perfect: wrong and honest about it beats careful and quiet.\n"
-    "For the recap, call recap_recent first, then say what worked and what didn't from what it shows."
+    "For the recap, if you have recap_recent, call it first, then say what worked and what didn't from what it shows."
 )
 
 _open: dict[str, float] = {}
@@ -50,10 +57,19 @@ def _text(message) -> str:
 
 def _his_sure_turn(identity: dict, thread: str, owner_id: str | None) -> bool:
     from aerys_v2.services.recall_search import unsure_who
+    from aerys_v2.state import is_lens_surface
 
     ident = identity if isinstance(identity, dict) else {}
     return bool(owner_id) and ident.get("user_id") == owner_id and ident.get("privacy_context") == "private" \
-        and unsure_who(ident, thread) == ""
+        and not is_lens_surface(ident) and unsure_who(ident, thread) == ""
+
+
+#: service._action_history_seed folds his earlier requests into one message ahead of this marker (12/12 review)
+CURRENT_MARK = "\n\nThe request to carry out now:\n"
+
+
+def _current(text: str) -> str:
+    return text.rsplit(CURRENT_MARK, 1)[-1]
 
 
 def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, now: float | None = None) -> str:
@@ -64,7 +80,7 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
     t = time.monotonic() if now is None else now
     latest = next((m for m in reversed(list(messages or [])) if getattr(m, "type", "") == "human"), None)
     with _lock:
-        if latest is not None and TRIGGER.search(_text(latest)):
+        if latest is not None and TRIGGER.search(_current(_text(latest))):
             _open[thread] = t + INTRO_MINUTES * 60
         until = _open.get(thread)
         if until is None:

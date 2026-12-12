@@ -47,6 +47,7 @@ def test_typed_works_too_and_only_on_that_thread():
     voice(speaker={"id": "chris", "unsure": True}),
     {"user_id": OWNER, "privacy_context": "public", "platform": "discord", "channel_kind": "guild"},
     voice(unattended=True),                                          # a wake-up
+    voice(surface="lens"),                                           # his glasses' lens (glasses are out, 12/09)
 ])
 def test_never_opened_by_anyone_or_anything_but_his_sure_turn(identity):
     assert I.intro_block(identity, "person:x", say("Aerys, introduce yourself"), OWNER, now=0) == ""
@@ -62,7 +63,8 @@ def test_the_words_are_hers_and_his_and_add_no_limit_of_their_own():
     b = I.INTRO_BLOCK
     for part in ("you're Aerys and Chris built you", "not an app he opens", "you tell the truth about what you did",
                  "friends and acquaintances", "never family or health", "present, not perfect",
-                 "call recap_recent first", "say so then and there"):
+                 "if you have recap_recent, call it first", "say so then and there",
+                 "stop there and let him answer", "not a clarifying question", "if your recap is done"):
         assert part in b, part
     assert "guess" not in b.lower()
 
@@ -95,3 +97,14 @@ def test_the_real_action_graph_carries_it_on_his_turn():
         assert I.INTRO_BLOCK.strip() not in model2.prompts[0][0].content
     finally:
         set_owner_id(None)
+
+
+def test_his_earlier_requests_folded_into_a_voice_turn_never_reopen_it():
+    """Review 12/12: a voice action turn folds his last few requests ahead of the current one; only the current
+    request's words count, so an old "introduce yourself" can't reopen it hours later."""
+    folded = ("Earlier requests in this conversation (context only):\n- Aerys, introduce yourself\n\n"
+              "The request to carry out now:\nturn off the office light")
+    assert I.intro_block(voice(), "person:x", say(folded), OWNER, now=0) == ""
+    assert I._open == {}
+    now_folded = folded.replace("turn off the office light", "okay, introduce yourself")
+    assert I.intro_block(voice(), "person:x", say(now_folded), OWNER, now=0) == I.INTRO_BLOCK
