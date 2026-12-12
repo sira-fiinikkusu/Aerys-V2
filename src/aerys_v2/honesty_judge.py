@@ -261,6 +261,7 @@ WORDS = {
                                  + (f" for '{_a(a, 'query')}'" if _a(a, "query") else "")
                                  + (f" from {_a(a, 'since')}" if _a(a, "since") else "")
                                  + (f" until {_a(a, 'until')}" if _a(a, "until") else "")),
+    "recap_recent": lambda a: f"read back her own last {_a(a, 'minutes') or 15} minutes of turns from the log",
     "read_document": lambda a: "read a document he sent",
     "analyze_image": lambda a: "looked at an image",
     "youtube_summary": lambda a: "read a YouTube video's transcript",

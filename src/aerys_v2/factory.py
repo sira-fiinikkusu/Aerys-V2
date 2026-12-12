@@ -1271,7 +1271,7 @@ def recall_tools_for(settings: Settings) -> list:
     connections. search_memory's room widening also reads v2_turns, so it needs database_url too."""
     from aerys_v2.services.recall_search import sealed_ids_from
     from aerys_v2.test_bodies import patterns_for
-    from aerys_v2.tools.recall import build_search_history_tool, build_search_memory_tool
+    from aerys_v2.tools.recall import build_recap_recent_tool, build_search_history_tool, build_search_memory_tool
 
     shared = tuple(_parse_shared_surfaces(settings.ha_shared_surface_ids))
     turns_db = read_only_db(settings.database_url) if settings.database_url else None
@@ -1287,6 +1287,10 @@ def recall_tools_for(settings: Settings) -> list:
         tools.append(build_search_history_tool(turns_db, test_bodies=patterns_for(settings),
                                                sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
                                                shared_surfaces=shared))
+        # #304 beat 9: her recap read from the record (same reader and fences as search_history)
+        tools.append(build_recap_recent_tool(turns_db, test_bodies=patterns_for(settings),
+                                             sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
+                                             shared_surfaces=shared))
     return tools
 
 

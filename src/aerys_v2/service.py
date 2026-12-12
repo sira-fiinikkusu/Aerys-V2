@@ -874,7 +874,7 @@ ONE_LOOP_READ_ONLY = frozenset({
     "analyze_image", "calendar_events", "get_weather", "messages_sent", "no_action", "read_document",
     "read_email", "read_his_email", "read_my_code", "read_web_page", "search_email", "search_entities",
     "search_his_email", "search_web", "where_is_chris_nearby", "youtube_summary", "check_async_task",
-    "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history",
+    "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history", "recap_recent",
     "watch_video", "recall_video", "read_video_text", "find_in_video",
 })
 #: Tools that keep a record (memory, a note, a list, a draft, a link) and no other kind of act.

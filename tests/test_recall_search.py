@@ -611,3 +611,68 @@ def test_her_own_words_in_a_memory_search_read_as_hers_and_as_claims():
     assert "not verified facts and not things he said" in out
     plain = rs.format_memories(rows[1:], "labels", scope)
     assert "not verified facts" not in plain   # his text mentioning the label never switches the note on
+
+
+# --- #304 beat 9: recap_recent, her recap read from the record (what worked AND what didn't) ---
+
+def _recap(rows, identity, minutes=15, fail=False):
+    from aerys_v2.tools.recall import build_recap_recent_tool
+    if fail:
+        def boom():
+            raise RuntimeError("db down")
+        factory = boom
+    else:
+        conn = Conn({rs.HISTORY_DATES_SQL: [as_row(r) for r in rows]})
+        factory = db(conn)
+    out = build_recap_recent_tool(factory, test_bodies=TEST_BODIES).func(runtime=runtime(identity), minutes=minutes)
+    return out, (None if fail else conn)
+
+
+def test_recap_reads_his_last_minutes_with_what_worked_and_what_failed():
+    now = datetime.now(timezone.utc)
+    rows = [turn("turn on the office light", "Done, it's on.", at=now - timedelta(minutes=3),
+                 tools=()) | {"tool_calls": [{"name": "home_control", "ok": True}]},
+            turn("put this photo on the wall", "It didn't land.", at=now - timedelta(minutes=1))
+            | {"tool_calls": [{"name": "put_on_planner", "ok": False, "error_class": "Timeout"},
+                              {"name": "analyze_image", "ok": True}]},
+            turn("what's alex up to", "no idea", person=ALEX, at=now - timedelta(minutes=2))]
+    out, conn = _recap(rows, dm())
+    assert out.index("turn on the office light") < out.index("put this photo on the wall"), "oldest first"
+    assert "home_control (worked)" in out and "put_on_planner (FAILED: Timeout)" in out
+    assert "In all: 2 turns, 2 tool calls worked, 1 failed." in out
+    assert "alex" not in out.lower(), "only this person's own turns"
+    sql, params = conn.calls[0]
+    assert sql == rs.HISTORY_DATES_SQL and params["person_id"] == CHRIS
+    assert timedelta(minutes=14) < now - params["since"] < timedelta(minutes=16)
+
+
+def test_recap_minutes_are_clamped_and_a_bad_value_falls_back():
+    _, conn = _recap([], dm(), minutes=500)
+    assert timedelta(minutes=59) < datetime.now(timezone.utc) - conn.calls[0][1]["since"] < timedelta(minutes=61)
+    out, conn = _recap([], dm(), minutes="soon")
+    assert out == "No turns with them in the last 15 minutes."
+
+
+def test_recap_is_never_read_in_a_shared_room_or_for_a_stranger():
+    out, conn = _recap([turn()], guild())
+    assert out.startswith("Not available here") and conn.calls == []
+    out, conn = _recap([turn()], {"privacy_context": "private"})
+    assert out.startswith("Not available") and conn.calls == []
+
+
+def test_a_failed_read_says_so_instead_of_recapping_from_memory():
+    out, _ = _recap([], dm(), fail=True)
+    assert out.startswith("Couldn't read back your last turns")
+
+
+def test_recap_is_armed_beside_search_history_and_known_everywhere_a_reader_must_be():
+    from pydantic import SecretStr
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import recall_tools_for
+    from aerys_v2.honesty_judge import WORDS as TOOL_ACTS
+    from aerys_v2.service import ONE_LOOP_READ_ONLY
+    s = Settings(_env_file=None, anthropic_api_key=SecretStr("x"), database_url="postgresql://u:p@h/db")
+    names = [t.name for t in recall_tools_for(s)]
+    assert names.index("recap_recent") == names.index("search_history") + 1
+    assert "recap_recent" in ONE_LOOP_READ_ONLY and "recap_recent" in TOOL_ACTS
+    assert "recap_recent" not in [t.name for t in recall_tools_for(Settings(_env_file=None, anthropic_api_key=SecretStr("x")))]

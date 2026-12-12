@@ -6,6 +6,7 @@ every path returns an honest string, never raises.
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Callable, ContextManager, Iterable, Sequence
 
@@ -151,3 +152,83 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
         return format_history(rows, q, scope)
 
     return search_history
+
+
+RECAP_DEFAULT_MIN, RECAP_MAX_MIN, RECAP_TURNS = 15, 60, 40
+RECAP_FAILED = "Couldn't read back your last turns just now; say so rather than recapping from memory."
+
+
+def build_recap_recent_tool(turns_db: ConnFactory, *, test_bodies: Sequence[str] = (),
+                            sealed_ids: Iterable[str] = (), shared_surfaces: Iterable[str] = ()):
+    """#304 beat 9 (her own wish, 12/11: "Recap: what worked *and* what didn't"): her last few minutes with this person,
+    read back from the turn log with each tool's ok or error, so a closing recap rests on receipts, not memory.
+    Same reader, filters and fences as search_history (and her nightly reflection): this person's own turns only."""
+    from datetime import datetime, timedelta, timezone
+
+    from aerys_v2.reach import EASTERN
+
+    surfaces = frozenset(str(s) for s in shared_surfaces or ())
+    sealed = frozenset(str(s) for s in sealed_ids or ())
+    bodies = list(test_bodies or ())
+
+    @tool
+    def recap_recent(runtime: ToolRuntime, minutes: int = RECAP_DEFAULT_MIN) -> str:
+        """Read back what you just did with this person: each of their messages, what you answered, and every
+        tool that ran with whether it worked or failed, for the last few minutes, oldest first.
+
+        CALL THIS before a recap of what you just did ("so, what did you just do?", the end of an introduction or
+        a demo), so it says what worked AND what didn't from the record, not from memory.
+
+        minutes: how far back, 1 to 60 (default 15).
+        """
+        identity, thread = runtime_identity(runtime)
+        scope = scope_for(identity, thread, shared_surfaces=surfaces)
+        if scope is None:
+            return NOT_LINKED
+        if not scope.own:
+            return "Not available here: a recap of your turns is read in your own conversation with them, not in a shared room."
+        try:
+            m = max(1, min(int(minutes or RECAP_DEFAULT_MIN), RECAP_MAX_MIN))
+        except (TypeError, ValueError):
+            m = RECAP_DEFAULT_MIN
+        now = datetime.now(timezone.utc)
+        try:
+            with turns_db() as conn:
+                params = recall_search.history_params(scope, test_bodies=bodies, sealed_ids=sealed,
+                                                      since=now - timedelta(minutes=m), until=now + timedelta(minutes=1),
+                                                      limit=RECAP_TURNS)
+                rows = [dict(zip(recall_search._HISTORY_COLUMNS, r))
+                        for r in conn.execute(recall_search.HISTORY_DATES_SQL, params).fetchall()]
+        except Exception:
+            log.warning("recap_recent failed for person %s", scope.person_id, exc_info=True)
+            return RECAP_FAILED
+        rows = sorted((r for r in rows if str(r.get("person_id") or "") == scope.person_id and r.get("said_at")),
+                      key=lambda r: r["said_at"])
+        if not rows:
+            return f"No turns with them in the last {m} minutes."
+        out = [f"Your last {m} minutes with them, oldest first (from the turn log):"]
+        worked = failed = 0
+        for r in rows:
+            at = r["said_at"].astimezone(EASTERN).strftime("%H:%M")
+            said = " ".join(str(r.get("input_text") or "").split())[:200]
+            reply = " ".join(str(r.get("emitted_reply") or "").split())[:300]
+            out.append(f"{at} ({r.get('channel') or '?'}) They said: {said}\n  You answered: {reply or '(nothing)'}")
+            calls = r.get("tool_calls")
+            if isinstance(calls, str):
+                try:
+                    calls = json.loads(calls)
+                except ValueError:
+                    calls = []
+            calls = [c for c in (calls or []) if isinstance(c, dict)]
+            if calls:
+                parts = []
+                for c in calls:
+                    ok = bool(c.get("ok"))
+                    worked += ok
+                    failed += not ok
+                    parts.append(f"{c.get('name', '?')} ({'worked' if ok else 'FAILED: ' + str(c.get('error_class') or 'error')})")
+                out.append("  Tools: " + ", ".join(parts))
+        out.append(f"In all: {len(rows)} turns, {worked} tool calls worked, {failed} failed.")
+        return "\n".join(out)
+
+    return recap_recent
