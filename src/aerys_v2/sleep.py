@@ -561,7 +561,9 @@ Write in the first person, 150 to 250 words, and cover:
   a receipt is shown, a detail a tool like that would give is backed too. Some voice turns are left out of this day (a voice you couldn't place
   for sure). A detail from any of those is not invented, and
   tying it in when it matters to him (a time that affects dinner, say) is good: keep doing that. A detail that
-  goes against what's in front of you is wrong: say so. Under a turn you may see what you had recalled about him
+  goes against what's in front of you is wrong: say so. Going along with how he names a place or a thing, when it's the same one
+  (he calls a place by part of its name; you had used another part), is good conversation, not a miss, even if you
+  said your own word was wrong: he likes that. Flag it only if going along changed what he understood. Under a turn you may see what you had recalled about him
   then: a detail that matches one of those facts is backed, unless the line is marked as your own earlier words or
   as coming from somewhere other than him. Those are claims, not proof: say "backed only by my own earlier claim"
   and check it against the rest. Where no recall is shown under a turn, a detail you can't place may have come from

@@ -1814,6 +1814,16 @@ ASK_DONT_FILL = (
     "never state as fact who they are, what they are to anyone or what was going on unless it's in front of you "
     "or came back from a lookup. If it matters, look it up or ask (\"who's that?\"); if it doesn't, answer without it."
 )
+# Chris 12/12 (her reflections 12/07-12/11, "I keep adding detail nothing gave me": "packed room" for a loud dinner he had
+# outdoors, "the bedroom lights" while he sat in the office): "i dont want her to be like 'im guessing' all the time ...
+# maybe something that encourages her to call the right tooling more frequently (like my location, or details about
+# the location she named)". So no hedging habit: the line points her at checking, and leaves small talk alone.
+CHECK_BEFORE_PLACING = (
+    "Where he is and what a place is like are things you can check, so don't fill them in. Before you state which "
+    "room he's in, where he's been, or a detail about a place (what it's like, how busy it was, who was there), take "
+    "it from what's in front of you (the house's presence lines, his own words) or look it up. Asking how it was "
+    "needs no lookup; telling him how it was does."
+)
 
 
 def search_recall_overlay(*, memory: bool, history: bool) -> str:
@@ -2459,7 +2469,7 @@ def _action_prompt_builder(
                                        or getattr(value, "city", None)
                                        or getattr(value, "local_zone", None)
                                        or getattr(value, "climate", None)),
-        ))
+        ), satellite_room_fn=getattr(presence_fn, "satellite_room", None))   # the memo wrapper drops the attribute
         # What this satellite has heard lately — owner's voice turns only; the helper
         # owns that fence (Chris asked for it and asked that guests not get it).
         voice_room = voice_room_block(identity, memoized(voice_room_fn, memo))
@@ -3225,6 +3235,7 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
         parts.append(VOLUNTEERED_RECALL_GUEST)
     parts.append(ASK_DONT_FILL)               # every tool side, owner and guest (her gap 209)
+    parts.append(CHECK_BEFORE_PLACING)        # Chris 12/12: check where he is / a place's details, don't fill them in
     if not guest and settings.kael_desk_url and settings.kael_desk_token is not None:
         parts.append(MESSAGE_KAEL_OVERLAY)
     if not guest and settings.database_url:
@@ -3844,6 +3855,10 @@ def presence_fn_for(settings: Settings):
             log.debug("presence read failed — no presence block this turn")
             return PresenceSnapshot([])
 
+    # 12/12 (Chris: "she should be aware of where i am ambiently"): which room each satellite stands in, so a voice
+    # turn knows the room he is speaking from. Carried on the reader itself so every graph that already takes
+    # presence_fn gets it without new plumbing; presence_block reads it inside the owner-and-private fence.
+    occupied.satellite_room = satellite_room_fn_for(settings)
     return occupied
 
 
@@ -3857,6 +3872,51 @@ class PresenceSnapshot(list):
         self.city = city or {}
         self.local_zone = local_zone
         self.climate = climate          # #296: (readings, usual ranges) or None
+
+
+def satellite_room_fn_for(settings: Settings):
+    """device_id -> the Home Assistant area (room) that satellite is in, lower case, or None.
+
+    Only the satellites in HA_SATELLITE_MAP are looked up (the allowlist; a device id must be 32 hex characters, so
+    nothing else can reach the template). One small template call per satellite, then remembered for the life of
+    the process; a failed or empty answer is retried after FAIL_RETRY_S. Fail-open: None means "room unknown", and
+    the presence block then says home/away only on voice, as it has since 10/03.
+    """
+    import re
+    import time
+
+    devices = set(satellite_map_from(settings.ha_satellite_map))
+    if not devices or settings.ha_token is None:
+        return None
+    base = settings.ha_base_url.rstrip("/")
+    token = settings.ha_token.get_secret_value()
+    known: dict[str, str] = {}
+    failed: dict[str, float] = {}
+    FAIL_RETRY_S = 300.0
+
+    def satellite_room(device_id) -> str | None:
+        device_id = str(device_id or "")
+        if device_id not in devices or not re.fullmatch(r"[0-9a-f]{32}", device_id):
+            return None
+        if device_id in known:
+            return known[device_id]
+        if time.monotonic() - failed.get(device_id, -1e9) < FAIL_RETRY_S:
+            return None
+        try:
+            import httpx
+
+            r = httpx.post(f"{base}/api/template", headers={"Authorization": f"Bearer {token}"},
+                           json={"template": "{{ area_name('" + device_id + "') or '' }}"}, timeout=3.0)
+            room = " ".join(r.text.split()).lower() if r.status_code == 200 else ""
+        except Exception:  # noqa: BLE001 -- ambient colour, never a reason to fail a turn
+            room = ""
+        if room and room not in ("none", "unknown") and len(room) <= 40:
+            known[device_id] = room
+            return room
+        failed[device_id] = time.monotonic()
+        return None
+
+    return satellite_room
 
 
 def voice_room_fn_for(settings: Settings):
@@ -3923,7 +3983,7 @@ def voice_room_block(identity: dict, voice_room_fn) -> str:
     )
 
 
-def presence_block(identity: dict, presence_fn, spoken_from: str | None = None) -> str:
+def presence_block(identity: dict, presence_fn, spoken_from: str | None = None, satellite_room_fn=None) -> str:
     """The ambient house-presence block, or ''.
 
     THE GATE LIVES HERE, not at the call sites. Presence disclosure is one of the
@@ -3944,10 +4004,19 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None) 
 
         snapshot = presence_fn()
         whereabouts = getattr(snapshot, "whereabouts", None)
+        # 12/12: the room of the satellite he is talking to. Wired here at last: spoken_from existed since 9/21 but no
+        # caller ever passed it, so from 10/03 (phone room dropped on voice) a voice turn knew no room at all and she
+        # offered "the bedroom lights" while he sat in the office.
+        if spoken_from is None and identity.get("voice") and satellite_room_fn is not None:
+            try:
+                spoken_from = satellite_room_fn(identity.get("device_id"))
+            except Exception:  # noqa: BLE001
+                spoken_from = None
         if whereabouts and identity.get("voice"):
-            # He is talking to a satellite, which is where he is; his phone's room
-            # lags by minutes and could contradict it. Home/away only.
-            whereabouts = (whereabouts[0], None)
+            # He is talking to a satellite, which is where he is; his phone's room lags by minutes and could
+            # contradict it (10/03). The satellite's room stands in for his (so his room's climate follows it);
+            # unknown (an unmapped device, HA unreachable), home/away only, exactly as before.
+            whereabouts = (whereabouts[0], spoken_from or None)
         from aerys_v2.services.location_guard import mark_location_turn
 
         if getattr(snapshot, "city", None) and not identity.get("voice"):
@@ -4297,6 +4366,7 @@ def build_graph(
             " About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH.rstrip()
             # its own lead-in (review 12/01): it is about the message in front of her, not earlier talks
             + " About the message in front of you: " + ASK_DONT_FILL
+            + " " + CHECK_BEFORE_PLACING
         )
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is
@@ -4389,7 +4459,8 @@ def build_graph(
         # that fence: the stick is where he talks to her alone, so its history must
         # not walk into a room around the content-privacy judge.
         portable = portable_block(identity, portable_context_fn)
-        presence = presence_block(identity, presence_fn)   # owner+private fence inside
+        presence = presence_block(identity, presence_fn,   # owner+private fence inside
+                                  satellite_room_fn=getattr(presence_fn, "satellite_room", None))
         voice_room = voice_room_block(identity, voice_room_fn)  # owner+voice fence inside
         # Family splice (task #66, owner-designed): on the OWNER's threads only,
         # the last few family_visible notes from Kael's line — what he chose to
