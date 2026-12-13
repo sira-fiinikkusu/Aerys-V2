@@ -32,13 +32,14 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 
@@ -295,10 +296,14 @@ async def _one_message(blocks: list[dict], session_id: str):
 class _WarmClient:
     """Owns the event-loop thread and a SPARE connected ClaudeSDKClient (one pool per model + tool set)."""
 
-    def __init__(self, model: str, tool_schemas: list[dict] | None = None, turn_timeout_s: float = 60.0) -> None:
+    def __init__(self, model: str, tool_schemas: list[dict] | None = None, turn_timeout_s: float = 60.0,
+                 partial: bool = False) -> None:
         self.model = model
         self.tool_schemas = list(tool_schemas or [])
         self.turn_timeout_s = turn_timeout_s
+        #: #147: a pool whose processes also report her words as they are written (StreamEvent). Its own pool, so a
+        #: call that does not stream runs on exactly the process options it always had.
+        self.partial = partial
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="oauth-model")
         self._thread.start()
@@ -355,6 +360,8 @@ class _WarmClient:
             options.mcp_servers = {MCP_SERVER: create_sdk_mcp_server(name=MCP_SERVER, version="1.0.0", tools=sdk_tools)}
             options.allowed_tools = [f"{MCP_PREFIX}{t['name']}" for t in self.tool_schemas]
             options.hooks = {"PreToolUse": [HookMatcher(matcher=f"{MCP_PREFIX}.*", hooks=[_defer])]}
+        if getattr(self, "partial", False):      # getattr: a pool built without __init__ (tests) is a plain one
+            options.include_partial_messages = True
         return options
 
     async def _connect(self):
@@ -428,7 +435,10 @@ class _WarmClient:
         return entry
 
     # ---- one turn -------------------------------------------------------------
-    async def _turn(self, prompt) -> tuple[str, list[dict], dict]:
+    async def _turn(self, prompt, on_text=None) -> tuple[str, list[dict], dict]:
+        """One turn. on_text (#147, a partial pool only): called with each piece of her answer as it is written,
+        and never with text that follows a tool call (the rule below). What it was given, joined, is the text
+        this returns; where the finished text says more, the rest is handed over at the end."""
         from claude_agent_sdk import AssistantMessage, ResultMessage
         from claude_agent_sdk.types import TextBlock, ToolUseBlock
 
@@ -441,12 +451,23 @@ class _WarmClient:
         assistant_text: list[str] = []
         tool_calls: list[dict] = []
         meta: dict = {"model": self.model}
+        handed: list[str] = []          # what on_text has been given
+        tool_begun = False              # a tool call has started in the stream: later text is not her answer
         try:
             await client.query(prompt if isinstance(prompt, str) else _one_message(prompt, session),
                                session_id=session)
             async for message in client.receive_response():
                 if type(message).__name__ == "RateLimitEvent":
                     meta["rate_limit"] = _rate_limit(message)
+                if on_text is not None and type(message).__name__ == "StreamEvent":
+                    if getattr(message, "parent_tool_use_id", None) is None:
+                        kind, piece = _stream_piece(getattr(message, "event", None))
+                        if kind == "tool":
+                            tool_begun = True
+                        elif kind == "text" and piece and not tool_begun:
+                            handed.append(piece)
+                            on_text(piece)
+                    continue
                 if isinstance(message, AssistantMessage):
                     for block in message.content:
                         if isinstance(block, TextBlock):
@@ -478,9 +499,20 @@ class _WarmClient:
         finally:
             # Used once, gone: the conversation dies with the process.
             asyncio.ensure_future(self._discard(entry))
-        if tool_calls:
-            return "".join(assistant_text), tool_calls, meta
-        return result_text or "".join(assistant_text) or "", [], meta
+        final = "".join(assistant_text) if tool_calls else (result_text or "".join(assistant_text) or "")
+        if on_text is not None:
+            said = "".join(handed)
+            if final.startswith(said):
+                if final[len(said):]:
+                    on_text(final[len(said):])
+            elif said:
+                # What was handed over is already out and cannot be taken back: the turn's text is what was said.
+                log.warning("oauth stream: the finished text differs from what was streamed (%d vs %d chars); "
+                            "keeping what was streamed", len(final), len(said))
+                final = said
+            else:
+                on_text(final)
+        return final, tool_calls, meta
 
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
         import concurrent.futures
@@ -503,6 +535,68 @@ class _WarmClient:
                                             f"retry {type(second).__name__}: {str(second)[:160]}") from second
 
 
+    def ask_stream(self, prompt):
+        """#147: ask(), handing her words over as they are written. Yields each piece of text (str), then the
+        (text, tool_calls, meta) tuple last. A failed first try is tried again on a fresh process only when
+        nothing was handed over yet: words already out are never said twice."""
+        import queue
+
+        if not getattr(self, "partial", False):
+            raise OAuthBackendError("ask_stream needs a partial pool")
+        with self._lock:
+            for attempt in (1, 2):
+                pieces: queue.SimpleQueue = queue.SimpleQueue()
+                said = False
+                fut = asyncio.run_coroutine_threadsafe(self._turn(prompt, on_text=pieces.put), self._loop)
+                deadline = time.monotonic() + self.turn_timeout_s
+                try:
+                    while True:
+                        try:
+                            piece = pieces.get(timeout=0.05)
+                        except queue.Empty:
+                            if fut.done():
+                                break
+                            if time.monotonic() >= deadline:
+                                raise OAuthBackendError(f"turn exceeded {self.turn_timeout_s:.0f}s; client dropped")
+                            continue
+                        said = True
+                        yield piece
+                    while not pieces.empty():           # what arrived as the turn finished
+                        said = True
+                        yield pieces.get_nowait()
+                    out = fut.result()
+                except GeneratorExit:
+                    fut.cancel()                        # the listener left: never leave a reader alive
+                    raise
+                except (CacheMarkRefused, OAuthBackendError):
+                    fut.cancel()
+                    raise
+                except Exception as first:
+                    fut.cancel()
+                    if said or attempt == 2:
+                        raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]}"
+                                                + (" (after words were out; not retried)" if said else " / retry failed")
+                                                ) from first
+                    continue
+                yield out
+                return
+
+
+def _stream_piece(event: Any) -> tuple[str | None, str]:
+    """One raw API stream event: ("text", piece) for a piece of her answer, ("tool", "") when a tool call
+    begins, (None, "") for everything else (thinking, starts and stops, usage)."""
+    if not isinstance(event, dict):
+        return None, ""
+    if event.get("type") == "content_block_start":
+        block = event.get("content_block") or {}
+        return ("tool", "") if block.get("type") == "tool_use" else (None, "")
+    if event.get("type") == "content_block_delta":
+        delta = event.get("delta") or {}
+        if delta.get("type") == "text_delta":
+            return "text", str(delta.get("text") or "")
+    return None, ""
+
+
 _CLIENTS: dict[str, _WarmClient] = {}
 _CLIENTS_LOCK = threading.Lock()
 
@@ -512,14 +606,27 @@ def _schema_key(model: str, schemas: list[dict]) -> str:
     return f"{model}:{digest}"
 
 
-def warm_client_for(model: str, schemas: list[dict], turn_timeout_s: float = 60.0) -> _WarmClient:
-    """One CLI subprocess per (model, tool set); every ChatModel copy shares it."""
-    key = _schema_key(model, schemas)
+def warm_client_for(model: str, schemas: list[dict], turn_timeout_s: float = 60.0, *, partial: bool = False) -> _WarmClient:
+    """One CLI subprocess per (model, tool set); every ChatModel copy shares it. partial (#147): the pool whose
+    processes report her words as they are written, apart from the usual one."""
+    key = _schema_key(model, schemas) + (":partial" if partial else "")
     with _CLIENTS_LOCK:
         client = _CLIENTS.get(key)
         if client is None:
-            client = _CLIENTS[key] = _WarmClient(model, schemas, turn_timeout_s=turn_timeout_s)
+            client = _CLIENTS[key] = _WarmClient(model, schemas, turn_timeout_s=turn_timeout_s, partial=partial)
         return client
+
+
+def _as_chunk(content, tool_calls, usage_metadata, response_metadata) -> AIMessageChunk:
+    """A finished piece of an answer as a stream chunk: the tool calls ride as whole call chunks, so the message
+    LangChain assembles from the stream carries the same calls _generate's message would."""
+    return AIMessageChunk(
+        content=content,
+        tool_call_chunks=[{"name": c["name"], "args": json.dumps(c.get("args") or {}), "id": c["id"], "index": i,
+                           "type": "tool_call_chunk"} for i, c in enumerate(tool_calls or [])],
+        usage_metadata=usage_metadata,
+        response_metadata=dict(response_metadata or {}),
+    )
 
 
 class ClaudeOAuthChatModel(BaseChatModel):
@@ -538,6 +645,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
     turn_timeout_s: float = 60.0
 
     _warm: Any = None  # lazily created _WarmClient (pydantic private-ish)
+    _warm_partial: Any = None  # #147: the same, for the pool that reports her words as they are written
 
     @property
     def _llm_type(self) -> str:
@@ -551,6 +659,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                             "parameters": fn.get("parameters") or {"type": "object", "properties": {}}})
         bound = self.model_copy(update={"bound_tools": schemas, "force_tool": tool_choice in ("any", "required")})
         object.__setattr__(bound, "_warm", None)
+        object.__setattr__(bound, "_warm_partial", None)
         return bound
 
     def _generate(
@@ -591,6 +700,54 @@ class ClaudeOAuthChatModel(BaseChatModel):
         msg = AIMessage(content=text, tool_calls=tool_calls, usage_metadata=usage_metadata,
                         response_metadata={k: v for k, v in (meta or {}).items() if k != "usage"})
         return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ):
+        """#147: the same answer as _generate, with her words handed over as they are written. LangChain calls
+        this only when the caller asked for a stream (a streaming listener on the run); every other call still
+        goes through _generate, unchanged. A forced-tool pass is never streamed: nothing it writes is spoken, and
+        its retry and honest-refusal lines live in _generate."""
+        if self.force_tool and self.bound_tools:
+            whole = self._generate(messages, stop=stop, run_manager=run_manager, **kwargs).generations[0].message
+            yield ChatGenerationChunk(message=_as_chunk(whole.content, whole.tool_calls, whole.usage_metadata,
+                                                        whole.response_metadata))
+            return
+        blocks = _prompt_blocks(messages)
+        out = None
+        said = False
+        for last, attempt in ((False, blocks), (True, _without_marks(blocks))):
+            try:
+                for item in self._query_stream(attempt):
+                    if isinstance(item, str):
+                        if item:
+                            said = True
+                            yield ChatGenerationChunk(message=AIMessageChunk(content=item))
+                    else:
+                        out = item
+                break
+            except CacheMarkRefused:
+                if said or last:
+                    raise
+                log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+        _text_done, tool_calls, meta = out if out is not None else ("", [], {})
+        tool_calls, _dropped = _valid_tool_calls(tool_calls)
+        total = _sum_usage(meta)
+        usage_metadata = None
+        if total:
+            usage_metadata = {**total, "total_tokens": total["input_tokens"] + total["output_tokens"]}
+        yield ChatGenerationChunk(message=_as_chunk("", tool_calls, usage_metadata,
+                                                    {k: v for k, v in (meta or {}).items() if k != "usage"}))
+
+    def _query_stream(self, prompt):
+        if self._warm_partial is None:
+            object.__setattr__(self, "_warm_partial",
+                               warm_client_for(self.model, self.bound_tools, self.turn_timeout_s, partial=True))
+        return self._warm_partial.ask_stream(prompt)
 
     def _query_blocks(self, blocks: list[dict]):
         """Ask with our cache breakpoint. If the API refuses a cache_control (a CLI that
