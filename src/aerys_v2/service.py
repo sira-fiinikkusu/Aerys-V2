@@ -3143,8 +3143,6 @@ def _music_writes_only(result_messages: list) -> bool:
 def _quiet_music_reply(text: str, result_messages: list) -> str:
     """Voice-only caller: music writes get one sentence, at most 12 words, and no offer or question
     (D52, 11/14: "a dissertation about music and playlists for the first 45 seconds")."""
-    from aerys_v2.tools.home_control import WRITE_OK_PREFIX
-
     if not _music_writes_only(result_messages):
         return text
     notes = [m for m in result_messages if isinstance(m, ToolMessage)]
@@ -3994,14 +3992,16 @@ def _voice_parallel_start(
         else:
             log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
         # His words land now (so a newer turn can't come before them); her answer appends when it lands.
-        graph.update_state(
-            {"configurable": real_configurable},
-            {"messages": [_human_turn(text, human_privacy, human_id,
-                                       sealed_room=_sealed_room({"configurable": real_configurable}),
-                                       owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
-            as_node="chat",
-        )
-        box["landed"].set()             # #147: a self hand-off's worker goes on from here
+        try:
+            graph.update_state(
+                {"configurable": real_configurable},
+                {"messages": [_human_turn(text, human_privacy, human_id,
+                                           sealed_room=_sealed_room({"configurable": real_configurable}),
+                                           owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
+                as_node="chat",
+            )
+        finally:
+            box["landed"].set()         # #147: a self hand-off's worker goes on from here, whatever happened
         return interim
 
     gate_degraded: list[str] = []
@@ -4018,7 +4018,7 @@ def _voice_parallel_start(
         # failure line is SAID after them (down the same stream), never only written (review 12/13).
         already = spoken.spoken() if spoken is not None else ""
         if already and honest is not None:
-            sink(" " + honest)
+            sink(honest if spoken.said[-1][-1:].isspace() else " " + honest)
             honest = f"{already} {honest}"
         _record_turn_failure(
             record_turn, config, text, started, e,
@@ -4037,6 +4037,7 @@ def _voice_parallel_start(
                                   _action_reply(already, config)]},
                     as_node="chat",
                 )
+                _face(face_push, "speaking", already)      # she did speak: her face is not left on "working"
             raise
         # The user HEARS this line — so the thread must carry it too, exactly
         # like the background path's honest failures (cross-review finding 4:

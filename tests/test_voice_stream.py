@@ -24,6 +24,8 @@ assert claims_effect_done(CLAIM), "the fixture must be a sentence the turn's own
     ("Hello there. And", "Hello there. "),
     ("Hello there.", None),                     # the next piece may continue it
     ("It is 3.5 inches", None),
+    ("It is 3.5 inches. Next", "It is 3.5 inches. "),          # a dot inside a number never stalls the pass (r2)
+    ("See example.com or U.S.A. today. Then", "See example.com or U.S.A. "),
     ("Really?! Yes", "Really?! "),
     ("He said \"go.\" Then", "He said \"go.\" "),
     ("First line\nsecond", "First line\n"),
@@ -407,9 +409,6 @@ class FailsAfterSpeaking(ScriptedLoop):
 
 
 def test_a_failure_after_she_spoke_keeps_her_words_on_the_thread_and_the_record(monkeypatch):
-    with pytest.raises(RuntimeError):
-        voice_turn(monkeypatch, FailsAfterSpeaking(RuntimeError("fell over")), thread="voice:fail")
-    # the same failure again, keeping the pieces this time
     said, turns = [], []
     monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
     graph = build_graph(fake_model("never spoken"), soul="s")
@@ -433,7 +432,7 @@ def test_an_honest_failure_line_after_she_spoke_is_said_not_only_written(monkeyp
     graph, out, said, followups, turns = voice_turn(monkeypatch, FailsAfterSpeaking(GraphRecursionError("wall")),
                                                     thread="voice:honest")
     assert said[0] == "Sure thing. " and "ran out of steps" in said[-1], "the honest line went down the stream"
-    assert out == "".join(said).strip() or out.replace("  ", " ") == "".join(said).strip().replace("  ", " ")
+    assert out == "".join(said).strip() and "  " not in out, "what was said and what was kept are the same words"
     msgs = graph.get_state({"configurable": {"thread_id": "voice:honest"}}).values["messages"]
     assert msgs[-1].content.startswith("Sure thing.") and "ran out of steps" in msgs[-1].content
     assert turns[-1]["emitted_reply"] == msgs[-1].content
@@ -445,3 +444,39 @@ def test_after_speaking_then_a_tool_his_words_land_before_her_answer_even_when_t
     assert wait_until(lambda: followups)
     msgs = wait_for_messages(graph, "voice:order", 2)
     assert [m.content for m in msgs] == ["is it going to rain?", "One moment. Rain after six."]
+
+
+# ---- review 12/13 (Gemini r2) ------------------------------------------------------------------------------------
+
+def test_a_model_a_tool_asks_on_its_own_is_never_spoken():
+    """A tool that calls a model (the memory key labeler) streams chunks from the tools node: not her voice."""
+    class LoopWithAToolModel:
+        def stream(self, inp, config, stream_mode=None):
+            state = list(inp["messages"])
+            yield "values", {"messages": state}
+            state = [*state, AIMessage(content="", tool_calls=CALL)]
+            yield "values", {"messages": state}
+            yield "messages", (AIMessageChunk(content='{"key_label": "secret_internal_json"}', id="tool-llm"),
+                               {"langgraph_node": "tools"})
+            state = [*state, ToolMessage(content="saved", tool_call_id="t1", name="weather")]
+            yield "values", {"messages": state}
+            for piece in ("Saved it. ", "Anything else?"):
+                yield "messages", (AIMessageChunk(content=piece, id="pass2"), {"langgraph_node": "model"})
+            yield "values", {"messages": [*state, AIMessage(content="Saved it. Anything else?")]}
+
+    out, spoken = stream()
+    stream_action_graph(LoopWithAToolModel(), [HumanMessage(content="remember this")], {}, spoken)
+    assert "".join(out) == "Saved it. Anything else?" and "secret_internal_json" not in "".join(out)
+
+
+def test_the_model_node_name_is_the_one_the_real_agent_loop_uses():
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from aerys_v2.voice_stream import MODEL_NODE
+
+    graph = create_agent(GenericFakeChatModel(messages=iter([AIMessage(content="Hello there.")])), tools=[])
+    nodes = {meta.get("langgraph_node") for mode, payload in
+             graph.stream({"messages": [HumanMessage(content="hi")]}, stream_mode=["messages", "values"])
+             if mode == "messages" for _chunk, meta in [payload] if isinstance(_chunk, AIMessageChunk)}
+    assert nodes == {MODEL_NODE}

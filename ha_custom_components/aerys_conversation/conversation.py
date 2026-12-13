@@ -64,8 +64,7 @@ REQUEST_TIMEOUT_S = 15
 # as she talks. The Brain sends its first line within its own hand-off window (a short line at 9 s at the latest);
 # after that a gap this long between lines means the stream is dead.
 STREAM_CONNECT_S = 5
-STREAM_FIRST_LINE_S = 15
-STREAM_GAP_S = 20
+STREAM_GAP_S = 20       # also the wait for her first line: the Brain answers only once it has one
 
 
 async def async_setup_entry(
@@ -261,20 +260,24 @@ class AerysStreamingAgent(AerysConversationAgent):
                                              "keep_listening": data.get("keep_listening") is True}))
             else:
                 resp.raise_for_status()
-                first = await next_piece(STREAM_FIRST_LINE_S)
+                first = await next_piece(STREAM_GAP_S)
         except Exception as err:  # never crash the pipeline: speak the failure (nothing was handed on yet)
             if resp is not None:
                 resp.release()
             return failed(str(err) or type(err).__name__)
-        if first is None and (not got.ended or got.failed):
+        if first is None:
             if resp is not None:
                 resp.release()
-            return failed("the reply stopped before it began")
+            if not got.ended or got.failed:
+                return failed("the reply stopped before it began")
+            # Nothing to say (a dropped capture, a bare "never mind"): silent, exactly as the usual agent is.
+            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
+                                      continue_conversation=got.keep_listening)
 
         async def pieces():
             nonlocal problem
             yield {"role": "assistant"}
-            yield {"content": first or ""}       # "" = an explicit silence (a dropped capture has nothing to say)
+            yield {"content": first}
             if resp is None:
                 return
             try:

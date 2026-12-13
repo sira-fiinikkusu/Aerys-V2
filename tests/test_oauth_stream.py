@@ -300,3 +300,37 @@ def test_a_listener_that_leaves_early_frees_the_pool_at_once(monkeypatch):
     pool._lock.release()
     assert keep_a_reference is gen
     assert "".join(c.message.content for c in model._stream(MSGS)) == "Again."
+
+
+def test_a_turn_that_trickles_past_its_deadline_is_stopped(monkeypatch):
+    """The deadline is checked while words are flowing too, and the reader does not outlive it."""
+    import asyncio
+
+    class Trickle:
+        def __init__(self, options=None):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt, session_id="default"):
+            pass
+
+        async def receive_response(self):
+            while True:
+                await asyncio.sleep(0.02)
+                yield _delta("la ")
+
+    monkeypatch.setattr(claude_agent_sdk, "ClaudeSDKClient", Trickle)
+    om._CLIENTS.clear()
+    pool = om.warm_client_for("claude-sonnet-5", [], 0.3, partial=True)
+    heard = []
+    with pytest.raises(OAuthBackendError, match="exceeded"):
+        for item in pool.ask_stream("x"):
+            heard.append(item)
+    assert heard and all(h == "la " for h in heard)
+    assert pool._lock.acquire(timeout=1.0), "the pool is free again"
+    pool._lock.release()

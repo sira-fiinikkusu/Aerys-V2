@@ -24,10 +24,13 @@ from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 log = logging.getLogger(__name__)
 
+#: The node of langchain's create_agent that runs her model pass (langchain 1.4: "model"; pinned by a test).
+MODEL_NODE = "model"
+
 #: A sentence ends at . ! ? or … (with any closing quote or bracket) followed by white space, or at a line
 #: break. "Mr. Blue Sky" is cut after "Mr. ": harmless, the pieces are spoken as one unbroken text; the cut only
 #: decides how soon words go out and how much a held claim holds back.
-_SENTENCE_END = re.compile(r"(?:[.!?…]+[\"'”’)\]]*[ \t]*\n*|\n+)(?=\S)|\n+$")
+_SENTENCE_END = re.compile(r"(?:[.!?…]+[\"'”’)\]]*(?:[ \t]+\n*|\n+)|\n+)(?=\S)|\n+$")
 
 
 #: A title before a name is not the end of a sentence ("I've started Mr. Blue's home job" must reach the claim
@@ -49,11 +52,6 @@ def sentence_end(text: str) -> int | None:
             at = m.end()
             continue
         break
-    if m.end() == len(text) and not m.group(0).endswith("\n"):
-        return None
-    # ". " at a cut needs the white space to have arrived, so "U.S" + ".A." is not cut mid-token
-    if not m.group(0)[-1:].isspace():
-        return None
     return m.end()
 
 
@@ -186,8 +184,11 @@ def stream_action_graph(action_graph, messages: list, config: dict, spoken: Spok
     last: dict | None = None
     for mode, payload in action_graph.stream({"messages": messages}, config, stream_mode=["messages", "values"]):
         if mode == "messages":
-            chunk = payload[0] if isinstance(payload, tuple) else payload
-            if isinstance(chunk, AIMessageChunk):
+            chunk, meta = payload if isinstance(payload, tuple) else (payload, {})
+            # Only the loop's own model pass is her voice. A tool that asks a model of its own (the memory key
+            # labeler inside remember) streams chunks too, from the tools node: those are never spoken (review r2).
+            node = (meta or {}).get("langgraph_node")
+            if isinstance(chunk, AIMessageChunk) and node in (None, MODEL_NODE):
                 spoken.chunk(chunk)
             continue
         last = payload
