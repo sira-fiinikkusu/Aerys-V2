@@ -794,13 +794,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             turn_started(body.device_id)        # his new words start after the hush: their answer plays
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
-        if dismissed:
-            from aerys_v2 import intro as _intro_d
-
-            intro_dismissed = _intro_d.mic_for(body.device_id, toggle.enabled())
-            _intro_d.close_mic(body.device_id)     # "that's all" also ends the intro's open mic there
-            if toggle.enabled() or intro_dismissed:
-                return AskReply(reply="", thread_id=thread_id)
+        if dismissed and toggle.enabled():
+            return AskReply(reply="", thread_id=thread_id)
         reply = ask_fn(body.text, identity, thread_id)
         if owner_turn:
             heard_owner(body.device_id)                  # D43: the window runs from when she finished answering him
@@ -808,16 +803,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if is_voice:
             from aerys_v2.service import strip_emotion_tags
 
-            from aerys_v2 import intro
-
-            # 12/13 dry run: during his intro every beat hands back to him, question mark or not.
-            # An empty reply (her intro answer is still coming as the follow-up) never opens the mic: the follow-up does.
-            # During his intro: only his own sure voice, only on the satellite the intro started on (Gemini 12/13).
-            spoken_text = strip_emotion_tags(reply).strip()
-            toggle_on = toggle.enabled()
-            intro_mic = intro.mic_for(body.device_id, toggle_on) and intro._his_sure_turn(identity, thread_id,
-                                                                                           owner_person_id)
-            keep_listening = bool(spoken_text) and ((spoken_text.endswith("?") and toggle_on) or intro_mic)
+            keep_listening = strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).

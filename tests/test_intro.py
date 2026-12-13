@@ -30,14 +30,14 @@ def say(text):
 
 
 def test_his_words_open_it_and_it_rides_his_next_turns_for_a_few_minutes():
-    assert I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0) == I.INTRO_BLOCK
+    assert I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0) == I.INTRO_BLOCK + I.INTRO_RESTART
     assert I.intro_block(voice(), "person:x", say("turn on the light"), OWNER, now=60) == I.INTRO_BLOCK
     assert I.intro_block(voice(), "person:x", say("and now?"), OWNER, now=I.INTRO_MINUTES * 60 + 1) == ""
     assert I.intro_block(voice(), "person:x", say("and now?"), OWNER, now=I.INTRO_MINUTES * 60 + 2) == ""
 
 
 def test_typed_works_too_and_only_on_that_thread():
-    assert I.intro_block(dm(), "person:x", say("introduce   YOURSELF please"), OWNER, now=0) == I.INTRO_BLOCK
+    assert I.intro_block(dm(), "person:x", say("introduce   YOURSELF please"), OWNER, now=0) == I.INTRO_BLOCK + I.INTRO_RESTART
     assert I.intro_block(dm(), "person:y", say("hi"), OWNER, now=1) == ""
 
 
@@ -65,7 +65,7 @@ def test_the_words_are_hers_and_his_and_add_no_limit_of_their_own():
                  "friends and acquaintances", "never family or health", "present, not perfect",
                  "if you have recap_recent, call it first", "say so then and there",
                  "stop there and let him answer", "not a clarifying question", "if your recap is done",
-                 "Keep listening is already on", "don't spend a tool call on it", "handing it back to him"):
+                 "Keep listening is already on", "don't spend a tool call on it", "end each beat with"):
         assert part in b, part
     assert "guess" not in b.lower()
 
@@ -108,7 +108,7 @@ def test_his_earlier_requests_folded_into_a_voice_turn_never_reopen_it():
     assert I.intro_block(voice(), "person:x", say(folded), OWNER, now=0) == ""
     assert I._open == {}
     now_folded = folded.replace("turn off the office light", "okay, introduce yourself")
-    assert I.intro_block(voice(), "person:x", say(now_folded), OWNER, now=0) == I.INTRO_BLOCK
+    assert I.intro_block(voice(), "person:x", say(now_folded), OWNER, now=0) == I.INTRO_BLOCK + I.INTRO_RESTART
 
 
 def test_his_ask_tells_her_desk_once_and_nothing_else_does(monkeypatch):
@@ -175,3 +175,13 @@ def test_the_intro_mic_is_only_on_the_satellite_it_started_on():
     I._open.clear(); I._device.clear()
     I.intro_block(dm(), "person:x", say("introduce yourself"), OWNER, now=0)       # typed: no satellite, no mic
     assert not I.mic_for("office-sat", now=1)
+
+
+def test_asked_again_she_starts_from_the_top_and_later_beats_carry_on():
+    """12/13 take 2: take 1's intro was in the conversation, so she carried on at beat 2. His words now restart it."""
+    first = I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0)
+    assert first.endswith(I.INTRO_RESTART) and "start from the top" in first
+    later = I.intro_block(voice(), "person:x", say("the office screen, please"), OWNER, now=5)
+    assert later == I.INTRO_BLOCK and "start from the top" not in later
+    again = I.intro_block(voice(), "person:x", say("okay, introduce yourself"), OWNER, now=30)
+    assert again.endswith(I.INTRO_RESTART)

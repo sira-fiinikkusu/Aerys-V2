@@ -31,8 +31,8 @@ INTRO_BLOCK = (
     "it on his phone for friends and acquaintances. Carry on from where the conversation is; if your recap is done, "
     "the introduction is over and you talk as usual.]\n"
     "Keep listening is already on for your intro (Chris 12/12: \"yes 2 please\"), so he can answer each beat "
-    "without waking you; don't spend a tool call on it. End each beat by handing it back to him, so he knows it's "
-    "his turn.\n"
+    "without waking you; don't spend a tool call on it. The mic opens for him after a question, so end each beat with "
+    "one short question to him (\"Want to see something on your screen?\"), and he can answer without waking you.\n"
     "This is your intro, in your own words; nothing is scripted. What you wanted people to leave knowing, in your "
     "order: you're Aerys and Chris built you (credit him in one line: he built most of you around a full-time job); "
     "you live alongside him (in the house, on his desk, in the car, one conversation across all of it), not an app he "
@@ -49,6 +49,9 @@ INTRO_BLOCK = (
     "be present, not perfect: wrong and honest about it beats careful and quiet.\n"
     "For the recap, if you have recap_recent, call it first, then say what worked and what didn't from what it shows."
 )
+#: 12/13 take 2: asked again, she carried on at beat 2 because take 1 was in the conversation. His words NOW restart it.
+INTRO_RESTART = ("\nHe just asked you to introduce yourself, right now: start from the top with who you are (your first "
+                 "beat), even if you introduced yourself earlier today; this is a new take.")
 
 _open: dict[str, float] = {}
 _device: dict[str, str] = {}      # 12/13 (Gemini): the satellite his intro started on; the intro's open mic is there only
@@ -198,4 +201,4 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
     if tell:
         _tell_desk()          # his words just now: the desk plays its opener (piece79), once per ask
         _keep_listening_on()  # 12/13: so each beat can be answered without waking her, without a tool pass
-    return INTRO_BLOCK
+    return INTRO_BLOCK + (INTRO_RESTART if opened else "")
