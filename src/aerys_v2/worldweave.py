@@ -8,11 +8,12 @@ between them.
 Two parts, kept apart on purpose (the 12/13 lesson: her variance must never be something code depends on):
 
   GATHER (code, no model)  one snapshot of real signals, each with where it came from: the clock and season, the
-                           weather, the house (an allowlist of entities, in .env), whether he is home (home / away,
-                           never a place), the SHAPE of his day (how many things, from when to when; never a title),
+                           weather, the house (an allowlist of entities, in .env), where he is and his calendar (exactly
+                           what her own presence block and calendar tool give her on his private turns: Chris
+                           12/13 11:57, "why are we gating her here?"; her limits are the ones he set),
                            her last reflection, and headlines (outside text, fenced).
-  SIT (her model, her soul) she reads the snapshot, may look in his notes (read-only; only when WORLDWEAVE_VAULT is
-                           on, which is his switch), and writes her paragraph. Stored beside the snapshot it was
+  SIT (her model, her soul) she reads the snapshot, may look in his notes (read-only; #306, "the point of #306";
+                           WORLDWEAVE_VAULT is on unless he turns it off), and writes her paragraph. Stored beside the snapshot it was
                            written from and the notes she read (full or search excerpt), so her reflection and Chris
                            can see what was in front of her (#291: 27 of 34 "invented" details were backed by sources
                            her reflection couldn't see).
@@ -29,7 +30,7 @@ import json
 import logging
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -97,43 +98,6 @@ def house_readings(get: Callable[[str], dict], entities: dict[str, str], now: da
     return out
 
 
-def day_shape(get: Callable[[str], dict], calendars: tuple[str, ...], now: datetime, tz) -> dict | None:
-    """How full his day is, never what is on it: a count, the first start and the last end (local clock), within
-    today. None when no calendar could be read: a dark source is absent, never "nothing on his calendar"."""
-    from urllib.parse import urlencode
-
-    start = now.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1)
-    spans, answered = [], 0
-    for entity in calendars:
-        try:
-            q = urlencode({"start": start.isoformat(), "end": end.isoformat()})
-            events = get(f"/api/calendars/{entity}?{q}") or []
-            answered += 1
-        except Exception:  # noqa: BLE001
-            continue
-        for ev in events:
-            try:
-                a, b = (ev.get("start") or {}).get("dateTime"), (ev.get("end") or {}).get("dateTime")
-                if not (a and b):
-                    continue                               # all-day entries carry no time: not counted as busy
-                s0, e0 = datetime.fromisoformat(a), datetime.fromisoformat(b)
-                s0 = (s0 if s0.tzinfo else s0.replace(tzinfo=tz)).astimezone(tz)      # HA's naive times are local
-                e0 = (e0 if e0.tzinfo else e0.replace(tzinfo=tz)).astimezone(tz)
-                s0, e0 = max(s0, start), min(e0, end)      # only the part of it that is today
-                if e0 > s0 and (e0 - s0) < timedelta(hours=23, minutes=59):
-                    spans.append((s0, e0))
-            except Exception:  # noqa: BLE001 -- one odd entry never hides the rest
-                continue
-    if not answered:
-        return None
-    if not spans:
-        return {"timed_things": 0}
-    return {"timed_things": len(spans), "first_starts": min(x for x, _ in spans).strftime("%H:%M"),
-            "last_ends": "midnight" if max(y for _, y in spans) >= end else max(y for _, y in spans).strftime("%H:%M"),
-            "left_today": sum(1 for x, _ in spans if x > now.astimezone(tz))}
-
-
 def parse_feeds(csv: str) -> dict[str, str]:
     """'Name=https://url, ...' → {name: url}; https only, blanks and anything else dropped."""
     out = {}
@@ -193,7 +157,7 @@ def headlines(fetch: Callable[[str], str], feeds: dict[str, str]) -> list[dict]:
 
 
 def gather(*, now: datetime, tz, ha_get: Callable[[str], dict] | None, entities: dict[str, str],
-           calendars: tuple[str, ...], person_entity: str, weather: Callable[[], str] | None,
+           presence: Callable[[], str] | None, calendar: Callable[[], str] | None, weather: Callable[[], str] | None,
            last_reflection: Callable[[], tuple | None] | None, fetch: Callable[[str], str] | None,
            feeds: dict[str, str]) -> dict:
     """One snapshot. Every part is optional and fails alone: a dark source is absent, never invented."""
@@ -209,20 +173,24 @@ def gather(*, now: datetime, tz, ha_get: Callable[[str], dict] | None, entities:
                 snap["weather"] = {"from": "the house's weather tool", "text": text[:1500]}
         except Exception:  # noqa: BLE001
             pass
+    if presence is not None:
+        try:
+            text = str(presence() or "").strip()
+            if text:
+                snap["chris"] = {"from": "her own presence reading (the same one she has when he talks to her)", "text": text[:1500]}
+        except Exception:  # noqa: BLE001
+            pass
+    if calendar is not None:
+        try:
+            text = str(calendar() or "").strip()
+            if text and "couldn't" not in text.lower()[:80] and "failed" not in text.lower()[:80]:
+                snap["his_day"] = {"from": "her calendar tool", "text": text[:3000]}
+        except Exception:  # noqa: BLE001
+            pass
     if ha_get is not None:
-        if person_entity:
-            try:
-                state = str(ha_get(f"/api/states/{person_entity}").get("state")).strip().lower()
-                if state not in DARK:
-                    snap["chris"] = {"from": "Home Assistant", "where": "home" if state == "home" else "away"}
-            except Exception:  # noqa: BLE001
-                pass
         house = house_readings(ha_get, entities, now)
         if house:
             snap["house"] = {"from": "Home Assistant", "readings": house}
-        shape = day_shape(ha_get, calendars, now, tz) if calendars else None
-        if shape is not None:
-            snap["his_day"] = {"from": "his calendars (shape only, never what is on them)", **shape}
     if last_reflection is not None:
         try:
             r = last_reflection()
@@ -252,7 +220,7 @@ def render(snap: dict, *, with_headlines: bool = True) -> str:
     """The snapshot as she reads it."""
     lines = [f"Now: {snap['clock']['local']} ({snap['clock']['season']})."]
     if "chris" in snap:
-        lines.append(f"Chris is {snap['chris']['where']}.")
+        lines.append(f"Where he is (your presence reading):\n{snap['chris']['text']}")
     if "weather" in snap:
         lines.append(f"Weather (from the house's weather reading):\n{snap['weather']['text']}")
     if "house" in snap:
@@ -260,11 +228,7 @@ def render(snap: dict, *, with_headlines: bool = True) -> str:
             f"- {r['what']}: {r['state']}{(' ' + r['unit']) if r['unit'] else ''}, for {r['for_minutes']} min"
             for r in snap["house"]["readings"]))
     if "his_day" in snap:
-        d = snap["his_day"]
-        lines.append("His day (shape only; you can't see what the things are): " + (
-            "nothing timed on his calendars today." if not d.get("timed_things") else
-            f"{d['timed_things']} timed things, the first at {d['first_starts']}, the last ending {d['last_ends']}, "
-            f"{d['left_today']} still ahead."))
+        lines.append(f"His calendar (from your calendar tool):\n{snap['his_day']['text']}")
     if "her_last_reflection" in snap:
         r = snap["her_last_reflection"]
         lines.append(f"Your own note from the night of {r['day']}:\n{r['note']}")
@@ -443,12 +407,23 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                 return bytes(body).decode(r.encoding or "utf-8", "replace")
         raise ValueError("feed redirected too many times")
 
-    from aerys_v2.tools.calendar_events import calendar_set
+    presence = calendar = None
+    if settings.ha_token is not None:
+        from aerys_v2.factory import presence_block, presence_fn_for
+        from aerys_v2.tools.calendar_events import build_calendar_tool, calendar_set
 
+        pfn = presence_fn_for(settings)
+        if pfn is not None:
+            # exactly the block his own private turns carry (the gate inside it is his: owner, private)
+            presence = lambda: presence_block({"user_id": str(owner), "privacy_context": "private"}, pfn)   # noqa: E731
+        cals = calendar_set(settings.ha_calendar_entities)
+        if cals:
+            ctool = build_calendar_tool(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+                                        entities=cals)
+            calendar = lambda: str(ctool.invoke({"days": 2}))                                               # noqa: E731
     snap = gather(now=now, tz=EASTERN, ha_get=ha_get, entities=parse_pairs(settings.worldweave_ha_entities),
-                  calendars=calendar_set(settings.ha_calendar_entities), person_entity=settings.presence_person_entity.strip(),
-                  weather=weather, last_reflection=last_reflection, fetch=fetch,
-                  feeds=parse_feeds(settings.worldweave_news_feeds))
+                  presence=presence, calendar=calendar, weather=weather, last_reflection=last_reflection,
+                  fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
     search = read = None
     if getattr(settings, "worldweave_vault", False):
         from aerys_v2.tools.vault_search import vault_tools_for

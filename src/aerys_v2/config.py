@@ -569,9 +569,9 @@ class Settings(BaseSettings):
     worldweave_ha_entities: str = ""
     # 'Source name=https://feed.url,...': RSS/Atom feeds; titles and short summaries only, fenced as outside text.
     worldweave_news_feeds: str = ""
-    # #306, her free time with his vault (read-only) inside a sitting. A reach change for an unattended turn, so its
-    # own switch, OFF until he turns it on.
-    worldweave_vault: bool = False
+    # #306, her free time with his vault (read-only) inside a sitting. On with WorldWeave (Chris 12/13 11:57: "i
+    # thought this was the point of #306?"); its own switch so he can turn just this off.
+    worldweave_vault: bool = True
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8

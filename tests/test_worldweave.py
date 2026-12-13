@@ -1,7 +1,8 @@
 """WorldWeave → ToneCraft, step 0 SHADOW (#302/#306/#291; the owner's six calls 12/13 10:39).
 
-The contract: the gatherer is exact and each part fails alone; she never sees what is ON his calendar or WHERE he is;
-headlines are fenced outside text; the vault is closed unless its own switch is on; her looks are recorded; nothing
+The contract: the gatherer is exact and each part fails alone; she sees his day and where he is the way her own tools
+show them on his private turns (his 12/13 11:57 call: no gate he didn't set); headlines are fenced outside text; the
+vault is hers to read in a sitting unless he turns that switch off; her looks are recorded; nothing
 but one v2_world row comes out of a sitting; and nothing on her turn path knows this module exists.
 """
 import json
@@ -24,25 +25,19 @@ RSS = """<rss><channel>
 
 
 def ha(path):
-    if path == "/api/states/person.x":
-        return {"state": "Costco"}                                   # a zone name: must never reach her
     if path == "/api/states/sensor.office_temp":
         return {"state": "71.2", "attributes": {"unit_of_measurement": "°F"}, "last_changed": "2026-12-13T14:00:00+00:00"}
     if path == "/api/states/binary_sensor.windows":
         return {"state": "on", "attributes": {}, "last_changed": "2026-12-13T02:00:00+00:00"}
-    if path.startswith("/api/calendars/calendar.work"):
-        return [{"summary": "Dentist with Dr. Example", "start": {"dateTime": "2026-12-13T09:00:00-05:00"},
-                 "end": {"dateTime": "2026-12-13T10:30:00-05:00"}},
-                {"summary": "Private thing", "start": {"dateTime": "2026-12-13T16:00:00-05:00"},
-                 "end": {"dateTime": "2026-12-13T17:00:00-05:00"}},
-                {"summary": "All day", "start": {"date": "2026-12-13"}, "end": {"date": "2026-12-14"}}]
     raise RuntimeError("unknown")
 
 
 def snap(**over):
     kw = dict(now=NOW, tz=TZ, ha_get=ha, entities={"office temperature": "sensor.office_temp",
                                                    "windows open": "binary_sensor.windows", "gone": "sensor.gone"},
-              calendars=("calendar.work",), person_entity="person.x", weather=lambda: "Cloudy, 70F.",
+              presence=lambda: "He is out, at the hardware store in town.",
+              calendar=lambda: "Today: 9:00 AM dentist; 4:00 PM call with the roofer.",
+              weather=lambda: "Cloudy, 70F.",
               last_reflection=lambda: ("2026-12-12", "A quiet day."), fetch=lambda u: RSS, feeds={"Wire": "http://f"})
     kw.update(over)
     return W.gather(**kw)
@@ -51,31 +46,35 @@ def snap(**over):
 def test_the_snapshot_is_exact_and_carries_where_each_part_came_from():
     s = snap()
     assert s["clock"] == {"local": "Sunday December 13, 2026, 10:00 AM", "season": "winter"}
-    assert s["chris"] == {"from": "Home Assistant", "where": "away"}
     assert s["house"]["readings"] == [
         {"what": "office temperature", "state": "71.2", "unit": "°F", "for_minutes": 60},
         {"what": "windows open", "state": "on", "unit": "", "for_minutes": 780}]     # the unreadable one is absent
-    assert s["his_day"] == {"from": "his calendars (shape only, never what is on them)", "timed_things": 2,
-                            "first_starts": "09:00", "last_ends": "17:00", "left_today": 1}
     assert s["her_last_reflection"]["day"] == "2026-12-12"
     assert [h["title"] for h in s["headlines"]["items"]][0] == "Storm nears the coast"
     assert s["headlines"]["items"][0]["summary"] == "Landfall by evening."
+    assert all("from" in s[k] for k in ("weather", "chris", "his_day", "house", "her_last_reflection", "headlines"))
 
 
-def test_she_never_sees_what_is_on_his_calendar_or_where_he_is():
-    text = json.dumps(snap()) + W.render(snap())
-    for secret in ("Dentist", "Dr. Example", "Private thing", "Costco"):
-        assert secret not in text, secret
+def test_she_sees_his_day_and_where_he_is_the_way_her_own_tools_show_them():
+    """Chris 12/13 11:57: "why are we gating her here?" Her limits are the ones he set: in her own sitting she has
+    what her presence reading and her calendar tool give her on his private turns, whole."""
+    s = snap()
+    assert s["chris"]["text"] == "He is out, at the hardware store in town."
+    assert s["his_day"]["text"] == "Today: 9:00 AM dentist; 4:00 PM call with the roofer."
+    r = W.render(s)
+    assert "hardware store" in r and "dentist" in r and "roofer" in r
 
 
 def test_each_source_fails_alone_and_a_dark_one_is_absent_not_invented():
     def boom(*a):
         raise RuntimeError("down")
-    s = snap(ha_get=boom, weather=boom, last_reflection=boom, fetch=boom)
-    assert set(s) == {"taken_at", "clock"}, "a calendar that can't be read is absent, never 'nothing today'"
-    assert "His day" not in W.render(s)
-    assert "Weather" not in W.render(s) and "Headlines" not in W.render(s)
-    assert set(snap(ha_get=None, fetch=None)) == {"taken_at", "clock", "weather", "her_last_reflection"}
+    s = snap(ha_get=boom, weather=boom, last_reflection=boom, fetch=boom, presence=boom, calendar=boom)
+    assert set(s) == {"taken_at", "clock"}, "a source that can't be read is absent, never 'nothing today'"
+    r = W.render(s)
+    assert "calendar" not in r and "Weather" not in r and "Headlines" not in r and "Where he is" not in r
+    assert set(snap(ha_get=None, fetch=None, presence=None, calendar=None)) == {
+        "taken_at", "clock", "weather", "her_last_reflection"}
+    assert "his_day" not in snap(calendar=lambda: "Couldn't read the calendar: Home Assistant is unreachable.")
 
 
 def test_headlines_reach_her_fenced_as_outside_text_and_cannot_close_their_own_fence():
@@ -175,23 +174,12 @@ def test_for_chris_counts_only_as_her_last_line_and_nothing_means_nothing():
     assert out == {"paragraph": "Quiet.", "would_tell": "", "reads": []}
 
 
-def test_dark_or_odd_sources_are_absent_never_guessed():
+def test_dark_readings_are_absent_never_guessed():
     def ha2(path):
-        if path == "/api/states/person.x":
-            return {"state": "unavailable"}
-        if path == "/api/states/sensor.office_temp":
-            return {"state": "unknown", "attributes": {}, "last_changed": "2026-12-13T14:00:00+00:00"}
-        if path.startswith("/api/calendars/"):
-            return [{"start": {"dateTime": "2026-12-13T09:00:00"}, "end": {"dateTime": "2026-12-13T10:00:00"}},   # naive = local
-                    {"start": {"dateTime": "2026-12-12T23:00:00-05:00"}, "end": {"dateTime": "2026-12-13T01:00:00-05:00"}},
-                    {"start": {"dateTime": "garbage"}, "end": {"dateTime": "2026-12-13T12:00:00-05:00"}},
-                    {"start": {"dateTime": "2026-12-13T20:00:00-05:00"}, "end": {"dateTime": "2026-12-14T02:00:00-05:00"}}]
-        raise RuntimeError("x")
-    s = snap(ha_get=ha2, entities={"t": "sensor.office_temp"}, weather=lambda: "Weather read failed: unreachable.")
-    assert "chris" not in s and "house" not in s and "weather" not in s
-    assert s["his_day"]["timed_things"] == 3 and s["his_day"]["first_starts"] == "00:00"
-    assert s["his_day"]["last_ends"] == "midnight"       # the evening one runs past today: clamped, and said plainly
-    assert s["his_day"]["left_today"] == 1
+        return {"state": "unknown", "attributes": {}, "last_changed": "2026-12-13T14:00:00+00:00"}
+    s = snap(ha_get=ha2, entities={"t": "sensor.office_temp"}, weather=lambda: "Weather read failed: unreachable.",
+             presence=lambda: "", calendar=lambda: "")
+    assert "house" not in s and "weather" not in s and "chris" not in s and "his_day" not in s
 
 
 def test_feeds_are_https_public_only_and_parsed_cleanly():
@@ -213,10 +201,11 @@ def test_feeds_are_https_public_only_and_parsed_cleanly():
     assert got == [{"source": "S", "title": "Tom & Jerry\u2019s day", "summary": "A long one"}]
 
 
-def test_off_by_default_and_the_vault_has_its_own_switch_off():
+def test_off_by_default_and_the_vault_rides_with_it_unless_he_turns_that_off():
     from aerys_v2.config import Settings
     s = Settings(_env_file=None, anthropic_api_key="placeholder")
-    assert s.worldweave is False and s.worldweave_vault is False
+    assert s.worldweave is False and s.worldweave_vault is True     # "i thought this was the point of #306?"
+    assert Settings(_env_file=None, anthropic_api_key="placeholder", worldweave_vault=False).worldweave_vault is False
     assert W.run_sitting(s, "morning") == {"status": "off"}
     with pytest.raises(ValueError):
         W.run_sitting(s, "midnight")
