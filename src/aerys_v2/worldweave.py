@@ -383,7 +383,8 @@ def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], re
     except Exception:  # noqa: BLE001 - a list that can't be had is absent, never invented
         listing = ""
     if listing.strip():
-        opening += ("\n\nHis newest notes, by when each was last written (to open one: read: its path):\n"
+        opening += ("\n\nHis newest notes (to open one: read: its path). A \"day\" line is the note for that day; "
+                    "an \"edited\" line is another note, by when he last changed it:\n"
                     + wrap_outside(listing.strip()))
     text, reads, steps = _look_loop([SystemMessage(content=soul + NOTES_PROMPT), HumanMessage(content=opening)],
                                     model=model, search=search, read=read, rounds=NOTES_ROUNDS)

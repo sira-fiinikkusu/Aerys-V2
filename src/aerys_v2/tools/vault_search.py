@@ -282,7 +282,10 @@ def vault_search_for(settings):
 
 
 def vault_recent_for(settings, *, limit: int = 12, transport=None):
-    """A callable giving his newest notes as lines ('2026-12-12 21:40  [path: "..."]  Title'), newest first, or ""
+    """A callable giving his newest notes as lines, or "" (see below). His DAY notes come first, by the day each is
+    ABOUT, newest day first ('day 2026-12-12  [path: "..."]  saturday  (last edited 2026-12-13 09:10)'), so an old
+    note he touched up never looks like today; then other notes by their last edit ('edited 2026-12-12 21:40  ...').
+    The order is the vault service's; this only words each line as what it is. Returns ""
     when the vault service can't say (an older service without /recent, or not answering). None when the vault
     service isn't configured. Names and dates only, never a note's words: it shows her which days exist so she can
     read them in order."""
@@ -307,8 +310,12 @@ def vault_recent_for(settings, *, limit: int = 12, transport=None):
                     return ""
                 # one note, one line: a file name may hold a line break (Gemini review 12/13)
                 flat = lambda text: " ".join(text.split())  # noqa: E731
-                lines.append(f"{flat(row['modified'])[:16]}  [path: {json.dumps(row['path'], ensure_ascii=False)}]  "
-                             f"{flat(row['title'])[:120]}")
+                where = f"[path: {json.dumps(row['path'], ensure_ascii=False)}]  {flat(row['title'])[:120]}"
+                day = row.get("day")
+                if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                    lines.append(f"day {day}  {where}  (last edited {flat(row['modified'])[:16]})")
+                else:
+                    lines.append(f"edited {flat(row['modified'])[:16]}  {where}")
             return "\n".join(lines)
         except Exception:  # noqa: BLE001 - no list is an honest answer; nothing is invented
             log.warning("vault recent list failed", exc_info=True)
