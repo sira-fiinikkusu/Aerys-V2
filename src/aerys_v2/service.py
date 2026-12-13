@@ -3358,8 +3358,10 @@ _STARTED_CLAIM_RE = re.compile(
 #: showed that cutting the run-up at any of them turns honest denials into claims ("No, I sent nothing", "I have
 #: not - despite trying - sent it", "I'm not sure, but I think I sent it").
 _POLITE_NO_RE = re.compile(
-    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal)|not\s+a\s+(?:problem|bother|big\s+deal)|"
-    r"not\s+at\s+all)\b", re.I)
+    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal)|not\s+a\s+(?:problem|bother|big\s+deal))"
+    r"(?:\s+at\s+all)?\s*[,!.:;\u2014\u2013-]", re.I)
+#: The phrase must stand alone, closed by punctuation: "No problem, I sent it". Where the same words ARE the denial
+#: they are left in ("That's not a problem I logged", "I'm not at all sure I sent it"; final review 12/13).
 
 
 def _run_up(text: str, start: int) -> str:

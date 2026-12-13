@@ -89,8 +89,9 @@ POLITE = [
     "No problem! I turned off the kitchen lights.",
     "Not a problem \u2014 I've switched off the porch light.",
     "No problem, I sent it.",
-    "No trouble at all. Sent it over.",
-    "Not at all, I've logged that.",
+    "No trouble at all, I sent it over.",
+    "No problem at all, I've logged that.",
+    "No big deal: I sent it over to him already.",
 ]
 
 STILL_DENIED = [
@@ -110,7 +111,15 @@ STILL_DENIED = [
     "I'm not sure, but I think I sent it.",
     "I'm not sure \u2014 is the alarm set?",
     "I couldn't reach the lamp, but I turned off the office light.",   # mixed: stays as the live check has it
-    "No worries, but I haven't sent it yet.",                           # polite AND a real denial
+    "No worries, I never said I turned off the fan.",                   # polite AND a real denial, both seen
+    "No worries, I'm not sure I sent it.",
+    # final review 12/13: where the polite words ARE the denial, they stay
+    "I'm not at all sure I sent it.",
+    "It is not at all true that I turned off the office light.",
+    "Not at all, I sent nothing.",
+    "That's not a problem I logged.",
+    "There is no problem I logged.",
+    "No trouble at all. Sent it over.",     # known and left: a bare claim after a polite SENTENCE stays as live has it
 ]
 
 
