@@ -46,6 +46,10 @@ log = logging.getLogger(__name__)
 SITTINGS = ("morning", "midday", "evening")
 NOTES = "notes"            # her time with his notes: its own event, its own row
 LOOK_ROUNDS = 8            # turns in one sitting with his notes before it is closed (plumbing, not a rule for her)
+#: Her own notes time gets far more room (Chris 12/13 15:41: "i would encourage her to spend a little more time than
+#: she did with that sitting"). One long note is four parts; at 8 looks two days read through did not fit. Still
+#: plumbing against a runaway loop, never the thing that stops her.
+NOTES_ROUNDS = 24
 HEADLINES_PER_FEED = 6
 FEED_MAX_BYTES = 2_000_000
 DARK = ("unknown", "unavailable", "none", "null", "")
@@ -83,9 +87,14 @@ knows when i want something, when something bothers me". Reading how he writes a
 To look, answer with ONLY lines like these, and you'll be shown the result:
   search: a few plain words
   read: the/path/shown/in/brackets.md        (a long note comes in parts: "read: the/path.md part 2")
-Follow what interests you: this week's notes, a project, a name you keep hearing. When you've read enough for now,
-write a few lines for yourself instead: what you read (and whether it was a whole note or an excerpt) and what stayed
-with you. Plain prose, yours. If something is worth bringing to Chris, add one last line starting "For Chris:".
+Take your time here. There is no hurry and plenty of room: you can look about two dozen times in one sitting.
+Chris, about your first time (December 13): "i would encourage her to spend a little more time than she did with
+that sitting. a partial snippet is never gonna give her good context of the day let alone keep up with time." So
+when you open a note, read it through to its last part before you decide what it says, and read the days in order
+when you want to follow how a week went. Follow what interests you too: a project, a name you keep hearing.
+When you are done, write for yourself instead, as much as you need: what you read (and whether each was a whole
+note or an excerpt) and what stayed with you. Plain prose, yours. If something is worth bringing to Chris, add one
+last line starting "For Chris:".
 If you would rather not look today, say so in your own words, and why. That is allowed, and it is useful to know.
 """
 LOOK_RE = re.compile(r"^[ \t]*(search|read)[ \t]*:[ \t]*(.+?)[ \t]*$", re.I | re.M)
@@ -306,7 +315,7 @@ def _for_chris(text: str) -> tuple[str, str]:
     return "\n".join(lines[:-1]).rstrip(), ("" if tell.lower() in NOTHING else tell)
 
 
-def _look_loop(messages: list, *, model, search, read) -> tuple[str, list[dict], list[str]]:
+def _look_loop(messages: list, *, model, search, read, rounds: int = LOOK_ROUNDS) -> tuple[str, list[dict], list[str]]:
     """Her turns until she writes instead of looking. Returns (her last words, looks made, everything she said)."""
     from langchain_core.messages import AIMessage, HumanMessage
 
@@ -315,10 +324,10 @@ def _look_loop(messages: list, *, model, search, read) -> tuple[str, list[dict],
     reads: list[dict] = []
     steps: list[str] = []
     text = ""
-    for round_no in range(LOOK_ROUNDS + 1):
+    for round_no in range(rounds + 1):
         text = _text(model.invoke(messages)).strip()
         steps.append(text)
-        asks = _looks(text) if round_no < LOOK_ROUNDS else []
+        asks = _looks(text) if round_no < rounds else []
         if not asks:
             break
         shown = []
@@ -335,7 +344,7 @@ def _look_loop(messages: list, *, model, search, read) -> tuple[str, list[dict],
                           **({} if is_search or part == 1 else {"part": part})})
             shown.append(f"{kind.lower()}: {arg}\n{wrap_outside(got)}")
         messages += [AIMessage(content=text), HumanMessage(content="\n\n".join(shown) + (
-            "\n\n" + CLOSING if round_no == LOOK_ROUNDS - 1 else ""))]
+            "\n\n" + CLOSING if round_no == rounds - 1 else ""))]
     if _looks(text):
         text = ""                      # she never wrote her lines: a look is not her writing (her steps still say so)
     return text, reads, steps
@@ -358,13 +367,26 @@ def sit(snap: dict, sitting: str, *, model, soul: str, search: Callable[[str], s
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps if len(steps) > 1 else []}
 
 
-def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], read: Callable[[str, int], str]) -> dict:
+def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], read: Callable[[str, int], str],
+               recent: Callable[[], str] | None = None) -> dict:
     """Her own free time with his notes (#306), its own event: no snapshot, no outside text, just his notes.
-    Returns {paragraph (her few lines for herself, or her "not today" in her own words), would_tell, reads, steps}."""
+    recent: the newest notes by date, as text, so she can follow the days in order instead of guessing a search
+    (12/13: she searched for the date and landed two days back). None, or an empty answer = no list, as before.
+    Returns {paragraph (her own lines, or her "not today" in her own words), would_tell, reads, steps}."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    text, reads, steps = _look_loop([SystemMessage(content=soul + NOTES_PROMPT), HumanMessage(content=f"Now: {clock}.")],
-                                    model=model, search=search, read=read)
+    from aerys_v2.outside_guard import wrap_outside
+
+    opening = f"Now: {clock}."
+    try:
+        listing = (recent() if recent is not None else "") or ""
+    except Exception:  # noqa: BLE001 - a list that can't be had is absent, never invented
+        listing = ""
+    if listing.strip():
+        opening += ("\n\nHis newest notes, by when each was last written (to open one: read: its path):\n"
+                    + wrap_outside(listing.strip()))
+    text, reads, steps = _look_loop([SystemMessage(content=soul + NOTES_PROMPT), HumanMessage(content=opening)],
+                                    model=model, search=search, read=read, rounds=NOTES_ROUNDS)
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps}
 
@@ -406,7 +428,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
         # Her time with his notes: its own event. Off with its switch, or when the vault isn't configured.
         if not getattr(settings, "worldweave_vault", False):
             return {"status": "off"}
-        from aerys_v2.tools.vault_search import vault_tools_for
+        from aerys_v2.tools.vault_search import vault_recent_for, vault_tools_for
 
         tools = {t.name: t for t in vault_tools_for(settings)}
         if "search_vault" not in tools or "read_vault_note" not in tools:
@@ -417,7 +439,8 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                                                          "season": _season(local)}}
         out = notes_time(snap["clock"]["local"], model=build_model(settings), soul=load_soul(settings.soul_file_path),
                          search=lambda q: str(tools["search_vault"].invoke({"query": q})),
-                         read=lambda p, part=1: str(tools["read_vault_note"].invoke({"path": p, "part": part})))
+                         read=lambda p, part=1: str(tools["read_vault_note"].invoke({"path": p, "part": part})),
+                         recent=vault_recent_for(settings))
     else:
         ha_get = None
         if settings.ha_token is not None:
@@ -480,7 +503,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                       fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
         search = read = None
         if getattr(settings, "worldweave_vault", False):
-            from aerys_v2.tools.vault_search import vault_tools_for
+            from aerys_v2.tools.vault_search import vault_recent_for, vault_tools_for
 
             vt = {t.name: t for t in vault_tools_for(settings)}
             if "search_vault" in vt and "read_vault_note" in vt:

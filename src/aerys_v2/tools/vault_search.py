@@ -279,3 +279,36 @@ def vault_search_for(settings):
     from aerys_v2.report_screen import report_screen_for
 
     return build_vault_search_tool(url, str(token), screen=report_screen_for(settings))
+
+
+def vault_recent_for(settings, *, limit: int = 12, transport=None):
+    """A callable giving his newest notes as lines ('2026-12-12 21:40  [path: "..."]  Title'), newest first, or ""
+    when the vault service can't say (an older service without /recent, or not answering). None when the vault
+    service isn't configured. Names and dates only, never a note's words: it shows her which days exist so she can
+    read them in order."""
+    url = (getattr(settings, "vault_query_url", "") or "").rstrip("/")
+    secret = getattr(settings, "vault_query_token", None)
+    token = secret.get_secret_value() if secret is not None and hasattr(secret, "get_secret_value") else (secret or "")
+    if not url.strip() or not str(token).strip():
+        return None
+
+    def recent() -> str:
+        try:
+            with httpx.Client(timeout=TIMEOUT_S, transport=transport, follow_redirects=False) as client:
+                r = client.post(f"{url}/recent", json={"limit": limit}, headers={"Authorization": f"Bearer {token}"})
+            if r.status_code != 200:
+                return ""
+            rows = r.json().get("notes")
+            if not isinstance(rows, list):
+                return ""
+            lines = []
+            for row in rows[:limit]:
+                if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("path", "title", "modified")):
+                    return ""
+                lines.append(f"{row['modified'][:16]}  [path: {json.dumps(row['path'], ensure_ascii=False)}]  {row['title'][:120]}")
+            return "\n".join(lines)
+        except Exception:  # noqa: BLE001 - no list is an honest answer; nothing is invented
+            log.warning("vault recent list failed", exc_info=True)
+            return ""
+
+    return recent

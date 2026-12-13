@@ -145,8 +145,12 @@ def test_her_time_with_his_notes_is_its_own_event_in_his_words_and_every_look_is
     system = m.seen[0][0].content
     for his in ("I actually want you to\nbrowse willingly", "browse the vault at will", "stays between you and him",
                 "You are not intruding", "say so in your own words, and why",
-                "knows when i want something, when something bothers me"):
+                "knows when i want something, when something bothers me",
+                "i would encourage her to spend a little more time than she did with\nthat sitting",
+                "a partial snippet is never gonna give her good context of the day let alone keep up with time",
+                "read it through to its last part"):
         assert his in system, his
+    assert "read enough for now" not in system and "a few lines" not in system, "nothing asks her for a short visit"
     assert "Headlines" not in system and len(m.seen[0]) == 2, "no outside text is ever beside his notes"
 
 
@@ -160,16 +164,16 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
     prose = "search: is what I do when I can't sit still.\nToday I can sit still, and that feels like enough for now."
     out = W.notes_time("now", model=Model(prose), **NOTES_KW)
     assert out["reads"] == [] and out["paragraph"] == prose
-    looker = Model(*["search: a"] * W.LOOK_ROUNDS, "My few lines.")
+    looker = Model(*["search: a"] * W.NOTES_ROUNDS, "My few lines.")
     out = W.notes_time("now", model=looker, **NOTES_KW)
-    assert len(looker.seen) == W.LOOK_ROUNDS + 1 and out["paragraph"] == "My few lines." and len(out["reads"]) == W.LOOK_ROUNDS
+    assert len(looker.seen) == W.NOTES_ROUNDS + 1 and out["paragraph"] == "My few lines." and len(out["reads"]) == W.NOTES_ROUNDS
     assert W.CLOSING in looker.seen[-1][-1].content
     for turn in looker.seen:                       # never two human messages in a row
         kinds = [type(x).__name__ for x in turn[1:]]
         assert all(a != b for a, b in zip(kinds, kinds[1:])), kinds
-    stuck = Model(*["search: a"] * (W.LOOK_ROUNDS + 1))
+    stuck = Model(*["search: a"] * (W.NOTES_ROUNDS + 1))
     assert W.notes_time("now", model=stuck, **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
-    lead = Model(*["search: a"] * W.LOOK_ROUNDS, "One more check:\nread: home/x.md")
+    lead = Model(*["search: a"] * W.NOTES_ROUNDS, "One more check:\nread: home/x.md")
     out = W.notes_time("now", model=lead, **NOTES_KW)
     assert out["paragraph"] == "" and out["steps"][-1].startswith("One more check"), "also with a lead-in line"
     parts = []
@@ -316,9 +320,9 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
     assert row["sitting"] == "notes" and json.loads(row["steps"]) == ["search: this week", "I read the search results only. Quiet week."]
     assert set(json.loads(row["snapshot"])) == {"taken_at", "clock"}, "no headlines, no house: only his notes are in front of her"
     FakeConn.saved = []
-    world[:] = ["search: a"] * (W.LOOK_ROUNDS + 1)              # she looked all sitting and never wrote: still kept
+    world[:] = ["search: a"] * (W.NOTES_ROUNDS + 1)              # she looked all sitting and never wrote: still kept
     assert W.run_sitting(_settings(), "notes", now=NOW)["status"] == "saved"
-    assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.LOOK_ROUNDS + 1
+    assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.NOTES_ROUNDS + 1
     FakeConn.saved = []
     world[:] = ["I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note.\nsearch: keys", "Nothing much today."]
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "held"} and FakeConn.saved == [], "a secret in an early step"
@@ -328,3 +332,63 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
 def test_pairs_keep_only_well_formed_entities():
     assert W.parse_pairs("office temperature=sensor.office_temp, bad=NOT AN ENTITY,=sensor.x, door = binary_sensor.front_door") == {
         "office temperature": "sensor.office_temp", "door": "binary_sensor.front_door"}
+
+
+def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_keeps_its_own():
+    """Chris 12/13 15:41: one long note is four parts; eight looks could not hold two days read through."""
+    assert W.NOTES_ROUNDS >= 3 * W.LOOK_ROUNDS
+    reader = Model(*[f"read: home/day.md part {n}" for n in range(1, 13)], "I read three days whole.")
+    out = W.notes_time("now", model=reader, **NOTES_KW)
+    assert len(out["reads"]) == 12 and out["paragraph"] == "I read three days whole."
+    sitter = Model(*["search: a"] * (W.LOOK_ROUNDS + 3), "never reached")
+    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, soul="S", search=NOTES_KW["search"], read=NOTES_KW["read"])
+    assert len(out["reads"]) == W.LOOK_ROUNDS, "a world sitting is still closed after its own count"
+
+
+def test_she_starts_with_his_newest_notes_by_date_as_quoted_data_or_with_nothing():
+    from aerys_v2.outside_guard import OUTSIDE_OPEN
+    listing = '2026-12-12 21:40  [path: "2026-W50/saturday.md"]  saturday\n2026-12-11 22:05  [path: "2026-W50/friday.md"]  friday'
+    m = Model("read: 2026-W50/saturday.md", "Read Saturday whole.")
+    W.notes_time("Sunday", model=m, recent=lambda: listing, **NOTES_KW)
+    first = m.seen[0][-1].content
+    assert first.startswith("Now: Sunday.") and "2026-W50/saturday.md" in first and OUTSIDE_OPEN in first
+    assert first.index("saturday.md") < first.index("friday.md")
+
+    def broken():
+        raise RuntimeError("his computer is off")
+
+    for recent in (None, lambda: "", lambda: "   ", broken):
+        m = Model("Not today.")
+        W.notes_time("Sunday", model=m, recent=recent, **NOTES_KW)
+        assert m.seen[0][-1].content == "Now: Sunday.", "no list is no list: nothing is invented"
+
+
+def test_the_newest_notes_list_is_names_and_dates_only_and_fails_to_nothing():
+    import httpx
+    from types import SimpleNamespace
+
+    from aerys_v2.tools.vault_search import vault_recent_for
+
+    settings = SimpleNamespace(vault_query_url="http://vault.test", vault_query_token="tok")
+    assert vault_recent_for(SimpleNamespace(vault_query_url="", vault_query_token="tok")) is None
+
+    def service(answer):
+        seen = []
+
+        def handle(request):
+            seen.append((request.url.path, json.loads(request.content), request.headers.get("authorization")))
+            return answer
+
+        return seen, httpx.MockTransport(handle)
+
+    rows = [{"path": "2026-W50/saturday.md", "title": "saturday", "modified": "2026-12-12 21:40", "text": "SECRET BODY"},
+            {"path": "2026-W50/friday.md", "title": "friday", "modified": "2026-12-11 22:05"}]
+    seen, transport = service(httpx.Response(200, json={"notes": rows}))
+    got = vault_recent_for(settings, transport=transport)()
+    assert seen == [("/recent", {"limit": 12}, "Bearer tok")]
+    assert got.splitlines() == ['2026-12-12 21:40  [path: "2026-W50/saturday.md"]  saturday',
+                                '2026-12-11 22:05  [path: "2026-W50/friday.md"]  friday']
+    assert "SECRET BODY" not in got
+    for bad in (httpx.Response(404, json={"error": "not found"}), httpx.Response(200, json={"notes": "x"}),
+                httpx.Response(200, json={"notes": [{"path": 3}]}), httpx.Response(200, text="not json")):
+        assert vault_recent_for(settings, transport=service(bad)[1])() == ""
