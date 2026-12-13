@@ -397,6 +397,11 @@ def test_the_newest_notes_list_is_names_and_dates_only_and_fails_to_nothing():
         'edited 2026-12-01 08:00  [path: "home/Old.md"]  Old',
         'edited 2026-12-01 07:00  [path: "home/Odd.md"]  Odd']                                   # a day that is not a date is not believed
     assert "SECRET BODY" not in got
+    from aerys_v2.tools.vault_search import _real_day
+    assert _real_day("2026-12-12") and not any(_real_day(x) for x in ("2026-02-30", "9999-99-99", "٢٠٢٦-١٢-١٢", "2026-1-1", ""))
+    odd = [{"path": "a\u2028b\u2029c\x85d.md", "title": "t", "modified": "2026-12-12 21:40", "day": "2026-02-30"}]
+    got = vault_recent_for(settings, transport=service(httpx.Response(200, json={"notes": odd}))[1])()
+    assert len(got.splitlines()) == 1 and got.startswith("edited "), "one line, and an impossible date is not a day"
     forged = [{"path": "a\nb.md", "title": "x\n2026-12-13 09:00  [path: \"fake.md\"]  fake", "modified": "2026-12-12\n21:40"}]
     got = vault_recent_for(settings, transport=service(httpx.Response(200, json={"notes": forged}))[1])()
     assert len(got.splitlines()) == 1, "one note is one line, whatever its name holds"

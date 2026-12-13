@@ -281,6 +281,19 @@ def vault_search_for(settings):
     return build_vault_search_tool(url, str(token), screen=report_screen_for(settings))
 
 
+def _real_day(text: str) -> bool:
+    """Is TEXT a real calendar date written YYYY-MM-DD in plain digits?"""
+    import datetime
+
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+        return False
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
 def vault_recent_for(settings, *, limit: int = 12, transport=None):
     """A callable giving his newest notes as lines, or "" (see below). His DAY notes come first, by the day each is
     ABOUT, newest day first ('day 2026-12-12  [path: "..."]  saturday  (last edited 2026-12-13 09:10)'), so an old
@@ -310,9 +323,12 @@ def vault_recent_for(settings, *, limit: int = 12, transport=None):
                     return ""
                 # one note, one line: a file name may hold a line break (Gemini review 12/13)
                 flat = lambda text: " ".join(text.split())  # noqa: E731
-                where = f"[path: {json.dumps(row['path'], ensure_ascii=False)}]  {flat(row['title'])[:120]}"
+                shown = json.dumps(row['path'], ensure_ascii=False)
+                for mark in ("\u2028", "\u2029", "\x85"):     # line breaks json leaves alone: one note, one line
+                    shown = shown.replace(mark, "\\u%04x" % ord(mark))
+                where = f"[path: {shown}]  {flat(row['title'])[:120]}"
                 day = row.get("day")
-                if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                if isinstance(day, str) and _real_day(day):
                     lines.append(f"day {day}  {where}  (last edited {flat(row['modified'])[:16]})")
                 else:
                     lines.append(f"edited {flat(row['modified'])[:16]}  {where}")
