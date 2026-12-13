@@ -3130,15 +3130,24 @@ _MUSIC_DONE = (
 )
 
 
+def _music_writes_only(result_messages: list) -> bool:
+    """Did this turn's tools do nothing but music writes that worked? (Then her reply is cut to one short
+    sentence, D52; #147: such a reply is never streamed, since what she writes is not what is said.)"""
+    from aerys_v2.tools.home_control import WRITE_OK_PREFIX
+
+    notes = [m for m in result_messages if isinstance(m, ToolMessage)]
+    return bool(notes) and all(m.name == "music" and isinstance(m.content, str)
+                               and m.content.startswith(WRITE_OK_PREFIX) for m in notes)
+
+
 def _quiet_music_reply(text: str, result_messages: list) -> str:
     """Voice-only caller: music writes get one sentence, at most 12 words, and no offer or question
     (D52, 11/14: "a dissertation about music and playlists for the first 45 seconds")."""
     from aerys_v2.tools.home_control import WRITE_OK_PREFIX
 
-    notes = [m for m in result_messages if isinstance(m, ToolMessage)]
-    if not notes or not all(m.name == "music" and isinstance(m.content, str)
-                            and m.content.startswith(WRITE_OK_PREFIX) for m in notes):
+    if not _music_writes_only(result_messages):
         return text
+    notes = [m for m in result_messages if isinstance(m, ToolMessage)]
     # Song titles carry dots ("Mr. Blue Sky", "P.S. I Love You", "Vol. 2"): a sentence ends at a word
     # closing in . ! ? … that isn't an abbreviation or initials, at a ; or — clause, or at a line break.
     words: list[str] = []
@@ -3836,7 +3845,7 @@ def _voice_parallel_start(
     # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
     # she says a short line now and the answer follows as a spoken follow-up, the way action turns
     # already work. The lock decides who owns the result: the caller (in time) or the worker (late).
-    box: dict = {}
+    box: dict = {"landed": threading.Event()}
     lock = threading.Lock()
 
     # #147: with a sink, her words go out as she writes them (voice_stream.py). One owner per turn, decided under
@@ -3859,10 +3868,13 @@ def _voice_parallel_start(
             with lock:
                 box["handed_off"] = True
                 box["spoken"] = spoken.spoken()
+            # The caller now puts his words on the thread and her first words on the panel. The tool and the rest
+            # of her answer wait for that, so the answer can never land before the question (review 12/13).
+            box["landed"].wait(timeout=10.0)
 
         spoken = SpokenStream(
             _say, claims=claims_effect_done, clean=lambda s: s.replace(HANDOFF_MARKER, ""),
-            quiet=lambda notes: _quiet_music_reply("x", notes) != "x", spoke_then_tool=_spoke_then_tool,
+            quiet=_music_writes_only, spoke_then_tool=_spoke_then_tool,
         )
 
     def _run(messages: list) -> dict:
@@ -3989,6 +4001,7 @@ def _voice_parallel_start(
                                        owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
             as_node="chat",
         )
+        box["landed"].set()             # #147: a self hand-off's worker goes on from here
         return interim
 
     gate_degraded: list[str] = []
@@ -4001,14 +4014,29 @@ def _voice_parallel_start(
         # A rate/session-limit cap gets the honest in-voice line (the 2026-07-12
         # empty-glasses fix); anything else records the failure and re-raises.
         honest = _honest_reply_for_failure(e)
+        # #147: words that were already streamed were heard. The record and the thread keep them, and an honest
+        # failure line is SAID after them (down the same stream), never only written (review 12/13).
+        already = spoken.spoken() if spoken is not None else ""
+        if already and honest is not None:
+            sink(" " + honest)
+            honest = f"{already} {honest}"
         _record_turn_failure(
             record_turn, config, text, started, e,
             reflex=reflex,
             classifier_intent="chat", tier=DEFAULT_TIER,
             base_degraded=["local_model_fallback"] if LOCAL_FALLBACK_FIRED.get() else None,
-            emitted_reply=honest,
+            emitted_reply=honest if honest is not None else (already or None),
         )
         if honest is None:
+            if already:
+                graph.update_state(
+                    {"configurable": real_configurable},
+                    {"messages": [_human_turn(text, human_privacy, human_id,
+                                               sealed_room=_sealed_room({"configurable": real_configurable}),
+                                               owner_assumed=_owner_assumed({"configurable": real_configurable})),
+                                  _action_reply(already, config)]},
+                    as_node="chat",
+                )
             raise
         # The user HEARS this line — so the thread must carry it too, exactly
         # like the background path's honest failures (cross-review finding 4:

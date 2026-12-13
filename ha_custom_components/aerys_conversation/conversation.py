@@ -224,61 +224,71 @@ class AerysStreamingAgent(AerysConversationAgent):
         }
         got = StreamedReply()
         problem: str | None = None
+        first: str | None = None        # her first words, read BEFORE anything is handed to the speech engine
+        resp = None
+
+        def failed(why: str) -> ConversationResult:
+            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, f"Aerys is unreachable: {why}")
+            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
+                                      continue_conversation=False)
+
+        async def next_piece(wait_s: float) -> str | None:
+            """Her next piece of text, or None when the stream is over."""
+            while not got.ended:
+                raw = await asyncio.wait_for(resp.content.readline(), wait_s)
+                if not raw:
+                    return None                  # the Brain closed the stream
+                piece = got.feed(raw)
+                if piece:
+                    return piece
+            return None
+
         try:
             resp = await session.post(
                 f"{self._base_url}/ask/stream", json=body, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=None, sock_connect=STREAM_CONNECT_S,
-                                              sock_read=STREAM_GAP_S),
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=STREAM_CONNECT_S, sock_read=STREAM_GAP_S),
             )
             if resp.status in (404, 405):
                 # An older Brain: the streaming door isn't there, so no turn began. Ask the old way.
                 resp.release()
-                _LOGGER.warning("Aerys (streaming): the Brain has no /ask/stream; asked the usual way")
-                whole = await session.post(f"{self._base_url}/ask", json=body, headers=headers,
-                                           timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S))
-                whole.raise_for_status()
-                data = await whole.json()
-                got.feed('{"end": true, "streamed": false, "reply": %s, "keep_listening": %s}' % (
-                    json.dumps(data.get("reply") or ""),
-                    "true" if data.get("keep_listening") is True else "false"))
                 resp = None
+                _LOGGER.warning("Aerys (streaming): the Brain has no /ask/stream; asked the usual way")
+                async with session.post(f"{self._base_url}/ask", json=body, headers=headers,
+                                        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S)) as whole:
+                    whole.raise_for_status()
+                    data = await whole.json()
+                first = got.feed(json.dumps({"end": True, "streamed": False, "reply": data.get("reply") or "",
+                                             "keep_listening": data.get("keep_listening") is True}))
             else:
                 resp.raise_for_status()
-        except Exception as err:  # never crash the pipeline: speak the failure
-            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, f"Aerys is unreachable: {err}")
-            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
-                                      continue_conversation=False)
+                first = await next_piece(STREAM_FIRST_LINE_S)
+        except Exception as err:  # never crash the pipeline: speak the failure (nothing was handed on yet)
+            if resp is not None:
+                resp.release()
+            return failed(str(err) or type(err).__name__)
+        if first is None and (not got.ended or got.failed):
+            if resp is not None:
+                resp.release()
+            return failed("the reply stopped before it began")
 
         async def pieces():
             nonlocal problem
             yield {"role": "assistant"}
-            if resp is None:                     # asked the old way: one whole reply
-                yield {"content": got.said}
+            yield {"content": first or ""}       # "" = an explicit silence (a dropped capture has nothing to say)
+            if resp is None:
                 return
-            sent = False
             try:
-                while not got.ended:
-                    raw = await asyncio.wait_for(resp.content.readline(), STREAM_GAP_S if sent else STREAM_FIRST_LINE_S)
-                    if not raw:
-                        break                    # the Brain closed the stream
-                    piece = got.feed(raw)
-                    if piece:
-                        sent = True
-                        yield {"content": piece}
+                while (piece := await next_piece(STREAM_GAP_S)) is not None:
+                    yield {"content": piece}
             except Exception as err:  # noqa: BLE001 - what was said stays said; the rest is reported below
-                problem = f"{type(err).__name__}"
-            finally:
-                resp.release()
-            if not sent:
-                yield {"content": ""}            # nothing to say (a dropped capture): an explicit silence
+                problem = type(err).__name__
 
-        async for _ in chat_log.async_add_delta_content_stream(self.entity_id, pieces()):
-            pass
-        if (problem or not got.ended or got.failed) and not got.said:
-            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN,
-                                            f"Aerys is unreachable: {problem or 'the reply stopped'}")
-            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
-                                      continue_conversation=False)
+        try:
+            async for _ in chat_log.async_add_delta_content_stream(self.entity_id, pieces()):
+                pass
+        finally:
+            if resp is not None:
+                resp.release()
         if problem or not got.ended or got.failed:
             _LOGGER.warning("Aerys (streaming): her reply stopped early (%s); what she had said was spoken",
                             problem or ("the Brain reported a failure" if got.failed else "the stream closed"))

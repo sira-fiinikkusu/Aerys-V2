@@ -365,3 +365,83 @@ def test_a_failure_after_words_are_out_ends_the_stream_plainly():
     got = lines_of(door(half).post("/ask/stream", json={"text": "hi", "thread_id": "t"}, headers=AUTH))
     assert got[0] == {"say": "Half of it. "} and got[-1]["end"] is True and got[-1]["error"] == "RuntimeError"
     assert got[-1]["streamed"] is True and "fell over" not in json.dumps(got)
+
+
+# ---- review 12/13 (Gemini r1) ------------------------------------------------------------------------------------
+
+def test_a_title_before_a_name_does_not_end_a_sentence():
+    text = "I talked to Mr. Blue about Dr. Green's garden. Ok"
+    assert text[:sentence_end(text)] == "I talked to Mr. Blue about Dr. Green's garden. "
+    out, spoken = stream()
+    feed(spoken, text)
+    assert out == ["I talked to Mr. Blue about Dr. Green's garden. "], "one sentence, so the check sees it whole"
+
+
+def test_a_music_reply_is_never_streamed_because_what_she_writes_is_not_what_is_said(monkeypatch):
+    """The REAL rule from service.py (the first version's probe never fired)."""
+    from aerys_v2.tools.home_control import WRITE_OK_PREFIX
+
+    long_reply = "Playing your evening mix now. It has forty songs and I added a few more you might like. Want another?"
+    loop = ScriptedLoop([("", [{"name": "music", "args": {}, "id": "m1", "type": "tool_call"}], f"{WRITE_OK_PREFIX} playing Evening Mix"),
+                         (long_reply, None, None)])
+    graph, out, said, followups, turns = voice_turn(monkeypatch, loop, thread="voice:music")
+    assert said == [], "nothing she wrote went to the speaker ahead of the one short sentence"
+    assert out != long_reply and len(out.split()) <= 12 and "?" not in out
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:music"}}).values["messages"]
+    assert msgs[-1].content == out and turns[-1]["emitted_reply"] == out
+    assert service._music_writes_only([ToolMessage(content=f"{WRITE_OK_PREFIX} x", tool_call_id="a", name="music")])
+    assert not service._music_writes_only([]) and not service._music_writes_only(
+        [ToolMessage(content="Not done: x", tool_call_id="a", name="music")])
+
+
+class FailsAfterSpeaking(ScriptedLoop):
+    def __init__(self, error):
+        super().__init__([("Sure thing. And then more words that never finish", None, None)])
+        self.error = error
+
+    def stream(self, inp, config, stream_mode=None):
+        for n, item in enumerate(super().stream(inp, config, stream_mode)):
+            if n == 5:
+                raise self.error
+            yield item
+
+
+def test_a_failure_after_she_spoke_keeps_her_words_on_the_thread_and_the_record(monkeypatch):
+    with pytest.raises(RuntimeError):
+        voice_turn(monkeypatch, FailsAfterSpeaking(RuntimeError("fell over")), thread="voice:fail")
+    # the same failure again, keeping the pieces this time
+    said, turns = [], []
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    token = VOICE_STREAM_SINK.set(said.append)
+    try:
+        with pytest.raises(RuntimeError):
+            ask(graph, "is it going to rain?", identity={**CHRIS, "device_id": "dev-office", "voice": True},
+                thread_id="voice:fail2", router=chat_router, action_graph=FailsAfterSpeaking(RuntimeError("fell over")),
+                record_turn=turns.append)
+    finally:
+        VOICE_STREAM_SINK.reset(token)
+    assert said == ["Sure thing. "]
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:fail2"}}).values["messages"]
+    assert [m.content for m in msgs] == ["is it going to rain?", "Sure thing."], "what he heard is on the thread"
+    assert turns[-1]["emitted_reply"] == "Sure thing."
+
+
+def test_an_honest_failure_line_after_she_spoke_is_said_not_only_written(monkeypatch):
+    from langgraph.errors import GraphRecursionError
+
+    graph, out, said, followups, turns = voice_turn(monkeypatch, FailsAfterSpeaking(GraphRecursionError("wall")),
+                                                    thread="voice:honest")
+    assert said[0] == "Sure thing. " and "ran out of steps" in said[-1], "the honest line went down the stream"
+    assert out == "".join(said).strip() or out.replace("  ", " ") == "".join(said).strip().replace("  ", " ")
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:honest"}}).values["messages"]
+    assert msgs[-1].content.startswith("Sure thing.") and "ran out of steps" in msgs[-1].content
+    assert turns[-1]["emitted_reply"] == msgs[-1].content
+
+
+def test_after_speaking_then_a_tool_his_words_land_before_her_answer_even_when_the_tool_is_instant(monkeypatch):
+    loop = ScriptedLoop([("One moment. Checking", CALL, "rain at six"), ("Rain after six.", None, None)], delay=0.0)
+    graph, out, said, followups, turns = voice_turn(monkeypatch, loop, thread="voice:order")
+    assert wait_until(lambda: followups)
+    msgs = wait_for_messages(graph, "voice:order", 2)
+    assert [m.content for m in msgs] == ["is it going to rain?", "One moment. Rain after six."]

@@ -267,3 +267,36 @@ def test_the_agent_loop_streams_only_when_asked(monkeypatch):
             last = payload
     assert used == ["stream"] and heard == ["Hello. ", "Rain later."]
     assert last["messages"][-1].content == "Hello. Rain later."
+
+
+def test_a_refused_cache_mark_after_words_are_out_is_not_asked_again(monkeypatch):
+    model = ClaudeOAuthChatModel(model="claude-sonnet-5")
+    calls = []
+
+    def stream(prompt):
+        calls.append(1)
+        yield "Half. "
+        raise om.CacheMarkRefused("400 cache_control")
+
+    monkeypatch.setattr(model, "_query_stream", stream)
+    heard = []
+    with pytest.raises(om.CacheMarkRefused):
+        for chunk in model.stream(MSGS):
+            heard.append(chunk.content)
+    assert heard == ["Half. "] and calls == [1]
+
+
+def test_a_listener_that_leaves_early_frees_the_pool_at_once(monkeypatch):
+    """The pool's lock is held while a turn streams; a listener that stops must not keep it until garbage collection."""
+    fake_sdk(monkeypatch, [[_delta("One. "), _delta("Two. "), _assistant(TextBlock(text="One. Two. ")), _result("One. Two. ")],
+                           [_delta("Again."), _assistant(TextBlock(text="Again.")), _result("Again.")]])
+    model = ClaudeOAuthChatModel(model="claude-sonnet-5", turn_timeout_s=5)
+    gen = model._stream(MSGS)
+    assert next(gen).message.content == "One. "
+    keep_a_reference = gen                      # still referenced: only close() can free the lock
+    gen.close()
+    pool = om.warm_client_for("claude-sonnet-5", [], 5, partial=True)
+    assert pool._lock.acquire(timeout=1.0), "the pool is free for the next turn"
+    pool._lock.release()
+    assert keep_a_reference is gen
+    assert "".join(c.message.content for c in model._stream(MSGS)) == "Again."

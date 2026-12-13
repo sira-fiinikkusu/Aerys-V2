@@ -505,13 +505,11 @@ class _WarmClient:
             if final.startswith(said):
                 if final[len(said):]:
                     on_text(final[len(said):])
-            elif said:
+            else:
                 # What was handed over is already out and cannot be taken back: the turn's text is what was said.
                 log.warning("oauth stream: the finished text differs from what was streamed (%d vs %d chars); "
                             "keeping what was streamed", len(final), len(said))
                 final = said
-            else:
-                on_text(final)
         return final, tool_calls, meta
 
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
@@ -551,13 +549,13 @@ class _WarmClient:
                 deadline = time.monotonic() + self.turn_timeout_s
                 try:
                     while True:
+                        if time.monotonic() >= deadline:        # checked every time round, words flowing or not
+                            raise OAuthBackendError(f"turn exceeded {self.turn_timeout_s:.0f}s; client dropped")
                         try:
                             piece = pieces.get(timeout=0.05)
                         except queue.Empty:
                             if fut.done():
                                 break
-                            if time.monotonic() >= deadline:
-                                raise OAuthBackendError(f"turn exceeded {self.turn_timeout_s:.0f}s; client dropped")
                             continue
                         said = True
                         yield piece
@@ -565,19 +563,18 @@ class _WarmClient:
                         said = True
                         yield pieces.get_nowait()
                     out = fut.result()
-                except GeneratorExit:
-                    fut.cancel()                        # the listener left: never leave a reader alive
-                    raise
                 except (CacheMarkRefused, OAuthBackendError):
-                    fut.cancel()
                     raise
                 except Exception as first:
-                    fut.cancel()
                     if said or attempt == 2:
                         raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]}"
                                                 + (" (after words were out; not retried)" if said else " / retry failed")
                                                 ) from first
                     continue
+                finally:
+                    # However this try is left (the listener gone, an error, anything): never leave a reader alive.
+                    if not fut.done():
+                        fut.cancel()
                 yield out
                 return
 
@@ -722,13 +719,20 @@ class ClaudeOAuthChatModel(BaseChatModel):
         said = False
         for last, attempt in ((False, blocks), (True, _without_marks(blocks))):
             try:
-                for item in self._query_stream(attempt):
-                    if isinstance(item, str):
-                        if item:
-                            said = True
-                            yield ChatGenerationChunk(message=AIMessageChunk(content=item))
-                    else:
-                        out = item
+                turn = self._query_stream(attempt)
+                try:
+                    for item in turn:
+                        if isinstance(item, str):
+                            if item:
+                                said = True
+                                yield ChatGenerationChunk(message=AIMessageChunk(content=item))
+                        else:
+                            out = item
+                finally:
+                    # If our own listener stops early, the pool's lock is let go now, not at garbage collection.
+                    close = getattr(turn, "close", None)
+                    if close is not None:
+                        close()
                 break
             except CacheMarkRefused:
                 if said or last:

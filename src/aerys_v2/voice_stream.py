@@ -30,13 +30,25 @@ log = logging.getLogger(__name__)
 _SENTENCE_END = re.compile(r"(?:[.!?…]+[\"'”’)\]]*[ \t]*\n*|\n+)(?=\S)|\n+$")
 
 
+#: A title before a name is not the end of a sentence ("I've started Mr. Blue's home job" must reach the claim
+#: check whole; review 12/13).
+_TITLES = ("mr.", "mrs.", "ms.", "dr.", "st.", "vs.", "prof.", "sr.", "jr.")
+
+
 def sentence_end(text: str) -> int | None:
     """Where the first finished sentence in TEXT ends (its trailing white space included), or None while the
     text is still inside its first sentence. A terminator at the very end of the text does not count yet:
     the next piece may continue it ("3." then "5 inches")."""
-    m = _SENTENCE_END.search(text)
-    if m is None:
-        return None
+    at = 0
+    while True:
+        m = _SENTENCE_END.search(text, at)
+        if m is None:
+            return None
+        before = text[:m.start() + 1].rsplit(None, 1)[-1].lower() if text[:m.start() + 1].strip() else ""
+        if before in _TITLES and m.group(0).strip() == ".":
+            at = m.end()
+            continue
+        break
     if m.end() == len(text) and not m.group(0).endswith("\n"):
         return None
     # ". " at a cut needs the white space to have arrived, so "U.S" + ".A." is not cut mid-token
