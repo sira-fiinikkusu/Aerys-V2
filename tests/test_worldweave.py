@@ -114,7 +114,8 @@ def test_in_her_world_sitting_she_can_look_up_how_he_is_with_what_she_sees():
                 "it is not intruding", "Look as many times as the question needs"):
         assert his in system, his
     assert "Headlines right now" in first and "Weather" in first, "she looks WITH the whole snapshot in front of her"
-    assert "closed the windows before the storm" in m.seen[1][-1].content and "NOTE" not in json.dumps(out)
+    assert "closed the windows before the storm" in m.seen[1][-1].content
+    assert "closed the windows before the storm" not in json.dumps(out), "his notes' text is never stored"
 
 
 def test_without_his_notes_her_world_sitting_is_one_call():
@@ -323,6 +324,19 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
     world[:] = ["I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note.\nsearch: keys", "Nothing much today."]
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "held"} and FakeConn.saved == [], "a secret in an early step"
     assert W.run_sitting(_settings(worldweave_vault=False), "notes", now=NOW) == {"status": "off"} and FakeConn.saved == []
+
+
+def test_a_world_sitting_with_his_notes_open_saves_her_looks_and_steps(world, monkeypatch):
+    tool = lambda name: type("T", (), {"name": name, "invoke": lambda self, a: "RESULT"})()
+    monkeypatch.setattr("aerys_v2.tools.vault_search.vault_tools_for", lambda s: [tool("search_vault"), tool("read_vault_note")])
+    world[:] = ["search: storms", "He closes up before storms."]
+    assert W.run_sitting(_settings(), "evening", now=NOW)["status"] == "saved"
+    row = FakeConn.saved[0]
+    assert row["sitting"] == "evening" and json.loads(row["reads"]) == [{"kind": "search excerpt", "asked": "storms"}]
+    assert json.loads(row["steps"]) == ["search: storms", "He closes up before storms."] and "RESULT" not in str(row)
+    FakeConn.saved = []
+    world[:] = ["search: a"] * (W.LOOK_ROUNDS + 1)              # looked all sitting, wrote nothing: what she did is kept
+    assert W.run_sitting(_settings(), "evening", now=NOW)["status"] == "saved" and FakeConn.saved[0]["paragraph"] == ""
 
 
 def test_pairs_keep_only_well_formed_entities():
