@@ -307,3 +307,26 @@ def test_redirect_failed_mic_open_does_not_mark_opened(rig, monkeypatch, deliver
     with pytest.raises(httpx.HTTPStatusError):
         redirect.say.call_args.kwargs["then"]()
     assert not kl.opened_mic
+
+
+# --- 12/13 intro dry run: during his intro every beat hands back to him, question mark or not -------------------
+@pytest.mark.parametrize("text,expected", [("Ready.", True), ("Ready?", True), ("", False), ("[warmly]", False)])
+def test_during_his_intro_a_statement_still_opens_the_mic_but_silence_never_does(rig, monkeypatch, text, expected):
+    kl, settings, _, _, _, _ = rig
+    monkeypatch.setattr("aerys_v2.intro.is_on", lambda *a, **k: True)
+    reply = handler(settings, Mock(return_value=text))(AskRequest(text="hi", voice=True, device_id="sat"))
+    assert reply.keep_listening is expected
+
+
+def test_during_his_intro_a_late_answer_opens_the_mic(rig, monkeypatch):
+    kl, settings, _, _, _, posts = rig
+    monkeypatch.setattr("aerys_v2.intro.is_on", lambda *a, **k: True)
+    followup_router_for(settings)("Ready.", "sat")
+    assert posts and posts[0][0].endswith("services/assist_satellite/start_conversation")
+
+
+def test_outside_his_intro_a_statement_still_closes_the_mic(rig, monkeypatch):
+    kl, settings, _, _, _, posts = rig
+    monkeypatch.setattr("aerys_v2.intro.is_on", lambda *a, **k: False)
+    followup_router_for(settings)("Ready.", "sat")
+    assert posts[0][0].endswith("services/assist_satellite/announce")

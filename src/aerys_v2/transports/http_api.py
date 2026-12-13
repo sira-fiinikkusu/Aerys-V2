@@ -803,7 +803,13 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if is_voice:
             from aerys_v2.service import strip_emotion_tags
 
-            keep_listening = strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
+            from aerys_v2 import intro
+
+            # 12/13 dry run: during his intro every beat hands back to him, question mark or not.
+            # An empty reply (her intro answer is still coming as the follow-up) never opens the mic: the follow-up does.
+            spoken_text = strip_emotion_tags(reply).strip()
+            keep_listening = bool(spoken_text) and (spoken_text.endswith("?") or intro.is_on(thread_id)) \
+                and toggle.enabled()
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).

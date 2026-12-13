@@ -3862,7 +3862,11 @@ def _voice_parallel_start(
         )
 
     device_id = real_configurable.get("identity", {}).get("device_id")
-    interim = random.choice(VOICE_HANDOFF_LINES)
+    from aerys_v2 import intro as _intro
+
+    # 12/13 dry run: during his intro, silence while the desk's opener plays, never "hang on, I'm looking that up".
+    interim = (_intro.INTRO_HANDOFF_LINE if _intro.is_on(str(real_configurable.get("thread_id", "")))
+               else random.choice(VOICE_HANDOFF_LINES))
     threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:

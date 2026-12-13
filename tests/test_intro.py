@@ -11,9 +11,9 @@ GUEST = "22222222-2222-4222-8222-222222222222"
 
 @pytest.fixture(autouse=True)
 def _clean():
-    I._open.clear(); I._told.clear(); I.set_desk_url(None)
+    I._open.clear(); I._told.clear(); I.set_desk_url(None); I.set_ha(None)
     yield
-    I._open.clear(); I._told.clear(); I.set_desk_url(None)
+    I._open.clear(); I._told.clear(); I.set_desk_url(None); I.set_ha(None)
 
 
 def voice(user=OWNER, **extra):
@@ -65,7 +65,7 @@ def test_the_words_are_hers_and_his_and_add_no_limit_of_their_own():
                  "friends and acquaintances", "never family or health", "present, not perfect",
                  "if you have recap_recent, call it first", "say so then and there",
                  "stop there and let him answer", "not a clarifying question", "if your recap is done",
-                 "you have keep_listening, turn it on"):
+                 "Keep listening is already on", "don't spend a tool call on it", "handing it back to him"):
         assert part in b, part
     assert "guess" not in b.lower()
 
@@ -129,3 +129,40 @@ def test_his_ask_tells_her_desk_once_and_nothing_else_does(monkeypatch):
     assert posts == [("http://desk.example:8377/state", {"intro": True})]
     I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=200)
     assert len(posts) == 2, "asked again later: the opener plays again"
+
+
+# --- 12/13 dry run: 38 s first beat (tool pass first), "hang on, I'm looking that up", the mic stayed shut --------
+def _ha():
+    from types import SimpleNamespace
+    return SimpleNamespace(ha_base_url="http://ha.example", ha_token=SimpleNamespace(get_secret_value=lambda: "t"))
+
+
+def test_his_ask_switches_keep_listening_on_in_code_once_per_ask(monkeypatch):
+    import threading
+    posts = []
+
+    class R:
+        def raise_for_status(self):
+            return None
+    monkeypatch.setattr("httpx.post", lambda url, **kw: posts.append((url, kw.get("json"))) or R())
+    monkeypatch.setattr(threading, "Thread", lambda target, **kw: type("T", (), {"start": lambda self: target()})())
+    I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0)
+    assert posts == [], "no Home Assistant configured: nothing sent"
+    I.set_ha(_ha()); I._told.clear()
+    for k in range(3):                                   # three tool passes of the same turn
+        I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=k)
+    I.intro_block(voice(), "person:x", say("the office light, please"), OWNER, now=10)
+    I.intro_block(voice(GUEST), "person:g", say("Aerys, introduce yourself"), OWNER, now=11)
+    assert posts == [("http://ha.example/api/services/input_boolean/turn_on",
+                      {"entity_id": "input_boolean.aerys_keep_listening"})]
+
+
+def test_is_on_follows_his_intro_window():
+    assert not I.is_on("person:x", now=0) and not I.is_on(now=0)
+    I.intro_block(voice(), "person:x", say("Aerys, introduce yourself"), OWNER, now=0)
+    assert I.is_on("person:x", now=1) and I.is_on(now=1) and not I.is_on("person:other", now=1)
+    assert not I.is_on("person:x", now=I.INTRO_MINUTES * 60 + 1) and not I.is_on(now=I.INTRO_MINUTES * 60 + 1)
+
+
+def test_a_late_intro_beat_says_nothing_while_the_desk_plays():
+    assert I.INTRO_HANDOFF_LINE == ""

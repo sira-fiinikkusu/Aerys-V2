@@ -30,8 +30,9 @@ INTRO_BLOCK = (
     "\n\n[Your introduction is on: in the last few minutes Chris asked you to introduce yourself, and he is filming "
     "it on his phone for friends and acquaintances. Carry on from where the conversation is; if your recap is done, "
     "the introduction is over and you talk as usual.]\n"
-    "First, if keep listening isn't on yet and you have keep_listening, turn it on, so he can answer each beat "
-    "without waking you (Chris 12/12: \"yes 2 please\"); a few words saying so is enough.\n"
+    "Keep listening is already on for your intro (Chris 12/12: \"yes 2 please\"), so he can answer each beat "
+    "without waking you; don't spend a tool call on it. End each beat by handing it back to him, so he knows it's "
+    "his turn.\n"
     "This is your intro, in your own words; nothing is scripted. What you wanted people to leave knowing, in your "
     "order: you're Aerys and Chris built you (credit him in one line: he built most of you around a full-time job); "
     "you live alongside him (in the house, on his desk, in the car, one conversation across all of it), not an app he "
@@ -55,6 +56,47 @@ _lock = threading.Lock()
 
 #: piece79 (12/12): her desk plays its opener when this ear (PANEL_MIRROR_URL, her desk on Leviathan) hears {"intro": true}.
 _desk_url: str | None = None
+#: 12/13 dry run: Home Assistant, to switch keep listening on in code when his intro starts (no tool pass).
+_ha_settings = None
+#: 12/13 dry run: past the voice budget an intro turn says nothing (the desk's opener is playing) and her answer
+#: comes as the follow-up, which opens the mic; never "hang on, I'm looking that up" on camera.
+INTRO_HANDOFF_LINE = ""
+
+
+def set_ha(settings) -> None:
+    global _ha_settings
+    _ha_settings = settings if settings is not None and getattr(settings, "ha_token", None) is not None else None
+
+
+def _keep_listening_on() -> None:
+    """Fire and forget, like the desk: the same HA switch her keep_listening tool flips, so the first beat needs
+    one model pass, not two (the 12/13 dry run took 38 s with the tool call first)."""
+    settings = _ha_settings
+    if settings is None:
+        return
+
+    def go():
+        try:
+            import httpx
+
+            from aerys_v2.keep_listening import ENTITY
+            httpx.post(f"{settings.ha_base_url.rstrip('/')}/api/services/input_boolean/turn_on",
+                       headers={"Authorization": f"Bearer {settings.ha_token.get_secret_value()}"},
+                       json={"entity_id": ENTITY}, timeout=5.0).raise_for_status()
+        except Exception as e:  # noqa: BLE001
+            log.info("intro: keep listening didn't switch on (%s)", type(e).__name__)
+
+    threading.Thread(target=go, name="intro-keep-listening", daemon=True).start()
+
+
+def is_on(thread: str | None = None, *, now: float | None = None) -> bool:
+    """Is his introduction on (for this thread, or for any thread when none is given)? It is only ever opened on
+    his own sure turns, so 'any' means his."""
+    t = time.monotonic() if now is None else now
+    with _lock:
+        if thread is not None:
+            return _open.get(thread, 0.0) > t
+        return any(until > t for until in _open.values())
 
 
 def set_desk_url(url: str | None) -> None:
@@ -126,4 +168,5 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
             return ""
     if tell:
         _tell_desk()          # his words just now: the desk plays its opener (piece79), once per ask
+        _keep_listening_on()  # 12/13: so each beat can be answered without waking her, without a tool pass
     return INTRO_BLOCK

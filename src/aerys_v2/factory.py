@@ -476,8 +476,11 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         # What's SPOKEN is plain speech (D55: never cut by length; brevity is taught); a display gets
         # the whole text as written (Codex 11/13).
         read, text = text, spoken(text)
+        from . import intro
+
+        # 12/13 dry run: during his intro a late answer also opens the mic, question mark or not.
         open_mic = bool(device_id and device_id in satellite_map
-                        and text.strip().endswith("?") and toggle.enabled())
+                        and (text.strip().endswith("?") or intro.is_on()) and toggle.enabled())
         if redirect is not None and redirect.handles(device_id):
             # Speakerless-by-accident satellite (office, 2026-09-26): its follow-up
             # plays on the redirect target instead of a dead speaker.
@@ -3779,6 +3782,8 @@ def presence_fn_for(settings: Settings):
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
     from aerys_v2.intro import set_desk_url
     set_desk_url(getattr(settings, "panel_mirror_url", None))   # #304 piece79: where her desk's opener is told to play
+    from aerys_v2.intro import set_ha as _intro_ha
+    _intro_ha(settings)   # 12/13: his intro switches keep listening on in code
     if not settings.presence_context or settings.ha_token is None:
         return None
     import httpx

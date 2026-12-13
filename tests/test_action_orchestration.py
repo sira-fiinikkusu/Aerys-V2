@@ -1341,3 +1341,13 @@ def test_after_a_handoff_her_short_line_never_overwrites_her_answer_on_the_panel
     assert wait_until(lambda: ("speaking", final) in events)
     assert events.index(("speaking", "One moment.")) < events.index(("speaking", final))
 
+
+
+def test_during_his_intro_a_slow_beat_says_nothing_and_the_answer_follows(monkeypatch):
+    """12/13 dry run: "hang on, I'm looking that up" played on camera before her intro. During his intro the
+    short line is silence (the desk's opener is playing) and her answer still follows, once, to that room."""
+    monkeypatch.setattr("aerys_v2.intro.is_on", lambda thread=None, **k: thread == "voice:handoff")
+    service, graph, out, followups, turns = _voice_world(monkeypatch, SlowStubActionGraph())
+    assert out == ""
+    assert wait_until(lambda: followups)
+    assert followups == [("You were at the fair from noon to three.", "dev-office")]
