@@ -52,6 +52,8 @@ INTRO_BLOCK = (
 
 _open: dict[str, float] = {}
 _device: dict[str, str] = {}      # 12/13 (Gemini): the satellite his intro started on; the intro's open mic is there only
+_switched_on_at: float = -1e9     # when his intro last switched keep listening on (covers the toggle's 5 s read cache)
+SWITCH_GRACE_S = 15.0
 _told: dict[str, float] = {}      # when the desk was last told, per thread: the prompt is built on every tool pass
 _lock = threading.Lock()
 
@@ -72,9 +74,11 @@ def set_ha(settings) -> None:
 def _keep_listening_on() -> None:
     """Fire and forget, like the desk: the same HA switch her keep_listening tool flips, so the first beat needs
     one model pass, not two (the 12/13 dry run took 38 s with the tool call first)."""
+    global _switched_on_at
     settings = _ha_settings
     if settings is None:
         return
+    _switched_on_at = time.monotonic()
 
     def go():
         try:
@@ -90,14 +94,23 @@ def _keep_listening_on() -> None:
     threading.Thread(target=go, name="intro-keep-listening", daemon=True).start()
 
 
-def mic_for(device_id: str | None, *, now: float | None = None) -> bool:
-    """Should the mic stay open after a spoken beat on THIS satellite? Only while his intro is on and only on the
-    satellite it started on (Gemini 12/13: never another room, never by the toggle's 5 s cache)."""
+def mic_for(device_id: str | None, toggle_on: bool = True, *, now: float | None = None) -> bool:
+    """Should the mic stay open after a spoken beat on THIS satellite? Only while his intro is on, only on the
+    satellite it started on, and only while keep listening is on: his "stop listening" still wins. Right after the
+    intro switches it on, the toggle's 5 s read cache may still say off, so that read is not trusted for a moment."""
     if not device_id:
         return False
     t = time.monotonic() if now is None else now
     with _lock:
-        return any(_device.get(th) == str(device_id) and until > t for th, until in _open.items())
+        here = any(_device.get(th) == str(device_id) and until > t for th, until in _open.items())
+    return here and (toggle_on or t - _switched_on_at < SWITCH_GRACE_S)
+
+
+def close_mic(device_id: str | None) -> None:
+    """He said "stop" / "that's all" on that satellite: the intro no longer holds its mic open."""
+    with _lock:
+        for th in [th for th, d in _device.items() if d == str(device_id)]:
+            _device.pop(th, None)
 
 
 def is_on(thread: str | None = None, *, now: float | None = None) -> bool:
@@ -170,6 +183,8 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
             _open[thread] = t + INTRO_MINUTES * 60
             if (identity or {}).get("device_id"):
                 _device[thread] = str(identity.get("device_id"))
+            else:
+                _device.pop(thread, None)        # a typed re-ask: no satellite's mic stays armed (Gemini 12/13)
             tell = t - _told.get(thread, -1e9) > 60
             if tell:
                 _told[thread] = t

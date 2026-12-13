@@ -1354,6 +1354,7 @@ def test_during_his_intro_a_slow_beat_says_nothing_and_the_answer_follows(monkey
     class OpensIntro(SlowStubActionGraph):
         def invoke(self, inp, config):
             I._open["voice:handoff"] = time.monotonic() + 60
+            I._device["voice:handoff"] = "dev-office"
             return super().invoke(inp, config)
     try:
         service, graph, out, followups, turns = _voice_world(monkeypatch, OpensIntro())
@@ -1361,4 +1362,4 @@ def test_during_his_intro_a_slow_beat_says_nothing_and_the_answer_follows(monkey
         assert wait_until(lambda: followups)
         assert followups == [("You were at the fair from noon to three.", "dev-office")]
     finally:
-        I._open.clear()
+        I._open.clear(); I._device.clear()

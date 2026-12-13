@@ -314,7 +314,7 @@ def test_redirect_failed_mic_open_does_not_mark_opened(rig, monkeypatch, deliver
 def test_during_his_intro_a_statement_still_opens_the_mic_but_silence_never_does(rig, monkeypatch, text, expected):
     kl, settings, _, state, _, _ = rig
     state[0] = "off"                                  # Gemini 12/13: never hostage to the toggle's 5 s cache
-    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, **k: device == "sat")
+    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, *a, **k: device == "sat")
     monkeypatch.setattr("aerys_v2.intro._his_sure_turn", lambda *a, **k: True)
     reply = handler(settings, Mock(return_value=text))(AskRequest(text="hi", voice=True, device_id="sat"))
     assert reply.keep_listening is expected
@@ -324,17 +324,17 @@ def test_his_intro_never_opens_the_mic_for_another_voice_or_another_room(rig, mo
     kl, settings, _, state, _, _ = rig
     state[0] = "off"
     monkeypatch.setattr("aerys_v2.intro._his_sure_turn", lambda *a, **k: False)     # a guest, an unsure voice
-    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, **k: True)
+    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, *a, **k: True)
     assert handler(settings, Mock(return_value="Ready."))(AskRequest(text="hi", voice=True, device_id="sat")).keep_listening is False
     monkeypatch.setattr("aerys_v2.intro._his_sure_turn", lambda *a, **k: True)
-    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, **k: device == "kitchen")   # another room
+    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, *a, **k: device == "kitchen")   # another room
     assert handler(settings, Mock(return_value="Ready."))(AskRequest(text="hi", voice=True, device_id="sat")).keep_listening is False
 
 
 def test_during_his_intro_a_late_answer_opens_the_mic_on_its_satellite_only(rig, monkeypatch):
     kl, settings, _, state, _, posts = rig
     state[0] = "off"
-    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, **k: device == "sat")
+    monkeypatch.setattr("aerys_v2.intro.mic_for", lambda device, *a, **k: device == "sat")
     route = followup_router_for(settings)
     route("Ready.", "sat")
     assert posts[-1][0].endswith("services/assist_satellite/start_conversation")
@@ -349,3 +349,19 @@ def test_outside_his_intro_a_statement_still_closes_the_mic(rig, monkeypatch):
     monkeypatch.setattr("aerys_v2.intro.mic_for", lambda *a, **k: False)
     followup_router_for(settings)("Ready.", "sat")
     assert posts[0][0].endswith("services/assist_satellite/announce")
+
+
+def test_his_stop_listening_still_wins_during_the_intro_and_that_s_all_closes_its_mic(rig, monkeypatch):
+    from aerys_v2 import intro as I
+    kl, settings, now, state, _, _ = rig
+    I._open.clear(); I._device.clear()
+    try:
+        I._open["person:x"] = 1e12; I._device["person:x"] = "sat"
+        monkeypatch.setattr(I, "_switched_on_at", -1e9)          # long past the grace
+        assert I.mic_for("sat", True) and not I.mic_for("sat", False), "toggle off by him: no intro mic"
+        monkeypatch.setattr(I, "_switched_on_at", I.time.monotonic())
+        assert I.mic_for("sat", False), "just switched on by the intro: the cached 'off' read is not trusted yet"
+        I.close_mic("sat")
+        assert not I.mic_for("sat", True), "after 'that's all' the intro holds no mic there"
+    finally:
+        I._open.clear(); I._device.clear()

@@ -484,7 +484,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         # not; never her unsolicited lines (chime), never an empty or tag-only line (Gemini 12/13).
         words = strip_emotion_tags(text).strip()
         open_mic = bool(device_id and device_id in satellite_map and words
-                        and ((words.endswith("?") and toggle.enabled()) or (not chime and intro.mic_for(device_id))))
+                        and ((words.endswith("?") and toggle.enabled())
+                             or (not chime and intro.mic_for(device_id, toggle.enabled()))))
         if redirect is not None and redirect.handles(device_id):
             # Speakerless-by-accident satellite (office, 2026-09-26): its follow-up
             # plays on the redirect target instead of a dead speaker.

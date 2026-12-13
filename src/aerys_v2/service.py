@@ -3876,7 +3876,7 @@ def _voice_parallel_start(
                 box["handed_off"] = True
                 # 12/13 dry run: during his intro, silence while the desk's opener plays, never "hang on, I'm looking
                 # that up". Decided HERE, not before the turn: his intro opens while her prompt is built (Gemini 12/13).
-                if _intro.is_on(str(real_configurable.get("thread_id", ""))):
+                if _intro.mic_for(device_id):        # his intro's own satellite (Gemini 12/13), not another room
                     interim = _intro.INTRO_HANDOFF_LINE
                 # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
                 # until the lock is released, so the short line can never land after the answer and replace it.
