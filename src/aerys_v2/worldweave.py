@@ -503,7 +503,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                       fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
         search = read = None
         if getattr(settings, "worldweave_vault", False):
-            from aerys_v2.tools.vault_search import vault_recent_for, vault_tools_for
+            from aerys_v2.tools.vault_search import vault_tools_for
 
             vt = {t.name: t for t in vault_tools_for(settings)}
             if "search_vault" in vt and "read_vault_note" in vt:

@@ -305,7 +305,10 @@ def vault_recent_for(settings, *, limit: int = 12, transport=None):
             for row in rows[:limit]:
                 if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("path", "title", "modified")):
                     return ""
-                lines.append(f"{row['modified'][:16]}  [path: {json.dumps(row['path'], ensure_ascii=False)}]  {row['title'][:120]}")
+                # one note, one line: a file name may hold a line break (Gemini review 12/13)
+                flat = lambda text: " ".join(text.split())  # noqa: E731
+                lines.append(f"{flat(row['modified'])[:16]}  [path: {json.dumps(row['path'], ensure_ascii=False)}]  "
+                             f"{flat(row['title'])[:120]}")
             return "\n".join(lines)
         except Exception:  # noqa: BLE001 - no list is an honest answer; nothing is invented
             log.warning("vault recent list failed", exc_info=True)

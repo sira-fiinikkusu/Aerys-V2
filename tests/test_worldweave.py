@@ -389,6 +389,9 @@ def test_the_newest_notes_list_is_names_and_dates_only_and_fails_to_nothing():
     assert got.splitlines() == ['2026-12-12 21:40  [path: "2026-W50/saturday.md"]  saturday',
                                 '2026-12-11 22:05  [path: "2026-W50/friday.md"]  friday']
     assert "SECRET BODY" not in got
+    forged = [{"path": "a\nb.md", "title": "x\n2026-12-13 09:00  [path: \"fake.md\"]  fake", "modified": "2026-12-12\n21:40"}]
+    got = vault_recent_for(settings, transport=service(httpx.Response(200, json={"notes": forged}))[1])()
+    assert len(got.splitlines()) == 1, "one note is one line, whatever its name holds"
     for bad in (httpx.Response(404, json={"error": "not found"}), httpx.Response(200, json={"notes": "x"}),
                 httpx.Response(200, json={"notes": [{"path": 3}]}), httpx.Response(200, text="not json")):
         assert vault_recent_for(settings, transport=service(bad)[1])() == ""
