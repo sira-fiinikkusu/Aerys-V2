@@ -283,8 +283,10 @@ def test_once_she_is_speaking_the_deadline_cannot_hand_the_turn_off(monkeypatch)
                 if item[0] == "messages":
                     time.sleep(0.05)                                    # she talks for longer than the deadline
 
-    text = "First sentence here. " + "And it goes on for a while. " * 4
-    graph, out, said, followups, turns = voice_turn(monkeypatch, SlowTail([(text, None, None)]), handoff_s=0.2,
+    # Her first sentence is out after about 0.2 s; the deadline is 1 s; she talks for about 3 s. Wide margins on
+    # both sides, so a busy test machine cannot turn this into the other (also legitimate) outcome.
+    text = "First sentence here. " + "And it goes on for a while. " * 10
+    graph, out, said, followups, turns = voice_turn(monkeypatch, SlowTail([(text, None, None)]), handoff_s=1.0,
                                                     thread="voice:long")
     assert out == text.strip() and "".join(said).strip() == text.strip()
     time.sleep(0.2)
