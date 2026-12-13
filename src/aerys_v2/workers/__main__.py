@@ -762,7 +762,8 @@ def main(argv: list[str] | None = None) -> int:
 
     world_sit = sub.add_parser(
         "world-sit", help="WorldWeave shadow (#302): gather a snapshot and let her write her paragraph (saved, used by nothing)")
-    world_sit.add_argument("--sitting", required=True, choices=("morning", "midday", "evening"))
+    world_sit.add_argument("--sitting", required=True, choices=("morning", "midday", "evening", "notes"),
+                           help="'notes' is her own time with his vault (#306), its own event")
     world_sit.add_argument("--dry-run", action="store_true", help="print the snapshot and her paragraph; save nothing")
 
     args = parser.parse_args(argv)
