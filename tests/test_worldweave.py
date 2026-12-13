@@ -140,26 +140,37 @@ def test_with_the_vault_open_headlines_arrive_only_after_her_looking_is_over():
     assert "Headlines right now" in last and "Your looking is done" in last
 
 
-def test_a_paragraph_that_mentions_search_is_her_paragraph_and_looks_are_bounded_and_parts_work():
-    m = Model("I'd rather search: for the calm in today than read: the news twice, and sit with that a while.", "p")
-    out = W.sit(snap(), "midday", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: "y")
-    assert out["reads"] == [] and len(m.seen) == 2
+def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_parts_work():
+    kw = dict(soul="S", search=lambda q: "x", read=lambda p, part=1: "y")
+    # a line that STARTS with search: but carries on as prose is hers, in either phase
+    prose = "search: is what I do when I can't sit still.\nToday I can sit still, and that feels like enough for now."
+    m = Model(prose, "The same, said whole.")
+    out = W.sit(snap(), "midday", model=m, **kw)
+    assert out["reads"] == [] and out["paragraph"] == "The same, said whole." and len(m.seen) == 2
+    assert m.seen[1][-2].content == prose, "what she began with stays in front of her"
+    assert W.sit(snap(), "midday", model=Model("ready", "search: is how I'd put it.\nQuiet."), **kw)["paragraph"].startswith("search: is how")
     looker = Model(*["search: a"] * W.LOOK_ROUNDS, "My paragraph.")
-    out = W.sit(snap(), "midday", model=looker, soul="S", search=lambda q: "x", read=lambda p, part=1: "y")
+    out = W.sit(snap(), "midday", model=looker, **kw)
     assert len(looker.seen) == W.LOOK_ROUNDS + 1 and out["paragraph"] == "My paragraph." and len(out["reads"]) == W.LOOK_ROUNDS
+    for turn in looker.seen:                       # never two human messages in a row
+        kinds = [type(x).__name__ for x in turn[1:]]
+        assert all(a != b for a, b in zip(kinds, kinds[1:])), kinds
+    assert "Your looking is done" in looker.seen[-1][-1].content
     parts = []
-    m = Model("Let me look.\nread: home/long.md part 2", "ready", "Done.")
+    m = Model('Let me look.\nread: [path: "home/long.md"] (part 2)', "ready", "Done.")
     out = W.sit(snap(), "midday", model=m, soul="S", search=lambda q: "x",
                 read=lambda p, part=1: parts.append((p, part)) or "y")
     assert parts == [("home/long.md", 2)] and out["reads"] == [{"kind": "full note", "asked": "home/long.md", "part": 2}]
+    assert W._clean_path("home/x.md, part 3") == ("home/x.md", 3) and W._clean_path("home/x.md part 0") == ("home/x.md part 0", 1)
 
 
-def test_for_chris_is_one_line_the_last_one_and_nothing_means_nothing():
-    m = Model("For Chris: is a thing I keep meaning to say.\nThe house is quiet.\n\nFor Chris: close the windows.\nStill.")
-    out = W.sit(snap(), "morning", model=m, soul="S")
+def test_for_chris_counts_only_as_her_last_line_and_nothing_means_nothing():
+    text = "For Chris: is a thing I keep meaning to say.\nThe house is quiet.\n\nFor Chris: close the windows."
+    out = W.sit(snap(), "morning", model=Model(text), soul="S")
     assert out["would_tell"] == "close the windows."
-    assert out["paragraph"].startswith("For Chris: is a thing") and out["paragraph"].endswith("Still.")
-    assert "close the windows" not in out["paragraph"]
+    assert out["paragraph"] == "For Chris: is a thing I keep meaning to say.\nThe house is quiet."
+    mid = "Quiet.\nFor Chris: I'd say close the windows, but it can wait.\nStill quiet."
+    assert W.sit(snap(), "morning", model=Model(mid), soul="S") == {"paragraph": mid, "would_tell": "", "reads": []}
     out = W.sit(snap(), "morning", model=Model("Quiet.\nFor Chris: nothing"), soul="S")
     assert out == {"paragraph": "Quiet.", "would_tell": "", "reads": []}
 
@@ -179,7 +190,7 @@ def test_dark_or_odd_sources_are_absent_never_guessed():
     s = snap(ha_get=ha2, entities={"t": "sensor.office_temp"}, weather=lambda: "Weather read failed: unreachable.")
     assert "chris" not in s and "house" not in s and "weather" not in s
     assert s["his_day"]["timed_things"] == 3 and s["his_day"]["first_starts"] == "00:00"
-    assert s["his_day"]["last_ends"] == "00:00"          # the evening one runs to midnight: clamped to today
+    assert s["his_day"]["last_ends"] == "midnight"       # the evening one runs past today: clamped, and said plainly
     assert s["his_day"]["left_today"] == 1
 
 
@@ -189,7 +200,12 @@ def test_feeds_are_https_public_only_and_parsed_cleanly():
     for bad in ("http://a.example/rss", "https://192.168.1.5/rss", "https://localhost/x", "https://nas.local/x",
                 "https://10.0.0.1/", "https://printer/"):
         assert not W.public_https(bad), bad
+    for bad in ("https://localhost./x", "https://nas.local./x"):
+        assert not W.public_https(bad), bad
     assert W.public_https("https://feeds.example.org/rss.xml")
+    assert W.public_https("https://feeds.example.org/x", lambda h: ["93.184.216.34"])
+    assert not W.public_https("https://feeds.example.org/x", lambda h: ["192.168.1.9"]), "a public name on a LAN address"
+    assert not W.public_https("https://feeds.example.org/x", lambda h: [])
     atom = ("<feed xmlns='http://www.w3.org/2005/Atom' xmlns:media='http://search.yahoo.com/mrss/'><entry>"
             "<title type='xhtml'><div xmlns='http://www.w3.org/1999/xhtml'>Tom &amp;amp; Jerry&#8217;s <b>day</b></div></title>"
             "<summary>A &lt;i&gt;long&lt;/i&gt;&amp;nbsp;one</summary><media:title>WRONG</media:title></entry></feed>")
@@ -222,3 +238,66 @@ def test_the_prompt_asks_for_a_free_monologue_and_never_a_format_beyond_prose():
     for part in ("inner monologue", "It is yours", "plain prose, no headings, no lists", "let it\nread as yours",
                  "most sittings there is nothing"):
         assert part in p, part
+
+
+# ---- run_sitting: the wiring, with every outside thing faked --------------------------------------------------------
+class FakeConn:
+    saved: list = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        if "INSERT INTO v2_world" in sql:
+            FakeConn.saved.append(params)
+            return type("R", (), {"fetchone": lambda self: (7,)})()
+        return type("R", (), {"fetchone": lambda self: ("2026-12-12", "A quiet day.")})()
+
+
+def _settings(**over):
+    from aerys_v2.config import Settings
+    return Settings(_env_file=None, anthropic_api_key="placeholder", worldweave=True,
+                    owner_person_id="11111111-1111-4111-8111-111111111111",
+                    database_url="postgresql://u:p@db.example/aerys_v2", **over)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    FakeConn.saved = []
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: FakeConn())
+    monkeypatch.setattr("aerys_v2.factory.load_soul", lambda p: "SOUL")
+    reply = ["The house is still."]
+    monkeypatch.setattr("aerys_v2.factory.build_model", lambda s: Model(*reply))
+    return reply
+
+
+def test_a_sitting_saves_exactly_one_row_and_a_dry_run_saves_none(world):
+    out = W.run_sitting(_settings(), "evening", now=NOW)
+    assert out == {"status": "saved", "id": 7, "words": 4, "looks": 0}
+    assert len(FakeConn.saved) == 1 and FakeConn.saved[0]["sitting"] == "evening"
+    assert json.loads(FakeConn.saved[0]["snapshot"])["her_last_reflection"]["note"] == "A quiet day."
+    FakeConn.saved = []
+    world[:] = ["The house is still."]
+    assert W.run_sitting(_settings(), "evening", dry_run=True, now=NOW)["status"] == "dry" and FakeConn.saved == []
+
+
+def test_a_secret_shaped_sitting_is_dropped_and_an_empty_one_saves_nothing(world):
+    world[:] = ["The key is sk-ant-api03-" + "A1b2C3d4" * 6 + " and I should not have that."]
+    assert W.run_sitting(_settings(), "morning", now=NOW) == {"status": "held"} and FakeConn.saved == []
+    world[:] = [""]
+    assert W.run_sitting(_settings(), "morning", now=NOW) == {"status": "empty"} and FakeConn.saved == []
+
+
+def test_it_only_ever_writes_to_her_own_database(world):
+    from aerys_v2.config import Settings
+    s = Settings(_env_file=None, anthropic_api_key="placeholder", worldweave=True,
+                 owner_person_id="11111111-1111-4111-8111-111111111111", database_url="postgresql://u:p@db.example/aerys")
+    assert W.run_sitting(s, "morning", now=NOW) == {"status": "off"} and FakeConn.saved == []
+
+
+def test_pairs_keep_only_well_formed_entities():
+    assert W.parse_pairs("office temperature=sensor.office_temp, bad=NOT AN ENTITY,=sensor.x, door = binary_sensor.front_door") == {
+        "office temperature": "sensor.office_temp", "door": "binary_sensor.front_door"}
