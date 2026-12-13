@@ -3354,23 +3354,17 @@ _STARTED_CLAIM_RE = re.compile(
 
 
 #: A polite opener is not a denial: "No worries, I've turned off the light" IS a claim (Chris 12/13 17:34 "sure").
+#: Only these set phrases. A bare "no", a sentence break, a dash and "but" all stay as they were: two review passes
+#: showed that cutting the run-up at any of them turns honest denials into claims ("No, I sent nothing", "I have
+#: not - despite trying - sent it", "I'm not sure, but I think I sent it").
 _POLITE_NO_RE = re.compile(
-    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal|need)|not\s+a\s+(?:problem|bother|big\s+deal)|"
-    r"not\s+at\s+all|no)\s*[,!.:;\u2014-]+\s*", re.I)
-#: Where the clause the claim sits in begins: after the end of a sentence, a dash, a line break, or a "but".
-_CLAUSE_START_RE = re.compile(r"[.!?\u2026]+[\"')\]]*\s+|\n+|\s[\u2014\u2013-]+\s|\bbut\b", re.I)
+    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal)|not\s+a\s+(?:problem|bother|big\s+deal)|"
+    r"not\s+at\s+all)\b", re.I)
 
 
 def _run_up(text: str, start: int) -> str:
-    """The words before a claim that can deny it: the 45 characters before it, but only those in the claim's own
-    clause, and not a polite opener. Before 12/13 the whole 45 characters counted, across sentences, so "No
-    worries, I've turned off the office light" and "I couldn't reach the lamp, but I turned off the light" were
-    both let through as if denied."""
-    window = text[max(0, start - _NEGATION_WINDOW): start]
-    cuts = [m.end() for m in _CLAUSE_START_RE.finditer(window)]
-    if cuts:
-        window = window[cuts[-1]:]
-    return _POLITE_NO_RE.sub(" ", window)
+    """The 45 characters before a claim, where a "no/not/couldn't" denies it, with polite openers taken out."""
+    return _POLITE_NO_RE.sub(" ", text[max(0, start - _NEGATION_WINDOW): start])
 
 
 def claims_effect_done(text: str) -> bool:
@@ -3382,10 +3376,7 @@ def claims_effect_done(text: str) -> bool:
         for m in pattern.finditer(text):
             if pattern in _WORD_ORDER_LINES and _HYPOTHETICAL_LEAD_RE.search(text[max(0, m.start() - 24): m.start()]):
                 continue
-            # A bare claim's match begins at the sentence break before it ("... forget. Sent it over."): the run-up
-            # is measured from the claim's first word, so that break is seen as the start of its clause.
-            lead = len(m.group(0)) - len(m.group(0).lstrip(".!?\u2014- \t\n"))
-            if not _NEGATION_RE.search(_run_up(text, m.start() + lead)):
+            if not _NEGATION_RE.search(_run_up(text, m.start())):
                 return True
     return False
 
