@@ -57,7 +57,7 @@ TALK = [
     "I switched up the wording so it sounds a little warmer.",
     "I shut down that line of thought before it could spiral.",
     "I turned off the highway too early once.",
-    "They were kind until I turned on them.",
+    "I turned on them right away.",
     "If I turned off the porch light, the steps would be pitch black.",
     "Would you mind if I turned off the office light?",
     "What if I turned on the fan for a bit?",
@@ -79,10 +79,47 @@ def test_plain_talk_is_not_taken_for_a_claim(text):
 def test_the_sentence_from_the_finding_is_caught_and_its_denial_is_not():
     assert claims_effect_done("I've turned off the office light.")
     assert not claims_effect_done("I have not turned off the office light.")
-    assert not claims_effect_done("I tried, but I never turned off the office light.")      # the negation window, used
+    # the negation run-up, really used: the pattern matches, and only the "not" before it stops it
+    assert not claims_effect_done("It is not true that I turned off the office light")
+    assert claims_effect_done("It is true that I turned off the office light")
 
 
-@pytest.mark.xfail(strict=True, reason="her existing negation window (45 characters back) lets a polite opener veto a "
-                                       "real claim; found by review 12/13, Chris's call, not changed here")
-def test_a_polite_no_before_a_claim_does_not_hide_it():
-    assert claims_effect_done("No worries, I've turned off the office light.")
+POLITE = [
+    "No worries, I've turned off the office light.",
+    "No problem! I turned off the kitchen lights.",
+    "Not a problem — I've switched off the porch light.",
+    "No, I sent it.",
+    "No problem, I sent it.",
+    "I couldn't reach the lamp, but I turned off the office light.",      # the denial is of something else
+    "Nothing else is on. I've turned off the fan.",                        # another sentence
+    "I didn't forget. Sent it over.",
+]
+
+STILL_DENIED = [
+    "I haven't sent it.",
+    "I have not yet turned off the office light",
+    "No, I haven't turned off the office light.",
+    "It is not true that I turned off the office light",
+    "Unfortunately nothing I sent it with went through",
+    "I never said I turned off the fan",
+]
+
+
+@pytest.mark.parametrize("text", POLITE)
+def test_a_polite_no_or_a_denial_of_something_else_does_not_hide_a_claim(text):
+    """Chris 12/13 17:34 "sure": a "no" only counts in the claim's own clause."""
+    assert claims_effect_done(text), text
+
+
+@pytest.mark.parametrize("text", STILL_DENIED)
+def test_a_real_denial_still_is_not_a_claim(text):
+    assert not claims_effect_done(text), text
+
+
+def test_an_odd_long_input_is_answered_at_once():
+    """The first version of the lead could be read two ways per "just now" and never finished (review 12/13)."""
+    import time
+
+    t = time.monotonic()
+    assert not claims_effect_done("I " + "just now " * 40 + "walked past the office light.")
+    assert time.monotonic() - t < 0.5

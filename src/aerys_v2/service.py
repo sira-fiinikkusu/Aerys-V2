@@ -3276,7 +3276,9 @@ _CLAIM_TAIL = (
     r"\s*(?:[.!?]|$)"
 )
 #: What may sit between "I" and the verb of a device claim: "just", "already", "now", "just now", "went ahead and".
-_CLAIM_LEAD = r"(?:(?:just\s+now|just|already|now|went\s+ahead\s+and|gone\s+ahead\s+and)\s+)*"
+#: Every branch starts with a different word and the count is bounded, so there is one way to read any input
+#: (the first version could be read two ways per "just now" and backtracked without end; review 12/13).
+_CLAIM_LEAD = r"(?:(?:just|already|now|went\s+ahead\s+and|gone\s+ahead\s+and)\s+){0,3}"
 #: Right before "I", these make the clause a thought or a what-if, not a report ("if I turned off the light",
 #: "I thought I turned off the fan"). Used for the word-order lines only (12/13).
 _HYPOTHETICAL_LEAD_RE = re.compile(
@@ -3302,28 +3304,28 @@ _CLAIM_PATTERNS = (
     # claims_effect_done. Two shapes, kept narrow on purpose (two review passes, 12/13):
     #   turned/switched/shut + off/on + the thing. Not "it/them" after the particle ("turned on them" is not a
     #   device), and not a road ("I turned off the highway").
+    *(_WORD_ORDER_LINES := (
     re.compile(
-        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|shut)\s+(?:back\s+)?(?:off|on)\s+"
-        r"(?:the|a|an|your|our|all|both|every|this|that|those|these)\b"
-        r"(?!\s+(?:main\s+|old\s+|dirt\s+)?(?:road|highway|street|path|trail|freeway|interstate|exit)\b)",
-        re.I,
-    ),
-    #   turned + up/down only with a thing that has a level: "turned down the offer" and "turned up an old note"
-    #   are talk.
+            rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|shut)\s+(?:back\s+)?(?:off|on)\s+"
+            r"(?:the|a|an|your|our|all|both|every|this|that|those|these)\b"
+            r"(?!\s+(?:main\s+|old\s+|dirt\s+)?(?:road|highway|street|path|trail|freeway|interstate|exit)\b)",
+            re.I,
+        ),
+        #   turned + up/down only with a thing that has a level: "turned down the offer" and "turned up an old note"
+        #   are talk.
     re.compile(
-        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}turned\s+(?:back\s+)?(?:up|down)\s+"
-        r"(?:the|your|our|all|both|every|this|that|those|these)\s+(?:\w+\s+){0,3}?"
-        r"(?:thermostat|heat|heating|ac|a/c|air|temperature|volume|music|sound|tv|speakers?|lights?|lamps?|fans?|"
-        r"brightness|blinds|shades)\b",
-        re.I,
-    ),
+            rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}turned\s+(?:back\s+)?(?:up|down)\s+"
+            r"(?:the|your|our|all|both|every|this|that|those|these)\s+(?:\w+\s+){0,3}?"
+            r"(?:thermostat|heat|heating|ac|a/c|air|temperature|volume|music|sound|tv|speakers?|lights?|lamps?|fans?|"
+            r"brightness|blinds|shades)\b",
+            re.I,
+        ),
+    )),
     # timer/alarm confirmations in either voice ("Timer set", "I set your alarm")
     re.compile(r"\b(?:timer|alarm|reminder)\s+(?:is\s+)?set\b", re.I),
     # a bare completion report
     re.compile(r"^\s*(?:done|all set|taken care of)\b", re.I),
 )
-#: The two word-order lines above (the ones a hypothetical lead rules out).
-_WORD_ORDER_LINES = tuple(p for p in _CLAIM_PATTERNS if r"(?:back\s+)?" in p.pattern)
 # Checked in the run-up to a match, not across the whole reply, so "I sent it,
 # but I couldn't reach the second one" still counts as a claim.
 _NEGATION_RE = re.compile(
@@ -3351,6 +3353,26 @@ _STARTED_CLAIM_RE = re.compile(
 )
 
 
+#: A polite opener is not a denial: "No worries, I've turned off the light" IS a claim (Chris 12/13 17:34 "sure").
+_POLITE_NO_RE = re.compile(
+    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal|need)|not\s+a\s+(?:problem|bother|big\s+deal)|"
+    r"not\s+at\s+all|no)\s*[,!.:;\u2014-]+\s*", re.I)
+#: Where the clause the claim sits in begins: after the end of a sentence, a dash, a line break, or a "but".
+_CLAUSE_START_RE = re.compile(r"[.!?\u2026]+[\"')\]]*\s+|\n+|\s[\u2014\u2013-]+\s|\bbut\b", re.I)
+
+
+def _run_up(text: str, start: int) -> str:
+    """The words before a claim that can deny it: the 45 characters before it, but only those in the claim's own
+    clause, and not a polite opener. Before 12/13 the whole 45 characters counted, across sentences, so "No
+    worries, I've turned off the office light" and "I couldn't reach the lamp, but I turned off the light" were
+    both let through as if denied."""
+    window = text[max(0, start - _NEGATION_WINDOW): start]
+    cuts = [m.end() for m in _CLAUSE_START_RE.finditer(window)]
+    if cuts:
+        window = window[cuts[-1]:]
+    return _POLITE_NO_RE.sub(" ", window)
+
+
 def claims_effect_done(text: str) -> bool:
     """Does this reply claim, in its own voice, that an effectful act happened?"""
     text = _plain_quotes(text)
@@ -3358,10 +3380,12 @@ def claims_effect_done(text: str) -> bool:
         return False
     for pattern in (*_CLAIM_PATTERNS, _STARTED_CLAIM_RE):
         for m in pattern.finditer(text):
-            window = text[max(0, m.start() - _NEGATION_WINDOW): m.start()]
             if pattern in _WORD_ORDER_LINES and _HYPOTHETICAL_LEAD_RE.search(text[max(0, m.start() - 24): m.start()]):
                 continue
-            if not _NEGATION_RE.search(window):
+            # A bare claim's match begins at the sentence break before it ("... forget. Sent it over."): the run-up
+            # is measured from the claim's first word, so that break is seen as the start of its clause.
+            lead = len(m.group(0)) - len(m.group(0).lstrip(".!?\u2014- \t\n"))
+            if not _NEGATION_RE.search(_run_up(text, m.start() + lead)):
                 return True
     return False
 
