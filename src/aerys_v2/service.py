@@ -3275,6 +3275,13 @@ _CLAIM_TAIL = (
     r"to \w+|your way))*"
     r"\s*(?:[.!?]|$)"
 )
+#: What may sit between "I" and the verb of a device claim: "just", "already", "now", "just now", "went ahead and".
+_CLAIM_LEAD = r"(?:(?:just\s+now|just|already|now|went\s+ahead\s+and|gone\s+ahead\s+and)\s+)*"
+#: Right before "I", these make the clause a thought or a what-if, not a report ("if I turned off the light",
+#: "I thought I turned off the fan"). Used for the word-order lines only (12/13).
+_HYPOTHETICAL_LEAD_RE = re.compile(
+    r"(?:\bif|\bwhen|\bwhenever|\bonce|\bafter|\bbefore|\bunless|\buntil|\bwhether|\bthought|\bthink|"
+    r"\bsure|\bwish|\bsuppose|\bsay)\s+(?:that\s+)?$", re.I)
 _CLAIM_PATTERNS = (
     # "I sent it", "I've already logged that", "I just let Kael know"
     re.compile(
@@ -3285,16 +3292,29 @@ _CLAIM_PATTERNS = (
     re.compile(rf"(?:^|[.!?]\s+|[—-]\s*){_CLAIM_VERBS}{_CLAIM_TAIL}", re.I),
     # device + timer writes, first person only
     re.compile(
-        r"\b(?:i|i've|i have)\s+(?:just\s+|already\s+|now\s+)?(?:turned|switched|set)\s+"
+        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|set)\s+"
         r"(?:it|them|the|a|an|your)\b",
         re.I,
     ),
     # the same claim in its other word order (Chris 12/13 17:16 "yes widen her check"): "I've turned off the office
-    # light" slipped past, because the pattern above wants the thing right after the verb. Verb, then off/on/up/
-    # down, then the thing. First person and past tense only, like every line here.
+    # light" slipped past, because the pattern above wants the thing right after the verb. First person and past
+    # tense only, like every line here; a hypothetical lead ("if I turned off...") is ruled out in
+    # claims_effect_done. Two shapes, kept narrow on purpose (two review passes, 12/13):
+    #   turned/switched/shut + off/on + the thing. Not "it/them" after the particle ("turned on them" is not a
+    #   device), and not a road ("I turned off the highway").
     re.compile(
-        r"\b(?:i|i've|i have)\s+(?:just\s+|already\s+|now\s+)?(?:turned|switched|shut)\s+(?:off|on|up|down)\s+"
-        r"(?:it|them|the|a|an|your|all|both|every|that|those|these)\b",
+        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|shut)\s+(?:back\s+)?(?:off|on)\s+"
+        r"(?:the|a|an|your|our|all|both|every|this|that|those|these)\b"
+        r"(?!\s+(?:main\s+|old\s+|dirt\s+)?(?:road|highway|street|path|trail|freeway|interstate|exit)\b)",
+        re.I,
+    ),
+    #   turned + up/down only with a thing that has a level: "turned down the offer" and "turned up an old note"
+    #   are talk.
+    re.compile(
+        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}turned\s+(?:back\s+)?(?:up|down)\s+"
+        r"(?:the|your|our|all|both|every|this|that|those|these)\s+(?:\w+\s+){0,3}?"
+        r"(?:thermostat|heat|heating|ac|a/c|air|temperature|volume|music|sound|tv|speakers?|lights?|lamps?|fans?|"
+        r"brightness|blinds|shades)\b",
         re.I,
     ),
     # timer/alarm confirmations in either voice ("Timer set", "I set your alarm")
@@ -3302,6 +3322,8 @@ _CLAIM_PATTERNS = (
     # a bare completion report
     re.compile(r"^\s*(?:done|all set|taken care of)\b", re.I),
 )
+#: The two word-order lines above (the ones a hypothetical lead rules out).
+_WORD_ORDER_LINES = tuple(p for p in _CLAIM_PATTERNS if r"(?:back\s+)?" in p.pattern)
 # Checked in the run-up to a match, not across the whole reply, so "I sent it,
 # but I couldn't reach the second one" still counts as a claim.
 _NEGATION_RE = re.compile(
@@ -3337,6 +3359,8 @@ def claims_effect_done(text: str) -> bool:
     for pattern in (*_CLAIM_PATTERNS, _STARTED_CLAIM_RE):
         for m in pattern.finditer(text):
             window = text[max(0, m.start() - _NEGATION_WINDOW): m.start()]
+            if pattern in _WORD_ORDER_LINES and _HYPOTHETICAL_LEAD_RE.search(text[max(0, m.start() - 24): m.start()]):
+                continue
             if not _NEGATION_RE.search(window):
                 return True
     return False

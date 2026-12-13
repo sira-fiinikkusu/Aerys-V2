@@ -23,6 +23,14 @@ CLAIMS = [
     "I've already turned the office light off.",      # 'already' before the old word order was missed too
     "I've now set the thermostat to 74.",
     # the word order that already worked still works
+    "I went ahead and turned off the office light.",
+    "I've gone ahead and turned off the fan.",
+    "I just now turned off the office light.",
+    "I've turned off this light.",
+    "I've turned off our bedroom light.",
+    "I've turned back on the office light.",
+    "I turned down the living room thermostat.",
+    "I've turned up the kitchen speaker volume.",
     "I've turned the office light off.",
     "I turned it off.",
     "I set your alarm for seven.",
@@ -42,6 +50,19 @@ TALK = [
     "I turned off my worries for an evening.",        # her own, not a thing in the house
     "I like it when the house settles down at night.",
     "I shut down early last night.",                  # no thing after it
+    # two review passes, 12/13: idioms, what-ifs and thoughts are talk
+    "I turned down the offer.",
+    "I turned down that suggestion because it didn't feel right.",
+    "I turned up a couple of old notes from last week.",
+    "I switched up the wording so it sounds a little warmer.",
+    "I shut down that line of thought before it could spiral.",
+    "I turned off the highway too early once.",
+    "They were kind until I turned on them.",
+    "If I turned off the porch light, the steps would be pitch black.",
+    "Would you mind if I turned off the office light?",
+    "What if I turned on the fan for a bit?",
+    "I thought I turned off the fan.",
+    "When I turned off the lights last night, the house went quiet.",
 ]
 
 
@@ -55,11 +76,13 @@ def test_plain_talk_is_not_taken_for_a_claim(text):
     assert not claims_effect_done(text), text
 
 
-def test_the_gap_this_closes_was_real():
-    """Pin the exact sentence from the finding, and that only the new line catches it."""
-    from aerys_v2 import service
+def test_the_sentence_from_the_finding_is_caught_and_its_denial_is_not():
+    assert claims_effect_done("I've turned off the office light.")
+    assert not claims_effect_done("I have not turned off the office light.")
+    assert not claims_effect_done("I tried, but I never turned off the office light.")      # the negation window, used
 
-    old = [p for p in service._CLAIM_PATTERNS if "(?:off|on|up|down)" not in p.pattern]
-    said = "I've turned off the office light."
-    assert not any(p.search(said) for p in (*old, service._STARTED_CLAIM_RE)), "the old lines alone still miss it"
-    assert claims_effect_done(said)
+
+@pytest.mark.xfail(strict=True, reason="her existing negation window (45 characters back) lets a polite opener veto a "
+                                       "real claim; found by review 12/13, Chris's call, not changed here")
+def test_a_polite_no_before_a_claim_does_not_hide_it():
+    assert claims_effect_done("No worries, I've turned off the office light.")
