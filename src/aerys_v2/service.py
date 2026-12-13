@@ -3285,8 +3285,16 @@ _CLAIM_PATTERNS = (
     re.compile(rf"(?:^|[.!?]\s+|[—-]\s*){_CLAIM_VERBS}{_CLAIM_TAIL}", re.I),
     # device + timer writes, first person only
     re.compile(
-        r"\b(?:i|i've|i have)\s+(?:just\s+)?(?:turned|switched|set)\s+"
+        r"\b(?:i|i've|i have)\s+(?:just\s+|already\s+|now\s+)?(?:turned|switched|set)\s+"
         r"(?:it|them|the|a|an|your)\b",
+        re.I,
+    ),
+    # the same claim in its other word order (Chris 12/13 17:16 "yes widen her check"): "I've turned off the office
+    # light" slipped past, because the pattern above wants the thing right after the verb. Verb, then off/on/up/
+    # down, then the thing. First person and past tense only, like every line here.
+    re.compile(
+        r"\b(?:i|i've|i have)\s+(?:just\s+|already\s+|now\s+)?(?:turned|switched|shut)\s+(?:off|on|up|down)\s+"
+        r"(?:it|them|the|a|an|your|all|both|every|that|those|these)\b",
         re.I,
     ),
     # timer/alarm confirmations in either voice ("Timer set", "I set your alarm")
