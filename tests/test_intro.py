@@ -11,9 +11,9 @@ GUEST = "22222222-2222-4222-8222-222222222222"
 
 @pytest.fixture(autouse=True)
 def _clean():
-    I._open.clear(); I._told.clear(); I.set_desk_url(None); I.set_ha(None)
+    I._open.clear(); I._told.clear(); I._device.clear(); I.set_desk_url(None); I.set_ha(None)
     yield
-    I._open.clear(); I._told.clear(); I.set_desk_url(None); I.set_ha(None)
+    I._open.clear(); I._told.clear(); I._device.clear(); I.set_desk_url(None); I.set_ha(None)
 
 
 def voice(user=OWNER, **extra):
@@ -166,3 +166,12 @@ def test_is_on_follows_his_intro_window():
 
 def test_a_late_intro_beat_says_nothing_while_the_desk_plays():
     assert I.INTRO_HANDOFF_LINE == ""
+
+
+def test_the_intro_mic_is_only_on_the_satellite_it_started_on():
+    I.intro_block(voice(device_id="office-sat"), "person:x", say("Aerys, introduce yourself"), OWNER, now=0)
+    assert I.mic_for("office-sat", now=1) and not I.mic_for("kitchen-sat", now=1) and not I.mic_for(None, now=1)
+    assert not I.mic_for("office-sat", now=I.INTRO_MINUTES * 60 + 1)
+    I._open.clear(); I._device.clear()
+    I.intro_block(dm(), "person:x", say("introduce yourself"), OWNER, now=0)       # typed: no satellite, no mic
+    assert not I.mic_for("office-sat", now=1)

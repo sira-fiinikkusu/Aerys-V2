@@ -1346,8 +1346,19 @@ def test_after_a_handoff_her_short_line_never_overwrites_her_answer_on_the_panel
 def test_during_his_intro_a_slow_beat_says_nothing_and_the_answer_follows(monkeypatch):
     """12/13 dry run: "hang on, I'm looking that up" played on camera before her intro. During his intro the
     short line is silence (the desk's opener is playing) and her answer still follows, once, to that room."""
-    monkeypatch.setattr("aerys_v2.intro.is_on", lambda thread=None, **k: thread == "voice:handoff")
-    service, graph, out, followups, turns = _voice_world(monkeypatch, SlowStubActionGraph())
-    assert out == ""
-    assert wait_until(lambda: followups)
-    assert followups == [("You were at the fair from noon to three.", "dev-office")]
+    # Gemini 12/13: his intro opens INSIDE the turn (while her prompt is built), after the turn has started. The stub
+    # opens it the same way: only once the graph is running does is_on answer yes.
+    from aerys_v2 import intro as I
+    I._open.clear()
+
+    class OpensIntro(SlowStubActionGraph):
+        def invoke(self, inp, config):
+            I._open["voice:handoff"] = time.monotonic() + 60
+            return super().invoke(inp, config)
+    try:
+        service, graph, out, followups, turns = _voice_world(monkeypatch, OpensIntro())
+        assert out == ""
+        assert wait_until(lambda: followups)
+        assert followups == [("You were at the fair from noon to three.", "dev-office")]
+    finally:
+        I._open.clear()

@@ -807,9 +807,11 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
             # 12/13 dry run: during his intro every beat hands back to him, question mark or not.
             # An empty reply (her intro answer is still coming as the follow-up) never opens the mic: the follow-up does.
+            # During his intro: only his own sure voice, only on the satellite the intro started on (Gemini 12/13).
             spoken_text = strip_emotion_tags(reply).strip()
-            keep_listening = bool(spoken_text) and (spoken_text.endswith("?") or intro.is_on(thread_id)) \
-                and toggle.enabled()
+            owner = str(getattr(settings, "owner_person_id", "") or "") if settings is not None else ""
+            intro_mic = intro.mic_for(body.device_id) and intro._his_sure_turn(identity, thread_id, owner or None)
+            keep_listening = bool(spoken_text) and ((spoken_text.endswith("?") and toggle.enabled()) or intro_mic)
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).

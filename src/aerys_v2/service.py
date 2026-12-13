@@ -3864,9 +3864,7 @@ def _voice_parallel_start(
     device_id = real_configurable.get("identity", {}).get("device_id")
     from aerys_v2 import intro as _intro
 
-    # 12/13 dry run: during his intro, silence while the desk's opener plays, never "hang on, I'm looking that up".
-    interim = (_intro.INTRO_HANDOFF_LINE if _intro.is_on(str(real_configurable.get("thread_id", "")))
-               else random.choice(VOICE_HANDOFF_LINES))
+    interim = random.choice(VOICE_HANDOFF_LINES)
     threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
@@ -3876,9 +3874,14 @@ def _voice_parallel_start(
                 break
             if time.monotonic() >= deadline:
                 box["handed_off"] = True
+                # 12/13 dry run: during his intro, silence while the desk's opener plays, never "hang on, I'm looking
+                # that up". Decided HERE, not before the turn: his intro opens while her prompt is built (Gemini 12/13).
+                if _intro.is_on(str(real_configurable.get("thread_id", ""))):
+                    interim = _intro.INTRO_HANDOFF_LINE
                 # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
                 # until the lock is released, so the short line can never land after the answer and replace it.
-                _face(face_push, "speaking", interim)
+                if interim:
+                    _face(face_push, "speaking", interim)
                 out = None
                 break
         time.sleep(0.05)

@@ -51,6 +51,7 @@ INTRO_BLOCK = (
 )
 
 _open: dict[str, float] = {}
+_device: dict[str, str] = {}      # 12/13 (Gemini): the satellite his intro started on; the intro's open mic is there only
 _told: dict[str, float] = {}      # when the desk was last told, per thread: the prompt is built on every tool pass
 _lock = threading.Lock()
 
@@ -87,6 +88,16 @@ def _keep_listening_on() -> None:
             log.info("intro: keep listening didn't switch on (%s)", type(e).__name__)
 
     threading.Thread(target=go, name="intro-keep-listening", daemon=True).start()
+
+
+def mic_for(device_id: str | None, *, now: float | None = None) -> bool:
+    """Should the mic stay open after a spoken beat on THIS satellite? Only while his intro is on and only on the
+    satellite it started on (Gemini 12/13: never another room, never by the toggle's 5 s cache)."""
+    if not device_id:
+        return False
+    t = time.monotonic() if now is None else now
+    with _lock:
+        return any(_device.get(th) == str(device_id) and until > t for th, until in _open.items())
 
 
 def is_on(thread: str | None = None, *, now: float | None = None) -> bool:
@@ -157,6 +168,8 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
         tell = False
         if opened:
             _open[thread] = t + INTRO_MINUTES * 60
+            if (identity or {}).get("device_id"):
+                _device[thread] = str(identity.get("device_id"))
             tell = t - _told.get(thread, -1e9) > 60
             if tell:
                 _told[thread] = t
@@ -165,6 +178,7 @@ def intro_block(identity: dict, thread: str, messages, owner_id: str | None, *, 
             return ""
         if t >= until:
             _open.pop(thread, None)
+            _device.pop(thread, None)
             return ""
     if tell:
         _tell_desk()          # his words just now: the desk plays its opener (piece79), once per ask
