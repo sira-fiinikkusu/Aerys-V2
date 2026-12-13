@@ -333,8 +333,8 @@ def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], re
             shown.append(f"{kind.lower()}: {arg}\n{wrap_outside(got)}")
         messages += [AIMessage(content=text), HumanMessage(content="\n\n".join(shown) + (
             "\n\n" + CLOSING if round_no == LOOK_ROUNDS - 1 else ""))]
-    if _looks(text, lead_in=False):
-        text = ""                      # she never wrote her lines: nothing is saved as her note
+    if _looks(text):
+        text = ""                      # she never wrote her lines: a look is not her note (her steps still say so)
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps}
 
@@ -454,7 +454,8 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                       presence=presence, calendar=calendar, weather=weather, last_reflection=last_reflection,
                       fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
         out = sit(snap, sitting, model=build_model(settings), soul=load_soul(settings.soul_file_path))
-    if not out["paragraph"]:
+    # Her notes time keeps what she said and looked at even when she wrote no closing lines.
+    if not out["paragraph"] and not (sitting == NOTES and (any(out["steps"]) or out["reads"])):
         log.info("worldweave: the %s sitting produced no paragraph; nothing saved", sitting)
         return {"status": "empty"}
     from aerys_v2.services.secret_guard import memory_secret_kind

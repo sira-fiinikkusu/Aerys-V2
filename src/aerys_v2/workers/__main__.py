@@ -781,7 +781,8 @@ def main(argv: list[str] | None = None) -> int:
         if out.get("status") == "dry":
             print(render(out["snapshot"]), "\n\n--- her paragraph ---\n" + out["paragraph"],
                   "\n--- would tell him ---\n" + (out["would_tell"] or "(nothing)"),
-                  "\n--- looked at ---\n" + json.dumps(out["reads"]), sep="\n")
+                  "\n--- looked at ---\n" + json.dumps(out["reads"]),
+                  "\n--- what she said at each step ---\n" + "\n---\n".join(out.get("steps") or ["(one step)"]), sep="\n")
         else:
             print(json.dumps(out))
         return 0

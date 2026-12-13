@@ -153,6 +153,9 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
         assert all(a != b for a, b in zip(kinds, kinds[1:])), kinds
     stuck = Model(*["search: a"] * (W.LOOK_ROUNDS + 1))
     assert W.notes_time("now", model=stuck, **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
+    lead = Model(*["search: a"] * W.LOOK_ROUNDS, "One more check:\nread: home/x.md")
+    out = W.notes_time("now", model=lead, **NOTES_KW)
+    assert out["paragraph"] == "" and out["steps"][-1].startswith("One more check"), "also with a lead-in line"
     parts = []
     m = Model('Let me look.\nread: [path: "home/long.md"] (part 2)', "Done.")
     out = W.notes_time("now", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: parts.append((p, part)) or "y")
@@ -166,7 +169,8 @@ def test_for_chris_counts_only_as_her_last_line_and_nothing_means_nothing():
     assert out["would_tell"] == "close the windows."
     assert out["paragraph"] == "For Chris: is a thing I keep meaning to say.\nThe house is quiet."
     mid = "Quiet.\nFor Chris: I'd say close the windows, but it can wait.\nStill quiet."
-    assert W.sit(snap(), "morning", model=Model(mid), soul="S")["paragraph"] == mid
+    out = W.sit(snap(), "morning", model=Model(mid), soul="S")
+    assert out["paragraph"] == mid and out["would_tell"] == ""
     out = W.sit(snap(), "morning", model=Model("Quiet.\nFor Chris: nothing"), soul="S")
     assert out["paragraph"] == "Quiet." and out["would_tell"] == ""
 
@@ -295,6 +299,12 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
     assert row["sitting"] == "notes" and json.loads(row["steps"]) == ["search: this week", "I read the search results only. Quiet week."]
     assert set(json.loads(row["snapshot"])) == {"taken_at", "clock"}, "no headlines, no house: only his notes are in front of her"
     FakeConn.saved = []
+    world[:] = ["search: a"] * (W.LOOK_ROUNDS + 1)              # she looked all sitting and never wrote: still kept
+    assert W.run_sitting(_settings(), "notes", now=NOW)["status"] == "saved"
+    assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.LOOK_ROUNDS + 1
+    FakeConn.saved = []
+    world[:] = ["I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note.\nsearch: keys", "Nothing much today."]
+    assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "held"} and FakeConn.saved == [], "a secret in an early step"
     assert W.run_sitting(_settings(worldweave_vault=False), "notes", now=NOW) == {"status": "off"} and FakeConn.saved == []
 
 
