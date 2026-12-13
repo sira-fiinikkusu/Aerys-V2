@@ -62,6 +62,9 @@ KAEL_TALK_LABEL = "(her talk with Kael)"
 HER_PHRASING_LABEL = "(saved in her words)"
 #: Codex D105 r1: reading something before saving a fact isn't proof the fact came from it.
 READ_LABEL = "(saved after she read: {what})"
+#: #317 step 2 (Chris 12/13 "Go"): rows whose source chat is no longer kept carry the stored tag 'source:untraced'.
+UNTRACED_LABEL = "(older note; the chat it came from wasn't kept)"
+UNTRACED_TAG = "source:untraced"
 #: The contexts her own writers stamp (the home body's gap reports, run notes and skill reviews).
 _OWN_NOTE_CONTEXTS = ("portable gap report", "note to self from unattended run", "skill review mark", "skill:")
 #: Code-owned outside-source names (outside_guard) in plain words.
@@ -84,6 +87,9 @@ SOURCE_NOTES = {
     "read": ("Lines marked (saved after she read: ...) were saved right after you read that: the fact may come "
              "from it or from them. Don't present one as their words, and don't deny they said it either; if it "
              "matters, say where you think it came from."),
+    "untraced": (f"Lines marked {UNTRACED_LABEL} are older notes whose conversation is no longer kept, so they "
+                 "can't be checked. Most are right: use them normally, and if one is the heart of what you're "
+                 "saying, say you're going from an older note."),
 }
 
 
@@ -109,6 +115,9 @@ def source_mark(row: dict, key: str = "") -> tuple[str, str]:
         return "kael", KAEL_NOTES_LABEL
     if "trust:assistant" in category:
         return "her_phrasing", HER_PHRASING_LABEL
+    # #317 (Gemini 12/13): the last resort, only for a row nothing else marks; every other mark says more.
+    if UNTRACED_TAG in category:
+        return "untraced", UNTRACED_LABEL
     return "", ""
 
 

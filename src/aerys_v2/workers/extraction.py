@@ -438,10 +438,10 @@ SET content = %(content)s, context = %(context)s, event_date = %(event_date)s,
     privacy_level = CASE WHEN %(privacy_level)s = 'private' THEN 'private'
                          ELSE privacy_level END,
     -- D105 (Codex r1): the trust:/from: tags described the OLD text; a writer with provenance (remember)
-    -- re-adds its own in the same transaction (finish below).
+    -- re-adds its own in the same transaction (finish below). #317: so did source:untraced (the new text has a source).
     category = CASE WHEN category IS NULL THEN NULL
                     ELSE ARRAY(SELECT tag FROM unnest(category) tag
-                               WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%') END
+                               WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%' AND tag <> 'source:untraced') END
 WHERE id = %(id)s
 """
 
@@ -807,12 +807,14 @@ def triage_memory(
                     category = CASE WHEN %(category)s::text[] IS NULL THEN category
                         -- D105 (Codex r2): the text was only refreshed, not rewritten: its own trust:/from: tags still
                         -- describe it; only the writer's other tags are added.
-                        WHEN %(kept_text)s THEN COALESCE(category, ARRAY[]::text[]) || ARRAY(
+                        -- #317: said again in a conversation that IS kept, so it is no longer untraced.
+                        WHEN %(kept_text)s THEN ARRAY(SELECT tag FROM unnest(COALESCE(category, ARRAY[]::text[])) tag
+                                                     WHERE tag <> 'source:untraced') || ARRAY(
                             SELECT t FROM unnest(%(category)s::text[]) t
                             WHERE t NOT LIKE 'trust:%%' AND t NOT LIKE 'from:%%'
                               AND NOT (t = ANY(COALESCE(category, ARRAY[]::text[]))))
                         ELSE ARRAY(SELECT tag FROM unnest(COALESCE(category, ARRAY[]::text[])) tag
-                                   WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%') || %(category)s::text[] END
+                                   WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%' AND tag <> 'source:untraced') || %(category)s::text[] END
                 WHERE id = %(id)s
             """, {"source_platform": source_platform, "channel": channel, "category": category,
                   "source_message_id": source_message_id, "id": row_id, "kept_text": bool(kept_text)})
@@ -826,7 +828,7 @@ def triage_memory(
                     channel = COALESCE(%(channel)s, channel),
                     source_message_id = COALESCE(%(source_message_id)s, source_message_id),
                     category = CASE WHEN %(category)s::text[] IS NULL THEN category ELSE ARRAY(SELECT tag FROM unnest(COALESCE(category, ARRAY[]::text[])) tag
-                                     WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%') || %(category)s::text[] END
+                                     WHERE tag NOT LIKE 'trust:%%' AND tag NOT LIKE 'from:%%' AND tag <> 'source:untraced') || %(category)s::text[] END
                 WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s
                     AND deleted_at IS NULL
             """, {"source_platform": source_platform, "channel": channel,
