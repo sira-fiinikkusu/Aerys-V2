@@ -482,3 +482,19 @@ def test_the_model_node_name_is_the_one_the_real_agent_loop_uses():
              graph.stream({"messages": [HumanMessage(content="hi")]}, stream_mode=["messages", "values"])
              if mode == "messages" for _chunk, meta in [payload] if isinstance(_chunk, AIMessageChunk)}
     assert nodes == {MODEL_NODE}
+
+
+def test_the_deploy_gates_own_rule_about_her_short_line_still_holds():
+    """The deploy's #WORDS live check reads service.py's shape: her short line is pushed in ONE place, while the
+    hand-off is held, and her answer is pushed before it is spoken. The first streaming deploy (802c9ca) broke that
+    shape and was rolled back by the gate; this keeps the suite from letting it happen again."""
+    import inspect
+
+    src = inspect.getsource(service)
+    handed = src[src.index("def _finish_handed_off("):]
+    handed = handed[:handed.index("graph.update_state(")]
+    held = src[src.index('box["handed_off"] = True'):]
+    held = held[:held.index("out = None")]
+    assert 0 <= handed.find('_face(face_push, "speaking", final)') < handed.find("_deliver_followup(")
+    assert '_face(face_push, "speaking", interim)' in held
+    assert src.count('_face(face_push, "speaking", interim)') == 1

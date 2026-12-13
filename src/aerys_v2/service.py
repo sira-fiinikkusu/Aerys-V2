@@ -3855,7 +3855,7 @@ def _voice_parallel_start(
 
         def _say(piece: str) -> bool:
             with lock:
-                if box.get("handed_off"):
+                if box.get("handed_off") or box.get("self_handoff"):
                     return False
                 box["streamed"] = True
             sink(piece)
@@ -3863,8 +3863,9 @@ def _voice_parallel_start(
 
         def _spoke_then_tool() -> None:
             # She spoke, then reached for a tool: the stream ends there and the rest follows as her follow-up.
+            # (Marked here, handed off by the caller's loop below, under the same lock: one place hands a turn off.)
             with lock:
-                box["handed_off"] = True
+                box["self_handoff"] = True
                 box["spoken"] = spoken.spoken()
             # The caller now puts his words on the thread and her first words on the panel. The tool and the rest
             # of her answer wait for that, so the answer can never land before the question (review 12/13).
@@ -3922,7 +3923,7 @@ def _voice_parallel_start(
         fallback = bool(LOCAL_FALLBACK_FIRED.get())
         with lock:
             box["out"], box["fallback"] = out, fallback
-            late = box.get("handed_off", False)
+            late = box.get("handed_off", False) or box.get("self_handoff", False)
         if late:
             _finish_handed_off(out, fallback)
 
@@ -3968,17 +3969,15 @@ def _voice_parallel_start(
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
         with lock:
-            if box.get("handed_off"):
-                # #147: she spoke, then reached for a tool (set by the worker, under this lock). Checked before
-                # "out": a turn handed off is the worker's to finish, even when it has already finished.
+            # #147: she spoke, then reached for a tool (marked by the worker). Checked before "out": such a turn is
+            # the worker's to finish, even when it already has. Her own first words stand in for the short line.
+            own_words = bool(box.get("self_handoff"))
+            if own_words:
                 interim = box["spoken"]
-                _face(face_push, "speaking", interim)
-                out = None
-                break
-            if "out" in box:
+            elif "out" in box:
                 out = box["out"]
                 break
-            if time.monotonic() >= deadline and not box.get("streamed"):
+            if own_words or (time.monotonic() >= deadline and not box.get("streamed")):
                 box["handed_off"] = True
                 # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
                 # until the lock is released, so the short line can never land after the answer and replace it.
