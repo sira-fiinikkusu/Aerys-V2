@@ -842,6 +842,58 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             mark_opened(body.device_id)
         return AskReply(reply=reply, thread_id=thread_id, keep_listening=keep_listening)
 
+    @app.post("/ask/stream")
+    def ask_stream_route(body: AskRequest, _: None = Depends(require_token)):
+        """#147 (Chris 12/13 "voice streaming is approved"): /ask, with her words sent as she writes them. The
+        same turn through the same door code (ask_route runs it, unchanged); only a voice banter turn streams, and
+        every other turn arrives as one piece at the end. One JSON object per line: {"say": text} for each piece,
+        then {"end": true, "reply", "thread_id", "keep_listening", "streamed"}. "streamed" true means the say
+        lines were the reply and "reply" repeats them for the record; false means "reply" is still to be spoken.
+        A turn refused before it starts answers with the usual HTTP error, not a stream."""
+        import contextvars
+        import json
+        import queue
+        import threading
+
+        from fastapi.responses import StreamingResponse
+
+        from aerys_v2.service import VOICE_STREAM_SINK
+
+        events: queue.Queue = queue.Queue()
+
+        def work() -> None:
+            VOICE_STREAM_SINK.set(lambda piece: events.put(("say", piece)))
+            try:
+                events.put(("end", ask_route(body, None)))
+            except BaseException as exc:  # noqa: BLE001 - carried to the caller's side below
+                events.put(("error", exc))
+
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True, name="ask-stream").start()
+        first = events.get()
+        if first[0] == "error":
+            raise first[1]                  # nothing was said yet: the same error /ask would give
+
+        def lines():
+            item, said = first, False
+            while True:
+                kind, value = item
+                if kind == "say":
+                    said = True
+                    yield json.dumps({"say": value}) + "\n"
+                elif kind == "end":
+                    yield json.dumps({"end": True, "reply": value.reply, "thread_id": value.thread_id,
+                                      "keep_listening": value.keep_listening, "streamed": said}) + "\n"
+                    return
+                else:
+                    # Words are already out, so the status is already 200: say plainly that the turn failed.
+                    log.warning("ask/stream: the turn failed after words were out (%s)", type(value).__name__)
+                    yield json.dumps({"end": True, "error": type(value).__name__, "reply": "", "thread_id": "",
+                                      "keep_listening": False, "streamed": said}) + "\n"
+                    return
+                item = events.get()
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson")
+
     @app.post("/voice/hush-or-listen")
     def hush_or_listen(body: HushRequest, _: None = Depends(require_token)) -> dict:
         """Chris 11/13 ("a shut up and listen toggle"): his office button 4. If she's talking there (a

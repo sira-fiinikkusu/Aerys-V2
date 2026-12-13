@@ -1315,12 +1315,16 @@ def action_honesty_gate(
     return GATE_MARK if already_retried else GATE_RETRY
 
 
-def _invoke_action_graph(action_graph: object, messages: list, config: dict) -> dict:
+def _invoke_action_graph(action_graph: object, messages: list, config: dict, *, spoken=None) -> dict:
     # Bring the tool-node receipt back across LangGraph's copied context, even
     # if the local model fails too. The caller resets the flag once per turn.
     config = {**config, "configurable": {**config.get("configurable", {}),
                                        "action_context_memo": {}}}
     with track_local_tool_fallback():
+        if spoken is not None:              # #147: the same run, heard as it goes (voice_stream.py)
+            from aerys_v2.voice_stream import stream_action_graph
+
+            return stream_action_graph(action_graph, messages, config, spoken)
         return action_graph.invoke({"messages": messages}, config)
 
 
@@ -3384,6 +3388,10 @@ def claims_effect_done(text: str) -> bool:
 
 
 VOICE_EMPTY_REPLY = "Hm — I lost that thought. Ask me again?"
+#: #147 (Chris 12/13 "voice streaming is approved"): where a voice banter turn sends her words as she writes them.
+#: Set only by the streaming voice door (/ask/stream) for the turn it runs; None everywhere else, and then the turn
+#: runs exactly as it did before. A callable taking one piece of text.
+VOICE_STREAM_SINK: contextvars.ContextVar = contextvars.ContextVar("voice_stream_sink", default=None)
 #: Board #214 (11/15): HA's voice integration waits 15 s for her reply. A banter turn still working at
 #: VOICE_HANDOFF_S says one of these now and its answer follows as a spoken follow-up. A few lines, so
 #: it doesn't sound like the same cue every time (his ear for repeated cues, 11/14).
@@ -3824,6 +3832,43 @@ def _voice_parallel_start(
     )
     _face(face_push, "working")
     LOCAL_FALLBACK_FIRED.set(False)
+    # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
+    # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
+    # she says a short line now and the answer follows as a spoken follow-up, the way action turns
+    # already work. The lock decides who owns the result: the caller (in time) or the worker (late).
+    box: dict = {}
+    lock = threading.Lock()
+
+    # #147: with a sink, her words go out as she writes them (voice_stream.py). One owner per turn, decided under
+    # the lock above: her first sentence went out (box["streamed"]) or the short line did (box["handed_off"]).
+    sink = VOICE_STREAM_SINK.get()
+    spoken = None
+    if sink is not None:
+        from aerys_v2.voice_stream import SpokenStream
+
+        def _say(piece: str) -> bool:
+            with lock:
+                if box.get("handed_off"):
+                    return False
+                box["streamed"] = True
+            sink(piece)
+            return True
+
+        def _spoke_then_tool() -> None:
+            # She spoke, then reached for a tool: the stream ends there and the rest follows as her follow-up.
+            with lock:
+                box["handed_off"] = True
+                box["spoken"] = spoken.spoken()
+
+        spoken = SpokenStream(
+            _say, claims=claims_effect_done, clean=lambda s: s.replace(HANDOFF_MARKER, ""),
+            quiet=lambda notes: _quiet_music_reply("x", notes) != "x", spoke_then_tool=_spoke_then_tool,
+        )
+
+    def _run(messages: list) -> dict:
+        if spoken is None:
+            return _invoke_action_graph(action_graph, messages, config)
+        return _invoke_action_graph(action_graph, messages, config, spoken=spoken)
 
     def _banter_work() -> tuple[list, str, list[str], bool]:
         """The banter turn itself: (messages, reply, gate markers, local fallback fired)."""
@@ -3831,9 +3876,7 @@ def _voice_parallel_start(
         work_degraded: list[str] = []
         # NO spoken_ack in config: that's the signal (factory.act) to style the
         # reply for voice banter instead of arming the ack-consistency overlay.
-        result = _invoke_action_graph(
-            action_graph, _action_history_seed(graph, real_configurable, text), config,
-        )
+        result = _run(_action_history_seed(graph, real_configurable, text))
         result_messages = result["messages"]
         reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
         # Effectful-claim postcondition (the 2026-07-25 22:08 fabrication class,
@@ -3842,10 +3885,12 @@ def _voice_parallel_start(
         # uses; still claiming tool-free -> emit but mark for the audit trail.
         if not extract_tool_calls(result_messages) and claims_effect_done(reply):
             log.info("voice banter effectful-claim gate: zero tools — bouncing once")
+            if spoken is not None:
+                spoken.drop_held()          # #147: the bounced claim was held, and is never spoken
             retry_messages = [
                 *result_messages, HumanMessage(content=ACTION_NO_TOOL_CORRECTION),
             ]
-            result = _invoke_action_graph(action_graph, retry_messages, config)
+            result = _run(retry_messages)
             result_messages = result["messages"]
             reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
             if not extract_tool_calls(result_messages) and claims_effect_done(reply):
@@ -3854,14 +3899,9 @@ def _voice_parallel_start(
                     "tools — emitting with the %s marker", NO_TOOL_ACTION_MARKER,
                 )
                 work_degraded = [NO_TOOL_ACTION_MARKER]
+        if spoken is not None:
+            reply = spoken.finish(reply)    # #147: what was said is the reply; nothing said = the reply, whole
         return result_messages, reply, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
-
-    # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
-    # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
-    # she says a short line now and the answer follows as a spoken follow-up, the way action turns
-    # already work. The lock decides who owns the result: the caller (in time) or the worker (late).
-    box: dict = {}
-    lock = threading.Lock()
 
     def _banter_worker() -> None:
         try:
@@ -3887,10 +3927,12 @@ def _voice_parallel_start(
             final = _quiet_music_reply(final, result_messages)
         _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
         followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
+        # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
+        heard = f"{box['spoken']} {final}" if box.get("spoken") else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread
             graph,
             {"configurable": real_configurable},
-            {"messages": [_action_reply(final, config, result_messages)]},
+            {"messages": [_action_reply(heard, config, result_messages)]},
             as_node="chat",
         )
         _reclassify_if_needed(
@@ -3903,7 +3945,7 @@ def _voice_parallel_start(
             classifier_intent="chat",
             tier=DEFAULT_TIER,
             raw_reply=final,
-            emitted_reply=interim,
+            emitted_reply=box.get("spoken") or interim,
             messages=result_messages,
             extra_degraded=[*work_degraded, *(["local_model_fallback"] if fallback else []),
                             *(["wall_clock_exceeded"] if time.monotonic() - started > rails.wall_clock_s else []),
@@ -3916,10 +3958,17 @@ def _voice_parallel_start(
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
         with lock:
+            if box.get("handed_off"):
+                # #147: she spoke, then reached for a tool (set by the worker, under this lock). Checked before
+                # "out": a turn handed off is the worker's to finish, even when it has already finished.
+                interim = box["spoken"]
+                _face(face_push, "speaking", interim)
+                out = None
+                break
             if "out" in box:
                 out = box["out"]
                 break
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline and not box.get("streamed"):
                 box["handed_off"] = True
                 # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
                 # until the lock is released, so the short line can never land after the answer and replace it.
@@ -3928,7 +3977,10 @@ def _voice_parallel_start(
                 break
         time.sleep(0.05)
     if out is None:
-        log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
+        if box.get("spoken"):
+            log.info("voice banter turn: she spoke, then reached for a tool; the rest follows as a follow-up")
+        else:
+            log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
         # His words land now (so a newer turn can't come before them); her answer appends when it lands.
         graph.update_state(
             {"configurable": real_configurable},
