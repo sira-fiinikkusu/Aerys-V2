@@ -268,7 +268,8 @@ def test_a_sitting_saves_exactly_one_row_and_a_dry_run_saves_none(world):
     out = W.run_sitting(_settings(), "evening", now=NOW)
     assert out == {"status": "saved", "id": 7, "words": 4, "looks": 0}
     assert len(FakeConn.saved) == 1 and FakeConn.saved[0]["sitting"] == "evening"
-    assert json.loads(FakeConn.saved[0]["snapshot"])["her_last_reflection"]["note"] == "A quiet day."
+    assert "her_last_reflection" not in json.loads(FakeConn.saved[0]["snapshot"]), \
+        "her nightly self-critique is never put in front of her own time (Chris 12/13: 'we shouldnt be punishing her')"
     FakeConn.saved = []
     world[:] = ["The house is still."]
     assert W.run_sitting(_settings(), "evening", dry_run=True, now=NOW)["status"] == "dry" and FakeConn.saved == []

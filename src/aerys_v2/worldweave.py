@@ -11,7 +11,10 @@ Two parts, kept apart on purpose (the 12/13 lesson: her variance must never be s
                            weather, the house (an allowlist of entities, in .env), where he is and his calendar (exactly
                            what her own presence block and calendar tool give her on his private turns: Chris
                            12/13 11:57, "why are we gating her here?"; her limits are the ones he set),
-                           her last reflection, and headlines (outside text, fenced).
+                           and headlines (outside text, fenced). NOT her nightly reflection: it was in the
+                           first build, and all three of her first paragraphs circled its self-criticism
+                           (Chris 12/13 14:28: "oh we shouldnt be punishing her"). Her sitting is her own
+                           time, not a review of her faults.
   SIT (her model, her soul) she reads the snapshot and writes her paragraph. One call, nothing else in it.
   HER TIME WITH HIS NOTES   its own event (#306; Chris 12/13 14:21: "i recommend separating the events ... bundling it
                            is part of the struggle"). Read-only, in his words to her from 12/06. Everything she
@@ -345,7 +348,6 @@ VALUES (%(person_id)s::uuid, %(sitting)s, %(taken_at)s, %(snapshot)s::jsonb, %(p
         %(reads)s::jsonb, %(steps)s::jsonb, %(model)s)
 RETURNING id
 """
-LAST_REFLECTION_SQL = "SELECT day, note FROM v2_reflections WHERE person_id = %(p)s::uuid ORDER BY day DESC LIMIT 1"
 
 
 def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime | None = None) -> dict:
@@ -407,10 +409,6 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                                       entity_id=settings.ha_weather_entity, nws_point=getattr(settings, "storm_watch_latlon", None) or None)
             weather = lambda: str(tool.invoke({"span": "today"}))  # noqa: E731
 
-        def last_reflection():
-            with db() as c:
-                return c.execute(LAST_REFLECTION_SQL, {"p": str(owner)}).fetchone()
-
         def resolve(host: str) -> list[str]:
             import socket
 
@@ -451,7 +449,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                                             entities=cals)
                 calendar = lambda: str(ctool.invoke({"days": 2}))                                               # noqa: E731
         snap = gather(now=now, tz=EASTERN, ha_get=ha_get, entities=parse_pairs(settings.worldweave_ha_entities),
-                      presence=presence, calendar=calendar, weather=weather, last_reflection=last_reflection,
+                      presence=presence, calendar=calendar, weather=weather, last_reflection=None,
                       fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
         out = sit(snap, sitting, model=build_model(settings), soul=load_soul(settings.soul_file_path))
     # Her notes time keeps what she said and looked at even when she wrote no closing lines.
