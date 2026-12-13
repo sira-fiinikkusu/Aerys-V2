@@ -760,6 +760,11 @@ def main(argv: list[str] | None = None) -> int:
     sleep_run.add_argument("--dry-run", action="store_true",
                            help="print what Tidy would propose and the note she would write; save nothing")
 
+    world_sit = sub.add_parser(
+        "world-sit", help="WorldWeave shadow (#302): gather a snapshot and let her write her paragraph (saved, used by nothing)")
+    world_sit.add_argument("--sitting", required=True, choices=("morning", "midday", "evening"))
+    world_sit.add_argument("--dry-run", action="store_true", help="print the snapshot and her paragraph; save nothing")
+
     args = parser.parse_args(argv)
     settings = Settings()
     from ..services.secret_guard import install_said_check
@@ -768,6 +773,17 @@ def main(argv: list[str] | None = None) -> int:
     from ..thread_lock import set_lock_database      # #209
     set_lock_database(getattr(settings, "database_url", None))
 
+    if args.worker == "world-sit":
+        from ..worldweave import render, run_sitting
+
+        out = run_sitting(settings, args.sitting, dry_run=args.dry_run)
+        if out.get("status") == "dry":
+            print(render(out["snapshot"]), "\n\n--- her paragraph ---\n" + out["paragraph"],
+                  "\n--- would tell him ---\n" + (out["would_tell"] or "(nothing)"),
+                  "\n--- looked at ---\n" + json.dumps(out["reads"]), sep="\n")
+        else:
+            print(json.dumps(out))
+        return 0
     if args.worker == "extraction":
         global _stall_alarm
         _stall_alarm = kael_desk_alarm_for(settings)

@@ -561,6 +561,17 @@ class Settings(BaseSettings):
     # which feeds nothing until he has read the first week. her_sleep_judgements caps Jev questions a night.
     her_sleep: bool = True
     her_sleep_judgements: int = 600
+    # WorldWeave → ToneCraft, step 0 SHADOW (#302/#306/#291; his six calls 12/13 10:39). A timer runs
+    # `python -m aerys_v2.workers world-sit --sitting morning|midday|evening`: a snapshot of real signals and her own
+    # paragraph, saved to v2_world. Nothing reads that table on a turn. Off = the worker does nothing.
+    worldweave: bool = False
+    # 'label=entity_id,...': the house readings she is shown (an allowlist; kept in .env, never here: public repo).
+    worldweave_ha_entities: str = ""
+    # 'Source name=https://feed.url,...': RSS/Atom feeds; titles and short summaries only, fenced as outside text.
+    worldweave_news_feeds: str = ""
+    # #306, her free time with his vault (read-only) inside a sitting. A reach change for an unattended turn, so its
+    # own switch, OFF until he turns it on.
+    worldweave_vault: bool = False
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8
