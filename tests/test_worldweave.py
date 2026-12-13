@@ -98,15 +98,31 @@ class Model:
         return AIMessage(content=self.replies.pop(0))
 
 
-def test_her_world_sitting_is_one_call_with_no_vault_step_in_it():
+def test_in_her_world_sitting_she_can_look_up_how_he_is_with_what_she_sees():
+    """Chris 12/13 14:34: "you took the vault step out of worldweave, which means she cant do targeted queries in
+    there to see how i handled the type of events she saw". The look is there, beside the whole snapshot."""
+    asked = []
+    m = Model("search: storm windows open", "He closes up before storms. The windows are still open; worth a word.\n\nFor Chris: storms tonight, windows open.")
+    out = W.sit(snap(), "evening", model=m, soul="SOUL",
+                search=lambda q: asked.append(q) or '[path: "home/2026-W40.md"] "closed the windows before the storm"',
+                read=lambda p, part=1: "NOTE")
+    assert asked == ["storm windows open"]
+    assert out["paragraph"].startswith("He closes up before storms") and out["would_tell"] == "storms tonight, windows open."
+    assert out["reads"] == [{"kind": "search excerpt", "asked": "storm windows open"}] and len(out["steps"]) == 2
+    system, first = m.seen[0][0].content, m.seen[0][1].content
+    for his in ("see how i am with these kind of events", "knows when i want something, when\nsomething bothers me",
+                "it is not intruding", "Look as many times as the question needs"):
+        assert his in system, his
+    assert "Headlines right now" in first and "Weather" in first, "she looks WITH the whole snapshot in front of her"
+    assert "closed the windows before the storm" in m.seen[1][-1].content and "NOTE" not in json.dumps(out)
+
+
+def test_without_his_notes_her_world_sitting_is_one_call():
     m = Model("It's grey out and the windows have been open all night.\n\nFor Chris: the storm lands by evening.")
     out = W.sit(snap(), "morning", model=m, soul="SOUL")
     assert out == {"paragraph": "It's grey out and the windows have been open all night.",
                    "would_tell": "the storm lands by evening.", "reads": [], "steps": []}
-    assert len(m.seen) == 1
-    system = m.seen[0][0].content
-    assert system.startswith("SOUL") and "the morning sitting" in system
-    assert "search:" not in system and "his notes" not in system, "her vault time is its own event, not a step here"
+    assert len(m.seen) == 1 and "search:" not in m.seen[0][0].content
 
 
 NOTES_KW = dict(soul="SOUL", search=lambda q: '[path: "home/2026-W50.md"] excerpt', read=lambda p, part=1: "NOTE BODY")
