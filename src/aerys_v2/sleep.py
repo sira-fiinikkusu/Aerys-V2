@@ -632,11 +632,13 @@ PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)      # he
 #: plain string work, never one pattern over the whole note (review 1: a blank "For Kael:" swallowed the next
 #: line, and a long line backtracked).
 FOR_KAEL_PREFIX = "From her nightly note:"
-_KAEL_HEAD = re.compile(r"for[ \t]+kael[ \t*_`]*[:\u2014\u2013-]", re.I)
-_FENCE_OPEN, _FENCE_CLOSE = re.compile(r"<\s*outside_text\b", re.I), re.compile(r"<\s*/\s*outside_text", re.I)
-#: "nothing", "none tonight", "nothing needs you tonight", "nothing to report": her way of leaving it empty.
-_NOTHING = re.compile(r"(nothing|none|no|n/?a|not (tonight|today))"
-                      r"( (needs|for|to|worth) [a-z' ]{0,30})?( tonight| today| this time)?\Z", re.I)
+_KAEL_HEAD = re.compile(r"for[ \t]+kael[ \t*_`]*[:\u2014\u2013-]+", re.I)
+_FENCE_TAG = re.compile(r"<\s*(/?)\s*outside_text\b[^>]*>?", re.I)
+_INLINE_CODE = re.compile(r"`[^`\n]*`")
+#: Her way of leaving it empty, and ONLY the bare forms (review 2): anything longer is filed, because a real
+#: report can begin with the same words ("nothing to show on the office screen"), and a stray empty line on
+#: the board costs a glance while a dropped report costs the report.
+_NOTHING = re.compile(r"(nothing|none|no|n/?a|not tonight|not today|not this time|all clear)( tonight| today)?\Z", re.I)
 
 #: What she told him unasked that day (12/02, Chris: her 22:21 dinner answer tied in "counseling at six" from her own
 #: 19:00 evening heads-up, and her reflection, which saw only his turns, called it invented. "I did like that she
@@ -943,27 +945,37 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
 
 
 def for_kael_of(note: str) -> str:
-    """Her optional line for Kael: the LAST one she wrote, on its own line; '' when she left it out or wrote
-    that there is nothing. A line inside quoted outside text, a code fence or a blockquote is not hers to file
-    (a page she read can say "For Kael: ..." too)."""
-    found, fenced, code = "", False, False
+    """Her optional line for Kael: the LAST one she wrote, on its own line; '' when she left it out or wrote a
+    bare "nothing". A line inside quoted outside text, a code block or a blockquote is not hers to file (a page
+    she read can say "For Kael: ..." too)."""
+    found, depth, code = "", 0, ""
     for raw in (note or "").splitlines():
         line = raw.strip()
-        if line.startswith("```"):
-            code = not code
+        mark = line[:3] if line[:3] in ("```", "~~~") else ""
+        if code:
+            if mark == code:
+                code = ""                           # the block's own closing line
             continue
-        if _FENCE_OPEN.search(line):
-            fenced = True
-        if _FENCE_CLOSE.search(line):
-            fenced = False
+        if mark and line.count(mark) == 1:
+            code = mark                             # a block opens (a one-line ```span``` is not a block)
             continue
-        if fenced or code or line.startswith(">"):
-            continue
-        head = line.lstrip(" \t*_`#-")
+        was_inside = depth > 0
+        for tag in _FENCE_TAG.finditer(_INLINE_CODE.sub("", line)):    # a tag she names in `code` is a word, not a fence
+            depth = max(0, depth - 1) if tag.group(1) else depth + 1
+        if was_inside or depth > 0 or line.startswith(">"):
+            continue                                # inside a fence at any point of this line: not hers
+        head = line.lstrip(" \t*_`#+\u2022-")
         m = _KAEL_HEAD.match(head)
         if not m:
             continue
-        text = " ".join(head[m.end():].split()).strip("*_ ")
+        text = " ".join(head[m.end():].split())
+        for mark in ("**", "__", "*", "_"):         # a lone mark left over from a bold or italic "For Kael:" label
+            if text.count(mark) % 2:
+                if text.startswith(mark):
+                    text = text[len(mark):].strip()
+                elif text.endswith(mark):
+                    text = text[:-len(mark)].strip()
+                break
         bare = text.strip(" .!\u2014\u2013-*_`")
         found = "" if not re.search(r"[^\W_]", text) or _NOTHING.match(bare) else text[:300]
     return found
