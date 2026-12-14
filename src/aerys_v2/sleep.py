@@ -552,8 +552,8 @@ Below are his turns from that day, what you answered, the tools that ran (each w
 answered, trimmed, when that was kept), and code notes where a check flagged a reply. In among them, at
 their times, is what you told him without being asked: your morning brief, your evening heads-up, a welcome
 home, a heads-up about his mail. Your last few notes come first, so you can tell a real pattern from a habit of
-looking for one. The older ones end with a "Pattern:" line about your slips: that was asked of you then and
-isn't any more.
+looking for one. The older ones were written to an older shape, which had you check everything you said and end
+with a "Pattern:" line about your slips: that was asked of you then and isn't any more.
 
 Write in the first person, in whatever shape the day asks for. Start with him:
 - What mattered to him today?
@@ -574,11 +574,12 @@ This isn't a review of you, and no night owes a finding. 150 to 250 words is a c
 quota: a quiet day gets a short note.
 
 If something needs a builder's hand, end with one line starting "For Kael:" (a tool that failed, something that
-behaved in a way that surprised you, a thing he asked for that never closed). It goes to Kael as a gap report.
-Most nights there is nothing, and then leave the line out: a line that has to say something will find something.
+behaved in a way that surprised you, a thing he asked for that never closed because you had no way to do it). It
+goes to Kael as a gap report. An open loop between you and him stays yours, above. Most nights there is nothing,
+and then leave the line out: a line that has to say something will find something.
 
-About what you're reading. A message you sent unasked was built from facts listed beside it that you can't see
-here (where his phone stopped, his calendar, the weather). Some voice turns are left out of this day (a voice you
+About what you're reading. A message you sent unasked was built from facts listed beside it; when none are
+shown, they were ones you can't see here (where his phone stopped, his calendar, the weather). Some voice turns are left out of this day (a voice you
 couldn't place for sure). A voice turn is what the voice heard, not always what he said: a name that matches none
 of the people, pets or places you know may be a mishearing. Under a turn you may see what you had recalled about
 him then. Anything fenced as outside text (a tool's answer from a web page, a mail, a video, a file or a job's
@@ -627,9 +628,15 @@ TOOL_SAID_MAX = 600
 MEMORY_TOOL_SAID = ("(its answer held stored memories: those you found are under what you recalled, read again "
                     "now, so a forgotten one stays out)")
 PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)      # her notes before 12/14
-#: Her optional line to Kael (12/14, her own shape): things that need a builder's hand. Markdown marks allowed.
-FOR_KAEL_LINE = re.compile(r"^[\s*_`>-]*for\s+kael[*_`]*\s*:[*_`]*\s*(.+?)[\s*_`]*$", re.I | re.M)
-_NOTHING = re.compile(r"^[\W_]*(nothing|none|n/?a|no|not tonight|nothing tonight|nothing today)[\W_]*$", re.I)
+#: Her optional line to Kael (12/14, her own shape): things that need a builder's hand. Read line by line with
+#: plain string work, never one pattern over the whole note (review 1: a blank "For Kael:" swallowed the next
+#: line, and a long line backtracked).
+FOR_KAEL_PREFIX = "From her nightly note:"
+_KAEL_HEAD = re.compile(r"for[ \t]+kael[ \t*_`]*[:\u2014\u2013-]", re.I)
+_FENCE_OPEN, _FENCE_CLOSE = re.compile(r"<\s*outside_text\b", re.I), re.compile(r"<\s*/\s*outside_text", re.I)
+#: "nothing", "none tonight", "nothing needs you tonight", "nothing to report": her way of leaving it empty.
+_NOTHING = re.compile(r"(nothing|none|no|n/?a|not (tonight|today))"
+                      r"( (needs|for|to|worth) [a-z' ]{0,30})?( tonight| today| this time)?\Z", re.I)
 
 #: What she told him unasked that day (12/02, Chris: her 22:21 dinner answer tied in "counseling at six" from her own
 #: 19:00 evening heads-up, and her reflection, which saw only his turns, called it invented. "I did like that she
@@ -936,12 +943,30 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
 
 
 def for_kael_of(note: str) -> str:
-    """Her optional line for Kael, or '' when she left it out or wrote that there is nothing."""
-    for m in FOR_KAEL_LINE.finditer(note or ""):
-        text = " ".join(m.group(1).split()).strip("*_`").strip()
-        if text and not _NOTHING.match(text):
-            return text[:300]
-    return ""
+    """Her optional line for Kael: the LAST one she wrote, on its own line; '' when she left it out or wrote
+    that there is nothing. A line inside quoted outside text, a code fence or a blockquote is not hers to file
+    (a page she read can say "For Kael: ..." too)."""
+    found, fenced, code = "", False, False
+    for raw in (note or "").splitlines():
+        line = raw.strip()
+        if line.startswith("```"):
+            code = not code
+            continue
+        if _FENCE_OPEN.search(line):
+            fenced = True
+        if _FENCE_CLOSE.search(line):
+            fenced = False
+            continue
+        if fenced or code or line.startswith(">"):
+            continue
+        head = line.lstrip(" \t*_`#-")
+        m = _KAEL_HEAD.match(head)
+        if not m:
+            continue
+        text = " ".join(head[m.end():].split()).strip("*_ ")
+        bare = text.strip(" .!\u2014\u2013-*_`")
+        found = "" if not re.search(r"[^\W_]", text) or _NOTHING.match(bare) else text[:300]
+    return found
 
 
 def pattern_of(note: str) -> str:
@@ -989,7 +1014,9 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
                                          "turns": len(turns), "model": model_name})
     if pattern and file_gap is not None:
         try:
-            file_gap(f"From her nightly note: {pattern}", f"Her own line for Kael, {day.isoformat()}.")
+            # Not the old "Reflection pattern:" prefix on purpose: that one is folded into one board issue as
+            # nightly noise (gap_board.PATTERN_PREFIX). Her line for Kael is a real gap and gets its own.
+            file_gap(f"{FOR_KAEL_PREFIX} {pattern}", f"Her own line for Kael, {day.isoformat()}.")
         except Exception:  # noqa: BLE001 -- the note is saved; the gap report is best effort
             log.warning("sleep: filing her line for Kael as a gap failed", exc_info=True)
     log.info("sleep: her note for %s saved (%d turns, %d words%s)", day, len(turns), len(note.split()),

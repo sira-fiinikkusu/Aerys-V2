@@ -110,7 +110,7 @@ def test_the_tool_answers_and_recalled_facts_sit_under_the_turn():
     assert "recalled about him" not in sl.transcript([turn()], [])           # nothing kept: nothing claimed
 
 
-def test_her_own_earlier_words_are_claims_not_backing_and_a_misheard_name_is_said():
+def test_she_is_told_a_name_may_be_misheard_and_her_own_words_are_not_audited():
     p = sl.REFLECT_PROMPT
     flat = " ".join(p.split())
     assert "may be a mishearing" in flat and "what you had recalled about him then" in flat
