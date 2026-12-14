@@ -39,6 +39,18 @@ from test_wakeups import NOW, Life
     ("END SAFETY:", "end", "", "routine"),
     ("QUIET", "quiet", "", "routine"),
     ("TELL SAFETY: one\nEND: two", "fail", "", "routine"),
+    # Review 1: "routine" written out is a level too, on END as on TELL: never read aloud as a word.
+    ("END ROUTINE: The package arrived.", "end", "The package arrived.", "routine"),
+    ("END (routine): The package arrived.", "end", "The package arrived.", "routine"),
+    ("END ROUTINE:", "end", "", "routine"),
+    # Review 1: a level is read on the marker's own line only. The next line is her sentence.
+    ("END\nSafety: the recall doesn't cover his model.", "end", "Safety: the recall doesn't cover his model.", "routine"),
+    ("TELL\nSafety: the recall covers his car seat.", "fail", "", "routine"),
+    ("TELL SAFETY:\nTake cover now.", "tell", "Take cover now.", "safety"),
+    # Review 1: markdown inside the brackets.
+    ("TELL (**SAFETY**): Take cover now.", "tell", "Take cover now.", "safety"),
+    ("TELL [*safety*]: Take cover now.", "tell", "Take cover now.", "safety"),
+    ("**TELL** `TIMELY`: Boarding moved up.", "tell", "Boarding moved up.", "timely"),
 ])
 def test_a_level_is_read_between_the_word_and_its_colon(reply, kind, text, urgency):
     answer = parse_answer(reply)
@@ -126,3 +138,74 @@ def test_no_limit_of_ours_sits_between_her_level_and_the_desk():
     rows = [r for r in life.desk.store.rows.values()]
     assert len(rows) == 4 and all(r.urgency == "safety" and r.status == "sent" for r in rows)
     assert all(not silent for _, _, silent in life.world.texts) and len(life.world.texts) == 4
+
+
+# --- review 1: what each level does, pinned through the desk's own decide() and the real runner ------------------
+
+
+def _decided(level, **kw):
+    from datetime import datetime, timezone
+
+    from aerys_v2.reach import Prefs, ReachEvent, decide
+    now = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
+    base = dict(prefs=Prefs(), sent_today=0, duplicate=False, quiet=False, meeting_until=None, morning_hour=9)
+    for k, v in kw.items():
+        base[k] = now + timedelta(hours=1) if v == "LATER" else v
+    d = decide(ReachEvent(source="wakeup", topic="wake-ups", headline="x", owed=True, urgency=level), now, **base)
+    return (d.action, d.voice, d.silent, d.breaks_through)
+
+
+SAID, QUIET_TEXT = ("send", "ok", False, False), ("send", "reroute", True, False)
+THROUGH = ("send", "ok", False, True)
+
+
+@pytest.mark.parametrize("where,kw,routine,timely,safety", [
+    ("by day", {}, SAID, SAID, THROUGH),
+    ("at night", {"quiet": True}, QUIET_TEXT, QUIET_TEXT, ("send", "reroute", False, True)),
+    ("in a meeting", {"meeting_until": "LATER", "hold": "meeting"}, QUIET_TEXT, QUIET_TEXT, THROUGH),
+    ("a nap he announced", {"meeting_until": "LATER", "hold": "nap"}, ("send", "wait", True, False), QUIET_TEXT, THROUGH),
+    ("a nap his phone saw", {"meeting_until": "LATER", "hold": "asleep"}, QUIET_TEXT, QUIET_TEXT, THROUGH),
+    ("people over", {"company": True}, ("send", "notify", False, False), ("send", "notify", False, False), THROUGH),
+    ("over the day's budget", {"sent_today": 99}, SAID, SAID, THROUGH),
+])
+def test_what_the_contract_tells_her_is_what_the_desk_does(where, kw, routine, timely, safety):
+    assert (_decided("routine", **kw), _decided("timely", **kw), _decided("safety", **kw)) == (routine, timely, safety), where
+
+
+def test_the_contract_names_each_difference_the_desk_makes():
+    for words in ("said in the room he's in by day", "a silent text at night, in a meeting, or while he naps",
+                  "wait until he's up", "it never waits", "said aloud over a meeting or a nap",
+                  "a text that buzzes his phone and can wake him"):
+        assert words in CONTRACT, words
+
+
+def test_an_end_that_changed_the_house_keeps_her_level():
+    life = Life(NOW, replies=[])
+    life.turn = lambda w, seed: TurnResult("END SAFETY: The stove is off now.", ["home_control"], ["stove switch turned off."])
+    life.runner.run_turn = life.turn
+    assert life.add(note="Watch the stove.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(DAY)
+    row = life.desk.store.rows[1]
+    assert row.urgency == "safety" and row.headline.endswith("From the wake-up, in the house: stove switch turned off.")
+    assert life.store.rows[1].status == "ended"
+
+
+def test_a_failed_run_that_changed_the_house_and_the_paused_line_stay_routine():
+    life = Life(NOW, replies=[])
+    life.turn = lambda w, seed: TurnResult("I forgot the answer line.", ["home_control"], ["office light turned off."])
+    life.runner.run_turn = life.turn
+    assert life.add(note="Light off.", cron="*/30 * * * *").startswith("Set:")
+    for i in range(1, 4):                                   # three failures in a row pause it, and he is told
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    rows = list(life.desk.store.rows.values())
+    assert life.store.rows[1].status == "paused" and len(rows) == 4      # three house lines and the paused line
+    assert all(r.urgency == "routine" for r in rows)
+
+
+def test_a_run_the_desk_did_not_take_records_no_level():
+    life = told("QUIET", DAY)
+    life.replies = ["TELL SAFETY: Take cover."]
+    life.desk.reach_out = lambda event: (_ for _ in ()).throw(RuntimeError("desk down"))
+    life.tick_at(DAY + timedelta(minutes=30))
+    log = life.store.rows[1].run_log[-1]
+    assert log["outcome"] == "failed (the desk didn't take it)" and "urgency" not in log

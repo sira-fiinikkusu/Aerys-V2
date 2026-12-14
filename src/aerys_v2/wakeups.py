@@ -1409,9 +1409,10 @@ CONTRACT = (
     "END: <what to tell him, or nothing>  (the job is done or no longer makes sense; this ends the wake-up)\n"
     "How hard your words reach him is your call: put a level before the colon, as in TELL TIMELY: ... or "
     "TELL SAFETY: ... (END takes one the same way). With no level it is routine: said in the room he's in by "
-    "day, a silent text at night or in a meeting, and it waits out a nap. TIMELY is the same, except that it "
-    "doesn't wait out a nap (a quiet text then). SAFETY gets through everything: said aloud over a meeting or "
-    "a nap, and at night a text that buzzes his phone and can wake him.\n"
+    "day; a silent text at night, in a meeting, or while he naps (during a nap he told you about, words that "
+    "would have been said aloud wait until he's up instead). TIMELY is the same, except that it never waits: "
+    "in that nap it goes as a silent text at once. SAFETY gets through everything: said aloud over a meeting "
+    "or a nap, and at night a text that buzzes his phone and can wake him.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
     "how he hears from you. From a wake-up you may act in the house (lights, switches, music) when the job calls "
     "for it, and he hears about every change; never the alarm, locks or the garage (those wait for him), and no "
@@ -1471,7 +1472,7 @@ _MARK = re.compile(r"^[\W_]*?(TELL|QUIET|END)(?![A-Za-z])[*_`\s]*(:)?[*_`]*\s*(.
 #: #322 (the owner, 12/13: "told Aerys yes she can"): how hard a result reaches him is hers to choose. One
 #: word between TELL (or END) and its colon, "TELL SAFETY: ...", brackets allowed. The levels are the
 #: desk's own, passed on as written; the desk's rules decide the rest and nothing is added here.
-_LEVEL = re.compile(r"^[(\[]?\s*([A-Za-z]+)\s*[)\]]?[*_`\s]*:[*_`]*\s*(.*)$", re.S)
+_LEVEL = re.compile(r"^[(\[]?[*_`\s]*([A-Za-z]+)[*_`\s]*[)\]]?[*_`\s]*:[*_`]*\s*(.*)$")
 LEVELS = ("routine", "timely", "safety")
 
 
@@ -1482,16 +1483,17 @@ class Answer:
     urgency: str = "routine"      # routine | timely | safety: the desk's own levels (#322)
 
 
-def _leveled(rest: str) -> tuple[str, str, bool]:
-    """(level, text, had a colon) for what follows TELL or END when no colon came straight after it.
+def _leveled(rest: str) -> tuple[str | None, str, bool]:
+    """(level or None, text, had a colon) for what follows TELL or END ON ITS OWN LINE when no colon came
+    straight after it. A level is only ever read there, never from a later line (that is her sentence).
     A word that isn't a level stays part of her words: nothing she wrote is dropped."""
     m = _LEVEL.match(rest)
     if not m:
-        return "routine", rest, False
+        return None, rest, False
     word, text = m.group(1), m.group(2)
     if word.lower() in LEVELS:
         return word.lower(), text, True
-    return "routine", f"{word}: {text}", True
+    return None, f"{word}: {text}", True
 
 
 def parse_answer(reply: str) -> Answer:
@@ -1501,16 +1503,17 @@ def parse_answer(reply: str) -> Answer:
         return Answer("fail")                         # none, or more than one: not exactly one answer
     i, m = hits[0]
     word, colon = m.group(1), m.group(2)
-    rest, level = "\n".join([m.group(3), *lines[i + 1:]]), "routine"
+    first, level = m.group(3), "routine"
     if word != "QUIET" and not colon:
-        level, leveled, had_colon = _leveled(rest)
+        found, leveled, had_colon = _leveled(first)
         if word == "TELL":
             # "TELL URGENT: a storm": not a level, but a colon and her words: told as routine, the word
             # kept. A failed run tells him nothing, the worst end for a warning.
-            rest, colon = leveled, ":" if had_colon else None
-        elif level != "routine":
-            rest = leveled                            # END keeps a word that isn't a level, as before
-    text = rest.strip().strip("*_`").strip()
+            first, colon = leveled, ":" if had_colon else None
+        elif found:
+            first = leveled                           # END keeps a word that isn't a level, as before
+        level = found or "routine"
+    text = "\n".join([first, *lines[i + 1:]]).strip().strip("*_`").strip()
     if not re.search(r"\w", text):
         text = ""                                     # "END." is an end, not a "." read aloud to him
     if word == "TELL":
