@@ -120,13 +120,20 @@ def parse_pairs(csv: str) -> dict[str, str]:
     return out
 
 
-def house_readings(get: Callable[[str], dict], entities: dict[str, str], now: datetime) -> list[dict]:
+def house_readings(get: Callable[[str], dict], entities: dict[str, str], now: datetime,
+                   retired: tuple[str, ...] = ()) -> list[dict]:
+    """retired: Home Assistant names of sensors known to be broken (SIGNAL_RETIRED_OPENINGS, e.g. "Office Window").
+    A broken sensor is absent, never a reading: on 12/13 three broken window sensors reached her sittings as "open
+    windows" and she worried about rain coming in (Chris: "all the windows are closed ... the sensors are broken")."""
+    broken = {r.strip().lower() for r in retired if r and r.strip()}
     out = []
     for label, entity in entities.items():
         try:
             s = get(f"/api/states/{entity}")
             if str(s.get("state")).strip().lower() in DARK:
                 continue                                   # a sensor that isn't reporting is absent, not a reading
+            if str((s.get("attributes") or {}).get("friendly_name") or "").strip().lower() in broken:
+                continue                                   # marked broken: absent, not a reading
             changed = datetime.fromisoformat(s["last_changed"])
             out.append({"what": label, "state": str(s.get("state")), "unit": (s.get("attributes") or {}).get(
                 "unit_of_measurement") or "", "for_minutes": max(0, int((now - changed).total_seconds() // 60))})
@@ -196,7 +203,7 @@ def headlines(fetch: Callable[[str], str], feeds: dict[str, str]) -> list[dict]:
 def gather(*, now: datetime, tz, ha_get: Callable[[str], dict] | None, entities: dict[str, str],
            presence: Callable[[], str] | None, calendar: Callable[[], str] | None, weather: Callable[[], str] | None,
            last_reflection: Callable[[], tuple | None] | None, fetch: Callable[[str], str] | None,
-           feeds: dict[str, str]) -> dict:
+           feeds: dict[str, str], retired: tuple[str, ...] = ()) -> dict:
     """One snapshot. Every part is optional and fails alone: a dark source is absent, never invented."""
     local = now.astimezone(tz)
     hour12 = local.strftime("%I").lstrip("0") or "12"         # no %-d / %-I: glibc-only (the repo avoids them)
@@ -225,7 +232,7 @@ def gather(*, now: datetime, tz, ha_get: Callable[[str], dict] | None, entities:
         except Exception:  # noqa: BLE001
             pass
     if ha_get is not None:
-        house = house_readings(ha_get, entities, now)
+        house = house_readings(ha_get, entities, now, retired)
         if house:
             snap["house"] = {"from": "Home Assistant", "readings": house}
     if last_reflection is not None:
@@ -500,6 +507,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                                             entities=cals)
                 calendar = lambda: str(ctool.invoke({"days": 2}))                                               # noqa: E731
         snap = gather(now=now, tz=EASTERN, ha_get=ha_get, entities=parse_pairs(settings.worldweave_ha_entities),
+                      retired=tuple(r.strip() for r in (getattr(settings, "signal_retired_openings", "") or "").split(",") if r.strip()),
                       presence=presence, calendar=calendar, weather=weather, last_reflection=None,
                       fetch=fetch, feeds=parse_feeds(settings.worldweave_news_feeds))
         search = read = None

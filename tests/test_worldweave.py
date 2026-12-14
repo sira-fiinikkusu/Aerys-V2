@@ -408,3 +408,23 @@ def test_the_newest_notes_list_is_names_and_dates_only_and_fails_to_nothing():
     for bad in (httpx.Response(404, json={"error": "not found"}), httpx.Response(200, json={"notes": "x"}),
                 httpx.Response(200, json={"notes": [{"path": 3}]}), httpx.Response(200, text="not json")):
         assert vault_recent_for(settings, transport=service(bad)[1])() == ""
+
+
+def test_a_sensor_marked_broken_never_reaches_her_sitting():
+    """12/13: three broken window sensors were shown to her as open windows. Chris: "all the windows are closed"."""
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 13, 19, 30, tzinfo=timezone.utc)
+    states = {
+        "binary_sensor.office_window": {"state": "on", "last_changed": "2026-12-13T18:50:00+00:00", "attributes": {"friendly_name": "Office Window"}},
+        "binary_sensor.front_window": {"state": "on", "last_changed": "2026-12-13T18:50:00+00:00", "attributes": {"friendly_name": "Front Window"}},
+        "binary_sensor.front_door": {"state": "off", "last_changed": "2026-12-13T18:00:00+00:00", "attributes": {"friendly_name": "Front Door"}},
+    }
+    ents = {"office window open": "binary_sensor.office_window", "front window open": "binary_sensor.front_window",
+            "front door open": "binary_sensor.front_door"}
+    get = lambda path: states[path.rsplit("/", 1)[-1]]
+    assert [r["what"] for r in W.house_readings(get, ents, now)] == list(ents)          # nothing marked: all shown
+    shown = W.house_readings(get, ents, now, retired=("Office Window", " front window "))
+    assert [r["what"] for r in shown] == ["front door open"]
+    snap = W.gather(now=now, tz=timezone.utc, ha_get=get, entities=ents, presence=None, calendar=None, weather=None,
+                    last_reflection=None, fetch=None, feeds={}, retired=("Office Window", "Front Window"))
+    assert "window" not in W.render(snap).lower()
