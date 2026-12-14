@@ -909,6 +909,7 @@ ONE_LOOP_BY_OPERATION = {
     "reach_prefs": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "my_pending_requests": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "wake_me": {"arg": "action", "reads": {"list"}, "default": {"record"}},
+    "house_routines": {"arg": "action", "reads": {"list", "read"}, "default": {"record"}},   # #323: her own routines
     "check_back": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "promises": {"arg": "action", "reads": {"list"}, "default": {"record"}},
 }
@@ -994,6 +995,7 @@ _ONE_LOOP_DONE_WORDS = {
     "reach_prefs": ((r"^(?:Changed:|Holding:|Discreet:|The nap hold is off\b|Company's gone\b)", {"record"}),),
     "my_pending_requests": ((r"^Withdrawn request #\d+", {"record"}),),
     "wake_me": ((r"^(?:Set:|Canceled:|Paused:|Resumed:|Running wake-up #|Updated:)", {"record"}),),
+    "house_routines": ((r"^Done:", {"record"}),),
     "check_back": ((r"^(?:Set:|Canceled:)", {"record"}),),
     "start_async_task": ((r"^Launched async subagent\b", {"start"}),),
     "update_async_task": ((r"^(?:Updated async subagent|Queued follow-up to async subagent)\b", {"start"}),),

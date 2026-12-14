@@ -1,0 +1,276 @@
+"""house_routines: she builds her own routines in the house (#323).
+
+The owner, 12/13: "is there a reason she cant be a HA user, like a sub admin? she can build routines
+etc but has to go through you for deletions or updates etc?", and on this shape, "fine your tool plan
+makes sense, we will likely revisit this though" (his reservation: "another tool instead of access").
+
+So this is a thin door onto Home Assistant's own editor for automations, scripts and scenes, the same
+REST calls its web editor makes, with her own admin account. Home Assistant has no in-between role
+(admin, user, read-only), so the one line he drew lives here:
+
+  she reads every routine in the house; she makes, changes, switches and removes HER OWN;
+  a routine that is not hers is read-only for her, and a change to it goes through Kael.
+
+"Hers" is an id this tool gives: OWN_PREFIX plus a slug of the name she chose. It is never read from
+what she sends, and no routine that existed before this tool carries it. Home Assistant's save is an
+upsert, so the id she ends up with is checked here first: a create can never land on someone else's.
+
+One of his earlier rulings carries over, because a routine acts with nobody there (D54, 11/15: the
+alarm, locks and the garage are never hers to work on her own, "a list of items she cant mess with on
+her own"): a routine that names one of those is refused, with his own list (autonomy_blocked). The check
+reads every string in the routine, so it is best effort: a template that builds an entity name at run
+time is not seen. Nothing else is decided for her: Home Assistant validates the routine and its error
+comes back to her as it is.
+
+Every change is written to the outbox first (what, which id), like every other house write.
+Everything is injectable, as in home_control: tests pass an httpx.Client on a MockTransport.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from typing import Callable
+
+import httpx
+from langchain_core.tools import tool
+
+log = logging.getLogger(__name__)
+
+KINDS = ("automation", "script", "scene")
+OWN_PREFIX = "by_aerys_"
+#: The only prefix a change that happened returns (home_control's word, so the same checks read it).
+WRITE_OK_PREFIX = "Done:"
+_TOKEN = re.compile(r"[a-z_]+\.[a-z0-9_]+")
+READ_CHARS = 12000
+
+
+def own_id(name: str) -> str:
+    """The id of a routine of hers called `name`: the prefix and a slug. '' when nothing is left."""
+    raw = str(name or "").strip().lower()
+    if raw.startswith(OWN_PREFIX):
+        raw = raw[len(OWN_PREFIX):]
+    slug = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")[:60]
+    return OWN_PREFIX + slug if slug else ""
+
+
+def is_own(routine_id: object) -> bool:
+    return str(routine_id or "").startswith(OWN_PREFIX) and len(str(routine_id)) > len(OWN_PREFIX)
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k)
+            yield from _strings(v)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _strings(v)
+
+
+def never_on_her_own(config, blocked: Callable[[str], bool]) -> list[str]:
+    """The things in a routine that his D54 list keeps out of anything running with nobody there."""
+    hits: list[str] = []
+    for s in _strings(config):
+        for token in _TOKEN.findall(s.lower()):
+            if blocked(token) and token not in hits:
+                hits.append(token)
+    return hits
+
+
+def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client | None = None,
+                              conn_factory=None, blocked: Callable[[str], bool] | None = None):
+    base = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    http = client or httpx.Client(timeout=15.0)
+    is_blocked = blocked or (lambda entity: False)
+
+    def _outbox(payload: dict) -> int | None:
+        if conn_factory is None:
+            return None
+        try:
+            with conn_factory() as conn, conn.cursor() as cur:
+                cur.execute("INSERT INTO v2_outbox (kind, payload, idempotency_key, status) "
+                            "VALUES ('ha_write', %s::jsonb, %s, 'executing') RETURNING id",
+                            (json.dumps(payload), str(uuid.uuid4())))
+                return cur.fetchone()[0]
+        except Exception:
+            log.warning("house_routines: outbox insert failed; the change goes on unrecorded", exc_info=True)
+            return None
+
+    def _outbox_done(row: int | None, status: str, error: str | None = None) -> None:
+        if row is None:
+            return
+        try:
+            with conn_factory() as conn, conn.cursor() as cur:
+                cur.execute("UPDATE v2_outbox SET status = %s, last_error = %s, attempts = attempts + 1, "
+                            "updated_at = now() WHERE id = %s", (status, error, row))
+        except Exception:
+            log.warning("house_routines: outbox update failed for row %s", row, exc_info=True)
+
+    def _url(kind: str, routine_id: str) -> str:
+        return f"{base}/api/config/{kind}/config/{routine_id}"
+
+    def _error(r: httpx.Response) -> str:
+        try:
+            return str(r.json().get("message") or r.text)[:600]
+        except Exception:
+            return r.text[:600]
+
+    def _list(kind: str) -> str:
+        r = http.get(f"{base}/api/states", headers=headers)
+        if r.status_code != 200:
+            return f"Not available: Home Assistant answered {r.status_code}."
+        rows = []
+        for s in r.json():
+            entity = str(s.get("entity_id") or "")
+            if not entity.startswith(kind + "."):
+                continue
+            attrs = s.get("attributes") or {}
+            # An automation and a scene carry their id; a script's id is its entity name.
+            rid = str(attrs.get("id") or entity.split(".", 1)[1])
+            rows.append({"id": rid, "name": attrs.get("friendly_name") or rid, "entity": entity,
+                         "state": s.get("state"), "yours": is_own(rid)})
+        rows.sort(key=lambda x: (not x["yours"], x["name"].lower()))
+        mine = sum(1 for x in rows if x["yours"])
+        return json.dumps({"kind": kind, "count": len(rows), "yours": mine, "routines": rows})
+
+    def _read(kind: str, routine_id: str) -> str:
+        r = http.get(_url(kind, routine_id), headers=headers)
+        if r.status_code == 404:
+            return f"Not found: there is no {kind} with the id \"{routine_id}\" in Home Assistant's editor."
+        if r.status_code != 200:
+            return f"Not available: Home Assistant answered {r.status_code}: {_error(r)}"
+        text = json.dumps({"id": routine_id, "yours": is_own(routine_id), "config": r.json()})
+        if len(text) > READ_CHARS:
+            return text[:READ_CHARS] + f"... [cut: {len(text) - READ_CHARS} more characters]"
+        return text
+
+    def _not_yours(kind: str, routine_id: str, what: str) -> str:
+        return (f"Not done: the {kind} \"{routine_id}\" is not one of yours, so you can read it but not {what} "
+                "it. Nothing was changed. Ask Kael to make that change (message_kael), or make your own "
+                "routine beside it.")
+
+    def _save(kind: str, name: str, routine_id: str, config) -> str:
+        if not isinstance(config, dict) or not config:
+            return "Not done: routine must be an object, the way Home Assistant's editor stores it."
+        rid = own_id(routine_id or name)
+        if routine_id and not is_own(routine_id):
+            return _not_yours(kind, routine_id, "change")
+        if not rid:
+            return "Not done: give the routine a name (letters or digits), so it can have an id."
+        hits = never_on_her_own(config, is_blocked)
+        if hits:
+            return ("Not done: this routine works " + ", ".join(hits[:6]) + ", and the alarm, locks and garage "
+                    "are never worked with nobody there (his ruling). Nothing was saved. Leave that part out, "
+                    "or ask him.")
+        body = dict(config)
+        body.pop("id", None)                      # the id is this tool's, never hers to set
+        if kind != "script":
+            body["id"] = rid
+        body.setdefault("alias" if kind != "scene" else "name", name or rid[len(OWN_PREFIX):].replace("_", " "))
+        before = http.get(_url(kind, rid), headers=headers)
+        existed = before.status_code == 200
+        row = _outbox({"op": "routine_save", "kind": kind, "id": rid, "existed": existed})
+        try:
+            r = http.post(_url(kind, rid), headers=headers, json=body)
+        except Exception as e:
+            _outbox_done(row, "failed", type(e).__name__)
+            return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was saved."
+        if r.status_code != 200:
+            _outbox_done(row, "failed", f"{r.status_code}")
+            return (f"Not done: Home Assistant refused the {kind} ({r.status_code}): {_error(r)} "
+                    "Nothing was saved. Fix that and save again.")
+        _outbox_done(row, "done")
+        return (f"{WRITE_OK_PREFIX} {kind} \"{rid}\" {'changed' if existed else 'created'} and loaded. "
+                "It is yours: you can change, switch or remove it. Tell him what it does.")
+
+    def _remove(kind: str, routine_id: str) -> str:
+        if not is_own(routine_id):
+            return _not_yours(kind, routine_id, "remove")
+        row = _outbox({"op": "routine_remove", "kind": kind, "id": routine_id})
+        try:
+            r = http.delete(_url(kind, routine_id), headers=headers)
+        except Exception as e:
+            _outbox_done(row, "failed", type(e).__name__)
+            return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was removed."
+        if r.status_code == 404 or (r.status_code == 400 and "not found" in r.text.lower()):
+            _outbox_done(row, "failed", "not found")
+            return f"Not found: there is no {kind} \"{routine_id}\" to remove."
+        if r.status_code != 200:
+            _outbox_done(row, "failed", f"{r.status_code}")
+            return f"Not done: Home Assistant refused ({r.status_code}): {_error(r)} Nothing was removed."
+        _outbox_done(row, "done")
+        return f"{WRITE_OK_PREFIX} your {kind} \"{routine_id}\" is removed."
+
+    def _switch(kind: str, routine_id: str, on: bool) -> str:
+        if kind != "automation":
+            return "Not done: only an automation is switched on or off; a script or a scene just exists."
+        if not is_own(routine_id):
+            return _not_yours(kind, routine_id, "switch")
+        r = http.get(f"{base}/api/states", headers=headers)
+        entity = next((s["entity_id"] for s in (r.json() if r.status_code == 200 else [])
+                       if str(s.get("entity_id", "")).startswith("automation.")
+                       and (s.get("attributes") or {}).get("id") == routine_id), None)
+        if entity is None:
+            return f"Not found: there is no automation \"{routine_id}\"."
+        row = _outbox({"op": "routine_switch", "id": routine_id, "on": on})
+        r = http.post(f"{base}/api/services/automation/turn_{'on' if on else 'off'}", headers=headers,
+                      json={"entity_id": entity})
+        if r.status_code != 200:
+            _outbox_done(row, "failed", f"{r.status_code}")
+            return f"Not done: Home Assistant refused ({r.status_code}): {_error(r)}"
+        _outbox_done(row, "done")
+        return f"{WRITE_OK_PREFIX} your automation \"{routine_id}\" is switched {'on' if on else 'off'}."
+
+    @tool
+    def house_routines(action: str, kind: str = "automation", id: str = "", name: str = "",
+                       routine: dict | None = None) -> str:
+        """Your own routines in the house: automations, scripts and scenes in Home Assistant. This is
+        Home Assistant's own editor, with your own account. Build one when something should happen on
+        its own in the house: a trigger and what follows, a set of steps to run, a set of states to
+        recall.
+
+        action: "list" (every routine of that kind in the house, yours marked), "read" (one routine's
+          full config, anyone's: read others to learn how the house is wired and to avoid making a
+          second one of something), "save" (make one of yours, or replace one of yours),
+          "remove" (one of yours), "on" / "off" (switch an automation of yours).
+        kind: "automation", "script" or "scene".
+        id: which routine, for read, remove, on, off, and for save when you are replacing one of yours.
+        name: for save, when it is new: what to call it. Its id is made from the name.
+        routine: for save: the routine as Home Assistant stores it. An automation has "triggers",
+          "conditions", "actions", and may have "description" and "mode"; a script has "sequence";
+          a scene has "entities". Read an existing one first if you are unsure of the shape. Home
+          Assistant checks it and its error comes back to you as it is.
+
+        Yours are the ones this tool made (their id starts with "by_aerys_"). Anyone else's you can
+        read; to change one of those, ask Kael. A routine can't work the alarm, a lock or the garage:
+        those are never worked with nobody there. When you make or change one, tell him what it does.
+        """
+        act, k = (action or "").strip().lower(), (kind or "automation").strip().lower()
+        if k not in KINDS:
+            return f"Not done: kind must be one of {', '.join(KINDS)}."
+        rid = str(id or "").strip()
+        try:
+            if act == "list":
+                return _list(k)
+            if act == "read":
+                return _read(k, rid) if rid else "Not done: read needs an id (list shows them)."
+            if act == "save":
+                return _save(k, str(name or "").strip(), rid, routine)
+            if act == "remove":
+                return _remove(k, rid) if rid else "Not done: remove needs an id."
+            if act in ("on", "off"):
+                return _switch(k, rid, act == "on") if rid else "Not done: give the automation's id."
+        except httpx.HTTPError as e:
+            return f"Not available: Home Assistant could not be reached ({type(e).__name__})."
+        except Exception as e:                    # never raise out of a tool: it would end her turn
+            log.warning("house_routines failed", exc_info=True)
+            return f"Not done: something went wrong here ({type(e).__name__}). Nothing more was changed."
+        return 'Not done: action must be "list", "read", "save", "remove", "on" or "off".'
+
+    return house_routines

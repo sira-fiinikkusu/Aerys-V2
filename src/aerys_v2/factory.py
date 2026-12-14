@@ -2675,6 +2675,15 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 owner_person_id=str(settings.owner_person_id or ""),
             )
         )
+        # #323 (owner 12/13): her own routines, through Home Assistant's own editor. Not for a guest
+        # (this whole block is his side of the house); a household member reaches it as she reaches
+        # the rest of the house.
+        from aerys_v2.tools.house_routines import build_house_routines_tool
+        from aerys_v2.wakeups import autonomy_blocked as _autonomy_blocked
+
+        tools.append(build_house_routines_tool(
+            base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+            conn_factory=conn_factory, blocked=_autonomy_blocked))
         # The timer tool rides the same HA door (base_url + token) as home_control
         # — no canary/outbox: a timer is HA-durable countdown state HA already owns,
         # not a device write. fallback_entity powers the no-device (text/DM) degrade.
