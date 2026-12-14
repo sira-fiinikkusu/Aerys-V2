@@ -1511,7 +1511,8 @@ def parse_answer(reply: str) -> Answer:
             # kept. A failed run tells him nothing, the worst end for a warning. With no words after the
             # colon ("TELL URGENT:") there is nothing to tell: a failed run, as "TELL:" is (review 2).
             body = "\n".join([leveled.split(":", 1)[1] if had_colon and not found else leveled, *lines[i + 1:]])
-            first, colon = leveled, ":" if had_colon and re.search(r"\w", body) else None
+            said = re.search(r"\w", body.strip().strip("*_`"))      # markdown marks alone are not words
+            first, colon = leveled, ":" if had_colon and said else None
         elif found:
             first = leveled                           # END keeps a word that isn't a level, as before
         level = found or "routine"

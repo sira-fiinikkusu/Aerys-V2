@@ -55,6 +55,9 @@ from test_wakeups import NOW, Life
     ("TELL URGENT:", "fail", "", "routine"),
     ("TELL TIMLEY:", "fail", "", "routine"),
     ("TELL URGENT: .", "fail", "", "routine"),
+    ("TELL URGENT: __", "fail", "", "routine"),            # review 3: marks alone are not words
+    ("TELL URGENT:\n__", "fail", "", "routine"),
+    ("TELL URGENT: __now__", "tell", "URGENT: __now", "routine"),
     ("TELL URGENT:\nA storm is close.", "tell", "URGENT: \nA storm is close.", "routine"),
 ])
 def test_a_level_is_read_between_the_word_and_its_colon(reply, kind, text, urgency):
