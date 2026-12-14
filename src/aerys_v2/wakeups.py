@@ -757,7 +757,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
     def wake_me(action: str, note: str = "", at: str = "", cron: str = "", until: str = "", id: int = 0,
                 message_to: str = "", message: str = "", config: RunnableConfig = None) -> str:
         """Set yourself a wake-up: later, on your own, you run again with your tools and decide whether
-        to tell him something. Use it for anything that needs checking back on later by you: a flight
+        to tell him something, and how hard it should reach him (routine, timely, or safety, which gets
+        through a meeting or a nap and can wake him at night). Use it for anything that needs checking back on later by you: a flight
         tonight, a delivery, a price, a long job at home, something that takes a while to change. Set it
         yourself; no need to ask him.
 
@@ -1406,6 +1407,11 @@ CONTRACT = (
     "owed and may be spoken aloud>\n"
     "QUIET  (nothing worth telling him yet)\n"
     "END: <what to tell him, or nothing>  (the job is done or no longer makes sense; this ends the wake-up)\n"
+    "How hard your words reach him is your call: put a level before the colon, as in TELL TIMELY: ... or "
+    "TELL SAFETY: ... (END takes one the same way). With no level it is routine: said in the room he's in by "
+    "day, a silent text at night or in a meeting, and it waits out a nap. TIMELY is the same, except that it "
+    "doesn't wait out a nap (a quiet text then). SAFETY gets through everything: said aloud over a meeting or "
+    "a nap, and at night a text that buzzes his phone and can wake him.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
     "how he hears from you. From a wake-up you may act in the house (lights, switches, music) when the job calls "
     "for it, and he hears about every change; never the alarm, locks or the garage (those wait for him), and no "
@@ -1462,12 +1468,30 @@ def seed_for(w: Wakeup, now: datetime, run: int) -> str:
 #: Her final word: TELL: <text>, QUIET, or END: <text or nothing>, on a line of its own (markdown marks
 #: around it allowed). TELL needs its colon and some text; anything else is a failed run.
 _MARK = re.compile(r"^[\W_]*?(TELL|QUIET|END)(?![A-Za-z])[*_`\s]*(:)?[*_`]*\s*(.*)$")
+#: #322 (the owner, 12/13: "told Aerys yes she can"): how hard a result reaches him is hers to choose. One
+#: word between TELL (or END) and its colon, "TELL SAFETY: ...", brackets allowed. The levels are the
+#: desk's own, passed on as written; the desk's rules decide the rest and nothing is added here.
+_LEVEL = re.compile(r"^[(\[]?\s*([A-Za-z]+)\s*[)\]]?[*_`\s]*:[*_`]*\s*(.*)$", re.S)
+LEVELS = ("routine", "timely", "safety")
 
 
 @dataclass(frozen=True)
 class Answer:
     kind: str           # tell | quiet | end | fail
     text: str = ""
+    urgency: str = "routine"      # routine | timely | safety: the desk's own levels (#322)
+
+
+def _leveled(rest: str) -> tuple[str, str, bool]:
+    """(level, text, had a colon) for what follows TELL or END when no colon came straight after it.
+    A word that isn't a level stays part of her words: nothing she wrote is dropped."""
+    m = _LEVEL.match(rest)
+    if not m:
+        return "routine", rest, False
+    word, text = m.group(1), m.group(2)
+    if word.lower() in LEVELS:
+        return word.lower(), text, True
+    return "routine", f"{word}: {text}", True
 
 
 def parse_answer(reply: str) -> Answer:
@@ -1477,13 +1501,22 @@ def parse_answer(reply: str) -> Answer:
         return Answer("fail")                         # none, or more than one: not exactly one answer
     i, m = hits[0]
     word, colon = m.group(1), m.group(2)
-    text = "\n".join([m.group(3), *lines[i + 1:]]).strip().strip("*_`").strip()
+    rest, level = "\n".join([m.group(3), *lines[i + 1:]]), "routine"
+    if word != "QUIET" and not colon:
+        level, leveled, had_colon = _leveled(rest)
+        if word == "TELL":
+            # "TELL URGENT: a storm": not a level, but a colon and her words: told as routine, the word
+            # kept. A failed run tells him nothing, the worst end for a warning.
+            rest, colon = leveled, ":" if had_colon else None
+        elif level != "routine":
+            rest = leveled                            # END keeps a word that isn't a level, as before
+    text = rest.strip().strip("*_`").strip()
     if not re.search(r"\w", text):
         text = ""                                     # "END." is an end, not a "." read aloud to him
     if word == "TELL":
-        return Answer("tell", text) if colon and text else Answer("fail")
+        return Answer("tell", text, level) if colon and text else Answer("fail")
     if word == "END":
-        return Answer("end", text)
+        return Answer("end", text, level if text else "routine")
     return Answer("quiet", text)
 
 
@@ -1513,10 +1546,10 @@ class WakeUps:
             entry = self._live.get(wid)
         return entry is not None and entry[0].is_alive()
 
-    def _owed(self, w: Wakeup, headline: str, key: str, *, detail: str = "") -> str:
+    def _owed(self, w: Wakeup, headline: str, key: str, *, detail: str = "", urgency: str = "routine") -> str:
         outcome = self.desk.reach_out(ReachEvent(source=SOURCE, topic=TOPIC, headline=headline, detail=detail,
-                                                 owed=True, dedupe_key=key))
-        log.info("wake-up %s: told him (%s)", w.id, outcome)
+                                                 owed=True, urgency=urgency, dedupe_key=key))
+        log.info("wake-up %s: told him (%s, %s)", w.id, urgency, outcome)
         return outcome
 
     def _timed(self, w: Wakeup, seed: str) -> tuple[TurnResult | None, str]:
@@ -1574,7 +1607,7 @@ class WakeUps:
                 answer = Answer("tell", line)
             elif answer.kind in ("tell", "end"):   # her words give way first: the house line always fits
                 room = max(0, HEADLINE_CHARS - len(line) - 1)
-                answer = Answer(answer.kind, f"{_clip(answer.text, room) if room else ''} {line}".strip())
+                answer = replace(answer, text=f"{_clip(answer.text, room) if room else ''} {line}".strip())
         outcome = {"tell": "told", "quiet": "quiet", "end": "ended"}.get(answer.kind) or error or "failed (no answer line)"
         if answer.kind == "fail" and did:
             try:                       # a failed run that still changed the house: he hears that much
@@ -1585,17 +1618,19 @@ class WakeUps:
                             type(e).__name__)
         if answer.kind in ("tell", "end") and answer.text:
             try:
-                self._owed(w, _clip(answer.text, HEADLINE_CHARS), f"wake:{w.id}:{run}")
+                self._owed(w, _clip(answer.text, HEADLINE_CHARS), f"wake:{w.id}:{run}", urgency=answer.urgency)
             except Exception as e:
                 # Not told: not done. A recurring one runs again at its next fire; a one-off tries again.
                 # (The error's type only: a database error can quote the row, and the row is her words.)
                 log.warning("wake-up %s run %s: the desk didn't take it (%s)", w.id, run, type(e).__name__)
-                answer, outcome = Answer("fail", answer.text), "failed (the desk didn't take it)"
+                answer, outcome = Answer("fail", answer.text, answer.urgency), "failed (the desk didn't take it)"
         failed = answer.kind == "fail"
         cur = self.store.get(w.id) or w
         entry = {"at": now.isoformat(), "run": run, "outcome": outcome,
                  "summary": _clip(answer.text or (result.text if result is not None else ""), SUMMARY_CHARS),
                  "tools": list((result.tools if result is not None else [])[:20])}
+        if answer.urgency != "routine" and answer.kind in ("tell", "end"):
+            entry["urgency"] = answer.urgency               # how she marked it; a routine run's record is unchanged
         fields: dict = {"runs": run, "last_run_at": now, "run_log": [*(cur.run_log or []), entry][-LOG_KEEP:],
                         "consecutive_failures": cur.consecutive_failures + 1 if failed else 0}
         release = error != "timed out"                      # an overstaying run keeps its lease (_reap)
