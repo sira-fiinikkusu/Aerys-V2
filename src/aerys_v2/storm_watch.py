@@ -89,8 +89,7 @@ def _vtec(props: dict) -> list[tuple[str, str]]:
     vtec = ((props.get("parameters") or {}).get("VTEC") or [])
     out = []
     for line in vtec if isinstance(vtec, list) else [vtec]:
-        m = _VTEC_RE.search(str(line))
-        if m:
+        for m in _VTEC_RE.finditer(str(line)):
             out.append((m.group(1), ".".join(m.groups()[1:])))
     return out
 
@@ -99,14 +98,17 @@ def warning_over(props: dict) -> bool:
     """Is this message only the end of a warning (a cancellation or an expiry)?"""
     lines = _vtec(props)
     return (str(props.get("messageType") or "").strip().lower() == "cancel"
-            or (bool(lines) and all(action in ("CAN", "EXP") for action, _ in lines)))
+            or (bool(lines) and all(action in _VTEC_OVER for action, _ in lines)))
 
 
 def warning_key(props: dict, message_id: str) -> str:
     """What stays the same across every message about one warning: its VTEC tracking number (the line still in
     force, where a message carries several); else the oldest message it refers back to; else its own id."""
     lines = _vtec(props)
-    live = [track for action, track in lines if action not in _VTEC_OVER] or [track for _, track in lines]
+    # the line still in force; a brand-new one first, where a message carries more than one
+    live = ([track for action, track in lines if action == "NEW"]
+            + [track for action, track in lines if action not in _VTEC_OVER and action != "NEW"]
+            or [track for _, track in lines])
     if live:
         params = props.get("parameters") or {}
         threats = " ".join(str(v) for k, v in params.items() if "threat" in str(k).lower()).upper()
@@ -276,8 +278,12 @@ class StormWatcher:
                 continue
             if warning_over(props):
                 continue                                  # a cancellation or expiry is never announced as a warning
+            # A warning in its gravest form also counts as the plain warning having been said: when the weather
+            # service later lowers it again, that is not news and must not speak (or page) a third time.
+            base = alert_id[:-len(":grave")] if alert_id.endswith(":grave") else alert_id
             if alert_id in current:
                 continue                                  # two messages about one warning in the same poll: once
+            current.add(base)
             current.add(alert_id)
             if alert_id in self._seen_alerts:
                 continue

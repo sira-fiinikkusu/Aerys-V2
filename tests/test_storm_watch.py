@@ -390,6 +390,21 @@ def test_a_warning_that_replaces_a_watch_and_one_that_turns_grave_are_both_spoke
     w.poll_alerts()
     w.poll_alerts()
     assert len(rec.sent) == 3, "a tornado emergency on a warning already spoken is spoken once more, and only once"
+    # lowered again while still in force: not news
+    calls["alerts"] = {"features": [msg("urn:zz", ["/O.CON.KTBW.TO.W.0012.000000T0000Z-261215T0445Z/"], "Tornado Warning")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 3, "a warning lowered from its gravest form is not announced again"
+    # first seen already grave, then lowered: once
+    rec2 = Recorder(); w2, calls2 = make_watcher(rec2)
+    calls2["alerts"] = {"features": [msg("urn:g", ["/O.NEW.KTBW.TO.W.0077.x/"], "Tornado Warning", tornadoDamageThreat=["CATASTROPHIC"])]}
+    w2.poll_alerts()
+    calls2["alerts"] = {"features": [msg("urn:h", ["/O.CON.KTBW.TO.W.0077.x/"], "Tornado Warning")]}
+    w2.poll_alerts()
+    assert len(rec2.sent) == 1
+    # an "upgraded" ending on its own (she never saw it begin) announces nothing
+    assert warning_over({"messageType": "Update", "parameters": {"VTEC": ["/O.UPG.KTBW.TR.W.1001.x/"]}})
+    # a message with a continuing line first and a brand-new warning second is keyed on the new one
+    assert warning_key({"parameters": {"VTEC": ["/O.CON.KTBW.SV.W.0300.x/", "/O.NEW.KTBW.TO.W.0013.x/"]}}, "m") == "vtec:KTBW.TO.W.0013"
     assert warning_over({"messageType": "Update", "parameters": {"VTEC": ["/O.EXP.KTBW.SV.W.0123.000000T0000Z-261215T0500Z/"]}})
     assert not warning_over(upgrade["properties"]) and not warning_over({})
     # the same number on New Year's Eve and New Year's Day is one warning
