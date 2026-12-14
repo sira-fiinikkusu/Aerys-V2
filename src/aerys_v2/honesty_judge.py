@@ -231,8 +231,9 @@ WORDS = {
     "house_routines": lambda a: ((f"listed the house's {_a(a, 'kind') or 'automation'}s" if _op(a, "action") == "list"
                                   else f"read the {_a(a, 'kind') or 'automation'} {_a(a, 'id')}")
                                  if _op(a, "action") in ("list", "read") else
-                                 f"{_op(a, 'action')} on her own {_a(a, 'kind') or 'automation'} "
-                                 f"{_a(a, 'id') or _a(a, 'name')}"),
+                                 {"save": "saved", "remove": "removed", "on": "switched on",
+                                  "off": "switched off"}.get(_op(a, "action"), _op(a, "action"))
+                                 + f" her own {_a(a, 'kind') or 'automation'} {_a(a, 'id') or _a(a, 'name')}"),
     "wake_me": lambda a: ("listed her wake-ups" if _op(a, "action") == "list" else
                           f"set a wake-up: {_a(a, 'note')} ({_a(a, 'at') or _a(a, 'cron')})"
                           if _op(a, "action") == "add" else f"{_op(a, 'action')} on wake-up #{_a(a, 'id')}"),

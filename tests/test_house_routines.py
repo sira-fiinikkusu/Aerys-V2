@@ -8,8 +8,10 @@ import json
 import httpx
 import pytest
 
-from aerys_v2.tools.house_routines import OWN_PREFIX, build_house_routines_tool, is_own, never_on_her_own, own_id
-from aerys_v2.wakeups import autonomy_blocked
+from aerys_v2.tools.house_routines import (OWN_PREFIX, build_house_routines_tool, is_own, never_on_her_own, own_id,
+                                           routine_blocked)
+
+autonomy_blocked = routine_blocked
 
 
 class House:
@@ -68,9 +70,9 @@ def house():
     return House()
 
 
-def routines(house):
+def routines(house, **kw):
     client = httpx.Client(transport=httpx.MockTransport(house.handle))
-    return build_house_routines_tool(base_url="http://ha.test", token="t", client=client, blocked=autonomy_blocked)
+    return build_house_routines_tool(base_url="http://ha.test", token="t", client=client, **kw)
 
 
 MORNING = {"description": "Hall light at sunrise", "triggers": [{"trigger": "sun", "event": "sunrise"}],
@@ -106,7 +108,10 @@ def test_she_makes_changes_switches_and_removes_her_own(house):
     changed = dict(MORNING, description="Hall light, ten minutes before sunrise")
     out = t.invoke({"action": "save", "id": rid, "routine": changed})
     assert out.startswith("Done:") and "changed" in out and "ten minutes" in house.store["automation"][rid]["description"]
+    assert t.invoke({"action": "on", "id": rid}).startswith("Already on") and house.services == []
+    house.states = lambda: [{"entity_id": "automation.morning_hall_light", "state": "on", "attributes": {"id": rid}}]
     assert t.invoke({"action": "off", "id": rid}).startswith("Done:") and house.services[-1][0] == "turn_off"
+    del house.states
     assert t.invoke({"action": "remove", "id": rid}).startswith("Done:") and rid not in house.store["automation"]
     assert t.invoke({"action": "remove", "id": rid}).startswith("Not found")
 
@@ -144,6 +149,8 @@ def test_home_assistants_own_refusal_comes_back_to_her_as_it_is(house):
     {"action": "alarm_control_panel.alarm_disarm", "target": {"entity_id": "alarm_control_panel.home"}},
     {"action": "cover.open_cover", "target": {"entity_id": "cover.garage_door"}},
     {"choose": [{"sequence": [{"action": "switch.turn_on", "data": {"entity_id": ["switch.gate_opener"]}}]}]},
+    {"action": "switch.toggle", "target": {"entity_id": "switch.garage_door_relay"}},
+    {"action": "button.press", "target": {"entity_id": "button.garage_opener"}},
 ])
 def test_his_alarm_locks_garage_ruling_carries_over_to_a_routine(house, action):
     assert never_on_her_own({"actions": [action]}, autonomy_blocked)
@@ -190,3 +197,185 @@ def test_her_tool_is_on_his_side_of_the_house_and_names_nobody_in_it():
     src = inspect.getsource(mod)
     for word in ("Megan", "Chris", "do not try another way"):
         assert word not in src, word
+
+
+# --- review 1 ---------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [
+    "by_aerys_/../kael_office_lights", "by_aerys_/../../script/config/restart_wifi_extender", "../../core/config",
+    "by_aerys_x?y=1", "by_aerys_x#frag", "by_aerys_x y", "by_aerys_x/", "by_aerys_%2e%2e", "kael_office_lights/..",
+    "by_aerys_\u00e9", "by_aerys_x\ny",
+])
+def test_an_id_that_could_build_a_path_never_reaches_home_assistant(house, bad):
+    t = routines(house)
+    before = json.dumps(house.store, sort_keys=True)
+    for call in ({"action": "remove", "id": bad}, {"action": "read", "id": bad}, {"action": "off", "id": bad},
+                 {"action": "save", "id": bad, "routine": MORNING}):
+        out = t.invoke(call)
+        assert out.startswith("Not done:"), (call, out)
+    assert house.calls == [] and json.dumps(house.store, sort_keys=True) == before
+    assert not is_own(bad)
+
+
+def test_one_of_hers_is_used_as_it_is_and_never_slugged_twice(house):
+    t = routines(house)
+    name = "a" * 59 + " b"
+    assert t.invoke({"action": "save", "name": name, "routine": MORNING}).startswith("Done:")
+    (rid,) = [k for k in house.store["automation"] if k.startswith(OWN_PREFIX)]
+    assert not rid.endswith("_")
+    assert "changed" in t.invoke({"action": "save", "id": rid, "routine": dict(MORNING, description="again")})
+    assert [k for k in house.store["automation"] if k.startswith(OWN_PREFIX)] == [rid]
+    odd = OWN_PREFIX + "ends_"                       # an id of hers Home Assistant holds is hers as written
+    house.store["automation"][odd] = {"id": odd, "alias": "odd"}
+    assert "changed" in t.invoke({"action": "save", "id": odd, "routine": MORNING}) and odd in house.store["automation"]
+
+
+@pytest.mark.parametrize("routine", [
+    # What a routine only WATCHES is hers to watch.
+    dict(MORNING, triggers=[{"trigger": "state", "entity_id": "lock.front_door", "to": "unlocked"}]),
+    dict(MORNING, conditions=[{"condition": "state", "entity_id": "alarm_control_panel.home", "state": "disarmed"}]),
+    dict(MORNING, triggers=[{"trigger": "state", "entity_id": "cover.garage_door", "to": "open", "for": "00:10:00"}]),
+    dict(MORNING, description="Lights when the gate opens and the alarm is off. See gateway.local for notes."),
+    # A word inside a name is not the thing itself.
+    dict(MORNING, actions=[{"action": "light.turn_on", "target": {"entity_id": "light.garage_overhead"}}]),
+    dict(MORNING, actions=[{"action": "switch.turn_off", "target": {"entity_id": "switch.ad_blocker"}}]),
+    dict(MORNING, triggers=[{"trigger": "state", "entity_id": "sensor.phone_next_alarm"}],
+         actions=[{"action": "notify.notify", "data": {"message": "wall clock: {{ states('sensor.wall_clock') }}"}}]),
+    dict(MORNING, actions=[{"action": "cover.close_cover", "target": {"entity_id": "cover.office_blinds"}}]),
+    dict(MORNING, actions=[{"action": "switch.turn_off", "target": {"entity_id": "switch.gateway_reboot"}}]),
+    dict(MORNING, actions=[{"action": "fan.turn_on", "target": {"entity_id": "fan.garage_exhaust"}}]),
+])
+def test_watching_is_hers_and_a_word_inside_a_name_is_not_the_thing(house, routine):
+    assert never_on_her_own(routine, routine_blocked) == []
+    assert routines(house).invoke({"action": "save", "name": "fine", "routine": routine}).startswith("Done:")
+
+
+def test_his_own_additions_to_the_list_hold_and_the_refusal_says_what_and_why(house):
+    his = lambda token: routine_blocked(token, ("pool_pump",))
+    t = routines(house, blocked=his)
+    out = t.invoke({"action": "save", "name": "pump", "routine": dict(MORNING, actions=[
+        {"action": "switch.turn_on", "target": {"entity_id": "switch.pool_pump"}}])})
+    assert out.startswith("Not done:") and "switch.pool_pump" in out and "added to that list" in out
+    assert "Watching one of them as a trigger is fine" in out
+    old_style = {"sequence": [{"service": "lock.lock", "entity_id": "lock.back_door"}]}
+    assert never_on_her_own(old_style, routine_blocked) == ["lock.lock", "lock.back_door"]
+    scene = {"entities": {"lock.front_door": "unlocked", "light.hall": "on"}}
+    assert never_on_her_own(scene, routine_blocked) == ["lock.front_door"]
+
+
+class Outbox:
+    def __init__(self):
+        self.rows = {}
+
+    def __call__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def cursor(self):
+        return self
+
+    def execute(self, sql, params):
+        if sql.startswith("INSERT"):
+            self.last = len(self.rows) + 1
+            self.rows[self.last] = {"payload": json.loads(params[0]), "status": "executing"}
+        else:
+            self.rows[params[2]].update(status=params[0], error=params[1])
+
+    def fetchone(self):
+        return (self.last,)
+
+
+def test_every_change_is_written_down_first_and_closed_whatever_happens(house):
+    box = Outbox()
+    t = routines(house, conn_factory=box)
+    rid = OWN_PREFIX + "x"
+    t.invoke({"action": "save", "name": "x", "routine": MORNING})
+    t.invoke({"action": "save", "name": "bad", "routine": {"triggers": "no", "actions": []}})
+    t.invoke({"action": "list"}); t.invoke({"action": "read", "id": rid})
+    t.invoke({"action": "save", "id": "kael_office_lights", "routine": MORNING})          # refused: nothing to record
+    t.invoke({"action": "remove", "id": rid})
+    assert [(r["payload"]["op"], r["status"]) for r in box.rows.values()] == [
+        ("routine_save", "done"), ("routine_save", "failed"), ("routine_remove", "done")]
+    assert box.rows[1]["payload"] == {"op": "routine_save", "kind": "automation", "id": rid, "existed": False}
+
+
+def _failing(house, on, error):
+    def handle(request):
+        if request.method == on[0] and request.url.path.startswith(on[1]):
+            raise error("boom", request=request)
+        return house.handle(request)
+    return httpx.Client(transport=httpx.MockTransport(handle))
+
+
+def test_when_home_assistant_does_not_answer_she_is_not_told_which_way_it_went(house):
+    box = Outbox()
+    rid = OWN_PREFIX + "x"
+    house.store["automation"][rid] = {"id": rid, "alias": "x"}
+    house.states = lambda: [{"entity_id": "automation.x", "state": "on", "attributes": {"id": rid}}]
+    for on, call in ((("POST", "/api/config"), {"action": "save", "id": rid, "routine": MORNING}),
+                     (("DELETE", "/api/config"), {"action": "remove", "id": rid}),
+                     (("POST", "/api/services"), {"action": "off", "id": rid})):
+        slow = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
+                                         client=_failing(house, on, httpx.ReadTimeout))
+        out = slow.invoke(call)
+        assert out.startswith("Not confirmed:") and "may or may not" in out, (call, out)
+        never = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
+                                          client=_failing(house, on, httpx.ConnectError))
+        out = never.invoke(call)
+        assert out.startswith("Not done:") and "Nothing was" in out, (call, out)
+    assert len(box.rows) == 6 and all(r["status"] == "failed" for r in box.rows.values())      # none left 'executing'
+
+
+def test_a_switch_tells_unavailable_from_not_found(house):
+    rid = OWN_PREFIX + "x"
+
+    def handle(request):
+        return httpx.Response(500, json={"message": "down"}) if request.url.path == "/api/states" else house.handle(request)
+    t = build_house_routines_tool(base_url="http://ha.test", token="t",
+                                  client=httpx.Client(transport=httpx.MockTransport(handle)))
+    assert t.invoke({"action": "off", "id": rid}).startswith("Not available")
+    assert routines(house).invoke({"action": "off", "id": rid}).startswith("Not found")
+
+
+def test_a_script_and_a_scene_go_the_whole_way_round(house):
+    t = routines(house)
+    for kind, first, second in (("script", {"sequence": []}, {"sequence": [{"delay": "00:00:01"}]}),
+                                ("scene", {"entities": {}}, {"entities": {"light.hall": "on"}})):
+        rid = OWN_PREFIX + "round"
+        assert "created" in t.invoke({"action": "save", "kind": kind, "name": "Round", "routine": first})
+        mine = [r for r in json.loads(t.invoke({"action": "list", "kind": kind}))["routines"] if r["yours"]]
+        assert [r["id"] for r in mine] == [rid], kind                   # the id she is shown is the id that works
+        assert json.loads(t.invoke({"action": "read", "kind": kind, "id": rid}))["yours"] is True
+        assert "changed" in t.invoke({"action": "save", "kind": kind, "id": rid, "routine": second})
+        assert t.invoke({"action": "remove", "kind": kind, "id": rid}).startswith("Done:")
+        assert rid not in house.store[kind]
+
+
+def test_a_guest_is_never_handed_it_and_his_side_of_the_house_is():
+    from aerys_v2.factory import _action_tools_armed
+    from test_tiering import settings_with
+
+    settings = settings_with(ha_token="ha-token")
+    assert "house_routines" in {t.name for t in _action_tools_armed(settings)}
+    assert "house_routines" not in {t.name for t in _action_tools_armed(settings, guest=True)}
+
+
+def test_the_checks_that_read_her_turn_know_what_each_call_did():
+    from aerys_v2.honesty_judge import WORDS
+    from aerys_v2.service import ONE_LOOP_ACT_WORDS, _one_loop_call_kinds
+
+    assert _one_loop_call_kinds("house_routines", {"action": "list"}) == {"read"}
+    assert _one_loop_call_kinds("house_routines", {"action": "read", "id": "x"}) == {"read"}
+    for act in ("save", "remove", "on", "off"):
+        assert _one_loop_call_kinds("house_routines", {"action": act}) == {"record"}
+    assert "house_routines" in ONE_LOOP_ACT_WORDS
+    said = WORDS["house_routines"]
+    assert said({"action": "on", "id": "by_aerys_x"}) == "switched on her own automation by_aerys_x"
+    assert said({"action": "save", "kind": "scene", "name": "Reading"}) == "saved her own scene Reading"
+    assert "on on" not in said({"action": "on", "id": "x"})
