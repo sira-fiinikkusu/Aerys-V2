@@ -72,6 +72,7 @@ def house():
 
 def routines(house, **kw):
     client = httpx.Client(transport=httpx.MockTransport(house.handle))
+    kw.setdefault("sleep", lambda s: None)
     return build_house_routines_tool(base_url="http://ha.test", token="t", client=client, **kw)
 
 
@@ -353,11 +354,11 @@ def test_when_home_assistant_does_not_answer_she_is_not_told_which_way_it_went(h
     for on, call in ((("POST", "/api/config"), {"action": "save", "id": rid, "routine": MORNING}),
                      (("DELETE", "/api/config"), {"action": "remove", "id": rid}),
                      (("POST", "/api/services"), {"action": "off", "id": rid})):
-        slow = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
+        slow = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box, sleep=lambda s: None,
                                          client=_failing(house, on, httpx.ReadTimeout))
         out = slow.invoke(call)
         assert out.startswith("MAY HAVE GONE:") and "may or may not" in out, (call, out)
-        never = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
+        never = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box, sleep=lambda s: None,
                                           client=_failing(house, on, httpx.ConnectError))
         out = never.invoke(call)
         assert out.startswith("Not done:") and "Nothing was" in out, (call, out)
@@ -369,7 +370,7 @@ def test_a_switch_tells_unavailable_from_not_found(house):
 
     def handle(request):
         return httpx.Response(500, json={"message": "down"}) if request.url.path == "/api/states" else house.handle(request)
-    t = build_house_routines_tool(base_url="http://ha.test", token="t",
+    t = build_house_routines_tool(base_url="http://ha.test", token="t", sleep=lambda s: None,
                                   client=httpx.Client(transport=httpx.MockTransport(handle)))
     assert t.invoke({"action": "off", "id": rid}).startswith("Not available")
     assert routines(house).invoke({"action": "off", "id": rid}).startswith("Not found")
@@ -471,3 +472,32 @@ def test_the_household_and_the_reading_only_sets_do_not_carry_it():
     from aerys_v2.factory import HOUSEHOLD_TOOLS
 
     assert "house_routines" not in HOUSEHOLD_TOOLS and "house_routines" not in CONVERSATION_TOOLS
+
+
+# --- the live proof of 12/13: a save answers before Home Assistant has loaded the routine -------------------------
+
+
+def test_loaded_is_looked_for_before_it_is_said(house):
+    waits, late = [], {"left": 3}
+    real_states = house.states
+
+    def states():                                   # the new routine appears on the fourth look
+        rows = real_states()
+        if late["left"] > 0:
+            late["left"] -= 1
+            return [r for r in rows if "by_aerys" not in json.dumps(r)]
+        return rows
+    house.states = states
+    t = routines(house, sleep=waits.append)
+    out = t.invoke({"action": "save", "kind": "script", "name": "Slow", "routine": {"sequence": []}})
+    assert out.startswith("Done:") and "created and loaded" in out and waits == [0.5, 0.5, 0.5]
+
+
+def test_when_it_never_shows_she_is_told_saved_and_not_yet_loaded(house):
+    real_states = house.states
+    house.states = lambda: [r for r in real_states() if "by_aerys" not in json.dumps(r)]
+    waits = []
+    out = routines(house, sleep=waits.append).invoke({"action": "save", "kind": "scene", "name": "Never",
+                                                      "routine": {"entities": {}}})
+    assert out.startswith("Done:") and "and saved; Home Assistant had not finished loading it" in out
+    assert "and loaded" not in out and len(waits) == 11 and OWN_PREFIX + "never" in house.store["scene"]

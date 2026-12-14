@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from typing import Callable
 
@@ -53,6 +54,7 @@ _READ_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 _OWN = re.compile(r"by_aerys_[a-z0-9_]+\Z")
 BAD_ID = "Not done: an id is lower-case letters, digits and underscores only (list shows them). Nothing was changed."
 READ_CHARS = 12000
+LOAD_TRIES, LOAD_WAIT_S = 12, 0.5       # up to about six seconds for a saved routine to appear
 #: What may hold the things a routine WORKS: its actions. A trigger or a condition only reads (a routine
 #: that turns the hall light on when the front door unlocks touches no lock).
 ACTION_KEYS = ("actions", "action", "sequence", "entities", "use_blueprint")
@@ -141,11 +143,13 @@ def never_on_her_own(config, blocked: Callable[[str], bool]) -> list[str]:
 
 
 def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client | None = None,
-                              conn_factory=None, blocked: Callable[[str], bool] | None = None):
+                              conn_factory=None, blocked: Callable[[str], bool] | None = None,
+                              sleep: Callable[[float], None] | None = None):
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=15.0)
     is_blocked = blocked or routine_blocked
+    nap = sleep or time.sleep
 
     def _sent(e: Exception) -> bool:
         """Could the request have reached Home Assistant? Only a failure to connect says it did not."""
@@ -183,10 +187,10 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         except Exception:
             return r.text[:600]
 
-    def _list(kind: str) -> str:
+    def _rows(kind: str) -> list | None:
         r = http.get(f"{base}/api/states", headers=headers)
         if r.status_code != 200:
-            return f"Not available: Home Assistant answered {r.status_code}."
+            return None
         rows = []
         for s in r.json():
             entity = str(s.get("entity_id") or "")
@@ -197,9 +201,30 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             rid = str(attrs.get("id") or entity.split(".", 1)[1])
             rows.append({"id": rid, "name": attrs.get("friendly_name") or rid, "entity": entity,
                          "state": s.get("state"), "yours": is_own(rid)})
-        rows.sort(key=lambda x: (not x["yours"], x["name"].lower()))
+        return rows
+
+    def _list(kind: str) -> str:
+        rows = _rows(kind)
+        if rows is None:
+            return "Not available: Home Assistant did not give its list. Nothing was changed."
+        rows.sort(key=lambda x: (not x["yours"], str(x["name"]).lower()))
         mine = sum(1 for x in rows if x["yours"])
         return json.dumps({"kind": kind, "count": len(rows), "yours": mine, "routines": rows})
+
+    def _loaded(kind: str, routine_id: str) -> bool:
+        """Has Home Assistant brought a routine it just saved to life? The save answers before the reload
+        it starts has finished (the live proof of 12/13: a script and a scene were saved, readable, and
+        not yet in the list), so "loaded" is looked for, for a few seconds, before it is said."""
+        for attempt in range(LOAD_TRIES):
+            try:
+                rows = _rows(kind)
+            except Exception:
+                rows = None
+            if rows is not None and any(r["id"] == routine_id for r in rows):
+                return True
+            if attempt < LOAD_TRIES - 1:
+                nap(LOAD_WAIT_S)
+        return False
 
     def _read(kind: str, routine_id: str) -> str:
         if not _READ_ID.match(routine_id):
@@ -257,7 +282,10 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             return (f"Not done: Home Assistant refused the {kind} ({r.status_code}): {_error(r)} "
                     "Nothing was saved. Fix that and save again.")
         _outbox_done(row, "done")
-        return (f"{WRITE_OK_PREFIX} {kind} \"{rid}\" {'changed' if existed else 'created'} and loaded. "
+        loaded = ("and loaded" if _loaded(kind, rid) else
+                  "and saved; Home Assistant had not finished loading it when I looked, so list them in a "
+                  "moment to see it running")
+        return (f"{WRITE_OK_PREFIX} {kind} \"{rid}\" {'changed' if existed else 'created'} {loaded}. "
                 "It is yours: you can change, switch or remove it. Tell him what it does.")
 
     def _remove(kind: str, routine_id: str) -> str:
