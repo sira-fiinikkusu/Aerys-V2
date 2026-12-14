@@ -1483,17 +1483,15 @@ class Answer:
     urgency: str = "routine"      # routine | timely | safety: the desk's own levels (#322)
 
 
-def _leveled(rest: str) -> tuple[str | None, str, bool]:
-    """(level or None, text, had a colon) for what follows TELL or END ON ITS OWN LINE when no colon came
-    straight after it. A level is only ever read there, never from a later line (that is her sentence).
-    A word that isn't a level stays part of her words: nothing she wrote is dropped."""
+def _leveled(rest: str) -> tuple[str | None, str, str, bool]:
+    """(level or None, the word, what follows its colon, had a colon) for what follows TELL or END ON ITS
+    OWN LINE when no colon came straight after it. A level is only ever read there, never from a later
+    line (that is her sentence)."""
     m = _LEVEL.match(rest)
     if not m:
-        return None, rest, False
-    word, text = m.group(1), m.group(2)
-    if word.lower() in LEVELS:
-        return word.lower(), text, True
-    return None, f"{word}: {text}", True
+        return None, "", rest, False
+    word = m.group(1)
+    return (word.lower() if word.lower() in LEVELS else None), word, m.group(2), True
 
 
 def parse_answer(reply: str) -> Answer:
@@ -1503,22 +1501,20 @@ def parse_answer(reply: str) -> Answer:
         return Answer("fail")                         # none, or more than one: not exactly one answer
     i, m = hits[0]
     word, colon = m.group(1), m.group(2)
-    first, level = m.group(3), "routine"
+    first, level, kept = m.group(3), "routine", ""
     if word != "QUIET" and not colon:
-        found, leveled, had_colon = _leveled(first)
-        if word == "TELL":
-            # "TELL URGENT: a storm": not a level, but a colon and her words: told as routine, the word
-            # kept. A failed run tells him nothing, the worst end for a warning. With no words after the
-            # colon ("TELL URGENT:") there is nothing to tell: a failed run, as "TELL:" is (review 2).
-            body = "\n".join([leveled.split(":", 1)[1] if had_colon and not found else leveled, *lines[i + 1:]])
-            said = re.search(r"\w", body.strip().strip("*_`"))      # markdown marks alone are not words
-            first, colon = leveled, ":" if had_colon and said else None
-        elif found:
-            first = leveled                           # END keeps a word that isn't a level, as before
-        level = found or "routine"
-    text = "\n".join([first, *lines[i + 1:]]).strip().strip("*_`").strip()
-    if not re.search(r"\w", text):
-        text = ""                                     # "END." is an end, not a "." read aloud to him
+        found, said, after, had_colon = _leveled(first)
+        if had_colon:
+            first, level = after, found or "routine"
+            # "TELL URGENT: a storm": not a level, but a colon and her words: told as routine with the
+            # word kept, so nothing she wrote is dropped. A failed run tells him nothing, the worst end
+            # for a warning.
+            kept = "" if found else f"{said}: "
+            colon = ":" if word == "TELL" else colon
+    body = "\n".join([first, *lines[i + 1:]]).strip().strip("*_`").strip()
+    if not re.search(r"[^\W_]", body):
+        body = ""                                     # "END." is an end, not a "." read aloud; marks are not words
+    text = kept + body if body else ""                # a kept word with nothing after it is nothing to tell
     if word == "TELL":
         return Answer("tell", text, level) if colon and text else Answer("fail")
     if word == "END":

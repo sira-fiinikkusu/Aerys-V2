@@ -57,8 +57,18 @@ from test_wakeups import NOW, Life
     ("TELL URGENT: .", "fail", "", "routine"),
     ("TELL URGENT: __", "fail", "", "routine"),            # review 3: marks alone are not words
     ("TELL URGENT:\n__", "fail", "", "routine"),
-    ("TELL URGENT: __now__", "tell", "URGENT: __now", "routine"),
-    ("TELL URGENT:\nA storm is close.", "tell", "URGENT: \nA storm is close.", "routine"),
+    ("TELL URGENT: __now__", "tell", "URGENT: now", "routine"),
+    ("TELL URGENT:\nA storm is close.", "tell", "URGENT: A storm is close.", "routine"),
+    # Review 4: the same rule on every form. A body of punctuation or marks only is no body; "_" is a mark.
+    ("END URGENT:", "end", "", "routine"),
+    ("END URGENT: .", "end", "", "routine"),
+    ("END URGENT: __", "end", "", "routine"),
+    ("TELL URGENT: ** __ **", "fail", "", "routine"),
+    ("TELL SAFETY: _ _ _", "fail", "", "routine"),
+    ("TELL: .__.", "fail", "", "routine"),
+    ("END SAFETY: ** __ **", "end", "", "routine"),
+    ("END: snake_case is fine", "end", "snake_case is fine", "routine"),
+    ("TELL SAFETY: 911", "tell", "911", "safety"),
 ])
 def test_a_level_is_read_between_the_word_and_its_colon(reply, kind, text, urgency):
     answer = parse_answer(reply)
