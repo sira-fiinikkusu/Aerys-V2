@@ -76,6 +76,24 @@ DEFAULT_EVENT_EXACT = ("Extreme Wind Warning", "Flash Flood Warning", "Severe Th
 OUTLOOK_BANDS = (50, 70, 90)
 OUTLOOK_RESET_BELOW = 40
 
+_VTEC_RE = re.compile(r"/[OTEX]\.[A-Z]{3}\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
+
+
+def warning_key(props: dict, message_id: str) -> str:
+    """What stays the same across every message about one warning: office.phenomenon.significance.number from
+    its VTEC line where there is one; else the oldest message it refers back to; else its own id."""
+    vtec = ((props.get("parameters") or {}).get("VTEC") or [])
+    for line in vtec if isinstance(vtec, list) else [vtec]:
+        m = _VTEC_RE.search(str(line))
+        if m:
+            sent = str(props.get("sent") or props.get("effective") or "")[:4]
+            return "vtec:" + ".".join(m.groups()) + (":" + sent if sent else "")
+    refs = [r for r in (props.get("references") or []) if isinstance(r, dict) and r.get("sent") and r.get("identifier")]
+    if refs:
+        return str(min(refs, key=lambda r: str(r["sent"]))["identifier"])
+    return message_id
+
+
 ALERT_EVERY_TICKS = 10     # 10 min at the 60s base tick
 OUTLOOK_EVERY_TICKS = 360  # 6 h — NHC issues four outlooks a day
 
@@ -224,10 +242,16 @@ class StormWatcher:
         current: set[str] = set()
         for feature in data.get("features", []):
             props = feature.get("properties", {}) or {}
-            alert_id = str(props.get("id") or feature.get("id") or "")
             event = str(props.get("event") or "")
+            # ONE warning, however many messages: the weather service re-issues an active warning every ten or
+            # fifteen minutes (a new id each time, messageType "Update"), and cancels it with another. Keyed on
+            # the message id, one storm spoke two to four times and broke through the night each time (review
+            # 12/13). The key is the warning's own tracking number (VTEC), or the first message it refers back to.
+            alert_id = warning_key(props, str(props.get("id") or feature.get("id") or ""))
             if not alert_id or not event_matches(event, self._families, self._exact):
                 continue
+            if str(props.get("messageType") or "").strip().lower() == "cancel":
+                continue                                  # a cancellation is never announced as a new warning
             current.add(alert_id)
             if alert_id in self._seen_alerts:
                 continue

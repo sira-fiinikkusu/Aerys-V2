@@ -323,3 +323,38 @@ def test_no_store_keeps_todays_behavior():
     )
     w.poll_outlook()
     assert delivered == []
+
+
+def test_one_warning_speaks_once_however_many_updates_it_gets():
+    """Review 12/13: the weather service re-issues an active warning every 10-15 minutes under a NEW id; keyed on
+    the id, one storm woke him two to four times in a night."""
+    from aerys_v2.storm_watch import warning_key
+
+    def svr(msg_id, action, etn="0123", kind="Alert", refs=None, event="Severe Thunderstorm Warning"):
+        f = alert_feature(msg_id, event)
+        f["properties"].update({"messageType": kind, "sent": "2026-12-14T23:10:00-05:00",
+                                "parameters": {"VTEC": [f"/O.{action}.KTBW.SV.W.{etn}.261215T0410Z-261215T0500Z/"]},
+                                "references": refs or []})
+        return f
+
+    rec = Recorder()
+    w, calls = make_watcher(rec)
+    calls["alerts"] = {"features": [svr("urn:1", "NEW")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1 and "Severe Thunderstorm Warning" in rec.sent[0][0]
+    for n, msg in enumerate(("urn:2", "urn:3", "urn:4")):                       # three updates, three new ids
+        calls["alerts"] = {"features": [svr(msg, "CON", kind="Update", refs=[{"identifier": "urn:1", "sent": "2026-12-14T23:10:00-05:00"}])]}
+        w.poll_alerts()
+    assert len(rec.sent) == 1, "the same warning, updated, is not announced again"
+    calls["alerts"] = {"features": [svr("urn:5", "CAN", kind="Cancel")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1, "a cancellation is never announced as a warning"
+    calls["alerts"] = {"features": [svr("urn:6", "NEW", etn="0124")]}            # a second, different storm
+    w.poll_alerts()
+    assert len(rec.sent) == 2
+
+    # no VTEC line: the oldest message it refers back to; nothing at all: its own id
+    assert warning_key({"references": [{"identifier": "urn:b", "sent": "2026-12-14T23:20"}, {"identifier": "urn:a", "sent": "2026-12-14T23:10"}]}, "urn:c") == "urn:a"
+    assert warning_key({}, "urn:z") == "urn:z"
+    assert warning_key(svr("urn:1", "NEW")["properties"], "urn:1") == warning_key(svr("urn:2", "CON")["properties"], "urn:2")
+    assert warning_key(svr("urn:1", "NEW")["properties"], "urn:1") != warning_key(svr("urn:6", "NEW", etn="0124")["properties"], "urn:6")
