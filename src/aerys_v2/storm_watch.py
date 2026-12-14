@@ -65,7 +65,10 @@ OUTLOOK_IMAGE_URL = "https://www.nhc.noaa.gov/xgtwo/two_atl_7d0.png"
 #: "Hurricane Force Wind Warning" or "Tropical Storm Watch" should alarm
 #: without enumerating every variant) plus two exact single-event names.
 DEFAULT_EVENT_FAMILIES = ("Hurricane", "Tropical Storm", "Storm Surge", "Tornado")
-DEFAULT_EVENT_EXACT = ("Extreme Wind Warning", "Flash Flood Warning")
+#: "Severe Thunderstorm Warning" (Chris 12/13, her ticket T-36: he asked her for spoken storm warnings and she built
+#: a text-only check of her own, not knowing this watch already speaks through the desk; this one event was the
+#: only thing missing). The WARNING only: a Severe Thunderstorm WATCH is common in Florida and stays out.
+DEFAULT_EVENT_EXACT = ("Extreme Wind Warning", "Flash Flood Warning", "Severe Thunderstorm Warning")
 
 #: Outlook nudge bands: first crossing of each band gets one nudge. Reset to
 #: quiet only after the basin calms below this floor, so a re-brewing system

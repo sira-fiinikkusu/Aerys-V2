@@ -169,6 +169,9 @@ def test_default_event_set_families_and_exact():
     assert event_matches("Tornado Watch", fams, exact)
     assert event_matches("Extreme Wind Warning", fams, exact)
     assert event_matches("Flash Flood Warning", fams, exact)
+    # Chris 12/13 (T-36): a severe thunderstorm WARNING is spoken like the others; the WATCH stays out.
+    assert event_matches("Severe Thunderstorm Warning", fams, exact)
+    assert not event_matches("Severe Thunderstorm Watch", fams, exact)
     assert not event_matches("Rip Current Statement", fams, exact)
     assert not event_matches("Flood Advisory", fams, exact)
 
