@@ -943,7 +943,7 @@ ONE_LOOP_ACT_WORDS = {
     "send_file_to_chris": "the file", "write_file": "the file change", "edit_file": "the file change",
     "home_control": "the house change", "music": "the music change", "timer": "the timer",
     "control_alarm": "the alarm change", "remember": "the note to my memory", "sticky_note": "the Sticky note",
-    "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up", "house_routines": "the change to her house routine",
+    "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up", "house_routines": "the change to my house routine",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",

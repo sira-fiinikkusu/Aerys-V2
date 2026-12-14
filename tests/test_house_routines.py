@@ -151,6 +151,16 @@ def test_home_assistants_own_refusal_comes_back_to_her_as_it_is(house):
     {"choose": [{"sequence": [{"action": "switch.turn_on", "data": {"entity_id": ["switch.gate_opener"]}}]}]},
     {"action": "switch.toggle", "target": {"entity_id": "switch.garage_door_relay"}},
     {"action": "button.press", "target": {"entity_id": "button.garage_opener"}},
+    # Review 2: the shapes that named none of them by entity.
+    {"domain": "lock", "type": "unlock", "device_id": "abc123", "entity_id": "9f8e7d6c5b4a3210"},
+    {"domain": "alarm_control_panel", "type": "disarm", "device_id": "abc123"},
+    {"action": "cover.open_cover", "target": {"area_id": "garage"}},
+    {"action": "cover.toggle", "target": {"area_id": ["kitchen", "front_gate"]}},
+    {"action": "script.unlock_front_door"},
+    {"action": "script.disarm_alarm"},
+    {"action": "button.press", "target": {"entity_id": "button.front_door_lock"}},
+    {"action": "scene.turn_on", "target": {"entity_id": "scene.open_garage"}},
+    {"if": [{"condition": "sun", "after": "sunset"}], "then": [{"action": "lock.unlock", "target": {"entity_id": "lock.side"}}]},
 ])
 def test_his_alarm_locks_garage_ruling_carries_over_to_a_routine(house, action):
     assert never_on_her_own({"actions": [action]}, autonomy_blocked)
@@ -245,6 +255,19 @@ def test_one_of_hers_is_used_as_it_is_and_never_slugged_twice(house):
     dict(MORNING, actions=[{"action": "cover.close_cover", "target": {"entity_id": "cover.office_blinds"}}]),
     dict(MORNING, actions=[{"action": "switch.turn_off", "target": {"entity_id": "switch.gateway_reboot"}}]),
     dict(MORNING, actions=[{"action": "fan.turn_on", "target": {"entity_id": "fan.garage_exhaust"}}]),
+    # Review 2: looking, from inside the actions, is still looking.
+    dict(MORNING, actions=[{"if": [{"condition": "state", "entity_id": "lock.front_door", "state": "unlocked"}],
+                            "then": [{"action": "notify.notify", "data": {"message": "Front door is unlocked"}}]}]),
+    dict(MORNING, actions=[{"wait_for_trigger": [{"trigger": "state", "entity_id": "cover.garage_door", "to": "closed"}]},
+                           {"action": "light.turn_off", "target": {"entity_id": "light.garage_overhead"}}]),
+    dict(MORNING, actions=[{"action": "notify.notify", "data": {"message": "Door: {{ states('lock.front_door') }}"}}]),
+    dict(MORNING, actions=[{"condition": "state", "entity_id": "alarm_control_panel.home", "state": "armed_away"},
+                           {"action": "light.turn_off", "target": {"area_id": "garage"}}]),
+    dict(MORNING, actions=[{"choose": [{"conditions": [{"condition": "state", "entity_id": "lock.back_door", "state": "locked"}],
+                                        "sequence": [{"action": "light.turn_on", "target": {"entity_id": "light.front_gate"}}]}]}]),
+    dict(MORNING, actions=[{"action": "light.turn_on", "target": {"entity_id": "light.garage_door_sconces"}}]),
+    dict(MORNING, actions=[{"repeat": {"until": [{"condition": "state", "entity_id": "lock.front_door", "state": "locked"}],
+                                       "sequence": [{"delay": "00:01:00"}]}}]),
 ])
 def test_watching_is_hers_and_a_word_inside_a_name_is_not_the_thing(house, routine):
     assert never_on_her_own(routine, routine_blocked) == []
@@ -260,6 +283,8 @@ def test_his_own_additions_to_the_list_hold_and_the_refusal_says_what_and_why(ho
     assert "Watching one of them as a trigger is fine" in out
     old_style = {"sequence": [{"service": "lock.lock", "entity_id": "lock.back_door"}]}
     assert never_on_her_own(old_style, routine_blocked) == ["lock.lock", "lock.back_door"]
+    blueprint = {"alias": "Auto unlock", "use_blueprint": {"path": "x/unlock.yaml", "input": {"door": "lock.front_door"}}}
+    assert never_on_her_own(blueprint, routine_blocked) == ["lock.front_door"]
     scene = {"entities": {"lock.front_door": "unlocked", "light.hall": "on"}}
     assert never_on_her_own(scene, routine_blocked) == ["lock.front_door"]
 
@@ -324,7 +349,7 @@ def test_when_home_assistant_does_not_answer_she_is_not_told_which_way_it_went(h
         slow = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
                                          client=_failing(house, on, httpx.ReadTimeout))
         out = slow.invoke(call)
-        assert out.startswith("Not confirmed:") and "may or may not" in out, (call, out)
+        assert out.startswith("MAY HAVE GONE:") and "may or may not" in out, (call, out)
         never = build_house_routines_tool(base_url="http://ha.test", token="t", conn_factory=box,
                                           client=_failing(house, on, httpx.ConnectError))
         out = never.invoke(call)
@@ -379,3 +404,63 @@ def test_the_checks_that_read_her_turn_know_what_each_call_did():
     assert said({"action": "on", "id": "by_aerys_x"}) == "switched on her own automation by_aerys_x"
     assert said({"action": "save", "kind": "scene", "name": "Reading"}) == "saved her own scene Reading"
     assert "on on" not in said({"action": "on", "id": "x"})
+
+
+# --- review 2 ---------------------------------------------------------------------------------------------------
+
+
+def test_she_reads_a_routine_whose_id_has_capitals_or_hyphens_and_still_changes_none_of_them(house):
+    for rid in ("550e8400-e29b-41d4-a716-446655440000", "Office-Lights"):
+        house.store["automation"][rid] = {"id": rid, "alias": rid, "triggers": [], "actions": []}
+    t = routines(house)
+    for rid in ("550e8400-e29b-41d4-a716-446655440000", "Office-Lights"):
+        assert json.loads(t.invoke({"action": "read", "id": rid}))["config"]["id"] == rid
+        assert t.invoke({"action": "remove", "id": rid}).startswith("Not done:")
+        assert t.invoke({"action": "save", "id": rid, "routine": MORNING}).startswith("Not done:")
+        assert rid in house.store["automation"] and house.store["automation"][rid]["alias"] == rid
+    # hers, typed with capitals, is still hers
+    assert t.invoke({"action": "save", "name": "Mine", "routine": MORNING}).startswith("Done:")
+    assert t.invoke({"action": "remove", "id": "BY_AERYS_MINE"}).startswith("Done:")
+
+
+def test_a_long_routine_is_cut_and_says_so(house):
+    rid = "kael_office_lights"
+    house.store["automation"][rid]["description"] = "x" * 20000
+    out = routines(house).invoke({"action": "read", "id": rid})
+    assert "[cut: " in out and len(out) < 12200
+
+
+@pytest.mark.parametrize("result,outcome,backs", [
+    ('Done: automation "by_aerys_x" created and loaded.', "completed", True),
+    ('MAY HAVE GONE: the connection to Home Assistant broke (ReadTimeout) after the automation "by_aerys_x" was sent', "uncertain", False),
+    ("Not done: Home Assistant refused the automation (400): bad. Nothing was saved.", None, False),
+    ('Already on: your automation "by_aerys_x" was on before this. Nothing changed.', None, False),
+    ("Not available: Home Assistant answered 500. Nothing was changed.", None, False),
+])
+def test_her_turn_checks_read_each_result_for_what_it_is(result, outcome, backs):
+    from aerys_v2.service import _one_loop_done_kinds, _one_loop_outcome
+    from aerys_v2.turns import classify_tool_result
+
+    if outcome:
+        assert _one_loop_outcome(result) == outcome
+    done = _one_loop_done_kinds("house_routines", {"action": "save"}, result)
+    assert bool(done) is backs
+    if result.startswith("MAY HAVE GONE"):
+        assert classify_tool_result(result, None) == "connection_broke_mid_send"       # never logged as ok
+
+
+def test_his_list_from_settings_reaches_the_tool():
+    from aerys_v2.factory import _action_tools_armed
+    from test_tiering import settings_with
+
+    tools = {t.name: t for t in _action_tools_armed(settings_with(ha_token="ha-token", autonomy_blocked="pool_pump, Sauna"))}
+    out = tools["house_routines"].invoke({"action": "save", "name": "x", "routine": dict(MORNING, actions=[
+        {"action": "switch.turn_on", "target": {"entity_id": "switch.sauna_heater"}}])})
+    assert out.startswith("Not done:") and "switch.sauna_heater" in out
+
+
+def test_the_household_and_the_reading_only_sets_do_not_carry_it():
+    from aerys_v2.conversation import CONVERSATION_TOOLS
+    from aerys_v2.factory import HOUSEHOLD_TOOLS
+
+    assert "house_routines" not in HOUSEHOLD_TOOLS and "house_routines" not in CONVERSATION_TOOLS

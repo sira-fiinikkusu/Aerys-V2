@@ -47,12 +47,21 @@ _TOKEN = re.compile(r"[a-z_]+\.[a-z0-9_]+")
 #: An id that may reach a URL: Home Assistant's own shape, and nothing a path could be built from
 #: (review 1: "by_aerys_/../someone_elses" passed the prefix test and httpx folded the dots away).
 _ID = re.compile(r"[a-z0-9_]+\Z")
+#: Reading someone else's routine: Home Assistant's editor also gives ids with capitals and hyphens.
+#: Still one segment, nothing a path could be built from.
+_READ_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 _OWN = re.compile(r"by_aerys_[a-z0-9_]+\Z")
 BAD_ID = "Not done: an id is lower-case letters, digits and underscores only (list shows them). Nothing was changed."
 READ_CHARS = 12000
 #: What may hold the things a routine WORKS: its actions. A trigger or a condition only reads (a routine
 #: that turns the hall light on when the front door unlocks touches no lock).
-ACTION_KEYS = ("actions", "action", "sequence", "entities")
+ACTION_KEYS = ("actions", "action", "sequence", "entities", "use_blueprint")
+#: Inside the actions, the parts that only look: an if's test, a choose's conditions, a wait, a loop's
+#: test, and the words of a message.
+LOOK_KEYS = ("if", "conditions", "wait_for_trigger", "wait_template", "while", "until", "message", "title")
+#: What can open or unlock something by being switched, pressed or run.
+ACTING = ("cover", "switch", "button", "input_button", "input_boolean", "script", "scene", "automation")
+MAY_HAVE_GONE = "MAY HAVE GONE: the connection"      # service.MAY_HAVE_GONE and turns' failure signal read this
 
 
 def own_id(name: str) -> str:
@@ -71,23 +80,41 @@ def is_own(routine_id: object) -> bool:
 def routine_blocked(token: str, extra: tuple[str, ...] = ()) -> bool:
     """Is this entity or service one of the things his D54 ruling keeps from anything acting with nobody
     there: the alarm, a lock, the garage door or a gate, or a word he added to his own list. Read by
-    what the thing IS (its domain, and whole words of its name), so a garage light, a wall clock, a
-    gateway and a phone's next-alarm reading are not caught by letters inside their names."""
-    domain, _, name = str(token or "").lower().partition(".")
+    what the thing IS: its domain, and for the things that act by being switched, pressed or run, whole
+    words of its name. So a garage light, a gate light, a wall clock, a gateway and a phone's next-alarm
+    reading are not caught by letters inside their names."""
+    token = str(token or "").lower()
+    domain, _, name = token.partition(".")
     if domain in ("lock", "alarm_control_panel"):
         return True
     parts = set(name.split("_"))
-    if "gate" in parts or (domain == "cover" and "garage" in parts):
-        return True                               # a gate by any switch; the garage's own cover
-    if "garage" in parts and parts & {"door", "doors", "opener", "relay", "button"}:
-        return True                               # a garage door worked through a relay or a button
+    if domain in ACTING:
+        if parts & {"gate", "lock", "unlock", "alarm", "disarm"}:
+            return True
+        if "garage" in parts and (domain == "cover" or parts & {"door", "doors", "opener", "relay", "button",
+                                                                 "open", "close", "toggle"}):
+            return True
     return any(word and word in token for word in extra)
 
 
 def _worked(value, inside: bool = False):
-    """Every string under an action part of the routine, at any depth."""
+    """Every string a routine's actions would work with, at any depth. A part that only looks (LOOK_KEYS,
+    and a condition standing as a step) is left out."""
     if isinstance(value, dict):
+        if inside and isinstance(value.get("condition"), str):
+            return                                # a condition as a step: it reads, it works nothing
+        if inside and str(value.get("domain") or "").lower() in ("lock", "alarm_control_panel"):
+            yield f"{str(value['domain']).lower()}.device"       # a device action names its domain apart
+        service = value.get("action") if isinstance(value.get("action"), str) else value.get("service")
+        if inside and isinstance(service, str) and service.lower().startswith("cover."):
+            # "open the cover in the garage": for a cover, the area stands where the name would
+            for holder in (value, value.get("target"), value.get("data")):
+                areas = holder.get("area_id") if isinstance(holder, dict) else None
+                for area in (areas if isinstance(areas, list) else [areas] if areas else []):
+                    yield f"cover.{str(area).lower()}"
         for k, v in value.items():
+            if inside and str(k) in LOOK_KEYS:
+                continue
             under = inside or str(k) in ACTION_KEYS
             if under:
                 yield str(k)
@@ -101,7 +128,9 @@ def _worked(value, inside: bool = False):
 
 def never_on_her_own(config, blocked: Callable[[str], bool]) -> list[str]:
     """The things a routine would WORK that his D54 list keeps from anything running with nobody there.
-    Only its actions are read; what it merely watches is hers to watch."""
+    Only its actions are read; what it merely watches is hers to watch. Best effort: a name built by a
+    template, a device named only by its registry id, or a plainly named script that works one of
+    them inside is not seen."""
     hits: list[str] = []
     for s in _worked(config):
         for token in _TOKEN.findall(s.lower()):
@@ -172,7 +201,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         return json.dumps({"kind": kind, "count": len(rows), "yours": mine, "routines": rows})
 
     def _read(kind: str, routine_id: str) -> str:
-        if not _ID.match(routine_id):
+        if not _READ_ID.match(routine_id):
             return BAD_ID
         r = http.get(_url(kind, routine_id), headers=headers)
         if r.status_code == 404:
@@ -218,8 +247,9 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         except Exception as e:
             _outbox_done(row, "failed", type(e).__name__)
             if _sent(e):
-                return (f"Not confirmed: Home Assistant did not answer ({type(e).__name__}), so the {kind} "
-                        f"\"{rid}\" may or may not have been saved. Read it to see before saying either.")
+                return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the {kind} "
+                        f"\"{rid}\" was sent, so it may or may not have been saved. Read it to see before "
+                        "saying either.")
             return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was saved."
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
@@ -240,8 +270,9 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         except Exception as e:
             _outbox_done(row, "failed", type(e).__name__)
             if _sent(e):
-                return (f"Not confirmed: Home Assistant did not answer ({type(e).__name__}), so the {kind} "
-                        f"\"{routine_id}\" may or may not be gone. List them to see before saying either.")
+                return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the removal of "
+                        f"the {kind} \"{routine_id}\" was sent, so it may or may not be gone. List them to "
+                        "see before saying either.")
             return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was removed."
         if r.status_code == 404 or (r.status_code == 400 and "not found" in r.text.lower()):
             _outbox_done(row, "failed", "not found")
@@ -276,8 +307,8 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         except Exception as e:
             _outbox_done(row, "failed", type(e).__name__)
             if _sent(e):
-                return (f"Not confirmed: Home Assistant did not answer ({type(e).__name__}), so your automation "
-                        f"\"{routine_id}\" may or may not be switched {want}. List them to see.")
+                return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the switch was "
+                        f"sent, so your automation \"{routine_id}\" may or may not be {want}. List them to see.")
             return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was changed."
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
@@ -313,7 +344,9 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         act, k = (action or "").strip().lower(), (kind or "automation").strip().lower()
         if k not in KINDS:
             return f"Not done: kind must be one of {', '.join(KINDS)}."
-        rid = str(id or "").strip().lower()
+        rid = str(id or "").strip()
+        if _OWN.match(rid.lower()):
+            rid = rid.lower()                     # hers are lower-case; anyone else's id is read as written
         try:
             if act == "list":
                 return _list(k)
