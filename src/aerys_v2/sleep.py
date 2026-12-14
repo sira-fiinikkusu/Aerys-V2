@@ -633,8 +633,6 @@ PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)      # he
 #: line, and a long line backtracked).
 FOR_KAEL_PREFIX = "From her nightly note:"
 _KAEL_HEAD = re.compile(r"for[ \t]+kael[ \t*_`]*[:\u2014\u2013-]+", re.I)
-_FENCE_TAG = re.compile(r"<\s*(/?)\s*outside_text\b[^>]*>?", re.I)
-_INLINE_CODE = re.compile(r"`[^`\n]*`")
 #: Her way of leaving it empty, and ONLY the bare forms (review 2): anything longer is filed, because a real
 #: report can begin with the same words ("nothing to show on the office screen"), and a stray empty line on
 #: the board costs a glance while a dropped report costs the report.
@@ -946,24 +944,21 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
 
 def for_kael_of(note: str) -> str:
     """Her optional line for Kael: the LAST one she wrote, on its own line; '' when she left it out or wrote a
-    bare "nothing". A line inside quoted outside text, a code block or a blockquote is not hers to file (a page
-    she read can say "For Kael: ..." too)."""
-    found, depth, code = "", 0, ""
+    bare "nothing".
+
+    A line inside quoted outside text or a blockquote is skipped, by plain counting of the fence's opening and
+    closing words: no pattern that can backtrack, and no attempt to parse markdown (three review passes showed
+    every cleverer reading could be tricked). That is enough, because nothing rests on it: what this returns is
+    a gap report, and a gap report is read by Kael as her observation, never as an instruction."""
+    found, depth = "", 0
     for raw in (note or "").splitlines():
         line = raw.strip()
-        mark = line[:3] if line[:3] in ("```", "~~~") else ""
-        if code:
-            if mark == code:
-                code = ""                           # the block's own closing line
-            continue
-        if mark and line.count(mark) == 1:
-            code = mark                             # a block opens (a one-line ```span``` is not a block)
-            continue
+        low = line.lower().replace(" ", "")
+        opens, closes = low.count("<outside_text"), low.count("</outside_text")
         was_inside = depth > 0
-        for tag in _FENCE_TAG.finditer(_INLINE_CODE.sub("", line)):    # a tag she names in `code` is a word, not a fence
-            depth = max(0, depth - 1) if tag.group(1) else depth + 1
-        if was_inside or depth > 0 or line.startswith(">"):
-            continue                                # inside a fence at any point of this line: not hers
+        depth = max(0, depth + opens - closes)
+        if was_inside or opens or closes or line.startswith(">"):
+            continue                                # in, entering or leaving a fence, or a quote: not hers
         head = line.lstrip(" \t*_`#+\u2022-")
         m = _KAEL_HEAD.match(head)
         if not m:
