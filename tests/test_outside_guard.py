@@ -1017,3 +1017,27 @@ def test_a_video_answer_is_still_labeled_and_a_page_beside_it_still_holds():
     b = Box(executors={})
     held = outside_guard(req, lambda r: pytest.fail('ran without his tap'), gate=b.gate).content
     assert held.startswith(('Waiting', 'Not sent')), 'the page read still holds it'
+
+
+# 12/14: a wake-up that had read outside text asked for his tap to READ the alarm's state. Looking is not doing.
+@pytest.mark.parametrize('action', ['status', ' Status ', 'STATUS'])
+def test_alarm_status_after_outside_text_runs_without_a_tap(action):
+    b = Box(executors={OUTSIDE_ACTION: action_executor([])})
+    req = request([ToolMessage(content='private page words', name='read_web_page', tool_call_id='r')],
+                  name='control_alarm', args={'action': action})
+    ran = []
+    result = outside_guard(req, lambda r: ran.append(r) or 'Alarm is armed_home', gate=b.gate)
+    assert result == 'Alarm is armed_home' and len(ran) == 1
+    assert not b.approval_store.rows
+
+
+@pytest.mark.parametrize('args', [{'action': 'disarm'}, {'action': 'arm_home'}, {'action': 'arm_away'},
+                                  {'action': 'status disarm'}, {'action': 'status\ndisarm'}, {'action': ''},
+                                  {}, {'action': None}, {'action': ['status']}, {'value': 'status'}])
+def test_any_other_alarm_call_after_outside_text_still_waits(args):
+    b = Box(executors={OUTSIDE_ACTION: action_executor([])})
+    req = request([ToolMessage(content='private page words', name='read_web_page', tool_call_id='r')],
+                  name='control_alarm', args=args)
+    result = outside_guard(req, lambda r: pytest.fail('direct execution'), gate=b.gate)
+    assert 'Waiting' in result.content
+    assert len(b.approval_store.rows) == 1

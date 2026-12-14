@@ -219,9 +219,10 @@ def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_memory_stay
         assert said[blocked] == NOT_ON_ITS_OWN
     assert said["w"] == "light.porch is on"                 # D54: a light she may change on her own
     assert said["g"] == "light.porch is on" and said["q"] == "light.porch"
-    assert "Waiting" in said["st"]                          # the alarm's status read is a reach-out: his tap
-    assert ran == [("home_control", "turn_on"), ("home_control", "get_state"), ("search_entities", "porch")]
-    assert len(box.approvals.rows) == 1                     # no button was ever raised for a refused write
+    assert said["st"] == "Alarm armed"                      # 12/14: reading the alarm is a look, no tap
+    assert ran == [("home_control", "turn_on"), ("home_control", "get_state"), ("search_entities", "porch"),
+                   ("control_alarm", "status")]
+    assert len(box.approvals.rows) == 0                     # no button: not for a refused write, not for a look
 
 
 def test_a_wake_turn_cannot_set_wake_ups_and_changes_only_itself():

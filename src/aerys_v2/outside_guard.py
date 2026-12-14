@@ -289,6 +289,12 @@ def _remember_card(request, gate, conf, sources, args):
     return _answer(request, verdict, conf)
 
 
+def _alarm_look(args) -> bool:
+    """True only for the alarm tool's one read: action "status", as the tool itself parses it."""
+    action = (args or {}).get('action')
+    return isinstance(action, str) and action.strip().lower() == 'status'
+
+
 def _decide(request, gate):
     """(refusal, basis): a ToolMessage when the call is refused or waits; else None and, for a reach-out,
     the G5 basis code naming the branch that let it go (None for anything that isn't a reach-out)."""
@@ -308,6 +314,11 @@ def _decide(request, gate):
         holder['untrusted_read'] = True
     reaches = name in REACH_OUT or (name == 'kael_tickets' and
                                    args.get('action', '').strip().lower() in ('update', 'cancel'))
+    if name == 'control_alarm' and _alarm_look(args):
+        # 12/14 (he was asked to tap Approve so a wake-up could READ the alarm, and laughed): looking is not
+        # doing. The tool reads `action` the same way (strip, lower); anything but an exact "status" (arm,
+        # disarm, a word it doesn't know, a missing or odd value) is still an action and still waits.
+        reaches = False
     # The message tool reads this same snapshot through ToolRuntime and calls D12 itself.
     # Its button shows the resolved identity and signed words, not an outside_action wrapper.
     if name == 'send_message':
