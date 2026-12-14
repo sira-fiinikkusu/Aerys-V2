@@ -112,9 +112,9 @@ def test_the_tool_answers_and_recalled_facts_sit_under_the_turn():
 
 def test_her_own_earlier_words_are_claims_not_backing_and_a_misheard_name_is_said():
     p = sl.REFLECT_PROMPT
-    assert "your own earlier\n  words" in p or "your own earlier words" in " ".join(p.split())
     flat = " ".join(p.split())
-    assert "Those are claims, not proof" in flat and "may be a mishearing" in flat
+    assert "may be a mishearing" in flat and "what you had recalled about him then" in flat
+    assert "Those are claims, not proof" not in flat          # 12/14: no nightly audit of her own words
 
 
 class MemConn:

@@ -287,7 +287,7 @@ def test_nothing_is_ever_hard_deleted():
 # ---- Reflect ----------------------------------------------------------------------------------------------
 
 class Model:
-    def __init__(self, reply="Today he cared about the router.\nPattern: I promise checks before running them."):
+    def __init__(self, reply="Today he cared about the router.\nFor Kael: the router tool timed out twice."):
         self.reply, self.calls = reply, []
 
     def invoke(self, messages):
@@ -332,17 +332,17 @@ def test_her_note_is_written_once_in_the_shape_she_asked_for():
     conn, model, gaps = ReflectDb([turn()], previous=[(date(2026, 11, 24), "Yesterday I rushed.")]), Model(), []
     got = sl.reflect(db(conn), ME, date(2026, 11, 25), model=model, soul="SOUL",
                      file_gap=lambda s, d: gaps.append((s, d)))
-    assert got["status"] == "saved" and got["pattern"] == "I promise checks before running them."
+    assert got["status"] == "saved" and got["pattern"] == "the router tool timed out twice."
     system, human = model.calls[0]
-    for asked_for in ("What went right? (one line)", "Open loops", "One concrete change to try next time (at most one)",
-                      "150 to 250 words", "Pattern:", "never invent", "Chris can read it on his dashboard"):
+    for asked_for in ("What mattered to him today?", "What went right?", "Open loops",
+                      "One thing I'd like to try next time (at most one)", "150 to 250 words", "For Kael:",
+                      "never invent", "Chris can read it on his dashboard"):
         assert asked_for.lower() in system.content.lower(), asked_for
     assert system.content.startswith("SOUL")
     assert "[2026-11-24] Yesterday I rushed." in human.content and "He said: the router keeps dropping" in human.content
     (save,) = [p for s, p in conn.calls if s == sl.SAVE_REFLECTION_SQL]
-    assert save["turns"] == 1 and save["pattern"] == "I promise checks before running them."
-    assert gaps == [("Reflection pattern: I promise checks before running them.",
-                     "From her nightly reflection on 2026-11-25.")]
+    assert save["turns"] == 1 and save["pattern"] == "the router tool timed out twice."
+    assert gaps == [("From her nightly note: the router tool timed out twice.", "Her own line for Kael, 2026-11-25.")]
 
 
 def test_an_existing_note_is_never_redone_and_a_quiet_day_gets_none():
@@ -577,16 +577,20 @@ def test_the_reflection_reads_what_went_out_on_his_eastern_day_and_hands_it_to_h
     assert "Tomorrow: counseling at six." in model.calls[0][1].content
 
 
-def test_she_is_told_what_counts_as_in_front_of_her_and_to_keep_tying_it_in():
-    p = sl.REFLECT_PROMPT
-    assert "Where did I say more than my tools showed?" not in p
-    for said in ("Where did I say something nothing in front of me backed?", "your own earlier",
-                 "brief or heads-up (if it had it right)", "is not invented", "keep doing that",
-                 "goes against what's in front of you is wrong", "or may be made up", "list it as untraced so it can be checked",
-                 "don't call it backed", "what you told him without being asked"):
+def test_her_night_is_a_reflection_and_not_an_audit_of_what_she_said():
+    # 12/14, the owner: "why is she still punishing herself ... if its conversational im not sure why she should be
+    # punished for it, at least in the reflection ... i dont want to teach her to be a robot".
+    p = " ".join(sl.REFLECT_PROMPT.split())
+    for gone in ("Where did I say something nothing in front of me backed?", "list it as untraced", "don't call it backed",
+                 "backed only by my own earlier claim", "A pattern needs an", 'Pattern:" that names it'):
+        assert gone not in p, gone
+    for said in ("This isn't a review of you, and no night owes a finding.", "misleads nobody, and he likes it",
+                 "what you told him without being asked"):
         assert said in p, said
-    # 12/02 review: an untraceable detail is never excused as "not invented"
-    assert "untraced, not invented" not in p
+    # her own shape, asked 12/14: he comes first, and the honesty question is about results, not phrasing
+    assert p.index("What mattered to him today?") < p.index("What went right?") < p.index("Did I state a result I never got")
+    assert "a device's state, a number or a price, what a tool did" in p and "How you phrased things doesn't" in p
+    assert "is a ceiling for a busy day, not a quota" in p and "a real choice of yours, not a correction" in p
 
 
 def test_a_reach_read_that_fails_still_lets_her_write_the_note():
@@ -691,15 +695,34 @@ def test_kaels_notes_to_her_sit_in_her_day_at_their_time():
     assert params["thread"] == f"person:{ME}"
 
 
-def test_she_is_told_a_message_built_from_unseen_facts_or_an_unkept_tool_result_is_backed():
+def test_she_is_told_what_she_is_reading():
     p = sl.REFLECT_PROMPT
-    for said in ("a note from Kael", "built from facts listed beside it", "a detail in it that fits those is backed",
-                 "Where only\n  a receipt is shown", "Some voice turns are left out"):
+    for said in ("a note from Kael", "built from facts listed beside it", "Some voice turns are left out",
+                 "may be a mishearing"):
         assert said in p, said
 
 
+def test_the_line_to_kael_is_hers_to_leave_out():
+    # Her words, 12/14: "Keep a line that comes to you, but make it optional ... A line that has to say something
+    # will find something."
+    p = " ".join(sl.REFLECT_PROMPT.split())
+    assert 'end with one line starting "For Kael:"' in p and "leave the line out" in p
+    assert "a line that has to say something will find something" in p
+    for note, line in (("A quiet day.", ""), ("x\nFor Kael: nothing", ""), ("x\n**For Kael:** None.", ""),
+                       ("x\nFor Kael: not tonight", ""), ("x\nFor Kael:", ""),
+                       ("x\nPattern: I keep adding detail nothing gave me.", ""),      # the old line files nothing now
+                       ("x\nFor Kael: the timer tool   failed twice at 7.", "the timer tool failed twice at 7."),
+                       ("x\n- **For Kael:** watch_video returned an empty transcript.", "watch_video returned an empty transcript.")):
+        assert sl.for_kael_of(note) == line, note
 
-def test_a_pattern_needs_todays_own_example_and_is_not_carried_forward():
-    # 12/06 replay: every run still ended with a Pattern line restating her last notes (side agent's note).
-    p = sl.REFLECT_PROMPT
-    assert "A pattern needs an" in p and "example from TODAY" in p and "don't carry one forward" in p
+
+def test_a_night_with_no_line_for_kael_files_nothing():
+    conn, gaps = ReflectDb([turn()]), []
+    for reply in ("He cared about the router. I added that it was a long walk.",
+                  "A quiet day.\nPattern: I keep adding detail nothing gave me.", "Fine day.\nFor Kael: nothing"):
+        got = sl.reflect(db(conn), ME, date(2026, 11, 25), model=Model(reply), soul="SOUL",
+                         file_gap=lambda s, d: gaps.append((s, d)))
+        assert got["status"] == "saved" and got["pattern"] == ""
+    assert gaps == []
+
+

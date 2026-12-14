@@ -70,5 +70,5 @@ def test_his_chat_side_carries_the_chat_wording_once_and_a_guests_does_not():
 
 def test_her_reflection_lets_a_gracious_rename_stand():
     from aerys_v2.sleep import REFLECT_PROMPT
-    assert "Going along with how he names a place or a thing, when it's the same one" in REFLECT_PROMPT
-    assert "Flag it only if going along changed what he understood." in REFLECT_PROMPT
+    flat = " ".join(REFLECT_PROMPT.split())
+    assert "going along with how he names a place or a thing, misleads nobody, and he likes it" in flat
