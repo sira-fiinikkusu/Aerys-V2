@@ -7,7 +7,7 @@ from aerys_v2.outside_guard import outside_guard
 
 def request(messages, name='send_email', args=None, sink=None):
     return SimpleNamespace(state={'messages': messages}, tool_call={
-        'name': name, 'args': args or {'confirmed': True}, 'id': 'send'},
+        'name': name, 'args': {'confirmed': True} if args is None else args, 'id': 'send'},
         runtime=SimpleNamespace(config={'configurable': {'outside_text': sink or {}}}))
 
 
