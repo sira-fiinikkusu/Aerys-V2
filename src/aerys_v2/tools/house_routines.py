@@ -89,7 +89,7 @@ def routine_blocked(token: str, extra: tuple[str, ...] = ()) -> bool:
         return True
     parts = set(name.split("_"))
     if domain in ACTING:
-        if parts & {"gate", "lock", "unlock", "alarm", "disarm"}:
+        if parts & {"gate", "gates", "lock", "locks", "unlock", "alarm", "alarms", "disarm"}:
             return True
         if "garage" in parts and (domain == "cover" or parts & {"door", "doors", "opener", "relay", "button",
                                                                  "open", "close", "toggle"}):
@@ -97,31 +97,32 @@ def routine_blocked(token: str, extra: tuple[str, ...] = ()) -> bool:
     return any(word and word in token for word in extra)
 
 
-def _worked(value, inside: bool = False):
+def _worked(value, inside: bool = False, blueprint: bool = False):
     """Every string a routine's actions would work with, at any depth. A part that only looks (LOOK_KEYS,
     and a condition standing as a step) is left out."""
     if isinstance(value, dict):
-        if inside and isinstance(value.get("condition"), str):
+        if inside and not blueprint and isinstance(value.get("condition"), str):
             return                                # a condition as a step: it reads, it works nothing
         if inside and str(value.get("domain") or "").lower() in ("lock", "alarm_control_panel"):
             yield f"{str(value['domain']).lower()}.device"       # a device action names its domain apart
         service = value.get("action") if isinstance(value.get("action"), str) else value.get("service")
         if inside and isinstance(service, str) and service.lower().startswith("cover."):
-            # "open the cover in the garage": for a cover, the area stands where the name would
+            # "open the cover in the garage": for a cover, the area or the label stands where the name would
             for holder in (value, value.get("target"), value.get("data")):
-                areas = holder.get("area_id") if isinstance(holder, dict) else None
-                for area in (areas if isinstance(areas, list) else [areas] if areas else []):
-                    yield f"cover.{str(area).lower()}"
+                for key in ("area_id", "label_id"):
+                    areas = holder.get(key) if isinstance(holder, dict) else None
+                    for area in (areas if isinstance(areas, list) else [areas] if areas else []):
+                        yield f"cover.{str(area).lower()}"
         for k, v in value.items():
-            if inside and str(k) in LOOK_KEYS:
-                continue
+            if inside and not blueprint and str(k) in LOOK_KEYS:
+                continue                          # a blueprint's inputs are read whole: any of them may act
             under = inside or str(k) in ACTION_KEYS
             if under:
                 yield str(k)
-            yield from _worked(v, under)
+            yield from _worked(v, under, blueprint or str(k) == "use_blueprint")
     elif isinstance(value, (list, tuple)):
         for v in value:
-            yield from _worked(v, inside)
+            yield from _worked(v, inside, blueprint)
     elif inside and isinstance(value, str):
         yield value
 

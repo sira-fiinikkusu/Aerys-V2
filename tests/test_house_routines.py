@@ -161,6 +161,10 @@ def test_home_assistants_own_refusal_comes_back_to_her_as_it_is(house):
     {"action": "button.press", "target": {"entity_id": "button.front_door_lock"}},
     {"action": "scene.turn_on", "target": {"entity_id": "scene.open_garage"}},
     {"if": [{"condition": "sun", "after": "sunset"}], "then": [{"action": "lock.unlock", "target": {"entity_id": "lock.side"}}]},
+    # Review 3: plurals, and a label where an area would be.
+    {"action": "cover.open_cover", "target": {"entity_id": "cover.driveway_gates"}},
+    {"action": "scene.turn_on", "target": {"entity_id": "scene.all_locks_open"}},
+    {"action": "cover.open_cover", "target": {"label_id": "garage"}},
 ])
 def test_his_alarm_locks_garage_ruling_carries_over_to_a_routine(house, action):
     assert never_on_her_own({"actions": [action]}, autonomy_blocked)
@@ -285,6 +289,9 @@ def test_his_own_additions_to_the_list_hold_and_the_refusal_says_what_and_why(ho
     assert never_on_her_own(old_style, routine_blocked) == ["lock.lock", "lock.back_door"]
     blueprint = {"alias": "Auto unlock", "use_blueprint": {"path": "x/unlock.yaml", "input": {"door": "lock.front_door"}}}
     assert never_on_her_own(blueprint, routine_blocked) == ["lock.front_door"]
+    blueprint["use_blueprint"]["input"]["condition"] = "away"          # review 3: an input named like a test
+    blueprint["use_blueprint"]["input"]["message"] = "lock.garage_side is opening"
+    assert never_on_her_own(blueprint, routine_blocked) == ["lock.front_door", "lock.garage_side"]
     scene = {"entities": {"lock.front_door": "unlocked", "light.hall": "on"}}
     assert never_on_her_own(scene, routine_blocked) == ["lock.front_door"]
 
