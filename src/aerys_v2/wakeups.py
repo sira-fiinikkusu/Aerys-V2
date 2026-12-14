@@ -1472,7 +1472,7 @@ _MARK = re.compile(r"^[\W_]*?(TELL|QUIET|END)(?![A-Za-z])[*_`\s]*(:)?[*_`]*\s*(.
 #: #322 (the owner, 12/13: "told Aerys yes she can"): how hard a result reaches him is hers to choose. One
 #: word between TELL (or END) and its colon, "TELL SAFETY: ...", brackets allowed. The levels are the
 #: desk's own, passed on as written; the desk's rules decide the rest and nothing is added here.
-_LEVEL = re.compile(r"^[(\[]?[*_`\s]*([A-Za-z]+)[*_`\s]*[)\]]?[*_`\s]*:[*_`]*\s*(.*)$")
+_LEVEL = re.compile(r"^[(\[]?[*_`\s]*([A-Za-z]+)[*_`\s]*(?:[)\]][*_`\s]*)?:[*_`]*\s*(.*)$")
 LEVELS = ("routine", "timely", "safety")
 
 
@@ -1508,8 +1508,10 @@ def parse_answer(reply: str) -> Answer:
         found, leveled, had_colon = _leveled(first)
         if word == "TELL":
             # "TELL URGENT: a storm": not a level, but a colon and her words: told as routine, the word
-            # kept. A failed run tells him nothing, the worst end for a warning.
-            first, colon = leveled, ":" if had_colon else None
+            # kept. A failed run tells him nothing, the worst end for a warning. With no words after the
+            # colon ("TELL URGENT:") there is nothing to tell: a failed run, as "TELL:" is (review 2).
+            body = "\n".join([leveled.split(":", 1)[1] if had_colon and not found else leveled, *lines[i + 1:]])
+            first, colon = leveled, ":" if had_colon and re.search(r"\w", body) else None
         elif found:
             first = leveled                           # END keeps a word that isn't a level, as before
         level = found or "routine"

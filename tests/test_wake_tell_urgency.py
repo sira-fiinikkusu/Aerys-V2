@@ -51,6 +51,11 @@ from test_wakeups import NOW, Life
     ("TELL (**SAFETY**): Take cover now.", "tell", "Take cover now.", "safety"),
     ("TELL [*safety*]: Take cover now.", "tell", "Take cover now.", "safety"),
     ("**TELL** `TIMELY`: Boarding moved up.", "tell", "Boarding moved up.", "timely"),
+    # Review 2: a word that is not a level with nothing after it is nothing to tell, as "TELL:" is.
+    ("TELL URGENT:", "fail", "", "routine"),
+    ("TELL TIMLEY:", "fail", "", "routine"),
+    ("TELL URGENT: .", "fail", "", "routine"),
+    ("TELL URGENT:\nA storm is close.", "tell", "URGENT: \nA storm is close.", "routine"),
 ])
 def test_a_level_is_read_between_the_word_and_its_colon(reply, kind, text, urgency):
     answer = parse_answer(reply)
@@ -209,3 +214,12 @@ def test_a_run_the_desk_did_not_take_records_no_level():
     life.tick_at(DAY + timedelta(minutes=30))
     log = life.store.rows[1].run_log[-1]
     assert log["outcome"] == "failed (the desk didn't take it)" and "urgency" not in log
+
+
+
+def test_a_long_line_with_no_colon_is_read_in_linear_time():
+    import time
+    for line in ("TELL a" + " " * 40000, "END a" + "*" * 40000, "TELL (a" + "_ " * 20000):
+        t = time.monotonic()
+        parse_answer(line)
+        assert time.monotonic() - t < 0.5, line[:8]
