@@ -548,3 +548,14 @@ def test_a_list_that_fails_says_how(house):
     t = build_house_routines_tool(base_url="http://ha.test", token="t", sleep=lambda s: None,
                                   client=httpx.Client(transport=httpx.MockTransport(handle)))
     assert t.invoke({"action": "list"}) == "Not available: Home Assistant answered 401."
+
+
+def test_the_wait_ends_even_when_the_clock_never_moves(house):
+    real_states = house.states
+    house.states = lambda: [r for r in real_states() if "by_aerys" not in json.dumps(r)]
+    naps = []
+    t = routines(house, sleep=naps.append, clock=lambda: 0.0)
+    out = t.invoke({"action": "save", "kind": "script", "name": "Frozen", "routine": {"sequence": []}})
+    assert out.startswith("Done:") and "had not finished loading" in out and len(naps) == 13
+    looks = sum(1 for method, path in house.calls if path == "/api/states")
+    assert looks == 13

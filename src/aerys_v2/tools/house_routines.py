@@ -54,7 +54,8 @@ _READ_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 _OWN = re.compile(r"by_aerys_[a-z0-9_]+\Z")
 BAD_ID = "Not done: an id is lower-case letters, digits and underscores only (list shows them). Nothing was changed."
 READ_CHARS = 12000
-LOAD_BUDGET_S, LOAD_WAIT_S, LOAD_POLL_TIMEOUT_S = 6.0, 0.5, 3.0     # at most six seconds, whatever HA does
+LOAD_BUDGET_S, LOAD_WAIT_S, LOAD_POLL_TIMEOUT_S = 6.0, 0.5, 3.0     # about six seconds, whatever HA does
+LOAD_LOOKS = 13                                                    # and never more looks than fit in them
 #: What may hold the things a routine WORKS: its actions. A trigger or a condition only reads (a routine
 #: that turns the hall light on when the front door unlocks touches no lock).
 ACTION_KEYS = ("actions", "action", "sequence", "entities", "use_blueprint")
@@ -218,15 +219,15 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
     def _loaded(kind: str, routine_id: str) -> bool:
         """Has Home Assistant brought a NEW routine it just saved to life? The save answers before the
         reload it starts has finished (the live proof of 12/13: a script and a scene were saved, readable,
-        and not yet in the list), so "loaded" is looked for before it is said: for LOAD_BUDGET_S seconds
-        at most, however slowly Home Assistant answers."""
+        and not yet in the list), so "loaded" is looked for before it is said: for about LOAD_BUDGET_S
+        seconds and LOAD_LOOKS looks at most, however slowly Home Assistant answers."""
         until = clock() + LOAD_BUDGET_S
-        while True:
+        for _ in range(LOAD_LOOKS):               # a count as well as a clock: it ends whatever the clock does
             left = until - clock()
             if left <= 0:
                 return False
             try:
-                rows = _rows(kind, timeout=max(0.5, min(LOAD_POLL_TIMEOUT_S, left)))
+                rows = _rows(kind, timeout=min(LOAD_POLL_TIMEOUT_S, max(left, 0.1)))
             except Exception:
                 rows = 0
             if isinstance(rows, list) and any(r["id"] == routine_id for r in rows):
@@ -234,6 +235,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             if until - clock() <= LOAD_WAIT_S:
                 return False
             nap(LOAD_WAIT_S)
+        return False
 
     def _read(kind: str, routine_id: str) -> str:
         if not _READ_ID.match(routine_id):
