@@ -108,7 +108,7 @@ def test_she_makes_changes_switches_and_removes_her_own(house):
     assert json.loads(t.invoke({"action": "list"}))["yours"] == 1
     changed = dict(MORNING, description="Hall light, ten minutes before sunrise")
     out = t.invoke({"action": "save", "id": rid, "routine": changed})
-    assert out.startswith("Done:") and "changed" in out and "ten minutes" in house.store["automation"][rid]["description"]
+    assert out.startswith("Done:") and "changed and saved" in out and "ten minutes" in house.store["automation"][rid]["description"]
     assert t.invoke({"action": "on", "id": rid}).startswith("Already on") and house.services == []
     house.states = lambda: [{"entity_id": "automation.morning_hall_light", "state": "on", "attributes": {"id": rid}}]
     assert t.invoke({"action": "off", "id": rid}).startswith("Done:") and house.services[-1][0] == "turn_off"
@@ -477,8 +477,22 @@ def test_the_household_and_the_reading_only_sets_do_not_carry_it():
 # --- the live proof of 12/13: a save answers before Home Assistant has loaded the routine -------------------------
 
 
+class Clock:
+    """Time that moves only when the tool sleeps or a request is slow."""
+
+    def __init__(self):
+        self.t, self.naps = 0.0, []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.naps.append(s)
+        self.t += s
+
+
 def test_loaded_is_looked_for_before_it_is_said(house):
-    waits, late = [], {"left": 3}
+    clock, late = Clock(), {"left": 3}
     real_states = house.states
 
     def states():                                   # the new routine appears on the fourth look
@@ -488,16 +502,49 @@ def test_loaded_is_looked_for_before_it_is_said(house):
             return [r for r in rows if "by_aerys" not in json.dumps(r)]
         return rows
     house.states = states
-    t = routines(house, sleep=waits.append)
+    t = routines(house, sleep=clock.sleep, clock=clock.now)
     out = t.invoke({"action": "save", "kind": "script", "name": "Slow", "routine": {"sequence": []}})
-    assert out.startswith("Done:") and "created and loaded" in out and waits == [0.5, 0.5, 0.5]
+    assert out.startswith("Done:") and "created and loaded" in out and clock.naps == [0.5, 0.5, 0.5]
 
 
 def test_when_it_never_shows_she_is_told_saved_and_not_yet_loaded(house):
     real_states = house.states
     house.states = lambda: [r for r in real_states() if "by_aerys" not in json.dumps(r)]
-    waits = []
-    out = routines(house, sleep=waits.append).invoke({"action": "save", "kind": "scene", "name": "Never",
-                                                      "routine": {"entities": {}}})
-    assert out.startswith("Done:") and "and saved; Home Assistant had not finished loading it" in out
-    assert "and loaded" not in out and len(waits) == 11 and OWN_PREFIX + "never" in house.store["scene"]
+    clock = Clock()
+    out = routines(house, sleep=clock.sleep, clock=clock.now).invoke(
+        {"action": "save", "kind": "scene", "name": "Never", "routine": {"entities": {}}})
+    assert out.startswith("Done:") and "created and saved; Home Assistant had not finished loading it" in out
+    assert "and loaded" not in out and OWN_PREFIX + "never" in house.store["scene"]
+    assert 5.0 <= clock.t <= 6.0                    # the whole wait stays inside its six seconds
+
+
+def test_a_stalled_home_assistant_cannot_stretch_the_wait(house):
+    clock, seen = Clock(), []
+
+    def handle(request):
+        if request.url.path == "/api/states" and request.method == "GET" and OWN_PREFIX + "stall" in house.store["script"]:
+            seen.append(request.extensions.get("timeout", {}).get("read"))
+            clock.t += seen[-1]                     # every look hangs for its whole timeout
+            raise httpx.ReadTimeout("stalled", request=request)
+        return house.handle(request)
+    t = build_house_routines_tool(base_url="http://ha.test", token="t", sleep=clock.sleep, clock=clock.now,
+                                  client=httpx.Client(transport=httpx.MockTransport(handle)))
+    out = t.invoke({"action": "save", "kind": "script", "name": "stall", "routine": {"sequence": []}})
+    assert out.startswith("Done:") and "had not finished loading" in out
+    assert clock.t <= 6.5 and seen and max(seen) <= 3.0, (clock.t, seen)
+
+
+def test_a_change_never_says_loaded_because_the_old_one_is_what_is_listed(house):
+    clock = Clock()
+    t = routines(house, sleep=clock.sleep, clock=clock.now)
+    assert "created and loaded" in t.invoke({"action": "save", "name": "Lamp", "routine": MORNING})
+    out = t.invoke({"action": "save", "id": OWN_PREFIX + "lamp", "routine": dict(MORNING, description="later")})
+    assert out.startswith("Done:") and "changed and saved" in out and "loaded" not in out and clock.naps == []
+
+
+def test_a_list_that_fails_says_how(house):
+    def handle(request):
+        return httpx.Response(401, json={"message": "unauthorized"}) if request.url.path == "/api/states" else house.handle(request)
+    t = build_house_routines_tool(base_url="http://ha.test", token="t", sleep=lambda s: None,
+                                  client=httpx.Client(transport=httpx.MockTransport(handle)))
+    assert t.invoke({"action": "list"}) == "Not available: Home Assistant answered 401."

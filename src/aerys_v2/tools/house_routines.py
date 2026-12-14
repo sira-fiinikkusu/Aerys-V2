@@ -54,7 +54,7 @@ _READ_ID = re.compile(r"[A-Za-z0-9_-]+\Z")
 _OWN = re.compile(r"by_aerys_[a-z0-9_]+\Z")
 BAD_ID = "Not done: an id is lower-case letters, digits and underscores only (list shows them). Nothing was changed."
 READ_CHARS = 12000
-LOAD_TRIES, LOAD_WAIT_S = 12, 0.5       # up to about six seconds for a saved routine to appear
+LOAD_BUDGET_S, LOAD_WAIT_S, LOAD_POLL_TIMEOUT_S = 6.0, 0.5, 3.0     # at most six seconds, whatever HA does
 #: What may hold the things a routine WORKS: its actions. A trigger or a condition only reads (a routine
 #: that turns the hall light on when the front door unlocks touches no lock).
 ACTION_KEYS = ("actions", "action", "sequence", "entities", "use_blueprint")
@@ -144,12 +144,14 @@ def never_on_her_own(config, blocked: Callable[[str], bool]) -> list[str]:
 
 def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client | None = None,
                               conn_factory=None, blocked: Callable[[str], bool] | None = None,
-                              sleep: Callable[[float], None] | None = None):
+                              sleep: Callable[[float], None] | None = None,
+                              clock: Callable[[], float] | None = None):
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=15.0)
     is_blocked = blocked or routine_blocked
     nap = sleep or time.sleep
+    clock = clock or time.monotonic
 
     def _sent(e: Exception) -> bool:
         """Could the request have reached Home Assistant? Only a failure to connect says it did not."""
@@ -187,10 +189,12 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         except Exception:
             return r.text[:600]
 
-    def _rows(kind: str) -> list | None:
-        r = http.get(f"{base}/api/states", headers=headers)
+    def _rows(kind: str, timeout: float | None = None) -> list | int:
+        """The routines of a kind, or the status Home Assistant answered with when it gave no list."""
+        r = (http.get(f"{base}/api/states", headers=headers) if timeout is None
+             else http.get(f"{base}/api/states", headers=headers, timeout=timeout))
         if r.status_code != 200:
-            return None
+            return r.status_code
         rows = []
         for s in r.json():
             entity = str(s.get("entity_id") or "")
@@ -205,26 +209,31 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
 
     def _list(kind: str) -> str:
         rows = _rows(kind)
-        if rows is None:
-            return "Not available: Home Assistant did not give its list. Nothing was changed."
+        if isinstance(rows, int):
+            return f"Not available: Home Assistant answered {rows}."
         rows.sort(key=lambda x: (not x["yours"], str(x["name"]).lower()))
         mine = sum(1 for x in rows if x["yours"])
         return json.dumps({"kind": kind, "count": len(rows), "yours": mine, "routines": rows})
 
     def _loaded(kind: str, routine_id: str) -> bool:
-        """Has Home Assistant brought a routine it just saved to life? The save answers before the reload
-        it starts has finished (the live proof of 12/13: a script and a scene were saved, readable, and
-        not yet in the list), so "loaded" is looked for, for a few seconds, before it is said."""
-        for attempt in range(LOAD_TRIES):
+        """Has Home Assistant brought a NEW routine it just saved to life? The save answers before the
+        reload it starts has finished (the live proof of 12/13: a script and a scene were saved, readable,
+        and not yet in the list), so "loaded" is looked for before it is said: for LOAD_BUDGET_S seconds
+        at most, however slowly Home Assistant answers."""
+        until = clock() + LOAD_BUDGET_S
+        while True:
+            left = until - clock()
+            if left <= 0:
+                return False
             try:
-                rows = _rows(kind)
+                rows = _rows(kind, timeout=max(0.5, min(LOAD_POLL_TIMEOUT_S, left)))
             except Exception:
-                rows = None
-            if rows is not None and any(r["id"] == routine_id for r in rows):
+                rows = 0
+            if isinstance(rows, list) and any(r["id"] == routine_id for r in rows):
                 return True
-            if attempt < LOAD_TRIES - 1:
-                nap(LOAD_WAIT_S)
-        return False
+            if until - clock() <= LOAD_WAIT_S:
+                return False
+            nap(LOAD_WAIT_S)
 
     def _read(kind: str, routine_id: str) -> str:
         if not _READ_ID.match(routine_id):
@@ -282,10 +291,16 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             return (f"Not done: Home Assistant refused the {kind} ({r.status_code}): {_error(r)} "
                     "Nothing was saved. Fix that and save again.")
         _outbox_done(row, "done")
-        loaded = ("and loaded" if _loaded(kind, rid) else
-                  "and saved; Home Assistant had not finished loading it when I looked, so list them in a "
-                  "moment to see it running")
-        return (f"{WRITE_OK_PREFIX} {kind} \"{rid}\" {'changed' if existed else 'created'} {loaded}. "
+        if existed:
+            # The one already listed is the one from before the change: nothing to look for that would
+            # tell the two apart, so "loaded" is not said.
+            how = "changed and saved; Home Assistant takes up the change as it reloads, within moments"
+        elif _loaded(kind, rid):
+            how = "created and loaded"
+        else:
+            how = ("created and saved; Home Assistant had not finished loading it when I looked, so list "
+                   "them in a moment to see it running")
+        return (f"{WRITE_OK_PREFIX} {kind} \"{rid}\" {how}. "
                 "It is yours: you can change, switch or remove it. Tell him what it does.")
 
     def _remove(kind: str, routine_id: str) -> str:
