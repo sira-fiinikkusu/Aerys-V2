@@ -90,7 +90,7 @@ knows when i want something, when something bothers me". Reading how he writes a
 To look, answer with ONLY lines like these, and you'll be shown the result:
   search: a few plain words
   read: the/path/shown/in/brackets.md        (a long note comes in parts: "read: the/path.md part 2")
-Take your time here. There is no hurry and plenty of room: you can look about two dozen times in one sitting.
+Take your time here. There is no hurry and plenty of room: you have about half an hour, and I'll tell you how much is used as you go.
 Chris, about your first time (December 13): "i would encourage her to spend a little more time than she did with
 that sitting. a partial snippet is never gonna give her good context of the day let alone keep up with time." So
 when you open a note, read it through to its last part before you decide what it says, and read the days in order

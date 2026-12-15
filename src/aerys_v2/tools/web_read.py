@@ -154,10 +154,7 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
             "",
         ]
         # 12/14 (#324 answer 1): she can read on. The cap was "the first 8,000 and no way to the rest".
-        try:
-            at = max(0, int(start or 0))
-        except (TypeError, ValueError):
-            at = 0
+        at = max(0, start)          # the tool's schema has already made it a whole number
         if at >= len(markdown) > 0:
             return f"That page is {len(markdown)} characters long; there is nothing at start={at}."
         if at:

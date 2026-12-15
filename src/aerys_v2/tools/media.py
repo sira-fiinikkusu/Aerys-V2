@@ -314,10 +314,7 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
                 "(it may be a scanned/image-only file)."
             )
         # 12/14 (#324 answer 1): she can read on past the first part.
-        try:
-            at = max(0, int(start or 0))
-        except (TypeError, ValueError):
-            at = 0
+        at = max(0, start)          # the tool's schema has already made it a whole number
         whole = len(text)
         if at >= whole:
             return f"{filename} is {whole} characters long; there is nothing at start={at}."
