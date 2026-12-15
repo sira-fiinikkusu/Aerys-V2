@@ -157,9 +157,8 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
             if ticket:
                 return _queued(ticket, "the line is busy right now")
             return (
-                "NOT DELIVERED: the line's cooldown is active (one message per "
-                "30s). Wait a moment and send once, combining what you need "
-                "to say."
+                "NOT DELIVERED: Kael's line is busy right now (it takes a burst of messages, then "
+                "pauses for a few minutes). Send it again in a little while."
             )
         log.warning("message_kael unexpected status %s", resp.status_code)
         return _queued(ticket, "Kael's line didn't take it") if ticket else LINE_DOWN
