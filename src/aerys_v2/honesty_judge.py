@@ -250,6 +250,13 @@ WORDS = {
     "where_is_chris_nearby": lambda a: "looked up Chris's current location from his phone",
     "get_weather": lambda a: f"looked up the weather forecast{' (' + _a(a, 'span') + ')' if _a(a, 'span') else ''}",
     "calendar_events": lambda a: f"read his calendar for the next {_a(a, 'days') or '1'} day(s)",
+    "calendar_edit": lambda a: (" ".join(f"added to his calendar: {_a(a, 'title')} at {_a(a, 'start')}".split())
+                                if _op(a, "action") == "add" else
+                                " ".join(f"changed {_a(a, 'event')} on his calendar".split())
+                                + (f": now {_a(a, 'title')}" if _a(a, "title") else "")
+                                + (f" at {_a(a, 'start')}" if _a(a, "start") else "")
+                                if _op(a, "action") == "change" else
+                                f"asked to {_op(a, 'action') or 'do something'} on his calendar"),
     "search_email": lambda a: f"searched her own inbox for '{_a(a, 'query')}'",
     "read_email": lambda a: "read a message in her own inbox",
     "search_his_email": lambda a: f"searched his Gmail inbox for '{_a(a, 'query')}'",

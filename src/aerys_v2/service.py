@@ -910,6 +910,7 @@ ONE_LOOP_BY_OPERATION = {
     "my_pending_requests": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "wake_me": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "house_routines": {"arg": "action", "reads": {"list", "read"}, "default": {"record"}},   # #323: her own routines
+    "calendar_edit": {"arg": "action", "reads": set(), "default": {"record"}},   # 12/14: add and change; reads are calendar_events
     "check_back": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "promises": {"arg": "action", "reads": {"list"}, "default": {"record"}},
 }
@@ -944,6 +945,7 @@ ONE_LOOP_ACT_WORDS = {
     "home_control": "the house change", "music": "the music change", "timer": "the timer",
     "control_alarm": "the alarm change", "remember": "the note to my memory", "sticky_note": "the Sticky note",
     "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up", "house_routines": "the change to my house routine",
+    "calendar_edit": "the change to his calendar",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
@@ -996,6 +998,8 @@ _ONE_LOOP_DONE_WORDS = {
     "my_pending_requests": ((r"^Withdrawn request #\d+", {"record"}),),
     "wake_me": ((r"^(?:Set:|Canceled:|Paused:|Resumed:|Running wake-up #|Updated:)", {"record"}),),
     "house_routines": ((r"^Done:", {"record"}),),
+    # only what was read back off the calendar ("Accepted, not seen yet:" backs nothing)
+    "calendar_edit": ((r"^Done:", {"record"}),),
     "check_back": ((r"^(?:Set:|Canceled:)", {"record"}),),
     "start_async_task": ((r"^Launched async subagent\b", {"start"}),),
     "update_async_task": ((r"^(?:Updated async subagent|Queued follow-up to async subagent)\b", {"start"}),),

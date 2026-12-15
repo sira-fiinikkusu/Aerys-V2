@@ -951,6 +951,9 @@ WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     # the dinner plan: the same (owner 12/01 21:27: "Should be like chores for self wakes"); no action given = show
     "dinners": ("action", ("show", "list", "")),
     "reach_prefs": ("action", ("show",)),            # his delivery settings: read, never change
+    # adding to or changing his calendar (12/14): not on her own until he says (the tool refuses too, which
+    # also covers a job's return); reading it is calendar_events, untouched here
+    "calendar_edit": None,
     # the house tools aren't here: D54's wake_house_refusal decides them (blocklist + outside text)
 }
 
@@ -1076,13 +1079,16 @@ def return_tools(tools: list) -> list:
     return [_house_guarded(t) if getattr(t, "name", "") in HOUSE_WRITES else t for t in tools]
 
 
-#: The two things that stay off on a job-return turn, with every tool still in her hands: opening the
-#: room's microphone when nobody is there to speak, and changing his own delivery settings (his to
-#: change; she can read them). Everything else a wake-up is fenced from is hers here: her memory, the
+#: The things that stay off on a job-return turn, with every tool still in her hands: opening the
+#: room's microphone when nobody is there to speak, changing his own delivery settings (his to
+#: change; she can read them), and writing on his calendar (pending his answer). Everything else a wake-up is fenced from is hers here: her memory, the
 #: lists, timers, her follow-ups.
 RETURN_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     "keep_listening": None,
     "reach_prefs": ("action", ("show",)),
+    # adding to or changing his calendar (12/14): not on her own until he says, here as in WAKE_FENCE (the tool
+    # refuses too)
+    "calendar_edit": None,
 }
 NOT_ON_A_RETURN = "Not done: that isn't mine to do with him not here; tell him instead."
 TIME_UP_ANY = "Not done: this run's time ran out and he has already been told; nothing more happens from it."

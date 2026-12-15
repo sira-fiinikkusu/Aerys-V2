@@ -220,6 +220,7 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     ("couldn't extract its text", "extract_failed"),
     ("came back malformed", "malformed_response"),
     ("returned a malformed response", "malformed_response"),
+    ("i couldn't read the calendar", "calendar_read_failed"),   # calendar_edit: a read it needed before writing
 )
 
 # When a tool genuinely RAISES (status=='error') the ToolNode-caught exception
