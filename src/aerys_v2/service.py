@@ -2600,10 +2600,12 @@ def _human_index(seed: list) -> int | None:
 
 def _carried_sources(messages: list) -> tuple:
     """The outside readers that ran in MESSAGES (an earlier pass of this turn), for the guard on a rerun that
-    starts from his turn again (Codex review of 45ea17c #2). Names only, never what they read."""
-    from aerys_v2.outside_guard import HOLDING_READERS
+    starts from his turn again (Codex review of 45ea17c #2). Names only, never what they read. Every reader rides
+    along: the guard holds only for HOLDING_READERS (sources_for filters), and the video readers (UNHELD_READERS)
+    still take away the known-recipient email freedom on the rerun (fence item 18, Kael review r1)."""
+    from aerys_v2.outside_guard import READERS
 
-    return tuple(sorted({m.name for m in messages if isinstance(m, ToolMessage) and m.name in HOLDING_READERS}))
+    return tuple(sorted({m.name for m in messages if isinstance(m, ToolMessage) and m.name in READERS}))
 
 
 def _invoke_collecting(action_graph: object, messages: list, config: dict, sink: list) -> dict:

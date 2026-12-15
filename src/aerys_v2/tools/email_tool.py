@@ -104,13 +104,10 @@ _PLACEHOLDER_LOCALPARTS = frozenset(
 )
 
 
-def _addr_problem(addr: str) -> str | None:
-    """None if `addr` looks like a real single address; an honest reason if not.
-
-    Deliberately shallow (contains exactly one @, a dotted domain, no spaces) —
-    this is a placeholder trap, not RFC 5322 validation. Gmail rejects genuinely
-    bad addresses and that failure comes back honestly from send anyway.
-    """
+def shape_problem(addr: str) -> str | None:
+    """None if `addr` has the shape of one address (exactly one @, a dotted domain, no whitespace at all); an honest
+    reason if not. The outside-text card checks this too before it shows a `To:` line (review r1: a line break in
+    `to` could spoof the card)."""
     a = addr.strip()
     if not a:
         return "no recipient address was given"
@@ -122,6 +119,21 @@ def _addr_problem(addr: str) -> str | None:
     local, _, domain = a.partition("@")
     if not local or "." not in domain:
         return f"'{a}' is not a valid email address"
+    return None
+
+
+def _addr_problem(addr: str) -> str | None:
+    """None if `addr` looks like a real single address; an honest reason if not.
+
+    Deliberately shallow (shape_problem, then the placeholder trap) — not RFC 5322
+    validation. Gmail rejects genuinely bad addresses and that failure comes back
+    honestly from send anyway.
+    """
+    problem = shape_problem(addr)
+    if problem:
+        return problem
+    a = addr.strip()
+    local, _, domain = a.partition("@")
     if domain.lower() in _PLACEHOLDER_DOMAINS or local.lower() in _PLACEHOLDER_LOCALPARTS:
         return (
             f"'{a}' looks like a placeholder, not a real address — the owner "
@@ -454,9 +466,10 @@ def build_email_tools(
         # Fence item 18 (Chris 12/14): someone she has already emailed with his yes (email_sent.py) needs no
         # confirmed. Every recipient must be known; anything else is a new-recipient send and refuses exactly as
         # before, ahead of any other check. The outside-text tap and the draft gate sit in front of this tool.
-        # Kael's line carries Chris's id but is not Chris asking: it keeps today's rule (email_sent.kael_line).
-        thread = ((config or {}).get("configurable") or {}).get("thread_id")
-        if not is_confirmed and (email_sent.kael_line(thread) or not email_sent.all_known(to)):
+        # Only in a turn that is his own (email_sent.his_own_turn, decided once per turn by the outside guard's
+        # prepare_origin): Kael's line, the lens, the panel, a shared room, a wake-up keep today's rule.
+        if not is_confirmed and not (email_sent.turn_is_his((config or {}).get("configurable"))
+                                     and email_sent.all_known(to)):
             return UNCONFIRMED_REFUSAL
 
         addrs, problem = _validate_recipients(to)

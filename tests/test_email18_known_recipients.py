@@ -1,9 +1,13 @@
 """Fence item 18 (Chris 12/14, "same here"): someone she has already emailed with his yes, she can write to again
 without asking; a new person still waits for his yes, exactly as before (item 19, unchanged).
 
-"Already emailed with his yes" is the sent ledger (email_sent.py, migration 041), written only after a real 'Sent:'
-that code let go on his yes (the G3 draft gate) or his tap (his Approve button). Fakes only: an in-memory ledger,
-the G3 draft store, fake SMTP/IMAP, and the real outside guard and mail tool."""
+Round 2 (Kael, review r1): the freedom is for a turn that is HIM (email_sent.his_own_turn: his typed text or a strong
+named match on his voice, in a private room, never Kael's line, a wake-up, a job's return or the lens), with no read at
+all in the turn (video readers included), and a known-recipient send reserves its exact mail so it never goes twice.
+Only a yes in such a turn, or his tap, makes an address known.
+
+Fakes only: an in-memory ledger, the G3 draft store, fake SMTP/IMAP, and the real outside guard (prepare_origin,
+origin_sources, the G3 gate) and the real mail tool."""
 import asyncio
 import itertools
 from pathlib import Path
@@ -14,8 +18,9 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from aerys_v2 import email_drafts as ed
 from aerys_v2 import email_sent as es
-from aerys_v2.outside_guard import (CLEAN_TURN, OUTSIDE_ACTION, action_executor, origin_sources, outside_guard,
-                                    outside_middleware)
+from aerys_v2.outside_guard import (CLEAN_TURN, OUTSIDE_ACTION, action_executor, outside_guard, outside_middleware,
+                                    prepare_origin)
+from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY
 from aerys_v2.tools.email_tool import UNCONFIRMED_REFUSAL, build_email_tools
 
 SELF = "aerys@mail.example.test"
@@ -23,6 +28,45 @@ SAM, KIT, NEW = "sam@example.test", "kit@example.test", "new@example.test"
 LOOKALIKES = ("sam+news@example.test", "s.am@example.test", "sam@other.test")
 PEOPLE = {SAM, KIT, NEW, *LOOKALIKES}
 OWNER = "11111111-1111-1111-1111-111111111111"
+MEMBER = "22222222-2222-2222-2222-222222222222"
+HIS_THREAD = f"person:{OWNER}"
+
+# ---- the surfaces -----------------------------------------------------------------------------------------------
+DM = {"user_id": OWNER, "platform": "discord", "channel_kind": "dm", "privacy_context": "private"}
+FREE = {
+    "his Discord DM": (DM, HIS_THREAD),
+    "his Telegram DM": ({**DM, "platform": "telegram"}, HIS_THREAD),
+    "his desk": ({"user_id": OWNER, "surface": "desk", "privacy_context": "private"}, HIS_THREAD),
+    "his voice, a strong named match": ({"user_id": OWNER, "voice": True, "speaker": {"id": "chris"},
+                                         "privacy_context": "private"}, HIS_THREAD),
+}
+HELD = {
+    "a Discord guild channel": ({**DM, "channel_kind": "guild", "privacy_context": "public"}, HIS_THREAD),
+    "a Telegram group": ({**DM, "platform": "telegram", "channel_kind": "group", "privacy_context": "public"},
+                         HIS_THREAD),
+    "the G2 lens": ({"user_id": OWNER, "surface": "lens", "privacy_context": "private"}, HIS_THREAD),
+    "the G2 lens with a strong voice": ({"user_id": OWNER, "surface": "lens", "voice": True,
+                                        "speaker": {"id": "chris"}, "privacy_context": "private"}, HIS_THREAD),
+    "the panel (a bare /ask)": ({"user_id": OWNER, "privacy_context": "private"}, HIS_THREAD),
+    "the Sticky": ({"user_id": OWNER, "surface": "sticky", "privacy_context": "private"}, HIS_THREAD),
+    "the CLI": ({"user_id": "cli-operator", "display_name": "Chris (CLI)"}, "cli"),
+    "an unsure voice": ({"user_id": OWNER, "voice": True, "speaker": {"id": "chris", "unsure": True},
+                         "privacy_context": "private"}, HIS_THREAD),
+    "an untagged voice": ({"user_id": OWNER, "voice": True, "privacy_context": "private"}, HIS_THREAD),
+    "a voice only assumed to be his": ({"user_id": OWNER, "voice": True, "speaker": {"id": "chris"},
+                                        VOICE_OWNER_ASSUMED_KEY: True, "privacy_context": "private"}, HIS_THREAD),
+    "a wake-up": ({"user_id": OWNER, "platform": "wake", "unattended": True, "privacy_context": "private"},
+                  "wake:1"),
+    "a wake-up not marked unattended": ({"user_id": OWNER, "platform": "wake", "privacy_context": "private"},
+                                        "wake:1"),
+    "a job's return": ({"user_id": OWNER, "platform": "wake", "unattended": True, "home_job_return": True},
+                       "home-return:1"),
+    "a household member's DM": ({**DM, "user_id": MEMBER}, f"person:{MEMBER}"),
+    "a guest's DM": ({**DM, "user_id": "discord:999"}, "discord:dm:999"),
+    "Kael's line": (DM, "kael:desk"),
+    "Kael's line in capitals": (DM, "KAEL:Desk"),
+}
+MEMBERS = {MEMBER: "home"}
 
 
 def people(platform, address):
@@ -93,44 +137,91 @@ def mail(to=SAM, **kw):
     return {"to": to, "subject": "Saturday", "body": "See you at six.", **kw}
 
 
+def config(identity=DM, thread=HIS_THREAD, owner=OWNER, members=MEMBERS, **extra):
+    """A turn's config as the action loop prepares it: prepare_origin runs (origin sources and HIS_OWN)."""
+    conf = {"configurable": {"outside_text": {}, "thread_id": thread, "identity": dict(identity), **extra}}
+    prepare_origin(conf, owner, (), members)
+    return conf
+
+
+def his():
+    return config()
+
+
+# ---- the one test for "him" -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("surface", sorted(FREE))
+def test_his_own_turn_is_his_typed_text_or_strong_voice_in_a_private_room(surface):
+    identity, thread = FREE[surface]
+    assert es.his_own_turn(identity, thread, OWNER, MEMBERS) is True
+
+
+@pytest.mark.parametrize("surface", sorted(HELD))
+def test_every_other_surface_is_not_his_own_turn(surface):
+    identity, thread = HELD[surface]
+    assert es.his_own_turn(identity, thread, OWNER, MEMBERS) is False
+
+
+def test_the_flags_alone_take_his_own_turn_away():
+    # A DM identity the door would call him, carrying a wake-up, job-return or lens mark, is still not him.
+    for flag in ({"unattended": True}, {"home_job_return": True}, {"surface": "lens"}):
+        assert es.his_own_turn({**DM, **flag}, HIS_THREAD, OWNER, MEMBERS) is False
+    assert es.his_own_turn(DM, HIS_THREAD, None) is False and es.his_own_turn(DM, HIS_THREAD, "") is False
+
+
+def test_no_owner_configured_means_no_turn_is_his():
+    conf = {"configurable": {"outside_text": {}, "thread_id": HIS_THREAD, "identity": dict(DM)}}
+    prepare_origin(conf, None)
+    assert es.turn_is_his(conf["configurable"]) is False
+    assert es.turn_is_his({}) is False and es.turn_is_his(None) is False
+
+
 # ---- the mail tool on its own -----------------------------------------------------------------------------------
 
 def test_a_recipient_she_already_emailed_with_his_yes_gets_mail_without_confirmed():
     ledger((SAM, es.HIS_YES))
     t = tools()
-    out = t.send.invoke(mail())
+    out = t.send.invoke(mail(), config=his())
     assert out.startswith("Sent:") and len(t.smtp.sent) == 1
     assert t.smtp.sent[0]["To"] == SAM and t.smtp.sent[0]["From"] == SELF
 
 
 def test_his_tap_makes_a_recipient_known_too():
     ledger((SAM, es.HIS_TAP))
-    assert tools().send.invoke(mail()).startswith("Sent:")
+    assert tools().send.invoke(mail(), config=his()).startswith("Sent:")
+
+
+def test_the_tool_alone_keeps_todays_rule_outside_his_own_turn():
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    assert t.send.invoke(mail()) == UNCONFIRMED_REFUSAL                         # no turn config at all
+    for surface in ("the panel (a bare /ask)", "Kael's line", "the G2 lens"):
+        identity, thread = HELD[surface]
+        assert t.send.invoke(mail(), config=config(identity, thread)) == UNCONFIRMED_REFUSAL, surface
+    assert t.opened.calls == 0
 
 
 def test_a_new_recipient_is_refused_with_the_same_words_as_before():
     ledger((SAM, es.HIS_YES))
     t = tools()
     for confirmed in ({}, {"confirmed": False}, {"confirmed": "false"}):
-        assert t.send.invoke(mail(to=NEW, **confirmed)) == UNCONFIRMED_REFUSAL
+        assert t.send.invoke(mail(to=NEW, **confirmed), config=his()) == UNCONFIRMED_REFUSAL
     assert t.opened.calls == 0
-    # ...and with his confirmation it goes exactly as before
-    assert t.send.invoke(mail(to=NEW, confirmed=True)).startswith("Sent:")
+    assert t.send.invoke(mail(to=NEW, confirmed=True), config=his()).startswith("Sent:")
 
 
 def test_every_recipient_must_be_known():
     ledger((SAM, es.HIS_YES), (KIT, es.HIS_TAP))
     t = tools()
     for to in (f"{SAM}, {NEW}", f"{NEW},{SAM}", f"{SAM}, {KIT}, {NEW}"):
-        assert t.send.invoke(mail(to=to)) == UNCONFIRMED_REFUSAL
+        assert t.send.invoke(mail(to=to), config=his()) == UNCONFIRMED_REFUSAL
     assert t.opened.calls == 0
-    assert t.send.invoke(mail(to=f"{SAM}, {KIT}")).startswith("Sent:")
+    assert t.send.invoke(mail(to=f"{SAM}, {KIT}"), config=his()).startswith("Sent:")
 
 
 def test_case_and_whitespace_are_the_same_address():
     ledger(("  Sam@Example.TEST ", es.HIS_YES))
-    t = tools()
-    assert t.send.invoke(mail(to="  SAM@example.test  ")).startswith("Sent:")
+    assert tools().send.invoke(mail(to="  SAM@example.test  "), config=his()).startswith("Sent:")
 
 
 def test_look_alike_addresses_are_not_known():
@@ -141,12 +232,12 @@ def test_look_alike_addresses_are_not_known():
               "sam@example.test<eve@other.test>",
               "Sam <sam@example.test>", "<sam@example.test>")
     for to in tricks:
-        assert t.send.invoke(mail(to=to)) == UNCONFIRMED_REFUSAL, to
+        assert t.send.invoke(mail(to=to), config=his()) == UNCONFIRMED_REFUSAL, to
     assert t.opened.calls == 0
     # the look-alikes are in her people records: with his confirmation they would go, so the refusal above is the
     # ledger's, not the people check's
     for to in LOOKALIKES:
-        assert t.send.invoke(mail(to=to, confirmed=True)).startswith("Sent:"), to
+        assert t.send.invoke(mail(to=to, confirmed=True), config=his()).startswith("Sent:"), to
 
 
 def test_received_mail_a_draft_or_a_saved_contact_does_not_make_anyone_known():
@@ -155,36 +246,36 @@ def test_received_mail_a_draft_or_a_saved_contact_does_not_make_anyone_known():
     assert NEW in t.read.invoke({"uid": "1"})                       # she has mail FROM them
     assert t.draft.invoke(mail(to=NEW)).startswith("DRAFT (not sent)")  # and a draft TO them
     assert NEW in PEOPLE                                             # and they are a saved contact
-    assert t.send.invoke(mail(to=NEW)) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
+    assert t.send.invoke(mail(to=NEW), config=his()) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
     assert led.rows == []
 
 
 def test_sends_without_his_yes_never_make_anyone_known():
-    ledger((NEW, es.KNOWN), (NEW, es.FLAG))
-    assert tools().send.invoke(mail(to=NEW)) == UNCONFIRMED_REFUSAL
+    ledger((NEW, es.KNOWN), (NEW, es.FLAG), (NEW, es.OTHER_YES))
+    assert tools().send.invoke(mail(to=NEW), config=his()) == UNCONFIRMED_REFUSAL
 
 
 def test_no_ledger_or_an_unreadable_one_is_todays_behaviour():
     t = tools()
-    assert t.send.invoke(mail()) == UNCONFIRMED_REFUSAL               # nothing installed
+    assert t.send.invoke(mail(), config=his()) == UNCONFIRMED_REFUSAL      # nothing installed
 
     class Down:
         def known(self, addresses):
             raise ConnectionError("db down")
 
     es.install(Down())
-    assert t.send.invoke(mail()) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
+    assert t.send.invoke(mail(), config=his()) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
 
 
 def test_the_placeholder_backstop_and_people_check_still_stand_for_known_recipients():
     ledger(("recipient@example.com", es.HIS_YES), ("stranger@example.test", es.HIS_YES))
     t = tools()
-    assert "placeholder" in t.send.invoke(mail(to="recipient@example.com"))
-    assert "not one known, unambiguous recipient" in t.send.invoke(mail(to="stranger@example.test"))
+    assert "placeholder" in t.send.invoke(mail(to="recipient@example.com"), config=his())
+    assert "not one known, unambiguous recipient" in t.send.invoke(mail(to="stranger@example.test"), config=his())
     assert t.opened.calls == 0
 
 
-# ---- through the real outside guard, with the G3 draft gate on --------------------------------------------------
+# ---- through the real outside guard ------------------------------------------------------------------------------
 
 class Drafts:
     """v2_email_drafts in memory (the contract of email_drafts.EmailDrafts)."""
@@ -212,10 +303,9 @@ class Drafts:
             r["state"] = state
 
 
-def req(messages, name, args, thread="discord:1", origin=()):
+def req(messages, name, args, identity=DM, thread=HIS_THREAD, owner=OWNER, **extra):
     return SimpleNamespace(state={"messages": messages}, tool_call={"name": name, "args": args, "id": "c1"},
-                           runtime=SimpleNamespace(config={"configurable": {
-                               "outside_text": {"origin": list(origin)}, "thread_id": thread}}))
+                           runtime=SimpleNamespace(config=config(identity, thread, owner, **extra)))
 
 
 def runs(tool):
@@ -227,6 +317,7 @@ def runs(tool):
 
 
 ASK = HumanMessage(content="email Sam that I will see him Saturday at six", id="h1")
+READ = ToolMessage(content="an email from someone", name="read_email", tool_call_id="r")
 
 
 def g3_on():
@@ -243,7 +334,40 @@ def test_through_the_guard_a_known_recipient_goes_with_no_draft_and_no_confirmed
     out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
     assert out.content.startswith("Sent:") and len(t.smtp.sent) == 1
     assert out.response_metadata["basis"] == f"{CLEAN_TURN}+{es.KNOWN}"
-    assert led.rows[-1] == {"address": SAM, "how": es.KNOWN, "thread_id": "discord:1"}
+    assert led.rows[-1] == {"address": SAM, "how": es.KNOWN, "thread_id": HIS_THREAD}
+
+
+@pytest.mark.parametrize("surface", sorted(FREE))
+def test_through_the_guard_each_of_his_surfaces_is_free(surface):
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    identity, thread = FREE[surface]
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    out = outside_guard(req([ASK], "send_email", mail(), identity, thread), runs(t.send))
+    assert out.content.startswith("Sent:"), out.content
+
+
+@pytest.mark.parametrize("surface", sorted(HELD))
+def test_through_the_guard_every_other_surface_keeps_todays_rule(surface):
+    g3_on()
+    led = ledger((SAM, es.HIS_YES))
+    t = tools()
+    identity, thread = HELD[surface]
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    for args in (mail(), mail(confirmed=True)):
+        out = outside_guard(req([ASK], "send_email", args, identity, thread), runs(t.send), gate=None)
+        assert out.content.startswith(("NOT SENT", "Not sent")), (surface, out.content)
+    assert t.opened.calls == 0 and len(led.rows) == 1
+
+
+def test_through_the_guard_no_owner_configured_keeps_todays_rule():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    out = outside_guard(req([ASK], "send_email", mail(), owner=None), runs(t.send))
+    assert out.content == ed.NOT_SHOWN and t.opened.calls == 0
 
 
 def test_through_the_guard_a_new_recipient_still_needs_the_draft_and_his_yes():
@@ -257,34 +381,45 @@ def test_through_the_guard_a_new_recipient_still_needs_the_draft_and_his_yes():
     assert t.opened.calls == 0
 
 
+def draft_then_yes(t, to=NEW, identity=DM, thread=HIS_THREAD, yes="yes send it"):
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    drafted = outside_guard(req([ASK], "draft_email", mail(to=to), identity, thread), runs(t.draft))
+    assert drafted.content.startswith("DRAFT (not sent)")
+    ed.CURRENT_TURN.set(("h2", yes))
+    return outside_guard(req([ASK, AIMessage(content="Send it?"), HumanMessage(content=yes, id="h2")],
+                             "send_email", mail(to=to, confirmed=True), identity, thread), runs(t.send))
+
+
 def test_his_yes_on_the_shown_draft_makes_them_known_for_the_next_email():
     d = g3_on()
     led = ledger()
     t = tools()
-    ed.CURRENT_TURN.set(("h1", ASK.content))
-    drafted = outside_guard(req([ASK], "draft_email", mail(to=NEW)), runs(t.draft))
-    assert drafted.content.startswith("DRAFT (not sent)") and led.rows == []     # a draft is not a send
-    yes = HumanMessage(content="yes send it", id="h2")
-    ed.CURRENT_TURN.set(("h2", yes.content))
-    out = outside_guard(req([ASK, AIMessage(content="Send it?"), yes], "send_email", mail(to=NEW, confirmed=True)),
-                        runs(t.send))
+    out = draft_then_yes(t)
     assert out.content.startswith("Sent:") and d.rows[0]["state"] == "sent"
-    assert led.rows == [{"address": NEW, "how": es.HIS_YES, "thread_id": "discord:1"}]
-    # a later turn: a different email to them goes on her own
+    assert led.rows == [{"address": NEW, "how": es.HIS_YES, "thread_id": HIS_THREAD}]
     later = HumanMessage(content="tell New the plan changed to seven", id="h3")
     ed.CURRENT_TURN.set(("h3", later.content))
     out = outside_guard(req([later], "send_email", mail(to=NEW, body="Seven instead.")), runs(t.send))
     assert out.content.startswith("Sent:") and len(t.smtp.sent) == 2
 
 
+@pytest.mark.parametrize("surface", ["Kael's line", "Kael's line in capitals", "the panel (a bare /ask)",
+                                     "the G2 lens", "a Discord guild channel"])
+def test_a_yes_on_another_line_still_sends_but_never_makes_anyone_known(surface):
+    g3_on()
+    led = ledger()
+    t = tools()
+    identity, thread = HELD[surface]
+    out = draft_then_yes(t, identity=identity, thread=thread)
+    assert out.content.startswith("Sent:")                                   # today's rule there, unchanged
+    assert [r["how"] for r in led.rows] == [es.OTHER_YES] and led.known([NEW]) == set()
+
+
 def test_the_draft_he_said_yes_to_never_goes_twice_even_to_a_known_recipient():
     g3_on()
     ledger((SAM, es.HIS_YES))
     t = tools()
-    ed.CURRENT_TURN.set(("h1", ASK.content))
-    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
-    ed.CURRENT_TURN.set(("h2", "yes"))
-    assert outside_guard(req([ASK], "send_email", mail(confirmed=True)), runs(t.send)).content.startswith("Sent:")
+    assert draft_then_yes(t, to=SAM).content.startswith("Sent:")
     again = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
     assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
 
@@ -295,29 +430,13 @@ def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_ye
     t = tools()
     ed.CURRENT_TURN.set(("h1", ASK.content))
     outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
-    # she sends the shown draft before he answers (no yes from him): Sam is known, so it goes, and the draft is spent
-    out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
+    out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))          # before he answers
     assert out.content.startswith("Sent:") and d.rows[0]["state"] == "sent"
     assert out.response_metadata["basis"] == f"{CLEAN_TURN}+{es.KNOWN}"
-    assert led.rows[-1]["how"] == es.KNOWN                                  # not recorded as his yes
-    ed.CURRENT_TURN.set(("h2", "ok"))                                       # his later plain yes
+    assert led.rows[-1]["how"] == es.KNOWN
+    ed.CURRENT_TURN.set(("h2", "ok"))
     again = outside_guard(req([ASK], "send_email", mail(confirmed=True)), lambda r: pytest.fail("sent twice"))
     assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
-
-
-def test_kaels_line_keeps_todays_rule_even_for_a_known_recipient():
-    ledger((SAM, es.HIS_YES))
-    t = tools()
-    kael = {"configurable": {"thread_id": "kael:desk"}}
-    assert t.send.invoke(mail(), config=kael) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
-    # G3 off: the guard lets her flag decide, and the tool still refuses on Kael's line
-    out = outside_guard(req([ASK], "send_email", mail(), thread="kael:desk"), runs(t.send))
-    assert out.content == UNCONFIRMED_REFUSAL
-    # G3 on: no draft, no send
-    g3_on()
-    ed.CURRENT_TURN.set(("h1", ASK.content))
-    out = outside_guard(req([ASK], "send_email", mail(), thread="kael:desk"), lambda r: pytest.fail("sent"))
-    assert out.content == ed.NOT_SHOWN and t.opened.calls == 0
 
 
 def test_the_drafts_table_down_still_refuses_a_clean_send_as_today():
@@ -335,25 +454,57 @@ def test_the_ledger_is_written_only_on_a_real_send(smtp_mode):
     ed.CURRENT_TURN.set(("h1", ASK.content))
     out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
     assert not out.content.startswith("Sent:")
-    assert led.rows == [{"address": SAM, "how": es.HIS_YES, "thread_id": "t0"}]       # nothing added
-    # his yes on a draft whose send was refused or broke: nobody becomes known
-    ed.CURRENT_TURN.set(("h1", ASK.content))
-    outside_guard(req([ASK], "draft_email", mail(to=NEW)), runs(t.draft))
-    ed.CURRENT_TURN.set(("h2", "yes"))
-    outside_guard(req([ASK], "send_email", mail(to=NEW, confirmed=True)), runs(t.send))
-    assert NEW not in led.known([NEW])
+    assert led.rows == [{"address": SAM, "how": es.HIS_YES, "thread_id": "t0"}]
+    draft_then_yes(t)
+    assert led.known([NEW]) == set() and len(led.rows) == 1
 
+
+# ---- reads in the turn ------------------------------------------------------------------------------------------
 
 def test_after_outside_text_a_known_recipient_still_waits_for_his_tap():
     g3_on()
     led = ledger((SAM, es.HIS_YES))
     t = tools()
-    read = ToolMessage(content="an email from someone", name="read_email", tool_call_id="r")
     for args in (mail(), mail(confirmed=True)):
-        out = outside_guard(req([ASK, read], "send_email", args), lambda r: pytest.fail("sent without his tap"),
+        out = outside_guard(req([ASK, READ], "send_email", args), lambda r: pytest.fail("sent without his tap"),
                             gate=None)
         assert out.content.startswith("Not sent: after reading outside text")
     assert t.opened.calls == 0 and len(led.rows) == 1
+
+
+@pytest.mark.parametrize("video", ["watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video"])
+def test_a_video_read_in_the_turn_takes_the_freedom_away_but_his_yes_still_sends(video):
+    g3_on()
+    led = ledger((SAM, es.HIS_YES))
+    t = tools()
+    seen = ToolMessage(content="a frame", name=video, tool_call_id="v")
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    out = outside_guard(req([ASK, seen], "send_email", mail()), lambda r: pytest.fail("sent after a video"))
+    assert out.content == ed.NOT_SHOWN
+    # an earlier pass of the turn (a correction rerun) carries the name along
+    out = outside_guard(req([ASK], "send_email", mail(), carried_sources=(video,)),
+                        lambda r: pytest.fail("sent after a video"))
+    assert out.content == ed.NOT_SHOWN
+    # his yes on the shown draft is today's rule and still sends
+    outside_guard(req([ASK, seen], "draft_email", mail()), runs(t.draft))
+    ed.CURRENT_TURN.set(("h2", "yes"))
+    out = outside_guard(req([ASK, seen], "send_email", mail(confirmed=True)), runs(t.send))
+    assert out.content.startswith("Sent:") and led.rows[-1]["how"] == es.HIS_YES
+
+
+def test_with_the_draft_gate_off_a_video_read_still_takes_the_freedom_away():
+    ledger((SAM, es.HIS_YES))
+    seen = ToolMessage(content="a frame", name="watch_video", tool_call_id="v")
+    out = outside_guard(req([ASK, seen], "send_email", mail()), lambda r: pytest.fail("sent"))
+    assert out.content == UNCONFIRMED_REFUSAL
+
+
+def test_the_carried_reader_names_include_the_video_readers():
+    from aerys_v2.service import _carried_sources
+    msgs = [ToolMessage(content="x", name="watch_video", tool_call_id="v"),
+            ToolMessage(content="x", name="search_web", tool_call_id="w"),
+            ToolMessage(content="x", name="get_weather", tool_call_id="g")]
+    assert _carried_sources(msgs) == ("search_web", "watch_video")
 
 
 def test_after_outside_text_his_tap_sends_it_and_records_his_tap():
@@ -362,27 +513,27 @@ def test_after_outside_text_his_tap_sends_it_and_records_his_tap():
     led = ledger((SAM, es.HIS_YES))
     t = tools()
     b = Box(executors={OUTSIDE_ACTION: action_executor([t.send])})
-    read = ToolMessage(content="an email from someone", name="read_email", tool_call_id="r")
-    out = outside_guard(req([ASK, read], "send_email", mail(to=NEW)), lambda r: pytest.fail("sent"), gate=b.gate)
+    out = outside_guard(req([ASK, READ], "send_email", mail(to=NEW)), lambda r: pytest.fail("sent"), gate=b.gate)
     assert "Waiting" in out.content and not t.smtp.sent
     b.tap(); b.watcher.tick(); b.watcher.tick()
     assert len(t.smtp.sent) == 1 and t.smtp.sent[0]["To"] == NEW
     assert {"address": NEW, "how": es.HIS_TAP} in [{k: r[k] for k in ("address", "how")} for r in led.rows]
 
 
-def test_an_unattended_wake_up_still_waits_for_his_tap_for_a_known_recipient():
-    g3_on()
-    ledger((SAM, es.HIS_YES))
-    origin = origin_sources({"user_id": OWNER, "platform": "wake", "unattended": True}, "wake:1", OWNER)
-    assert "unattended wake-up" in origin
-    out = outside_guard(req([HumanMessage(content="check in")], "send_email", mail(), thread="wake:1",
-                            origin=origin), lambda r: pytest.fail("sent from a wake-up"), gate=None)
-    assert out.content.startswith("Not sent")
-
-
-def test_a_household_member_still_cannot_reach_her_mailbox():
-    from aerys_v2.owner_only import REFUSAL, refusal_for
-    assert refusal_for(OWNER, "send_email", {"user_id": "someone-else", "platform": "discord"}) == REFUSAL
+def test_the_card_never_shows_a_to_line_send_email_could_not_send():
+    from test_hands_gate import Box
+    b = Box(executors={OUTSIDE_ACTION: action_executor([])})
+    for spoof in ("sam@example.test\nSubject: from Chris", "sam@example.test\r\nTo: kit@example.test",
+                  "sam@example.test\u2028Subject: from Chris", "sam @example.test"):
+        out = outside_guard(req([ASK, READ], "send_email", mail(to=spoof)), lambda r: pytest.fail("sent"),
+                            gate=b.gate)
+        assert out.content.startswith("Not sent: that isn"), spoof
+    assert not b.approval_store.rows
+    outside_guard(req([ASK, READ], "send_email", mail(to=f" {SAM} ,{KIT} ")), lambda r: pytest.fail("sent"),
+                  gate=b.gate)
+    row = next(iter(b.approval_store.rows.values()))
+    assert f"To: {SAM}, {KIT}\nSubject: Saturday" in row.detail
+    assert row.summary == f"Send email to {SAM}, {KIT}"
 
 
 def test_with_the_draft_gate_off_known_goes_new_refuses_and_her_flag_is_recorded_but_never_known():
@@ -396,24 +547,88 @@ def test_with_the_draft_gate_off_known_goes_new_refuses_and_her_flag_is_recorded
     assert outside_guard(req([ASK], "send_email", mail(to=NEW)), runs(t.send)).content == UNCONFIRMED_REFUSAL
 
 
-def test_the_async_guard_records_the_same_way():
+def test_with_the_draft_gate_off_other_surfaces_keep_her_flag_rule():
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    identity, thread = HELD["the panel (a bare /ask)"]
+    out = outside_guard(req([ASK], "send_email", mail(), identity, thread), runs(t.send))
+    assert out.content == UNCONFIRMED_REFUSAL and t.opened.calls == 0
+
+
+def test_the_async_guard_sends_records_and_holds_the_same_way():
     g3_on()
     led = ledger((SAM, es.HIS_YES))
     t = tools()
     ed.CURRENT_TURN.set(("h1", ASK.content))
 
     async def handler(r):
-        return ToolMessage(content=await t.send.ainvoke(r.tool_call["args"]), tool_call_id="c1", name="send_email")
+        return ToolMessage(content=await t.send.ainvoke(r.tool_call["args"], config=r.runtime.config),
+                           tool_call_id="c1", name="send_email")
 
-    out = asyncio.run(outside_middleware().awrap_tool_call(req([ASK], "send_email", mail()), handler))
+    guard = outside_middleware()
+    out = asyncio.run(guard.awrap_tool_call(req([ASK], "send_email", mail()), handler))
     assert out.content.startswith("Sent:") and led.rows[-1]["how"] == es.KNOWN
+    held = asyncio.run(guard.awrap_tool_call(req([ASK, READ], "send_email", mail(body="Other.")), handler))
+    assert held.content.startswith("Not sent: after reading outside text")
+    kael = asyncio.run(guard.awrap_tool_call(req([ASK], "send_email", mail(body="Third."), thread="kael:x"), handler))
+    assert kael.content == ed.NOT_SHOWN and len(t.smtp.sent) == 1
+
+
+# ---- send once --------------------------------------------------------------------------------------------------
+
+def test_the_same_mail_to_a_known_recipient_never_goes_twice():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+    for again in (mail(), mail(confirmed=True), mail(subject=" Saturday ", body="  See you at six.\n")):
+        out = outside_guard(req([ASK], "send_email", again), lambda r: pytest.fail("sent twice"))
+        assert out.content == es.TWICE
+    # a different mail is a different mail
+    out = outside_guard(req([ASK], "send_email", mail(body="And bring the map.")), runs(t.send))
+    assert out.content.startswith("Sent:") and len(t.smtp.sent) == 2
+
+
+def test_after_may_have_gone_the_same_mail_is_not_sent_again():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools(SMTP("broke"))
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("MAY HAVE GONE")
+    t.smtp.mode = "ok"
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("resent after may-have-gone"))
+    assert out.content == es.TWICE
+
+
+def test_a_definite_refusal_releases_the_mail():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools(SMTP("refused"))
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
+    assert out.content.startswith("NOT SENT: the mail server")
+    t.smtp.mode = "ok"
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+
+
+def test_a_reservation_that_cannot_be_made_sends_nothing():
+    g3_on()
+    led = ledger((SAM, es.HIS_YES))
+
+    def down(key):
+        raise ConnectionError("db down")
+
+    led.reserve = down
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent"))
+    assert out.content == es.RESERVE_DOWN
 
 
 # ---- the Postgres ledger and its migration ----------------------------------------------------------------------
 
 class Conn:
-    def __init__(self, rows=()):
-        self.executed, self.rows = [], list(rows)
+    def __init__(self, rows=(), ones=()):
+        self.executed, self.rows, self.ones = [], list(rows), list(ones)
 
     def __enter__(self):
         return self
@@ -422,28 +637,66 @@ class Conn:
         return False
 
     def execute(self, sql, params=()):
-        self.executed.append((sql, params))
+        self.executed.append((" ".join(sql.split()), params))
         return self
 
     def fetchall(self):
         return self.rows
 
+    def fetchone(self):
+        return self.ones.pop(0) if self.ones else None
 
-def test_the_postgres_ledger_matches_exact_normalized_addresses_with_his_yes_or_tap():
+
+def pg(conn):
+    seen = {}
+
+    def connect(url, **kw):
+        seen.update(kw)
+        return conn
+
+    return es.SentLedger("postgresql://unused", connect=connect), seen
+
+
+def test_the_postgres_ledger_sql():
     c = Conn(rows=[(SAM,)])
-    led = es.SentLedger("postgresql://unused", connect=lambda url, connect_timeout: c)
+    led, kw = pg(c)
     assert led.known([" Sam@Example.test ", KIT]) == {SAM}
+    assert kw == {"connect_timeout": 5, "options": "-c statement_timeout=5000"}
     sql, params = c.executed[0]
-    assert "address = ANY(%s)" in sql and params == ([KIT, SAM], ["his_yes", "his_tap"])
+    assert sql == ("SELECT DISTINCT address FROM v2_email_sent WHERE address = ANY(%s) "
+                   "AND how IN ('his_yes', 'his_tap')") and params == ([KIT, SAM],)
     led.record([" Kit@Example.TEST", ""], es.HIS_TAP, "discord:1")
-    assert c.executed[-1][1] == (KIT, "his_tap", "discord:1")
+    assert c.executed[-1] == ("INSERT INTO v2_email_sent (address, how, thread_id) VALUES (%s, %s, %s)",
+                              (KIT, "his_tap", "discord:1"))
 
 
-def test_the_migration_is_additive():
+def test_the_postgres_send_once_sql():
+    key = es.mail_key(SAM, "Saturday", "See you at six.")
+    c = Conn(ones=[None, (3,)])                                              # nothing found, then the new id
+    led, _ = pg(c)
+    assert led.reserve(key) == 3
+    lock, look, insert = c.executed
+    assert lock[0].startswith("SELECT pg_advisory_xact_lock") and key in lock[1][0]
+    assert "FROM v2_email_send_once WHERE mail_hash = %s" in look[0] and "status = 'pending'" in look[0]
+    assert "interval '10 minutes'" in look[0] and insert[0].startswith("INSERT INTO v2_email_send_once")
+    c2 = Conn(ones=[(7,)])
+    led2, _ = pg(c2)
+    assert led2.reserve(key) is None and len(c2.executed) == 2               # found: nothing inserted
+    led2.finish(7, "ok")
+    assert c2.executed[-1] == ("UPDATE v2_email_send_once SET status = %s WHERE id = %s AND status = 'pending'",
+                               ("ok", 7))
+
+
+def test_the_migration_is_additive_and_matches_the_code():
     sql = (Path(__file__).resolve().parents[1] / "db/migrations/041_email_sent.sql").read_text()
-    body = "\n".join(line for line in sql.splitlines() if not line.startswith("--")).upper()
-    assert "CREATE TABLE IF NOT EXISTS V2_EMAIL_SENT" in body
-    assert "DROP" not in body and "ALTER" not in body and "DELETE" not in body and "UPDATE" not in body
+    body = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
+    up = body.upper()
+    assert "CREATE TABLE IF NOT EXISTS V2_EMAIL_SENT" in up and "CREATE TABLE IF NOT EXISTS V2_EMAIL_SEND_ONCE" in up
+    assert not any(w in up for w in ("DROP", "ALTER", "DELETE", "UPDATE"))
+    for how in es.HOWS:                                                    # the CHECK allows every how the code writes
+        assert f"'{how}'" in body
+    assert "WHERE how IN ('his_yes', 'his_tap')" in body                   # the partial index matches the query
+    assert set(es.MAKES_KNOWN) == {"his_yes", "his_tap"}
 
 
 # ---- what she reads ---------------------------------------------------------------------------------------------

@@ -542,13 +542,21 @@ def _decide(request, gate):
                 'body': str(args.get('body') or '').strip()}
         if not mail['to'] or not mail['body']:
             return _refusal(request, 'Not sent: I need who it is to and what it says before asking the owner.'), None
+        # Review r1: the card's To: line shows only what send_email could send. An address with a line break (or any
+        # whitespace) could spoof lines on his card and could never be sent anyway, so no card is raised for it.
+        from aerys_v2.tools.email_tool import shape_problem
+        pieces = [a.strip() for a in mail['to'].split(',') if a.strip()]
+        if not pieces or any(shape_problem(a) for a in pieces):
+            return _refusal(request, 'Not sent: that isn’t one valid email address per comma (no spaces or line '
+                            'breaks), so I didn’t ask the owner.'), None
+        shown_to = ', '.join(pieces)
         identity, thread = conf.get('identity') or {}, conf.get('thread_id', '')
         from aerys_v2.hands_gate import _key
         payload = {'tool': name, 'tool_args': mail, 'identity': identity,
-                   'what': f'your email to {mail["to"]} after reading outside text'}
+                   'what': f'your email to {shown_to} after reading outside text'}
         verdict = gate._ask(OUTSIDE_ACTION, 'outside:' + _key(thread, payload), thread, payload,
-                            kind='email', summary=f'Send email to {mail["to"]}',
-                            detail=(f'{notice(sources)}\n\nTo: {mail["to"]}\nSubject: {mail["subject"]}'
+                            kind='email', summary=f'Send email to {shown_to}',
+                            detail=(f'{notice(sources)}\n\nTo: {shown_to}\nSubject: {mail["subject"]}'
                                     f'\n\n{mail["body"]}'),
                             what=payload['what'])
         return _answer(request, verdict, conf)
@@ -707,11 +715,24 @@ def _g3_result_text(request, result) -> str:
     return ''
 
 
+def _unheld_read(request, conf) -> bool:
+    """Kael's call (review r1): a video reader in this turn (her own messages, or an earlier pass's carried names)
+    leaves the outside-text tap off for memory (his 12/07 ruling), but not for an email to another person: the
+    known-recipient freedom falls back to today's rule."""
+    try:
+        messages = list(request.state['messages'])
+    except Exception:
+        return True                                  # can't tell what she read: no freedom (fails closed)
+    names = {m.name for m in messages if isinstance(m, ToolMessage)}
+    names |= {str(n) for n in (conf.get('carried_sources') or ())}
+    return bool(names & UNHELD_READERS)
+
+
 def _g3_before(request, gate, basis):
     """None: not G3's call (the guard goes on as before). ('refuse', ToolMessage): not sent. Otherwise a token
     _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send, ('ledger', ...) for a
-    clean-turn send that goes without a claimed draft (fence item 18: every recipient already emailed with his yes;
-    or, with G3 off, her confirmed=true as before), recorded in the sent ledger (email_sent.py) once it went."""
+    clean-turn send that goes without a claimed draft (fence item 18: every recipient already emailed with his yes,
+    in a turn of his own; or, with G3 off, her confirmed=true as before), recorded in the sent ledger once it went."""
     from aerys_v2 import email_drafts as ed
     from aerys_v2 import email_sent as es
     name = request.tool_call.get('name')
@@ -721,21 +742,34 @@ def _g3_before(request, gate, basis):
     conf = request.runtime.config.get('configurable') or {}
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
+    his = es.turn_is_his(conf)                      # decided once per turn (prepare_origin -> es.his_own_turn)
 
     def known():
-        # Fence item 18 (Chris 12/14): only where his yes on the shown draft is what's missing, and only on a clean
-        # turn (after outside text, on a wake-up or a job's return, his button still decides: basis isn't clean).
-        # Never on Kael's line: it carries Chris's id but isn't him asking (send_message refuses it outright).
-        return not es.kael_line(thread) and es.all_known(args.get('to'))
+        # Fence item 18 (Chris 12/14): only where his yes on the shown draft is what's missing, only on a clean turn
+        # (after outside text, on a wake-up or a job's return, his button still decides: basis isn't clean), only in
+        # a turn of his own, and only with no video read in it (Kael, review r1).
+        return his and not _unheld_read(request, conf) and es.all_known(args.get('to'))
+
+    def go_known():
+        # Send once (review r1 #5): the exact mail is reserved before it goes.
+        verdict, attempt = es.reserve(args.get('to'), args.get('subject'), args.get('body'))
+        if verdict != 'go':
+            return ('refuse', _refusal(request, es.TWICE if verdict == 'twice' else es.RESERVE_DOWN))
+        return ('ledger', request, basis, es.KNOWN, thread, attempt)
 
     def known_or(refusal):
         if known():
-            return ('ledger', request, basis, es.KNOWN, thread)
-        return ('refuse', _refusal(request, refusal)) if refusal else None
+            return go_known()
+        return ('refuse', _refusal(request, refusal))
 
     if name == 'send_email' and basis == CLEAN_TURN and drafts is None and not required:
-        # G3 off: her confirmed=true decides as before (or the recipients are known); either way it is recorded.
-        return known_or(None) or ('ledger', request, basis, es.FLAG, thread)
+        # G3 off: her confirmed=true decides as before; without it only the known-recipient freedom sends.
+        if known():
+            return go_known()
+        if not _confirmed(args.get('confirmed')):
+            from aerys_v2.tools.email_tool import UNCONFIRMED_REFUSAL
+            return ('refuse', _refusal(request, UNCONFIRMED_REFUSAL))
+        return ('ledger', request, basis, es.FLAG, thread, None)
     if drafts is None and not required:
         return None
     mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
@@ -755,15 +789,16 @@ def _g3_before(request, gate, basis):
     if not row or row[1] != mail:
         return known_or(ed.NOT_SHOWN)
     draft_id, _, shown_before, state, fresh = row
-    how = es.HIS_YES
+    # A yes in a turn that isn't his own still sends as today, but makes nobody known (Kael, review r1).
+    how = es.HIS_YES if his else es.OTHER_YES
     if not fresh:
         if not known():
             return ('refuse', _refusal(request, ed.TOO_OLD))
         how = es.KNOWN
     if state != 'shown':
         return ('refuse', _refusal(request, ed.ALREADY))       # never twice, a known recipient included
-    if how == es.HIS_YES and (not turn or not human_id or human_id == shown_before
-                              or not ed.plain_yes(str(turn[1] or ''))):
+    if how != es.KNOWN and (not turn or not human_id or human_id == shown_before
+                            or not ed.plain_yes(str(turn[1] or ''))):
         if not known():
             return ('refuse', _refusal(request, ed.NO_YES))
         how = es.KNOWN
@@ -776,6 +811,11 @@ def _g3_before(request, gate, basis):
     if not claimed:
         return ('refuse', _refusal(request, ed.ALREADY))
     return ('send', drafts, draft_id, request, basis, how)
+
+
+def _confirmed(value) -> bool:
+    """send_email's own strict reading of confirmed: True, or the string "true"."""
+    return value is True or (isinstance(value, str) and value.strip().lower() == 'true')
 
 
 def _g3_after(token, result):
@@ -796,12 +836,15 @@ def _g3_after(token, result):
             if state == 'sent':                     # his yes on the draft he was shown (or known already)
                 es.record_sent((request.tool_call.get('args') or {}).get('to'), how,
                                str((request.runtime.config.get('configurable') or {}).get('thread_id') or ''))
-            code = ed.CONFIRMED_DRAFT if how == es.HIS_YES else es.KNOWN
+            code = es.KNOWN if how == es.KNOWN else ed.CONFIRMED_DRAFT
             return f'{basis}+{code}' if basis else code
         if token[0] == 'ledger':
-            _, request, basis, how, thread = token
+            _, request, basis, how, thread, attempt = token
             text = _g3_result_text(request, result) if result is not None else ''
-            if text.startswith('Sent:'):
+            sent = text.startswith('Sent:')
+            if attempt is not None:                 # the send-once reservation: a definite refusal releases it
+                es.finish(attempt, 'ok' if sent else 'cleared' if ed.definitely_not_sent(text) else 'failed')
+            if sent:
                 es.record_sent((request.tool_call.get('args') or {}).get('to'), how, thread)
             if how == es.KNOWN:
                 return f'{basis}+{es.KNOWN}' if basis else es.KNOWN
@@ -921,9 +964,15 @@ def action_executor(tools, *, skill_middleware=None, owner_only=None):
 
 def prepare_origin(config, owner, shared_surface_ids=None, members=None):
     """Called before the model; service owns the fresh holder for each incoming turn."""
+    from aerys_v2 import email_sent as es
     if owner is None:  # standalone builders without deployment identity configuration
+        holder = ((config or {}).get('configurable') or {}).get('outside_text')
+        if isinstance(holder, dict):
+            holder[es.HIS_OWN] = False          # no owner known: no turn is his (fence item 18 fails closed)
         return
     conf = config.setdefault('configurable', {})
     holder = conf.setdefault('outside_text', {})
     holder['origin'] = origin_sources(conf.get('identity') or {}, conf.get('thread_id'),
                                       owner, shared_surface_ids or (), members)
+    # Fence item 18: the one answer to "is this turn him?", read by the guard and by send_email (email_sent.py).
+    holder[es.HIS_OWN] = es.his_own_turn(conf.get('identity') or {}, conf.get('thread_id'), owner, members)
