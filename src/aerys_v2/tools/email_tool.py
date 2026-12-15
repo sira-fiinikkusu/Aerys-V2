@@ -58,6 +58,7 @@ from email.header import decode_header, make_header
 from email.message import EmailMessage
 from typing import Any, Callable
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2 import email_sent
@@ -418,7 +419,7 @@ def build_email_tools(
         )
 
     @tool
-    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+    def send_email(to: str, subject: str, body: str, config: RunnableConfig, confirmed: bool = False) -> str:
         """SEND an email from the owner's own address. IRREVERSIBLE — real mail goes out.
 
         HARD RULE — confirmed: only set confirmed=true after the owner has SEEN
@@ -453,7 +454,9 @@ def build_email_tools(
         # Fence item 18 (Chris 12/14): someone she has already emailed with his yes (email_sent.py) needs no
         # confirmed. Every recipient must be known; anything else is a new-recipient send and refuses exactly as
         # before, ahead of any other check. The outside-text tap and the draft gate sit in front of this tool.
-        if not is_confirmed and not email_sent.all_known(to):
+        # Kael's line carries Chris's id but is not Chris asking: it keeps today's rule (email_sent.kael_line).
+        thread = ((config or {}).get("configurable") or {}).get("thread_id")
+        if not is_confirmed and (email_sent.kael_line(thread) or not email_sent.all_known(to)):
             return UNCONFIRMED_REFUSAL
 
         addrs, problem = _validate_recipients(to)

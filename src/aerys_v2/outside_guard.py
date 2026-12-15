@@ -722,10 +722,14 @@ def _g3_before(request, gate, basis):
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
 
-    def known_or(refusal):
+    def known():
         # Fence item 18 (Chris 12/14): only where his yes on the shown draft is what's missing, and only on a clean
         # turn (after outside text, on a wake-up or a job's return, his button still decides: basis isn't clean).
-        if es.all_known(args.get('to')):
+        # Never on Kael's line: it carries Chris's id but isn't him asking (send_message refuses it outright).
+        return not es.kael_line(thread) and es.all_known(args.get('to'))
+
+    def known_or(refusal):
+        if known():
             return ('ledger', request, basis, es.KNOWN, thread)
         return ('refuse', _refusal(request, refusal)) if refusal else None
 
@@ -751,12 +755,19 @@ def _g3_before(request, gate, basis):
     if not row or row[1] != mail:
         return known_or(ed.NOT_SHOWN)
     draft_id, _, shown_before, state, fresh = row
+    how = es.HIS_YES
     if not fresh:
-        return known_or(ed.TOO_OLD)
+        if not known():
+            return ('refuse', _refusal(request, ed.TOO_OLD))
+        how = es.KNOWN
     if state != 'shown':
         return ('refuse', _refusal(request, ed.ALREADY))       # never twice, a known recipient included
-    if not turn or not human_id or human_id == shown_before or not ed.plain_yes(str(turn[1] or '')):
-        return known_or(ed.NO_YES)
+    if how == es.HIS_YES and (not turn or not human_id or human_id == shown_before
+                              or not ed.plain_yes(str(turn[1] or ''))):
+        if not known():
+            return ('refuse', _refusal(request, ed.NO_YES))
+        how = es.KNOWN
+    # A known recipient's mail that IS the shown draft claims it too, so a later yes can't send it a second time.
     try:
         claimed = drafts.claim(draft_id, thread)
     except Exception:
@@ -764,7 +775,7 @@ def _g3_before(request, gate, basis):
         return ('refuse', _refusal(request, ed.DOWN))
     if not claimed:
         return ('refuse', _refusal(request, ed.ALREADY))
-    return ('send', drafts, draft_id, request, basis)
+    return ('send', drafts, draft_id, request, basis, how)
 
 
 def _g3_after(token, result):
@@ -778,14 +789,15 @@ def _g3_after(token, result):
                 drafts.record(thread, mail, human_id)
             return None
         if token[0] == 'send':
-            _, drafts, draft_id, request, basis = token
+            _, drafts, draft_id, request, basis, how = token
             text = _g3_result_text(request, result) if result is not None else ''
             state = 'sent' if text.startswith('Sent:') else 'shown' if ed.definitely_not_sent(text) else 'failed'
             drafts.finish(draft_id, state)
-            if state == 'sent':                     # his yes on the draft he was shown: she has written to them
-                es.record_sent((request.tool_call.get('args') or {}).get('to'), es.HIS_YES,
+            if state == 'sent':                     # his yes on the draft he was shown (or known already)
+                es.record_sent((request.tool_call.get('args') or {}).get('to'), how,
                                str((request.runtime.config.get('configurable') or {}).get('thread_id') or ''))
-            return f'{basis}+{ed.CONFIRMED_DRAFT}' if basis else ed.CONFIRMED_DRAFT
+            code = ed.CONFIRMED_DRAFT if how == es.HIS_YES else es.KNOWN
+            return f'{basis}+{code}' if basis else code
         if token[0] == 'ledger':
             _, request, basis, how, thread = token
             text = _g3_result_text(request, result) if result is not None else ''

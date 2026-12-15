@@ -219,9 +219,10 @@ def req(messages, name, args, thread="discord:1", origin=()):
 
 
 def runs(tool):
-    """The handler: the real tool runs with exactly the call's args."""
+    """The handler: the real tool runs with exactly the call's args and the turn's config."""
     def handler(r):
-        return ToolMessage(content=tool.invoke(r.tool_call["args"]), tool_call_id="c1", name=r.tool_call["name"])
+        return ToolMessage(content=tool.invoke(r.tool_call["args"], config=r.runtime.config), tool_call_id="c1",
+                           name=r.tool_call["name"])
     return handler
 
 
@@ -286,6 +287,37 @@ def test_the_draft_he_said_yes_to_never_goes_twice_even_to_a_known_recipient():
     assert outside_guard(req([ASK], "send_email", mail(confirmed=True)), runs(t.send)).content.startswith("Sent:")
     again = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
     assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
+
+
+def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_yes_cannot_send_it_again():
+    d = g3_on()
+    led = ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    # she sends the shown draft before he answers (no yes from him): Sam is known, so it goes, and the draft is spent
+    out = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
+    assert out.content.startswith("Sent:") and d.rows[0]["state"] == "sent"
+    assert out.response_metadata["basis"] == f"{CLEAN_TURN}+{es.KNOWN}"
+    assert led.rows[-1]["how"] == es.KNOWN                                  # not recorded as his yes
+    ed.CURRENT_TURN.set(("h2", "ok"))                                       # his later plain yes
+    again = outside_guard(req([ASK], "send_email", mail(confirmed=True)), lambda r: pytest.fail("sent twice"))
+    assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
+
+
+def test_kaels_line_keeps_todays_rule_even_for_a_known_recipient():
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    kael = {"configurable": {"thread_id": "kael:desk"}}
+    assert t.send.invoke(mail(), config=kael) == UNCONFIRMED_REFUSAL and t.opened.calls == 0
+    # G3 off: the guard lets her flag decide, and the tool still refuses on Kael's line
+    out = outside_guard(req([ASK], "send_email", mail(), thread="kael:desk"), runs(t.send))
+    assert out.content == UNCONFIRMED_REFUSAL
+    # G3 on: no draft, no send
+    g3_on()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    out = outside_guard(req([ASK], "send_email", mail(), thread="kael:desk"), lambda r: pytest.fail("sent"))
+    assert out.content == ed.NOT_SHOWN and t.opened.calls == 0
 
 
 def test_the_drafts_table_down_still_refuses_a_clean_send_as_today():

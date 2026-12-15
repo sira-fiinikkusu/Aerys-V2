@@ -96,6 +96,12 @@ def current():
     return _store
 
 
+def kael_line(thread_id) -> bool:
+    """Kael's line (a kael: thread) carries Chris's id but is not Chris asking; send_message refuses it outright.
+    It keeps today's rule: every email from there needs the draft and a yes, as before this ruling."""
+    return str(thread_id or "").startswith("kael:")
+
+
 def all_known(to) -> bool:
     """True only when there is at least one recipient and every one of them is already written to with his yes.
     No ledger, or one that can't be read: False (a new-recipient send)."""
