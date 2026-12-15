@@ -73,15 +73,7 @@ NOT_FROM_WAKE = "Not done: not from a wake-up; tell him instead."
 #: #328: what a check tells him when the local fallback model answered and no tool ran (it read nothing).
 COULD_NOT_CHECK = ("I couldn't run this check properly just now: I'm on my backup model and couldn't read "
                    "anything, so I have nothing new. I'll try again at the next run.")
-#: #328: a run's outcome when it would have told him word for word what this check last told him.
-SAME_AS_LAST = "quiet (the same words as last time)"
-
-
-def _same_words(a, b) -> bool:
-    """Word for word the same, whatever the spacing, case or closing punctuation. Empty is never the same."""
-    def flat(x):
-        return " ".join(str(x or "").lower().split()).rstrip(" .!…")
-    return bool(flat(a)) and flat(a) == flat(b)
+COULD_NOT_CHECK_OUTCOME = "told (could not check: the backup model read nothing)"
 #: What a wake turn's graph never carries, two tools only. save_contact_email decides who she may email
 #: later, which is not a check's to settle (his fence answers on her email reach are their own items), and
 #: keep_listening opens a room's microphone with nobody there to have asked for it.
@@ -1518,8 +1510,8 @@ CONTRACT = (
     "would have been said aloud wait until he's up instead). TIMELY is the same, except that it never waits: "
     "in that nap it goes as a silent text at once. SAFETY gets through everything: said aloud over a meeting "
     "or a nap, and at night a text that buzzes his phone and can wake him.\n"
-    "A TELL that says word for word what this check last told him is not sent (it isn't news): tell him what "
-    "changed, or stay QUIET. SAFETY always goes.\n"
+    "Don't TELL him again what this check already told him unless repeating it is the job (a reminder): say "
+    "what changed, or stay QUIET.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
     "how he hears from you. The one exception is a file from your home machine, if you have send_file_to_chris: "
     "it lands in his Discord DM right away, day or night, and quiet hours don't hold it back, so send one only "
@@ -1725,17 +1717,17 @@ class WakeUps:
         outcome = {"tell": "told", "quiet": "quiet", "end": "ended"}.get(answer.kind) or error or "failed (no answer line)"
         # #328 (12/15). On 12/15 00:00-02:31 her storm check sent him the same weather line six times: the shared plan
         # had run out, the local fallback model answered, it read nothing (no tool ran), and it passed on the last
-        # run's words. Two things follow, neither for a safety tell (that always goes as she wrote it) nor for a run
-        # that changed the house (he always hears that):
-        if answer.kind == "tell" and answer.urgency != "safety" and not did:
-            if result is not None and result.fallback and not result.tools:
-                # nothing was read on the backup model: she says so, in place of old news
-                answer = replace(answer, text=COULD_NOT_CHECK)
-                outcome = "told (could not check: the backup model read nothing)"
+        # run's words as news. So: when the fallback model answered, no tool ran, and this check HAS read things on
+        # earlier runs (a plain reminder never does, and is left alone), its TELL becomes one honest line, said once.
+        # Never for a safety tell (that goes as she wrote it) nor for a run that changed the house. Nothing else is
+        # compared or held back: whether to repeat herself is hers to judge (her contract says so).
+        if (answer.kind == "tell" and answer.urgency != "safety" and not did and result is not None
+                and result.fallback and not result.tools and any(e.get("tools") for e in (w.run_log or []))):
             last = next((e for e in reversed(w.run_log or []) if str(e.get("outcome") or "").startswith("told")), None)
-            if last is not None and _same_words(last.get("summary"), _clip(answer.text, SUMMARY_CHARS)):
-                # word for word what he was last told from this check: not news, so it stays quiet
-                answer, outcome = Answer("quiet", answer.text), SAME_AS_LAST
+            if last is not None and str(last.get("outcome")) == COULD_NOT_CHECK_OUTCOME:
+                answer, outcome = Answer("quiet", COULD_NOT_CHECK), "quiet (still could not check)"
+            else:
+                answer, outcome = replace(answer, text=COULD_NOT_CHECK), COULD_NOT_CHECK_OUTCOME
         if answer.kind == "fail" and did:
             try:                       # a failed run that still changed the house: he hears that much
                 self._owed(w, _house_line(did),
