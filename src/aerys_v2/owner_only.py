@@ -46,13 +46,12 @@ OWNER_ONLY = frozenset({
 # Starts with "Not done: only Chris can" so the one-loop checks count it as a refusal, for a read as
 # well as for a write (service._ONE_LOOP_REFUSED_RE and _ONE_LOOP_READ_REFUSED).
 REFUSAL = ("Not done: only Chris can use this one. It is his alone, even for someone in the "
-           "household. Nothing was read, changed or sent. Say so plainly; do not try another way.")
+           "household. Nothing was read, changed or sent.")
 
 
 # "I'm not sure it's him" is a phrase the one-loop checks already read as a refusal.
 UNSURE = ("Not done: I'm not sure it's him. That voice was not clear enough to tell who spoke, and this "
-          "one is his alone. Nothing was read, changed or sent. Say so plainly and ask him to say it "
-          "again, or to type it; do not try another way.")
+          "one is his alone. Nothing was read, changed or sent. He can say it again, or type it.")
 
 
 def refusal_for(owner_person_id, name: str, identity, *, unsure_voice: bool = False) -> str | None:

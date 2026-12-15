@@ -23,7 +23,7 @@ VAULT_TOOL = "search_vault"
 VAULT_TOOLS = frozenset({"search_vault", "read_vault_note"})
 
 NOT_HERE = ("Not done: his vault isn't open here. It is open only in his direct messages and when he talks to you "
-            "himself. Nothing was read. Say so plainly; do not try another way.")
+            "himself. Nothing was read.")
 
 
 def vault_channels_for(settings) -> frozenset[str]:
