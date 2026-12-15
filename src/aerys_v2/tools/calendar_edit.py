@@ -361,7 +361,8 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             return (f"{WRITE_OK_PREFIX} on the {label} calendar now: {seen.get('summary') or summary}, "
                     f"{say_span(*span)}" + (f", at {loc}" if loc else "") + ". Read back from the calendar.")
         return (f"{NOT_SEEN_PREFIX} Home Assistant took {summary} ({when}) for the {label} calendar, but reading "
-                "the calendar back it isn't showing yet. Say that, and look again before saying it's there.")
+                "the calendar back it isn't showing yet. Say that, and look again before saying it's there; "
+                "don't add it again unless it still isn't there.")
 
     def _change(entity: str, event: str, day: str, title: str, start_text: str, end_text: str,
                 where: str, notes: str) -> str:
@@ -399,14 +400,15 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             titles = sorted({str(ev.get("summary") or "").strip() for ev in rows if ev.get("summary")})[:LISTED_MAX]
             return (f"Not found: nothing called '{name}' on the {label} calendar {where_looked}."
                     + (f" What is there: {'; '.join(titles)}." if titles else "") + " Nothing was changed.")
+        if any(h.get("rrule") or h.get("recurrence_id") for h in hits):
+            # a weekly series shows as several events of one title: said as what it is, not as "which day"
+            return (f"Not done: '{name}' repeats, and a change from here would move every one of them. Nothing "
+                    "was changed. Tell him; he can change that one in his calendar.")
         if len(hits) > 1:
             whens = "; ".join(say_span(*s) for s in (_ev_span(h) for h in hits[:LISTED_MAX]) if s)
             return (f"Not done: {len(hits)} events are called '{name}' {where_looked} ({whens}). Say which day "
                     "and I'll change that one. Nothing was changed.")
         ev = hits[0]
-        if ev.get("rrule") or ev.get("recurrence_id"):
-            return (f"Not done: '{name}' repeats, and a change from here would move every one of them. Nothing "
-                    "was changed. Tell him; he can change that one in his calendar.")
         old = _ev_span(ev)
         uid = str(ev.get("uid") or "")
         if old is None or not uid:

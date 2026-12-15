@@ -228,7 +228,7 @@ def test_accepted_but_not_on_the_calendar_is_never_said_as_done():
 
     house = House(keep_created=False)
     out = make(house).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
-    assert out.startswith("Accepted, not seen yet:") and "isn't showing yet" in out
+    assert out.startswith("Accepted, not seen yet:") and "isn't showing yet" in out and "don't add it again" in out
     assert _one_loop_done_kinds("calendar_edit", {"action": "add"}, out) == frozenset()
 
 
@@ -292,24 +292,26 @@ def test_only_he_writes_on_his_calendar(house, identity):
     assert out.startswith("Not done: only Chris can") and house.calls == []
 
 
-@pytest.mark.parametrize("identity", [
-    {"user_id": OWNER, "platform": "wake", "unattended": True},        # a wake-up
-    {"user_id": OWNER, "platform": "wake", "unattended": True, "home_job_return": True},   # a job's return
-    {"user_id": OWNER, "unattended": True},                            # her own brief
-])
-def test_a_run_he_isnt_in_does_not_write(house, identity):
-    out = make(house).invoke({"action": "add", "title": "X", "start": "2026-12-20"}, config=cfg(identity))
-    assert out.startswith("Not done: I don't write on his calendar from a run he isn't in") and house.calls == []
+def _unattended_configs():
+    """Every turn that starts with nobody there, built by the code that builds it: a wake-up (wake_config), her
+    own turns outside a wake-up (her_turn_for: the brief, the evening heads-up, a welcome home, the climate watch
+    all run wake_config on a thread of their own), and a home job's return (return_identity)."""
+    from aerys_v2.wakeups import return_identity, wake_config
+
+    return [wake_config(7, OWNER), wake_config(0, OWNER, thread="brief:morning", house_key="brief:morning"),
+            cfg(return_identity(OWNER))]
 
 
-def test_the_wake_identity_itself_is_refused(house):
-    from aerys_v2.wakeups import fenced, return_identity, wake_identity
+def test_a_run_he_isnt_in_does_not_write(house):
+    from aerys_v2.wakeups import fenced
 
-    for ident in (wake_identity(OWNER), return_identity(OWNER)):
-        assert make(house).invoke({"action": "add", "title": "X", "start": "2026-12-20"},
-                                  config=cfg(ident)).startswith("Not done:")
+    for config in _unattended_configs():
+        for args in ({"action": "add", "title": "X", "start": "2026-12-20"},
+                     {"action": "change", "event": "X", "start": "2026-12-21"}):
+            out = make(house).invoke(args, config=config)
+            assert out.startswith("Not done: I don't write on his calendar from a run he isn't in"), (config, out)
+    assert house.calls == [] and house.posts == [] and house.ws_sent == []
     assert fenced("calendar_edit", {"action": "add"}) and fenced("calendar_edit", {"action": "change"})
-    assert house.posts == []
 
 
 # --- the outbox and the uncertain outcome ---------------------------------------------------------------------------
@@ -424,6 +426,14 @@ def test_a_change_never_guesses_between_two_and_says_what_is_there(house):
     assert picked.startswith("Done:") and house.ws_sent[0]["uid"] == "uid-2"
     none = t.invoke({"action": "change", "event": "Dentistry", "start": "2026-12-22 10:00"}, config=HIM)
     assert none.startswith("Not found: nothing called 'Dentistry'") and "Haircut" in none and len(house.ws_sent) == 1
+
+
+def test_a_weekly_series_is_said_to_repeat_not_asked_which_day(house):
+    for week in range(3):
+        d = datetime(2026, 12, 15, 18, tzinfo=EASTERN) + timedelta(weeks=week)
+        house.add(CAL, "Choir", d, d + timedelta(hours=1), uid="series-1", recurrence_id=d.strftime("%Y%m%dT%H%M%S"))
+    out = make(house).invoke({"action": "change", "event": "Choir", "start": "2026-12-23 19:00"}, config=HIM)
+    assert out.startswith("Not done: 'Choir' repeats") and house.ws_sent == []
 
 
 def test_a_repeating_event_is_not_changed_from_here(house):
