@@ -529,3 +529,21 @@ def test_video_refusal_follows_the_rule():
     note = "Sam is currently at the Springfield Hilton.\nThe clip shows the hotel lobby."
     assert video_memory.refusal(note) == "a place"
     assert video_memory.refusal(note, his_own=True) is None
+
+
+# 12/15 (final review of the merged batch): the tap after her own reading is gone for memory (item 17), so a place
+# can reach remember straight from a page she read in his turn. After a read, a place is his own only when it is in
+# his words; a place that came from the page keeps the old block.
+def test_after_a_read_a_place_is_kept_only_when_he_said_it(real_writer):
+    from aerys_v2.tools.remember import read_this_turn
+    writer, conn = real_writer
+    identity, thread = HIS_TURNS[sorted(HIS_TURNS)[0]]
+    said = "remember that I am currently in Springfield"
+    with read_this_turn(("read_web_page",)):
+        assert _remember(writer, "Chris is currently in Riverton", identity, thread, said) == LOCATION_REFUSAL
+        assert _inserted(conn) == []                                   # the page's place: nothing stored
+        assert _remember(writer, "I am currently in Springfield", identity, thread, said).startswith("Kept:")
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == "private"
+    # with no read in the turn, a place she words herself in his turn is kept, as before this fix
+    assert _remember(writer, "Chris is currently in Riverton", identity, thread, said).startswith("Kept:")
