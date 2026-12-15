@@ -1,22 +1,24 @@
-"""Shared, conservative location fence for durable memory and turn disclosure."""
+"""Shared location fence for durable memory and turn disclosure.
+
+Chris, 12/14 (item 23 of the limits list): "remove it, this wasnt my call, she is family". His own places may
+become her memories now. What stays fenced: another person's whereabouts (a household member's, a guest's: theirs,
+not his to give away), any place in a turn that is not his own, and who may ASK where he is (rooms/whereabouts,
+untouched here). Every caller says whose turn it is (`his_own`); the default is the old block.
+"""
 import contextvars
 import re
-import time
 from collections.abc import Iterable
 
 # A fresh mutable marker per ask; copied execution contexts share this object,
 # including graph/tool workers. Place strings live only in this request-local marker.
+# Every caller of mark_location_turn sits behind an owner gate, so the places it holds are HIS.
 LOCATION_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
     "aerys_location_turn", default=None)
-LOCATION_REFUSAL = "Nothing was kept: current whereabouts and coordinates cannot be saved."
+LOCATION_REFUSAL = ("Nothing was kept: I keep a place only when it is Chris's own, in his own turn. "
+                    "Where anyone else is or has been is theirs, not mine to keep.")
 
 
-# Only timestamps survive a request; no place data is stored in this process map.
-RECENT_LOCATION_TURNS: dict[str, float] = {}
-LOCATION_LOCK_SECONDS = 24 * 60 * 60
-
-
-def mark_location_turn(values: Iterable[str] = (), *, person_id: str | None = None) -> None:
+def mark_location_turn(values: Iterable[str] = ()) -> None:
     marker = LOCATION_TURN.get()
     if marker is not None:
         marker.add("location")
@@ -26,14 +28,6 @@ def mark_location_turn(values: Iterable[str] = (), *, person_id: str | None = No
                 marker.add("place:" + value)
                 if address_shaped(value):
                     marker.add("street:" + re.sub(r"^\d+\s+", "", value))   # never excused by a date
-    # Call sites pass the identity only after their owner authorization gate.
-    if person_id:
-        RECENT_LOCATION_TURNS[person_id] = time.monotonic()
-
-
-def recent_location_turn(person_id: str) -> bool:
-    at = RECENT_LOCATION_TURNS.get(person_id)
-    return at is not None and time.monotonic() - at < LOCATION_LOCK_SECONDS
 
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
@@ -83,8 +77,66 @@ def address_shaped(text: str | None) -> bool:
     return isinstance(text, str) and bool(_ADDRESS.search(text))
 
 
-def location_memory_blocked(text: str | None) -> bool:
-    """Shape checks always apply; dated trips exempt only place provenance."""
+def location_memory_blocked(text: str | None, *, his_own: bool = False) -> bool:
+    """May this text NOT become a memory because of a place in it?
+
+    his_own=False (any turn that isn't verified as Chris's own, the default): shape checks always apply, and so
+    does place provenance from this turn's marker; a dated trip exempts only the provenance.
+    his_own=True (Chris's own turn, verified by the caller): his places are his to keep, so it is blocked only
+    when the text names someone else as the one located (someone_elses_place)."""
+    if not _place_in(text):
+        return False
+    return someone_elses_place(text) if his_own else True
+
+
+#: Whose place is it? The code can't read who a sentence is about; this is the reading chosen (12/14): in Chris's own
+#: turn a place is his unless the text visibly puts someone else there: a third person who isn't him, a relation of
+#: his, or a Name as the subject ("Sam is staying at...", "Sam's house is on..."). What it can't see: a name in
+#: another role ("dinner with Sam at 12 Oak Street" is kept: his place, Sam with him).
+_OTHER_PRONOUN = re.compile(r"\b(?:she|her|hers|herself|they|them|their|theirs|themselves)\b", re.I)
+_RELATION = re.compile(
+    r"\b(?:wife|husband|spouse|partner|girlfriend|boyfriend|fianc[e\u00e9]e?|mom|mother|mum|dad|father|parents?|"
+    r"sons?|daughters?|kids?|child|children|baby|brothers?|sisters?|siblings?|cousins?|aunts?|uncles?|nephews?|"
+    r"nieces?|grand(?:ma|pa|mother|father|parents?|sons?|daughters?|kids?|children)|in-laws?|friends?|guests?|"
+    r"visitors?|neighbou?rs?|roommates?|housemates?|co-?workers?|colleagues?|boss)\b", re.I)
+_NAMED_SUBJECT = re.compile(
+    r"\b([A-Z][\w-]*)(?:['\u2019]s\b|\s+(?:is|was|are|were|will|would|has|had|lives|lived|stays|stayed|staying|"
+    r"went|goes|visited|visits|arrived|arrives|moved|moves|got|gets|left|leaves|flew|drove|checked)\b)")
+#: Capitalized words that are never someone else: him, her (Aerys), and the usual sentence starters and dates.
+_NOT_SOMEONE = frozenset(
+    ("Chris Aerys I We You He It This That These Those There Here The A An And But So Then Now Today Tonight "
+     "Yesterday Tomorrow Also After Before Later Afterward Afterwards Currently Right Home What Where When Who Which "
+     "My His Our Your Monday Tuesday Wednesday Thursday Friday Saturday Sunday January February March April May June "
+     "July August September October November December").split())
+
+
+def someone_elses_place(text: str | None) -> bool:
+    """True when the text visibly puts someone other than Chris at the place (see the reading above)."""
+    if not isinstance(text, str):
+        return False
+    if _OTHER_PRONOUN.search(text) or _RELATION.search(text):
+        return True
+    return any(m.group(1) not in _NOT_SOMEONE for m in _NAMED_SUBJECT.finditer(text))
+
+
+def place_observation_blocked(values: Iterable, *, his_own: bool = False, key_label: str | None = None) -> bool:
+    """The memory writers' place check (the extractor's parse and triage_memory): a location or street-address
+    shape in any field refuses the memory, unless it is Chris's own turn (his_own, set by code from the verified
+    identity) and the place is his. Still refused in his turn: someone else's place, a relationship.* fact (about
+    another person by the key rule) and her own words (aerys.*: what she answered, where lookup results live)."""
+    texts = [v for v in values if isinstance(v, str)]
+    if not any(location_shaped(v) or address_shaped(v) for v in texts):
+        return False
+    if not his_own:
+        return True
+    key = (key_label or "").strip().lower()
+    if key.startswith(("aerys.", "relationship.")):
+        return True
+    return any(someone_elses_place(v) for v in texts)
+
+
+def _place_in(text: str | None) -> bool:
+    """The old rule, unchanged: a location shape, or a place this turn read from his phone."""
     if location_shaped(text):
         return True
     if not isinstance(text, str):

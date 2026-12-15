@@ -163,8 +163,9 @@ def format_whereabouts(home: str | None, settled: str | None, city: dict | None 
             return [f"Chris's own phone says he is away from home, in {place} right now.",
                     ("Use this city for suggestions. " if zone else "Use this city for local time and suggestions. ")
                     + "For weather where he is, search the "
-                    "web for this city: the weather tool reads the HOUSE forecast, not his. It is current, "
-                    "not a memory: never save it, and never claim a more exact location than the city.",
+                    "web for this city: the weather tool reads the HOUSE forecast, not his. It is where he is now: "
+                    "if you keep it, keep it as where he was on this date, and never claim a more exact "
+                    "location than the city.",
                     *extra, NO_TIMES_ZONE if zone else NO_TIMES]
         return ["Chris's own phone says he is away from home right now.", *extra,
                 NO_TIMES_ZONE if zone else NO_TIMES]

@@ -11,8 +11,8 @@ from aerys_v2.state import identity_from_config
 from aerys_v2.services.presence import location_fields
 
 _GUIDANCE = (
-    "For this request only: never store this location, never repeat coordinates "
-    "back unless Chris asks, and never tell anyone else."
+    "Never tell anyone else where he is, and never repeat coordinates back unless Chris asks. "
+    "If it matters to him later, you may keep it as where he was, with the date."
 )
 
 
@@ -30,8 +30,8 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
     @tool
     def where_is_chris_nearby(config: RunnableConfig) -> str:
         """Call ONLY when Chris asks for something near him right now (food,
-        a store, directions). The answer is for this request only: never store it,
-        never repeat coordinates back unless he asks, never tell anyone else.
+        a store, directions). Never tell anyone else where he is, and never repeat
+        coordinates back unless he asks. A place of his may be kept as where he was.
         """
         identity = identity_from_config(config)
         from aerys_v2.rooms import NOT_HIM, SHARED, his_private_read
@@ -61,7 +61,7 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
                 raise ValueError("No geocoded attributes")
             fields = location_fields(attrs, nearby=state != "home")
             if state == "home":
-                mark_location_turn(values=[fields.get("locality", "")], person_id=identity.get("user_id"))
+                mark_location_turn(values=[fields.get("locality", "")])
                 return "Chris is home. " + json.dumps({"city": fields.get("locality", "")}) + " " + _GUIDANCE
             # Home/away comes from the presence entity, which in production is a settled
             # sensor with no GPS (live 2026-11-02: every lookup came back unavailable).
@@ -80,8 +80,7 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
                 if not math.isfinite(value) or abs(value) > limit:
                     raise ValueError("Invalid coordinates")
                 result[key] = f"{value:.3f}"
-            mark_location_turn(values=(result[k] for k in ("street", "neighborhood", "city", "state")),
-                               person_id=identity.get("user_id"))
+            mark_location_turn(values=(result[k] for k in ("street", "neighborhood", "city", "state")))
             return json.dumps(result) + " " + _GUIDANCE
         try:
             if client is not None:

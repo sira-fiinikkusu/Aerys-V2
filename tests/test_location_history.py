@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from test_ha_visibility import HIS_DM, NOW, OWNER, rt
-from aerys_v2.services.location_guard import LOCATION_TURN, RECENT_LOCATION_TURNS, location_memory_blocked
+from aerys_v2.services.location_guard import LOCATION_TURN, location_memory_blocked
 from aerys_v2.tools.home_control import build_home_control_tool
 from aerys_v2.welcome import WELCOME_PROMPT
 
@@ -17,11 +17,8 @@ ATTRS = {"latitude": 40.123456, "longitude": -75.123456, "gps_accuracy": 5, "add
 @pytest.fixture(autouse=True)
 def marker():
     token = LOCATION_TURN.set(set())
-    old = RECENT_LOCATION_TURNS.copy()
     yield
     LOCATION_TURN.reset(token)
-    RECENT_LOCATION_TURNS.clear()
-    RECENT_LOCATION_TURNS.update(old)
 
 
 def make_tool(calls, rows=None, *, prefix=False):
@@ -59,8 +56,9 @@ def test_owner_live_and_history(identity, thread, entity, prefix):
     url = next(r.url for r in calls if "/history/" in r.url.path)
     assert not any(k in url.params for k in ("minimal_response", "no_attributes", "significant_changes_only"))
     assert "location" in LOCATION_TURN.get()
-    assert OWNER in RECENT_LOCATION_TURNS
+    # 12/14 (item 23): the place he read is his: blocked in anyone else's turn, his to keep in his own
     assert location_memory_blocked(f"Owner was at {ADDRESS} today")
+    assert not location_memory_blocked(f"Was at {ADDRESS} today", his_own=True)
 
 
 @pytest.mark.parametrize("identity,thread,reason", [
@@ -335,7 +333,7 @@ def test_the_street_without_its_number_is_never_excused_by_a_date():
     from aerys_v2.services.location_guard import LOCATION_TURN, location_memory_blocked, mark_location_turn
     token = LOCATION_TURN.set(set())
     try:
-        mark_location_turn(values=["1 Example St"], person_id=None)
+        mark_location_turn(values=["1 Example St"])
         for text in ("Chris visited Example St until Nov 15, 2026", "Chris visited 1 Example St until Nov 15, 2026",
                      "Chris visited Example St today"):
             assert location_memory_blocked(text), text

@@ -233,7 +233,8 @@ def correct(
     owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
     owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
     """
-    if location_memory_blocked(value) or location_memory_blocked(fact):
+    # 12/14 (item 23): his own place may be kept when he is the one typing (owner); anyone else's stays out.
+    if location_memory_blocked(value, his_own=owner) or location_memory_blocked(fact, his_own=owner):
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
@@ -246,7 +247,7 @@ def correct(
     if row is None:
         return _not_found(fact)
     old_id, old_content, key_label, context, privacy_level, created_at = row
-    if any(location_memory_blocked(v) for v in (old_content, key_label, context)):
+    if any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context)):
         return LOCATION_REFUSAL
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
@@ -304,7 +305,7 @@ def tell(
     room-not-person rule as resolver._privacy_for. Embeds before writing:
     a raising embedder means no row and an honest reply.
     """
-    if location_memory_blocked(fact):
+    if location_memory_blocked(fact, his_own=owner):    # 12/14: his own place may be kept (item 23)
         return LOCATION_REFUSAL
     # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)
     kind = memory_secret_kind(fact, owner_asked=owner)

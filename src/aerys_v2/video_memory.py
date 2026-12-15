@@ -34,15 +34,22 @@ log = logging.getLogger(__name__)
 from aerys_v2.tools.remember import FACT_LIMIT  # noqa: E402  -- the store's own limit, not ours
 from aerys_v2 import video_judge  # noqa: E402  -- TooLong: Jev's own limit
 
-_state: dict = {"library": None, "writer": None, "judge": None, "narrator": None}
+_state: dict = {"library": None, "writer": None, "judge": None, "narrator": None, "owner": None}
 _seq = itertools.count(1)
 _locks: dict = {}
 _applied: dict = {}
 _guard = threading.Lock()
 
-def configure(*, library, memory_writer, judge=None, narrator=None) -> None:
-    """The factory arms this when the library tools are built (owner-side, with her database and memory)."""
-    _state.update(library=library, writer=memory_writer, judge=judge, narrator=narrator)
+def configure(*, library, memory_writer, judge=None, narrator=None, owner=None) -> None:
+    """The factory arms this when the library tools are built (owner-side, with her database and memory). owner:
+    owner_person_id (12/14, item 23: a place in a video Chris sent is his to keep; anyone else's stays out)."""
+    _state.update(library=library, writer=memory_writer, judge=judge, narrator=narrator, owner=owner)
+
+
+def _his_own(identity: dict) -> bool:
+    from aerys_v2.tools.remember import is_his_own_turn
+
+    return is_his_own_turn(identity, _state.get("owner"))
 
 
 def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
@@ -61,8 +68,9 @@ def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
     return fact if len(fact) <= FACT_LIMIT else None
 
 
-def refusal(note: str) -> str | None:
-    """Why her note can't be stored at all (checked on the WHOLE note, before either write), or None."""
+def refusal(note: str, *, his_own: bool = False) -> str | None:
+    """Why her note can't be stored at all (checked on the WHOLE note, before either write), or None. his_own: the
+    video is Chris's own (he sent it, verified), so a place in it may be kept unless it is visibly someone else's."""
     from aerys_v2.services.location_guard import location_memory_blocked
     from aerys_v2.services.secret_guard import memory_secret_kind
     from aerys_v2.workers.extraction import _HER_CANT
@@ -70,7 +78,7 @@ def refusal(note: str) -> str | None:
     kind = memory_secret_kind(note)
     if kind:
         return f"secret-shaped ({kind})"
-    if location_memory_blocked(note):
+    if location_memory_blocked(note, his_own=his_own):
         return "a place"
     if _HER_CANT.search(note):
         return "a claim that she can't do something (D97 I3)"
@@ -145,7 +153,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
         if note is None:
             _unavailable("her note-writing model", look, identity, seq, attempt, None, tries)   # the count carries (vmem57 #1)
             return
-    why = refusal(note)
+    why = refusal(note, his_own=_his_own(identity))
     if why:
         log.warning("video memory: NOT KEPT: %s her note was not stored (%s)", cid, why)
         return
@@ -185,7 +193,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
                 log.warning("video memory: NOT KEPT: %s note %d was turned down and her model gave no fresh note",
                             cid, tries - 1)
                 return
-            why = refusal(fresh)
+            why = refusal(fresh, his_own=_his_own(identity))
             if why:
                 log.warning("video memory: NOT KEPT: %s the fresh note was not stored (%s)", cid, why)
                 return
@@ -237,6 +245,7 @@ def _remember(library, writer, who, cid, entry, note, identity) -> None:
         "person_id": who, "fact": fact, "key_label": f"aerys.watched.video_{cid}",
         "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
         "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False, "supersede_key": True,
+        "his_own": _his_own(identity),
         "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
         "channel": identity.get("channel_id"),
     }

@@ -255,7 +255,10 @@ def _remember_card(request, gate, conf, sources, args):
         # 12/04 (Chris: "if i ask her to keep a code she should be allowed to keep it"): his own ask this turn may
         # carry a code onto HIS card; the tool asks the same again after his tap. Shapes still refuse.
         fact_, ident_, turn_ = tool_args['fact'], conf.get('identity') or {}, str(CURRENT_TURN_TEXT.get() or '')
-        refused = refusal_for(fact_, owner_ask=lambda: owner_keep_ask(fact_, ident_, getattr(gate, 'owner', None), turn_))
+        # 12/14 (item 23): his card may carry his own place (his tap settles an unsure voice); anyone else's, never.
+        owner_ = str(getattr(gate, 'owner', None) or '')
+        refused = refusal_for(fact_, owner_ask=lambda: owner_keep_ask(fact_, ident_, getattr(gate, 'owner', None), turn_),
+                              his_own=bool(owner_) and str(ident_.get('user_id') or '') == owner_)
         if refused:
             # The tool would refuse it after his tap anyway; a secret-shaped fact must never be put on a card.
             return _refusal(request, refused), None

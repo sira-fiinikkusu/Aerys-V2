@@ -532,7 +532,7 @@ def whereabouts_points(rows: list, now: datetime) -> list[list[str]]:
     return points
 
 
-def _mark_location_read(data, owner: str | None) -> None:
+def _mark_location_read(data) -> None:
     """Mark only place values; generic states and sensor metadata are not places."""
     from aerys_v2.services.location_guard import mark_location_turn
 
@@ -572,7 +572,7 @@ def _mark_location_read(data, owner: str | None) -> None:
                 places.append(f"{float(attrs['latitude']):.4f}, {float(attrs['longitude']):.4f}")
             except (ValueError, TypeError):
                 pass
-    mark_location_turn(values=places, person_id=owner)
+    mark_location_turn(values=places)
 
 
 def build_home_control_tool(
@@ -754,7 +754,7 @@ def build_home_control_tool(
                         state = str(data.get("state") or "")
                         coarse = "unknown" if not state or state in DEAD_STATES else ("home" if state == "home" else "away")
                         return {"entity_id": entity, "state": coarse}          # no name: a label can carry a place
-                    _mark_location_read(data, owner_person_id)
+                    _mark_location_read(data)
                     out["state"] = data.get("state")
                     out["attributes"] = attrs
                     return out
@@ -826,7 +826,7 @@ def build_home_control_tool(
                 return f"Home Assistant returned an unreadable history for {entity}."
             rows = body[0] if body else []
             if location:
-                _mark_location_read(rows, owner_person_id)
+                _mark_location_read(rows)
             current = _read_state(entity, full=True)
         except httpx.HTTPError as e:
             if _his_location(entity):
@@ -964,7 +964,8 @@ def build_home_control_tool(
         For him, get_state/history on his phone's location entities returns where he is
         and where he's been: history is his stops through the day, with times.
         An address can be looked up with search_web to see what's there.
-        These readings are live only, never save whereabouts to memory.
+        Where he's been may become a memory of his; where anyone else is or has
+        been, never.
 
         get_state works on any entity. Writes only work on lights and switches
         on the beta allowlist — if the tool refuses, tell the user honestly and
@@ -1358,7 +1359,7 @@ def build_search_entities_tool(
                     else:
                         lines.append(f"{entity} | (his location) | (his location: not here)")
                     continue
-                _mark_location_read(item, owner_person_id)
+                _mark_location_read(item)
             elif precise_place(entity):
                 lines.append(f"{entity} | {friendly or '(no name)'} | (a place: not shown)")
                 continue
