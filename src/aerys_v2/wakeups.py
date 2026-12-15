@@ -1127,12 +1127,14 @@ def return_tools(tools: list) -> list:
     return [_house_guarded(t) if getattr(t, "name", "") in HOUSE_WRITES else t for t in tools]
 
 
-#: The things that stay off on a job-return turn, with every tool still in her hands: changing his own delivery
-#: settings (his to change; she can read them) and writing on his calendar (pending his answer); and, as on a
-#: wake-up and with its words (return_middleware, ReturnGate), a new contact address and the room's microphone.
-#: Everything else a wake-up is fenced from is hers here: the lists, timers, her follow-ups (her memory is a
-#: wake-up's too since 12/14).
+#: The things that stay off on a job-return turn, with every tool still in her hands: opening the room's
+#: microphone when nobody is there to speak, changing his own delivery settings (his to change; she can read
+#: them), and writing on his calendar (pending his answer). Everything else a wake-up is fenced from is hers
+#: here: the lists, timers, her follow-ups (her memory is a wake-up's too since 12/14). A new contact address
+#: still goes to his Approve button from here, as it always has (Kael 12/15: review 4 proposed refusing it as a
+#: wake-up does; that would take away something she can do today, and no ruling of his asks for it).
 RETURN_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
+    "keep_listening": None,
     "reach_prefs": ("action", ("show",)),
     # adding to or changing his calendar (12/14): not on her own until he says, here as in WAKE_FENCE (the tool
     # refuses too)
@@ -1145,12 +1147,7 @@ TIME_UP_ANY = "Not done: this run's time ran out and he has already been told; n
 def return_middleware(middleware: list) -> list:
     """The action graph's extra middleware with the house rules and the short return fence in front;
     no middleware is left out, and a run whose time ran out stops calling tools."""
-    # #324 item 14, round 2 (review 4): the two a wake-up never does (a new contact address, the room's microphone)
-    # are refused on a job's return too, with the same words (NOT_FROM_WAKE): before, the microphone had words of
-    # its own here and a new address raised a card nobody was there to tap. ReturnGate refuses them before any card.
-    return [wake_fence_middleware(fence={**RETURN_FENCE, **{name: None for name in WAKE_DROPPED}},
-                                  refusal_text=NOT_ON_A_RETURN, stop_when_closed=True,
-                                  said_for={name: NOT_FROM_WAKE for name in WAKE_DROPPED}),
+    return [wake_fence_middleware(fence=RETURN_FENCE, refusal_text=NOT_ON_A_RETURN, stop_when_closed=True),
             *(middleware or [])]
 
 
@@ -1244,12 +1241,6 @@ class ReturnGate(WakeGate):
 
             return Verdict(False, TIME_UP_ANY)
         tool = str((args or {}).get("tool") or "")
-        if tool in WAKE_DROPPED:
-            # review 4: never a card for a new contact address from a run nobody is in; the same words as a wake-up
-            from aerys_v2.hands_gate import Verdict
-
-            log.info("job return: %s refused before any button", tool)
-            return Verdict(False, NOT_FROM_WAKE)
         if tool in HOUSE_WRITES:
             why = wake_house_refusal(tool, (args or {}).get("tool_args") or {})
             if why is not None:

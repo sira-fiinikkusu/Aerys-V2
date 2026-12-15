@@ -404,9 +404,10 @@ def test_her_brief_turn_keeps_her_note_as_hers_from_the_wake_graph():
     assert records[0]["trust"] == "assistant" and records[0]["source_platform"] == "wake"
 
 
-def test_on_a_jobs_return_a_new_contact_and_the_room_mic_are_refused_with_the_same_words_and_no_card():
-    """Review 4: every unattended path refuses the two the same way: a job's return too (before, the microphone had
-    other words there and a new address raised a card nobody was there to tap)."""
+def test_on_a_jobs_return_a_new_contact_still_goes_to_his_button_and_the_mic_keeps_its_own_words():
+    """Kael 12/15: review 4 proposed refusing a new contact address on a job's return as a wake-up does. That would
+    take away something she can do today (his Approve button decides), and no ruling of his asks for it: unchanged."""
+    from aerys_v2.wakeups import NOT_ON_A_RETURN
     ran = []
 
     @tool("save_contact_email")
@@ -425,14 +426,7 @@ def test_on_a_jobs_return_a_new_contact_and_the_room_mic_are_refused_with_the_sa
     script = [call("save_contact_email", {"name": "Friend B", "email": "b@example.test"}, "c"),
               call("keep_listening", {"minutes": 5}, "k"), AIMessage(content="Here is what came of it.")]
     out = on_a_return(return_graph(script, [save_contact_email, keep_listening], box))
-    assert out["c"].content == NOT_FROM_WAKE and out["k"].content == NOT_FROM_WAKE
-    assert ran == [] and not box.approvals.rows
-
-
-def test_return_gate_refuses_a_new_contact_before_any_button():
-    from aerys_v2.wakeups import ReturnGate
-
-    box = gate_box()
-    verdict = ReturnGate(box.gate)._ask("outside_action", "k", "home-return:1",
-                                        {"tool": "save_contact_email", "tool_args": {"email": "b@example.test"}})
-    assert not verdict.go and verdict.text == NOT_FROM_WAKE and not box.approvals.rows
+    assert out["k"].content == NOT_ON_A_RETURN and ran == []
+    # It went to his approval gate, as before, not to the wake-up's flat refusal (this box has nowhere to raise
+    # a card; tests/test_home_job_return.py's table shows the card itself: "contact" waits for his tap).
+    assert out["c"].content != NOT_FROM_WAKE and out["c"].content.startswith("Not sent: I can't put")
