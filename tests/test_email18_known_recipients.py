@@ -443,7 +443,7 @@ def test_the_draft_he_said_yes_to_never_goes_twice_even_to_a_known_recipient():
     t = tools()
     assert draft_then_yes(t, to=SAM).content.startswith("Sent:")
     again = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
-    assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
+    assert again.content == es.TWICE and len(t.smtp.sent) == 1
 
 
 def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_yes_cannot_send_it_again():
@@ -458,7 +458,7 @@ def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_ye
     assert led.rows[-1]["how"] == es.KNOWN
     ed.CURRENT_TURN.set(("h2", "ok"))
     again = outside_guard(req([ASK], "send_email", mail(confirmed=True)), lambda r: pytest.fail("sent twice"))
-    assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
+    assert again.content == es.TWICE and len(t.smtp.sent) == 1
 
 
 def test_the_drafts_table_down_still_refuses_a_clean_send_as_today():
@@ -905,3 +905,59 @@ def test_a_yes_to_a_new_person_still_sends_when_the_send_once_record_is_down():
     led.reserve = down
     t = tools()
     assert draft_then_yes(t).content.startswith("Sent:")                 # today's rule on his yes, unchanged
+
+
+# --- review 3 (12/15) ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("surface", ["Lens", " STICKY ", "sticky", "lens"])
+def test_review3_a_lens_or_sticky_surface_in_any_case_is_not_his_own_turn(surface):
+    strong = {"user_id": OWNER, "voice": True, "speaker": {"id": "chris"}, "privacy_context": "private"}
+    assert own(strong) is True
+    assert own({**strong, "surface": surface}) is False
+
+
+def test_review3_an_old_sent_draft_never_refuses_a_known_recipient_forever():
+    """He said yes to a draft, it went, and no newer draft was shown on the thread. The same words to the same known
+    person are refused for ten minutes (send once), and go after that."""
+    d = g3_on()
+    clock = Clock()
+    led = es.MemorySentLedger(now=clock)
+    led.record([SAM], es.HIS_YES, "t0")
+    es.install(led)
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+    assert d.rows[0]["state"] == "sent"
+    soon = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert soon.content == es.TWICE and len(t.smtp.sent) == 1
+    clock.step(11)
+    later = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
+    assert later.content.startswith("Sent:") and len(t.smtp.sent) == 2
+    assert later.response_metadata["basis"] == f"{CLEAN_TURN}+{es.KNOWN}"
+
+
+def test_review3_a_new_person_with_an_old_sent_draft_is_still_refused():
+    d = g3_on()
+    ledger()
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail(NEW)), runs(t.draft))
+    d.rows[0]["state"] = "sent"
+    out = outside_guard(req([ASK], "send_email", mail(NEW)), lambda r: pytest.fail("sent"))
+    assert out.content == ed.ALREADY
+
+
+def test_review3_with_the_gate_off_her_flag_to_a_known_person_goes_as_before_when_the_record_is_down():
+    ed.install(None, required=False)
+    led = ledger((SAM, es.HIS_YES))
+
+    def down(key):
+        raise RuntimeError("no table")
+    led.reserve = down
+    t = tools()
+    out = outside_guard(req([ASK], "send_email", mail(confirmed=True)), runs(t.send))
+    assert out.content.startswith("Sent:") and len(t.smtp.sent) == 1
+    none = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent"))
+    assert none.content == es.RESERVE_DOWN          # the freedom itself still needs the record
+

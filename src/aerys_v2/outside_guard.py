@@ -773,8 +773,8 @@ def _g3_before(request, gate, basis):
 
     if name == 'send_email' and basis == CLEAN_TURN and drafts is None and not required:
         # G3 off: her confirmed=true decides as before; without it only the known-recipient freedom sends.
-        if known():
-            return go_known()
+        if known() and not _confirmed(args.get('confirmed')):
+            return go_known()                       # with her flag it goes as before; the freedom adds no refusal
         if not _confirmed(args.get('confirmed')):
             from aerys_v2.tools.email_tool import UNCONFIRMED_REFUSAL
             return ('refuse', _refusal(request, UNCONFIRMED_REFUSAL))
@@ -806,7 +806,9 @@ def _g3_before(request, gate, basis):
             return ('refuse', _refusal(request, ed.TOO_OLD))
         how = es.KNOWN
     if state != 'shown':
-        return ('refuse', _refusal(request, ed.ALREADY))       # never twice, a known recipient included
+        # The draft he said yes to has gone (or been claimed). A known recipient may be written the same words again
+        # later: the send-once record decides (ten minutes), so an old sent draft never refuses her forever (review 3).
+        return go_known() if known() else ('refuse', _refusal(request, ed.ALREADY))
     if how != es.KNOWN and (not turn or not human_id or human_id == shown_before
                             or not ed.plain_yes(str(turn[1] or ''))):
         if not known():

@@ -23,8 +23,8 @@ CREATE INDEX IF NOT EXISTS v2_email_sent_known ON v2_email_sent (address) WHERE 
 
 -- v2_email_send_once: a known-recipient send reserves its exact mail before it goes (the v2_message_sends pattern,
 -- migration 029). mail_hash = sha256 of the recipient set, the collapsed subject and the trimmed body; no words or
--- addresses are kept here. pending blocks the same mail until it is finished (it may have gone); ok or failed (a
--- break mid-send: it may have gone) block it for ten minutes; cleared (a definite refusal: nothing went) blocks nothing.
+-- addresses are kept here. pending (it may be going, or a crash left it), ok and failed (a
+-- break mid-send: it may have gone) each block the same mail for ten minutes; cleared (a definite refusal: nothing went) blocks nothing.
 CREATE TABLE IF NOT EXISTS v2_email_send_once (
     id           BIGSERIAL PRIMARY KEY,
     attempted_at TIMESTAMPTZ NOT NULL DEFAULT now(),

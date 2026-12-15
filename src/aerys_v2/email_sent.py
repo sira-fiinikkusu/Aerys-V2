@@ -92,10 +92,12 @@ def his_own_turn(conf, owner, members=None, shared_surface_ids=()) -> bool:
     ident = conf.get("identity") if isinstance(conf.get("identity"), dict) else {}
     if not owner or _kaels_line(conf):
         return False
+    surface = str(ident.get("surface") or "").strip().lower()      # the voice door copies it as sent (review 3)
     if (ident.get("unattended") or ident.get("home_job_return")
-            or str(ident.get("platform") or "").strip().lower() == "wake" or is_lens_surface(ident)):
+            or str(ident.get("platform") or "").strip().lower() == "wake" or is_lens_surface(ident)
+            or surface in ("lens", "sticky")):
         return False
-    if ident.get("surface") == "sticky" or ident.get("device_id") in (shared_surface_ids or ()):
+    if ident.get("device_id") in (shared_surface_ids or ()):
         return False
     if _shared_room(conf, ident):
         return False
