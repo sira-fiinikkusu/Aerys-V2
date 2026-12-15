@@ -1353,7 +1353,10 @@ def remember_writer_for(settings: Settings):
 
         from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 
-        if any(location_memory_blocked(v) for v in record.values() if isinstance(v, str)):
+        # 12/14 (item 23): his_own is set by code from the verified identity (the remember tool, his video); a record
+        # without it keeps the old block.
+        his_own = record.get("his_own") is True
+        if any(location_memory_blocked(v, his_own=his_own) for v in record.values() if isinstance(v, str)):
             return LOCATION_REFUSAL
         embedding = embedding_to_pgvector(embed(record["fact"]))
         with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
@@ -1396,6 +1399,7 @@ def remember_writer_for(settings: Settings):
                 category=[f"trust:{record['trust']}", str(record.get("origin") or "remember")]
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
+                his_own=his_own,                                  # 12/14: his own place may land (item 23)
             )
             if supersede and action in ("skipped", "held"):
                 conn.rollback()               # the old words stay rather than leaving nothing
@@ -2941,7 +2945,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             from aerys_v2.video_judge import video_judge_for
             from aerys_v2.video_note import video_narrator_for
             video_memory.configure(library=library, memory_writer=remember_writer_for(settings),
-                                   judge=video_judge_for(settings), narrator=video_narrator_for(settings))
+                                   judge=video_judge_for(settings), narrator=video_narrator_for(settings),
+                                   owner=settings.owner_person_id)
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after

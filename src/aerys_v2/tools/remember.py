@@ -301,11 +301,13 @@ class read_this_turn:
         return False
 
 
-def refusal_for(text: str, *, owner_ask=None) -> str | None:
+def refusal_for(text: str, *, owner_ask=None, his_own: bool = False) -> str | None:
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
     can't be kept never reaches his button, and a secret never reaches a card). owner_ask (12/04): a no-argument
-    check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes."""
-    if location_memory_blocked(text):
+    check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes.
+    his_own (12/14, item 23): the card's turn is his own (is_his_own_turn), so a place may be kept; the default
+    is the old location block."""
+    if location_memory_blocked(text, his_own=his_own):
         return LOCATION_REFUSAL
     kind = _secret_refusal(text, owner_ask)[0]
     if kind:
@@ -442,6 +444,29 @@ def owner_keep_ask(text: str, identity: dict, owner_person_id, turn: str) -> boo
     return owner_asked_to_keep_this(identity.get("display_name") or "the owner", turn, text)
 
 
+def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str = "",
+                    said: str | None = None) -> bool:
+    """12/14 (item 23): Chris himself, verified and present, for keeping a place. Not defined afresh: the door's own
+    verdict (hands_gate.asker) must say his typing (OWNER_TEXT: his Discord or Telegram account, his desk), a voice
+    matched to him by name (OWNER_VOICE: an untagged, unsure or assumed voice is VOICE_UNSURE), or his /ask line ON
+    HIS FACE (OWNER_ASK from his glasses or desk only: a plain /ask, the panel, a scheduled ASK_ONCE turn and Kael's
+    line all arrive as the same OWNER_ASK identity, and nothing in it tells them apart). Never: an unattended run or
+    a wake-up (platform "wake"), a job's return, a kael: thread (any case), or a turn whose words (said, when the
+    caller knows them) hold none of his."""
+    from aerys_v2.hands_gate import OWNER_ASK, OWNER_TEXT, OWNER_VOICE, asker
+    from aerys_v2.rooms import on_his_face
+
+    if not owner_person_id or not isinstance(identity, dict):
+        return False
+    if (identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake"
+            or identity.get("home_job_return")):
+        return False
+    if str(thread or "").strip().lower().startswith("kael:") or (said is not None and not str(said).strip()):
+        return False
+    who = asker(identity, thread, owner_person_id)
+    return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
+
+
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
                         owner_person_id: str | None = None):
     """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
@@ -459,17 +484,26 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         Say it was kept ONLY if this tool replied "Kept:". Recalling what you
         already know needs no tool.
 
+        Places: when Chris himself is the one talking to you, a place he tells
+        you may be kept (write where he was as where he was, with the date). It
+        is kept private. In anyone else's turn a place is not kept.
+
         ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
         separately, so a paragraph holding four facts is four calls, not one. A
         longer one is refused rather than trimmed; nothing is ever half-kept.
         """
         text = (fact or "").strip()
-        if location_memory_blocked(text):
+        caller = identity_from_config(config) if config else {}
+        # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): in his own turn (is_his_own_turn)
+        # a place may be kept, private; anyone else's turn keeps the old block.
+        his_own = is_his_own_turn(caller, owner_person_id,
+                                  thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
+                                  said=CURRENT_TURN_TEXT.get())
+        if location_memory_blocked(text, his_own=his_own):
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
         # loses the shape that marks it) and before the key labeler (a model call).
-        caller = identity_from_config(config) if config else {}
         kind, owner_asked = _secret_refusal(text, lambda: owner_asked_to_keep(text, caller, owner_person_id))
         if kind:
             log.warning("remember refused: secret-shaped fact (%s)", kind)
@@ -511,7 +545,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "person_id": person_id,
             "fact": text,
             "key_label": label,
-            "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
+            # A sealed room is private by membership: its facts land private, as the extractor's seal_rows does.
+            "privacy_level": "private" if (identity.get("privacy_context") == "private"
+                                           or identity.get("sealed_room")) else "public",
             "trust": _judged(trust_for(text, CURRENT_TURN_TEXT.get(), names=(identity.get("display_name"),)),
                              their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
             "read": sorted({str(n) for n in [*(((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
@@ -523,6 +559,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         # Jev's keep-ask yes above (his own words asking to keep exactly this); not tied to the word-match trust,
         # which an unrelated negation in his turn can lower (Codex on cd7d32d, finding 2).
         record["owner_asked"] = owner_asked is True
+        # 12/14: set by code from the verified identity, read by the writer and triage_memory (his place may land).
+        record["his_own"] = his_own is True
         try:
             action = writer(record)
         except Exception:
