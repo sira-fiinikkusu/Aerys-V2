@@ -468,7 +468,13 @@ def test_tool_names_match_prompt_references():
 def test_descriptions_carry_the_hard_won_trigger_language():
     search, read, draft, send, *_ = make_tools()
     # concrete triggers, not generalities (V1 lesson: specificity beats generality)
-    assert "check my inbox" in search.description.lower()
+    # 12/14: the inbox is HERS (self_address is the only From; his mail is search_his_email). The description
+    # used to say "the owner's OWN Gmail inbox" with "check my inbox" as its trigger, against the code.
+    assert "check your inbox" in search.description.lower()
+    assert "your own gmail inbox" in search.description.lower() and "not chris's mail" in search.description.lower()
+    assert "owner's" not in search.description.lower() and "owner's" not in read.description.lower()
+    assert "your own inbox" in read.description.lower()
+    assert "from your own address" in send.description.lower() and "from your own address" in draft.description.lower()
     # draft: always show, always ask, never invent
     d = draft.description.lower()
     assert "never sends" in d

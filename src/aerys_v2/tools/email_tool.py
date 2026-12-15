@@ -265,11 +265,11 @@ def build_email_tools(
 
     @tool
     def search_email(query: str, limit: int = SEARCH_LIMIT_DEFAULT) -> str:
-        """Search the owner's OWN Gmail inbox for messages.
+        """Search YOUR OWN Gmail inbox (yours, Aerys's; not Chris's mail) for messages.
 
-        CALL THIS TOOL whenever the user asks about their email — "did I get an
+        CALL THIS TOOL whenever someone asks about your email — "did you get an
         email from...", "any mail about the invoice?", "find that message from
-        Delta", "check my inbox". You have NO access to the mailbox except
+        Delta", "check your inbox". You have NO access to the mailbox except
         through this tool; never claim to know what's in the inbox without
         calling it.
 
@@ -321,7 +321,7 @@ def build_email_tools(
 
     @tool
     def read_email(uid: str) -> str:
-        """Read ONE email from the owner's inbox — headers plus the plain-text body.
+        """Read ONE email from your own inbox — headers plus the plain-text body.
 
         CALL THIS TOOL after search_email, passing a uid from its results, when
         the user wants to know what a message actually says. Never summarize an
@@ -377,7 +377,7 @@ def build_email_tools(
 
     @tool
     def draft_email(to: str, subject: str, body: str) -> str:
-        """Compose an email DRAFT. This tool NEVER sends anything — zero side effects.
+        """Compose an email DRAFT from your own address. This tool NEVER sends anything — zero side effects.
 
         CALL THIS TOOL whenever the user asks to email someone, reply to a
         message, or send anything by mail. Then you MUST show the returned draft
@@ -415,7 +415,7 @@ def build_email_tools(
 
     @tool
     def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
-        """SEND an email from the owner's own address. IRREVERSIBLE — real mail goes out.
+        """SEND an email from your own address (yours, not Chris's). IRREVERSIBLE — real mail goes out.
 
         HARD RULE — confirmed: only set confirmed=true after the owner has SEEN
         this exact draft (shown via draft_email) and EXPLICITLY said to send it
