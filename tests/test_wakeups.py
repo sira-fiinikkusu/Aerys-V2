@@ -237,6 +237,11 @@ def test_a_wake_turn_may_set_a_wake_up_and_otherwise_changes_only_itself():
     assert life.store.rows[3].pinned_send is None
     # The rails hold from a check: spacing, no message to someone else without his tap, ten at once.
     assert "at least 5 minutes" in life.tool.invoke({"action": "add", "note": "Again.", "at": "2026-11-12T18:02"}, config=wake)
+    # ... and a cron whose FIRST fire is a minute away is the same thing by another name (review 3)
+    assert "at least 5 minutes" in life.tool.invoke({"action": "add", "note": "Again.", "cron": "1 18 * * *",
+                                                     "until": "2026-11-12T18:02"}, config=wake)
+    assert "at least 5 minutes" in life.tool.invoke({"action": "update", "id": 1, "cron": "1 18 * * *"}, config=wake)
+    assert life.store.rows[1].cron == "*/30 * * * *"       # refused: unchanged
     assert life.tool.invoke({"action": "add", "note": "Tell Sam.", "at": "2026-11-13T21:00", "message_to": "Sam",
                              "message": "hi"}, config=wake).startswith("NOT DONE")
     for n in range(7):

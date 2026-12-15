@@ -710,6 +710,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if why:
                 return why
             first, why = check_cron(cron, now, end, rails, tz)
+            if not why and unattended and first < now + rails.min_interval:
+                why = f"NOT DONE: the next run must be at least {minutes} minutes out."   # as for a one-off (review 3)
             if why:
                 return why
             w = store.add(thread_id=thread_id, note=text, kind="recurring", at=None, cron=" ".join(cron.split()),
@@ -761,6 +763,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             return "NOT DONE: that's after the wake-up's end; move until too."
         if kind == "recurring":
             first, why = check_cron(fields.get("cron", w.cron), now, end, rails, tz)
+            if not why and unattended and "cron" in fields and first < now + rails.min_interval:
+                why = f"NOT DONE: the next run must be at least {minutes} minutes out."   # a new cron from a wake-up
             if why:
                 return why
             fields["next_run_at"] = first
