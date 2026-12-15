@@ -131,9 +131,13 @@ class House:
         return False, "Event not found"
 
 
+DB_NOW = datetime(2026, 12, 14, 14, 0, tzinfo=UTC)          # the database's now(): 9:00 AM Eastern
+
+
 class Outbox:
     """v2_outbox as its migration defines it: a status outside its CHECK is refused, and idempotency_key is
-    UNIQUE (INSERT ... ON CONFLICT DO NOTHING returns nothing). A row is 'recent' until a test ages it."""
+    UNIQUE (INSERT ... ON CONFLICT DO NOTHING returns nothing). Each row has an age in minutes (0 when written;
+    a test ages it) standing for updated_at against the database's now()."""
     ALLOWED = {"pending", "awaiting_confirmation", "executing", "succeeded", "failed", "cancelled", "expired"}
 
     def __init__(self):
@@ -160,27 +164,24 @@ class Outbox:
                 return
             self.last += 1
             self.rows[self.last] = {"payload": json.loads(payload), "status": "executing", "error": None,
-                                    "key": key, "recent": True}
+                                    "key": key, "age": 0}
             self.keys[key] = self.last
             self._got = (self.last,)
-        elif sql.startswith("UPDATE v2_outbox SET status = 'executing'"):
-            assert "LIKE 'sent, no answer%%'" in sql          # psycopg's escaped percent
-            payload, key = params
-            rid = self.keys.get(key)
+        elif sql.startswith("SELECT id, status"):
+            assert sql.rstrip().endswith("FOR UPDATE") and "interval '15 minutes'" in sql and "interval '10 minutes'" in sql
+            rid = self.keys.get(params[0])
             row = self.rows.get(rid)
-            maybe = row and (row["error"] or "").startswith("sent, no answer") and row["recent"]
-            if row and row["status"] in ("succeeded", "failed") and not maybe:
-                row.update(status="executing", error=None, payload=json.loads(payload), recent=True)
-                self._got = (rid,)
-            else:
-                self._got = None
-        elif sql.startswith("SELECT status"):
-            row = self.rows.get(self.keys.get(params[0]))
-            self._got = (row["status"],) if row else None
+            self._got = None if row is None else (
+                rid, row["status"], row["error"] or "", row["age"] > 15, row["age"] < 10,
+                DB_NOW - timedelta(minutes=row["age"]) + timedelta(minutes=10))
+        elif sql.startswith("UPDATE v2_outbox SET status = 'executing'"):
+            payload, rid = params
+            self.rows[rid].update(status="executing", error=None, payload=json.loads(payload), age=0)
+            self._got = None
         else:
             if params[0] not in self.ALLOWED:
                 raise RuntimeError(f"violates check constraint: {params[0]}")
-            self.rows[params[2]].update(status=params[0], error=params[1], recent=True)
+            self.rows[params[2]].update(status=params[0], error=params[1], age=0)
 
     def fetchone(self):
         return self._got
@@ -289,6 +290,34 @@ def test_the_spring_forward_hour_is_refused_plainly(house):
         out = t.invoke(args, config=HIM)
         assert "doesn't exist that night: the clocks jump from 2 to 3" in out and out.startswith("Not done:"), out
     assert house.posts == []
+
+
+def test_a_short_end_after_midnight_belongs_to_the_next_day_not_the_spring_night(house):
+    # 23:00 on the spring-forward day to 02:30 the next morning: 02:30 on the 9th exists
+    out = make(house).invoke({"action": "add", "title": "Overnight", "start": "2026-03-08 23:00", "end": "02:30"},
+                             config=HIM)
+    s, e = instants(house.posts[0])
+    assert e - s == timedelta(hours=3, minutes=30) and e == et(2026, 3, 9, 2, 30)
+    assert out.startswith("Done:")
+
+
+def test_a_short_end_that_falls_in_the_skipped_hour_on_its_own_day_is_refused(house):
+    out = make(house).invoke({"action": "add", "title": "X", "start": "2026-03-08 01:00", "end": "02:30"},
+                             config=HIM)
+    assert "2026-03-08 02:30 doesn't exist that night" in out and house.posts == []
+
+
+def test_a_short_end_in_the_repeated_autumn_hour_stays_in_that_hour(house):
+    t = make(house)
+    # the second 01:15 (Eastern standard time) to 01:45: thirty minutes, not a day
+    t.invoke({"action": "add", "title": "Second pass", "start": "2026-11-01T01:15:00-05:00", "end": "01:45"},
+             config=HIM)
+    s, e = instants(house.posts[0])
+    assert e - s == timedelta(minutes=30)
+    # the first 01:50 (daylight time) to "01:20": the second 01:20, thirty minutes later
+    t.invoke({"action": "add", "title": "First pass", "start": "2026-11-01 01:50", "end": "01:20"}, config=HIM)
+    s, e = instants(house.posts[1])
+    assert e - s == timedelta(minutes=30)
 
 
 def test_three_in_the_morning_on_the_spring_night_reads_back(house):
@@ -488,6 +517,47 @@ def test_the_key_is_what_is_written_so_the_same_write_meets_itself(house):
     assert len(box.rows) == 2 and box.rows[2]["key"] != key                   # another time: another key
 
 
+def test_a_try_that_died_mid_write_does_not_wedge_its_key(house):
+    box = Outbox()
+    t = make(house, box=box)
+    t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    house.events[CAL].clear()                          # he removed it; and the row was left mid-write
+    box.rows[1].update(status="executing", age=5)
+    busy = t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert busy.startswith("Not done: this same event is already being added right now") and len(house.posts) == 1
+    box.rows[1]["age"] = 20                            # a try that never finished
+    out = t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert out.startswith("Done:") and "An earlier try at this never finished, so this was a new try." in out
+    assert len(house.posts) == 2 and box.rows[1]["status"] == "succeeded" and len(box.rows) == 1
+
+
+def test_a_write_taken_but_not_seen_holds_its_twin_for_a_few_minutes():
+    box = Outbox()
+    house = House(keep_created=False)                  # an outside calendar still syncing
+    t = make(house, box=box)
+    first = t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert first.startswith("Accepted, not seen yet:")
+    assert box.rows[1]["status"] == "succeeded" and box.rows[1]["error"].startswith("accepted, not seen yet")
+    again = t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert again.startswith("Not done: Home Assistant took this same event a few minutes ago")
+    assert "try again after 9:10 AM Eastern" in again and len(house.posts) == 1
+    box.rows[1]["age"] = 11
+    t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert len(house.posts) == 2
+
+
+def test_when_the_table_fails_the_write_goes_on_and_the_log_says_protection_is_off(house, caplog):
+    import logging
+
+    class Broken(Outbox):
+        def execute(self, sql, params):
+            raise RuntimeError("database down")
+    with caplog.at_level(logging.WARNING, logger="aerys_v2.tools.calendar_edit"):
+        out = make(house, box=Broken()).invoke({"action": "add", "title": "X", "start": "2026-12-20"}, config=HIM)
+    assert out.startswith("Done:")
+    assert any(r.levelno == logging.WARNING and "without duplicate protection" in r.getMessage() for r in caplog.records)
+
+
 def _failing(house, error):
     def handle(request):
         if request.url.path == "/api/services/calendar/create_event":
@@ -513,9 +583,10 @@ def test_a_timeout_after_the_add_was_sent_is_may_have_gone_and_it_is_sent_once(h
     # asked again a moment later: the table holds it
     again = make(house, box=box).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
     assert again.startswith("Not done: this same event was added a few minutes ago with no answer")
+    assert again.rstrip().endswith("you can try again after 9:10 AM Eastern.")          # when, not just "later"
     assert len(house.posts) == 1
     # later, with the calendar still not showing it, it may go again (the same row)
-    box.rows[1]["recent"] = False
+    box.rows[1]["age"] = 11
     later = make(house, box=box).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
     assert later.startswith("Done:") and len(house.posts) == 2 and len(box.rows) == 1
     assert box.rows[1]["status"] == "succeeded"
@@ -577,12 +648,21 @@ def test_a_change_the_calendar_doesnt_show_is_never_done(house):
                        ({"action": "change", "event": "Dentist", "title": "Checkup"}, "the title"),
                        ({"action": "change", "event": "Dentist", "notes": "fasting"}, "the notes")):
         out = make(house).invoke(args, config=HIM)
-        assert out.startswith("Accepted, not seen yet:") and f"doesn't show {what} yet" in out, out
+        assert out.startswith("Accepted, not seen yet:") and f"doesn't show {what} as it was sent" in out, out
         assert _one_loop_done_kinds("calendar_edit", args, out) == frozenset()
     house.apply_updates = True
     house.drop_on_update = ("location",)              # applied, but the place didn't survive
     out = make(house).invoke({"action": "change", "event": "Dentist", "where": "Elm St"}, config=HIM)
-    assert out.startswith("Accepted, not seen yet:") and "doesn't show the place yet" in out
+    assert out.startswith("Accepted, not seen yet:") and "doesn't show the place as it was sent" in out
+
+
+def test_a_change_whose_carried_over_values_came_back_different_is_never_done(house):
+    # only the start is moved; the place and the notes go along in the update, and the calendar loses the place
+    _dentist(house, location="Main St office", description="bring the card")
+    house.drop_on_update = ("location",)
+    out = make(house).invoke({"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
+    assert out.startswith("Accepted, not seen yet:") and "doesn't show the place as it was sent" in out
+    assert not out.startswith("Done:")
 
 
 def test_a_moved_event_keeps_its_real_length_across_the_spring_change(house):

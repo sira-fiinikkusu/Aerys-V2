@@ -68,7 +68,10 @@ CREATE_EVENT, UPDATE_EVENT = 1, 4                     # Home Assistant's Calenda
 LOOK_AHEAD_DAYS = 31                                  # where a change looks for the event when no day is given
 DEFAULT_LENGTH = timedelta(hours=1)                   # a timed event given no end
 LISTED_MAX = 8
-MAYBE_HOLD_MIN = 10                                   # a write that may have gone holds its twin off this long
+MAYBE_HOLD_MIN = 10                                   # a write that may have gone (or wasn't seen yet) holds its twin
+STALE_MIN = 15                                        # an 'executing' row this old was left by a try that died
+SENT_NO_ANSWER = "sent, no answer"                    # last_error of a write that may have gone
+NOT_SEEN_NOTE = "accepted, not seen yet"              # last_error of a write Home Assistant took but didn't show
 REMOVE_WORDS = ("remove", "delete", "cancel", "clear", "drop", "erase")
 SAFE_PLATFORMS = ("local_calendar",)                  # calendars whose whole event Home Assistant shows
 NOT_ATTENDED = ("Not done: I don't write on his calendar from a run he isn't in (a wake-up or a job's "
@@ -137,12 +140,13 @@ def _ws_call_default(base_url: str, token: str, timeout_s: float = 8.0) -> Calla
     return call
 
 
-def eastern(naive: datetime) -> datetime:
+def eastern(naive: datetime, fold: int = 0) -> datetime:
     """A wall time read as Eastern, as an instant in UTC. Raises NoSuchTime for the hour skipped in spring
-    (2:30 on the night the clocks jump from 2 to 3 never happens). The hour repeated in autumn is the first."""
-    naive = naive.replace(fold=0)
+    (2:30 on the night the clocks jump from 2 to 3 never happens). The hour repeated in autumn is the first
+    of the two, unless fold=1 asks for the second."""
+    naive = naive.replace(fold=fold)
     instant = naive.replace(tzinfo=EASTERN).astimezone(UTC)
-    if instant.astimezone(EASTERN).replace(tzinfo=None) != naive:
+    if instant.astimezone(EASTERN).replace(tzinfo=None, fold=0) != naive.replace(fold=0):
         raise NoSuchTime(naive.strftime("%Y-%m-%d %H:%M"))
     return instant
 
@@ -231,6 +235,14 @@ def _same_time(a: datetime | date | None, b: datetime | date | None) -> bool:
     return a is not None and not isinstance(a, datetime) and not isinstance(b, datetime) and a == b
 
 
+def _at(when: object) -> str:
+    """A database time as she says it: '3:42 PM Eastern'."""
+    try:
+        return _fmt_t(when.astimezone(EASTERN)) + " Eastern"
+    except Exception:
+        return f"{MAYBE_HOLD_MIN} minutes"
+
+
 def _key(*parts: object) -> str:
     """The outbox idempotency key: what the write is, so the same write twice is the same key."""
     raw = json.dumps([str(p) for p in parts], ensure_ascii=False)
@@ -259,11 +271,13 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
 
     # --- the outbox -------------------------------------------------------------------------------------------
 
-    def _claim(key: str, payload: dict, verb: str) -> tuple[int | None, str | None]:
-        """Write the row first. (row, None) to go on; (None, why) when the same write is already under way or
-        may have gone a moment ago. With no table, or a table that fails, the write goes on unrecorded."""
+    def _claim(key: str, payload: dict, verb: str) -> tuple[int | None, str | None, str]:
+        """Write the row first. (row, None, note) to go on; (None, why, '') when the same write is under way, may
+        have gone a moment ago, or was taken a moment ago and not yet seen. With no table, or a table that
+        fails, the write goes on unrecorded (as the alarm and house tools do): duplicate protection is off
+        for that one write, and the log says so."""
         if conn_factory is None:
-            return None, None
+            return None, None, ""
         try:
             with conn_factory() as conn, conn.cursor() as cur:
                 cur.execute("INSERT INTO v2_outbox (kind, payload, idempotency_key, status) "
@@ -271,28 +285,38 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
                             "ON CONFLICT (idempotency_key) DO NOTHING RETURNING id", (json.dumps(payload), key))
                 got = cur.fetchone()
                 if got:
-                    return got[0], None
-                # The same write before. A finished one may go again: the calendar was read just now and the
-                # event isn't there, so he took it off or it never landed. One in flight, or one that may have
-                # gone a moment ago, holds.
+                    return got[0], None, ""
+                cur.execute("SELECT id, status, coalesce(last_error, ''), "
+                            f"updated_at < now() - interval '{STALE_MIN} minutes', "
+                            f"updated_at > now() - interval '{MAYBE_HOLD_MIN} minutes', "
+                            f"updated_at + interval '{MAYBE_HOLD_MIN} minutes' "
+                            "FROM v2_outbox WHERE idempotency_key = %s FOR UPDATE", (key,))
+                got = cur.fetchone()
+                if got is None:
+                    return None, f"Not done: this same event is already being {verb} right now. Nothing was sent again.", ""
+                rid, status, error, stale, recent, until = got
+                note = ""
+                if status == "executing" and not stale:
+                    return None, f"Not done: this same event is already being {verb} right now. Nothing was sent again.", ""
+                if status == "executing":
+                    note = " An earlier try at this never finished, so this was a new try."
+                elif recent and error.startswith(SENT_NO_ANSWER):
+                    return None, (f"Not done: this same event was {verb} a few minutes ago with no answer back from "
+                                  "Home Assistant, so it may be there already. Nothing was sent again. Read the "
+                                  f"calendar; if it still isn't right, you can try again after {_at(until)}."), ""
+                elif recent and error.startswith(NOT_SEEN_NOTE):
+                    return None, (f"Not done: Home Assistant took this same event a few minutes ago and the calendar "
+                                  "may still be catching up. Nothing was sent again. Read the calendar; if it still "
+                                  f"isn't there, you can try again after {_at(until)}."), ""
+                # a finished one may go again: the calendar was read just now and the event isn't there, so he
+                # took it off or it never landed
                 cur.execute("UPDATE v2_outbox SET status = 'executing', payload = %s::jsonb, last_error = NULL, "
-                            "attempts = attempts + 1, updated_at = now() WHERE idempotency_key = %s "
-                            "AND status IN ('succeeded', 'failed') AND NOT (coalesce(last_error, '') LIKE "
-                            f"'sent, no answer%%' AND updated_at > now() - interval '{MAYBE_HOLD_MIN} minutes') "
-                            "RETURNING id", (json.dumps(payload), key))
-                got = cur.fetchone()
-                if got:
-                    return got[0], None
-                cur.execute("SELECT status FROM v2_outbox WHERE idempotency_key = %s", (key,))
-                got = cur.fetchone()
+                            "attempts = attempts + 1, updated_at = now() WHERE id = %s", (json.dumps(payload), rid))
+                return rid, None, note
         except Exception:
-            log.warning("calendar_edit: outbox write failed; the write goes on unrecorded", exc_info=True)
-            return None, None
-        if not got or got[0] == "executing":
-            return None, f"Not done: this same event is already being {verb} right now. Nothing was sent again."
-        return None, (f"Not done: this same event was {verb} a few minutes ago with no answer back from Home "
-                      "Assistant, so it may be there already. Nothing was sent again. Read the calendar; if it "
-                      "still isn't right in a few minutes, try again.")
+            log.warning("calendar_edit: outbox write failed; this write goes on unrecorded and without duplicate "
+                        "protection", exc_info=True)
+            return None, None, ""
 
     def _outbox_done(row: int | None, status: str, error: str | None = None) -> None:
         if row is None:
@@ -393,11 +417,27 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
                     h, m = int(short[1]), int(short[2])
                     if h > 23 or m > 59:
                         return None, None, f"Not done: '{end_text}' isn't a time of day. Nothing was sent."
-                    # the start's own day in Eastern; at or before the start it means the day after
-                    day = start.astimezone(EASTERN).date()
-                    end = eastern(datetime.combine(day, time(h, m)))
-                    if end <= start:
-                        end = eastern(datetime.combine(day + timedelta(days=1), time(h, m)))
+                    # Which day it belongs to is decided first, on the wall clock: later than the start's
+                    # Eastern time is the start's day (in the start's own pass through a repeated autumn hour);
+                    # at or before it is the day after. Only then is it built, so a next-day 02:30 is never
+                    # judged against the start's spring-forward night, and an end that truly falls in a skipped
+                    # hour on its own day is refused.
+                    local = start.astimezone(EASTERN)
+                    wall = time(h, m)
+                    if (h, m) > (local.hour, local.minute):
+                        end = eastern(datetime.combine(local.date(), wall), fold=local.fold)
+                    else:
+                        end = None
+                        if local.fold == 0:
+                            # the first pass through the repeated hour: "01:20" after 01:50 is the second 01:20
+                            try:
+                                again = eastern(datetime.combine(local.date(), wall), fold=1)
+                            except NoSuchTime:
+                                again = None           # not on the start's day at all: the day after decides
+                            if again is not None and again > start:
+                                end = again
+                        if end is None:
+                            end = eastern(datetime.combine(local.date() + timedelta(days=1), wall))
                 else:
                     e_dt, e_day = parse_when(end_text)
                     if timed and e_dt is None:
@@ -453,7 +493,7 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if notes.strip():
             body["description"] = notes.strip()
         when = say_span(start, end)
-        row, held = _claim(_key("add", entity, summary.casefold(), start.isoformat()),
+        row, held, retried = _claim(_key("add", entity, summary.casefold(), start.isoformat()),
                            {"op": "calendar_add", "entity": entity, "summary": summary,
                             "start": start.isoformat(), "end": end.isoformat()}, "added")
         if held:
@@ -461,7 +501,7 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         try:
             r = http.post(f"{base}/api/services/calendar/create_event", headers=headers, json=body)
         except Exception as e:
-            _outbox_done(row, "failed", ("sent, no answer: " if _sent(e) else "not sent: ") + type(e).__name__)
+            _outbox_done(row, "failed", (f"{SENT_NO_ANSWER}: " if _sent(e) else "not sent: ") + type(e).__name__)
             if _sent(e):
                 return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the event was sent, "
                         f"so {summary} ({when}) may or may not be on the {label} calendar. Read the calendar "
@@ -471,7 +511,6 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             _outbox_done(row, "failed", str(r.status_code))
             return (f"Not done: adding the event failed — Home Assistant said ({r.status_code}): "
                     f"{' '.join(r.text[:300].split())} Nothing was added.")
-        _outbox_done(row, "succeeded")
         want: dict[str, Any] = {"end": end}
         if where.strip():
             want["where"] = where.strip()
@@ -479,21 +518,24 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             want["notes"] = notes.strip()
         back = _read(entity, start, end)
         if back is None:
+            _outbox_done(row, "succeeded", f"{NOT_SEEN_NOTE}: read-back failed")
             return (f"{NOT_SEEN_PREFIX} Home Assistant took {summary} ({when}) for the {label} calendar, but reading "
                     "it back didn't work. Say that; look again before saying it's there, and don't add it again "
-                    "unless it still isn't there.")
+                    "unless it still isn't there." + retried)
         same = [ev for ev in back if _same_title(ev.get("summary"), summary)
                 and _same_time((_ev_span(ev) or (None,))[0], start)]
         good = [ev for ev in same if not _missing(ev, want)]
         if good:
+            _outbox_done(row, "succeeded")
             loc = _norm(good[0].get("location"))
             return (f"{WRITE_OK_PREFIX} on the {label} calendar now: {good[0].get('summary') or summary}, "
                     f"{say_span(*_ev_span(good[0]))}" + (f", at {loc}" if loc else "")
-                    + ". Read back from the calendar.")
+                    + ". Read back from the calendar." + retried)
         gap = ", ".join(_missing(same[0], want)) if same else "the event"
+        _outbox_done(row, "succeeded", f"{NOT_SEEN_NOTE}: {gap}")
         return (f"{NOT_SEEN_PREFIX} Home Assistant took {summary} ({when}) for the {label} calendar, but reading "
                 f"the calendar back it isn't showing {gap} yet. Say that; look again before saying it's there, "
-                "and don't add it again unless it still isn't there.")
+                "and don't add it again unless it still isn't there." + retried)
 
     # --- change -----------------------------------------------------------------------------------------------
 
@@ -609,6 +651,9 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             want["where"] = new_loc
         if notes.strip():
             want["notes"] = new_notes
+        # What was sent: the update replaces the whole event, so the read-back must show all of it, the values
+        # carried over as well as the ones asked for.
+        sent_vals: dict[str, Any] = {"title": summary, "start": start, "end": end, "where": new_loc, "notes": new_notes}
         if not _missing(ev, want):
             return f"Already so: {summary} on the {label} calendar is {say_span(start, end)}. Nothing was changed."
         if isinstance(start, datetime):
@@ -623,7 +668,7 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             body["description"] = new_notes
         before = f"{ev.get('summary') or name}, {say_span(*old)}"
         platform = _platform(entity)
-        row, held = _claim(_key("change", entity, uid, summary, start.isoformat(), end.isoformat(), new_loc, new_notes),
+        row, held, retried = _claim(_key("change", entity, uid, summary, start.isoformat(), end.isoformat(), new_loc, new_notes),
                            {"op": "calendar_change", "entity": entity, "uid": uid,
                             "before": {"summary": ev.get("summary"), "start": old[0].isoformat(),
                                        "end": old[1].isoformat()},
@@ -634,7 +679,7 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         try:
             ok, said = ws({"type": "calendar/event/update", "entity_id": entity, "uid": uid, "event": body})
         except Exception as e:
-            _outbox_done(row, "failed", ("sent, no answer: " if _sent(e) else "not sent: ") + type(e).__name__)
+            _outbox_done(row, "failed", (f"{SENT_NO_ANSWER}: " if _sent(e) else "not sent: ") + type(e).__name__)
             if _sent(e):
                 return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the change was sent, "
                         f"so {before} may or may not have moved. Read the calendar before saying either.")
@@ -642,25 +687,27 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if not ok:
             _outbox_done(row, "failed", str(said)[:300])
             return f"Not done: the change failed — Home Assistant said: {said}. Nothing was changed."
-        _outbox_done(row, "succeeded")
-        caution = "" if platform in SAFE_PLATFORMS else OUTSIDE_CAUTION
+        caution = ("" if platform in SAFE_PLATFORMS else OUTSIDE_CAUTION) + retried
         now_is = f"{summary}, {say_span(start, end)}"
         back = _read(entity, start, end)
         if back is None:
+            _outbox_done(row, "succeeded", f"{NOT_SEEN_NOTE}: read-back failed")
             return (f"{NOT_SEEN_PREFIX} Home Assistant took the change ({before} to {now_is}) on the {label} "
                     "calendar, but reading it back didn't work. Say that, and look again before saying it moved."
                     + caution)
         mine = [x for x in back if x.get("uid") == uid] or [
             x for x in back if _same_title(x.get("summary"), summary)
             and _same_time((_ev_span(x) or (None,))[0], start)]
-        if mine and not _missing(mine[0], want):
+        if mine and not _missing(mine[0], sent_vals):
+            _outbox_done(row, "succeeded")
             return (f"{WRITE_OK_PREFIX} changed on the {label} calendar: {before} is now "
                     f"{mine[0].get('summary') or summary}, {say_span(*_ev_span(mine[0]))}. Read back from the "
                     "calendar." + caution)
-        gap = ", ".join(_missing(mine[0], want)) if mine else "the changed event"
+        gap = ", ".join(_missing(mine[0], sent_vals)) if mine else "the changed event"
+        _outbox_done(row, "succeeded", f"{NOT_SEEN_NOTE}: {gap}")
         return (f"{NOT_SEEN_PREFIX} Home Assistant took the change ({before} to {now_is}) on the {label} calendar, "
-                f"but reading the calendar back it doesn't show {gap} yet. Say that, and look again before saying "
-                "it moved." + caution)
+                f"but reading the calendar back it doesn't show {gap} as it was sent. Say that, and look again "
+                "before saying it moved." + caution)
 
     @tool(TOOL_NAME)
     def calendar_edit(action: str, config: RunnableConfig, title: str = "", start: str = "", end: str = "",
