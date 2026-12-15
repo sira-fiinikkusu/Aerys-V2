@@ -742,7 +742,7 @@ def triage_memory(
         must never be allowed to overwrite one that does.
     """
     if place_observation_blocked((key_label, value_text, content, context, source_text, event_date),
-                                 his_own=his_own, key_label=key_label):
+                                 his_own=his_own, key_label=key_label, fact=value_text):
         return "skipped"
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
@@ -1266,7 +1266,8 @@ def parse_observations(text: str, rejected: dict | None = None, *, his_own: bool
         if not isinstance(obs, dict):
             continue
         # Inspect decoded fields so escaped newlines cannot bypass the guard.
-        if place_observation_blocked(obs.values(), his_own=his_own, key_label=obs.get("key_label")):
+        if place_observation_blocked(obs.values(), his_own=his_own, key_label=obs.get("key_label"),
+                                     fact=obs.get("value_text") if isinstance(obs.get("value_text"), str) else None):
             log.warning("memory skipped: location-shaped observation")
             refuse("location")
             continue

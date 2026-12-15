@@ -61,7 +61,7 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
                 raise ValueError("No geocoded attributes")
             fields = location_fields(attrs, nearby=state != "home")
             if state == "home":
-                mark_location_turn(values=[fields.get("locality", "")])
+                mark_location_turn(values=[fields.get("locality", "")], person_id=identity.get("user_id"))
                 return "Chris is home. " + json.dumps({"city": fields.get("locality", "")}) + " " + _GUIDANCE
             # Home/away comes from the presence entity, which in production is a settled
             # sensor with no GPS (live 2026-11-02: every lookup came back unavailable).
@@ -80,7 +80,8 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
                 if not math.isfinite(value) or abs(value) > limit:
                     raise ValueError("Invalid coordinates")
                 result[key] = f"{value:.3f}"
-            mark_location_turn(values=(result[k] for k in ("street", "neighborhood", "city", "state")))
+            mark_location_turn(values=(result[k] for k in ("street", "neighborhood", "city", "state")),
+                               person_id=identity.get("user_id"))
             return json.dumps(result) + " " + _GUIDANCE
         try:
             if client is not None:

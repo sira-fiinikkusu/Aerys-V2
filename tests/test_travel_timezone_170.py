@@ -17,6 +17,7 @@ ZONE = (timedelta(hours=-8), "Pacific Standard Time")
 def isolated(monkeypatch):
     token = location_guard.LOCATION_TURN.set(set())
     zone_token = presence.TRAVEL_ZONE.set({})
+    monkeypatch.setattr(location_guard, "RECENT_LOCATION_TURNS", {})
     monkeypatch.setattr(factory, "_OWNER_ID", "synthetic-owner")
     yield
     presence.TRAVEL_ZONE.reset(zone_token)

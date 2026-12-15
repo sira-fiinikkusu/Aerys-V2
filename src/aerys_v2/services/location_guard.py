@@ -7,6 +7,7 @@ untouched here). Every caller says whose turn it is (`his_own`); the default is 
 """
 import contextvars
 import re
+import time
 from collections.abc import Iterable
 
 # A fresh mutable marker per ask; copied execution contexts share this object,
@@ -18,7 +19,12 @@ LOCATION_REFUSAL = ("Nothing was kept: I keep a place only when it is Chris's ow
                     "Anyone else's whereabouts, street address or coordinates are theirs, not mine to keep.")
 
 
-def mark_location_turn(values: Iterable[str] = ()) -> None:
+# Only timestamps survive a request; no place data is stored in this process map.
+RECENT_LOCATION_TURNS: dict[str, float] = {}
+LOCATION_LOCK_SECONDS = 24 * 60 * 60
+
+
+def mark_location_turn(values: Iterable[str] = (), *, person_id: str | None = None) -> None:
     marker = LOCATION_TURN.get()
     if marker is not None:
         marker.add("location")
@@ -28,6 +34,14 @@ def mark_location_turn(values: Iterable[str] = ()) -> None:
                 marker.add("place:" + value)
                 if address_shaped(value):
                     marker.add("street:" + re.sub(r"^\d+\s+", "", value))   # never excused by a date
+    # Call sites pass the identity only after their owner authorization gate.
+    if person_id:
+        RECENT_LOCATION_TURNS[person_id] = time.monotonic()
+
+
+def recent_location_turn(person_id: str) -> bool:
+    at = RECENT_LOCATION_TURNS.get(person_id)
+    return at is not None and time.monotonic() - at < LOCATION_LOCK_SECONDS
 
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
@@ -111,20 +125,25 @@ _NOT_SOMEONE = frozenset(
      "July August September October November December").split())
 
 
-def someone_elses_place(text: str | None) -> bool:
-    """True when the text visibly puts someone other than Chris at the place (see the reading above)."""
+def someone_elses_place(text: str | None, *, pronouns: bool = True) -> bool:
+    """True when the text visibly puts someone other than Chris at the place (see the reading above). pronouns=False
+    skips she/her/they/their: in an extracted fact's context or quote they are usually Aerys ("asked her for
+    directions") or the prompt's own way of writing the speaker, not another person."""
     if not isinstance(text, str):
         return False
-    if _OTHER_PRONOUN.search(text) or _RELATION.search(text):
+    if (pronouns and _OTHER_PRONOUN.search(text)) or _RELATION.search(text):
         return True
     return any(m.group(1) not in _NOT_SOMEONE for m in _NAMED_SUBJECT.finditer(text))
 
 
-def place_observation_blocked(values: Iterable, *, his_own: bool = False, key_label: str | None = None) -> bool:
+def place_observation_blocked(values: Iterable, *, his_own: bool = False, key_label: str | None = None,
+                              fact: str | None = None) -> bool:
     """The memory writers' place check (the extractor's parse and triage_memory): a location or street-address
     shape in any field refuses the memory, unless it is Chris's own turn (his_own, set by code from the verified
     identity) and the place is his. Still refused in his turn: someone else's place, a relationship.* fact (about
-    another person by the key rule) and her own words (aerys.*: what she answered, where lookup results live)."""
+    another person by the key rule) and her own words (aerys.*: what she answered, where lookup results live).
+    fact: the fact itself (value_text). The pronoun reading runs on it alone; relation words and a Name as the
+    subject are read in every field (a context naming Sam at the address still refuses)."""
     texts = [v for v in values if isinstance(v, str)]
     if not any(location_shaped(v) or address_shaped(v) for v in texts):
         return False
@@ -133,7 +152,9 @@ def place_observation_blocked(values: Iterable, *, his_own: bool = False, key_la
     key = (key_label or "").strip().lower()
     if key.startswith(("aerys.", "relationship.")):
         return True
-    return any(someone_elses_place(v) for v in texts)
+    if someone_elses_place(fact):
+        return True
+    return any(someone_elses_place(v, pronouns=False) for v in texts)
 
 
 def _place_in(text: str | None) -> bool:

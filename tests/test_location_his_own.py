@@ -69,13 +69,29 @@ def test_the_default_is_the_old_block():
     assert not location_memory_blocked("Likes tea", his_own=False)
 
 
+def test_pronouns_in_the_context_or_quote_never_refuse_his_own_place():
+    """(a) Kael 12/14: an extracted fact's context often calls Aerys "her", and the prompt itself writes the speaker
+    as "their"; only the fact itself (value_text) is read for pronouns. Relations and names are read everywhere."""
+    fact = "Was at the Springfield Hilton on Dec 3, 2026"
+    for context in ("came up while he asked her for directions", "mentioned while they planned the week"):
+        assert not place_observation_blocked((fact, context, "I'm staying at the Springfield Hilton"),
+                                             his_own=True, key_label="event.trip", fact=fact)
+    assert place_observation_blocked(("She is staying at the Springfield Hilton",), his_own=True,
+                                     key_label="event.trip", fact="She is staying at the Springfield Hilton")
+    assert place_observation_blocked((fact, "Sam is staying at 12 Oak Street"), his_own=True,
+                                     key_label="event.trip", fact=fact)
+    conn = FakeConn()
+    assert _triage(conn, his_own=True, context="came up while he asked her for directions") == "insert"
+
+
 def test_place_observation_blocked_keeps_her_words_and_relationships_out():
     his = ("Was at 12 Oak Street on Dec 3, 2026",)
     assert place_observation_blocked(his)                                  # not his turn: blocked
     assert not place_observation_blocked(his, his_own=True, key_label="event.visit")
     assert place_observation_blocked(his, his_own=True, key_label="aerys.told.pharmacy")
     assert place_observation_blocked(his, his_own=True, key_label="relationship.sam.home")
-    assert place_observation_blocked(("Sam lives at 12 Oak Street",), his_own=True, key_label="event.visit")
+    assert place_observation_blocked(("Sam lives at 12 Oak Street",), his_own=True, key_label="event.visit",
+                                     fact="Sam lives at 12 Oak Street")
     assert not place_observation_blocked(("Likes tea",))
 
 

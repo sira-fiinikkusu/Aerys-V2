@@ -4077,10 +4077,11 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None, 
         from aerys_v2.services.location_guard import mark_location_turn
 
         if getattr(snapshot, "city", None) and not identity.get("voice"):
-            mark_location_turn(values=(snapshot.city.get(k, "") for k in ("locality", "administrative_area")))
+            mark_location_turn(values=(snapshot.city.get(k, "") for k in ("locality", "administrative_area")),
+                               person_id=identity.get("user_id"))
         local_zone = None if identity.get("voice") or spoken_from else getattr(snapshot, "local_zone", None)
         if local_zone and whereabouts and whereabouts[0] not in ("", "home", "unknown", "unavailable"):
-            mark_location_turn()
+            mark_location_turn(person_id=identity.get("user_id"))
             from aerys_v2.services.presence import TRAVEL_ZONE
 
             holder = TRAVEL_ZONE.get()

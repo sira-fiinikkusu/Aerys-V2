@@ -513,12 +513,11 @@ def _reclassify_content_privacy(
     def run() -> None:
         try:
             from aerys_v2 import factory
+            from aerys_v2.services.location_guard import recent_location_turn
 
             person_id = (config.get("configurable", {}).get("identity") or {}).get("user_id")
             if factory._OWNER_ID and person_id == factory._OWNER_ID:
-                # 12/14 (item 23): the 24-hour lock after a location turn is gone; THIS turn's place read and his
-                # being away still keep the turn private.
-                if location_marker:
+                if location_marker or recent_location_turn(person_id):
                     return
                 presence_fn = getattr(graph, "presence_fn", None)
                 if presence_fn is None:

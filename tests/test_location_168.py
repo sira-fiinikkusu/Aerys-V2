@@ -22,6 +22,7 @@ PRIVATE = {"user_id": OWNER, "privacy_context": "private", "platform": "discord"
 def isolated_location_context(monkeypatch):
     from aerys_v2.services import location_guard as guard
     token = guard.LOCATION_TURN.set(set())
+    monkeypatch.setattr(guard, 'RECENT_LOCATION_TURNS', {})
     monkeypatch.setattr(factory, '_OWNER_ID', None)
     yield
     guard.LOCATION_TURN.reset(token)
@@ -451,8 +452,7 @@ def test_round3_memory_entrypoints(monkeypatch):
 @pytest.mark.parametrize('who,state,recent,expected', [
     (OWNER, 'home', False, 'public'), (OWNER, 'not_home', False, 'private'),
     (OWNER, None, False, 'private'), (OWNER, 'error', False, 'private'),
-    # 12/14 (item 23): a place read in an EARLIER turn no longer locks his at-home turn private for 24 hours
-    (OWNER, 'home', True, 'public'), ('guest', None, True, 'public'),
+    (OWNER, 'home', True, 'private'), ('guest', None, True, 'public'),
 ])
 def test_round3_away_lock(monkeypatch, who, state, recent, expected):
     from types import SimpleNamespace
@@ -460,6 +460,7 @@ def test_round3_away_lock(monkeypatch, who, state, recent, expected):
     from aerys_v2.services import location_guard as guard
     from aerys_v2.services.content_privacy import content_privacy_of
     factory.set_owner_id(OWNER)
+    monkeypatch.setattr(guard, 'RECENT_LOCATION_TURNS', {})
     token = guard.LOCATION_TURN.set(set())
     class InlineThread:
         def __init__(self, target, **kw): self.target = target
@@ -479,7 +480,7 @@ def test_round3_away_lock(monkeypatch, who, state, recent, expected):
             msg = values['messages'][0]
     try:
         if recent:
-            guard.mark_location_turn(values=['Springfield'])
+            guard.mark_location_turn(values=['Springfield'], person_id=OWNER)
             guard.LOCATION_TURN.set(set())
         service._reclassify_content_privacy(Graph(), {'configurable': {'identity': {'user_id': who}}},
             'test-id', 'Where was that?', 'Springfield', lambda _: 'public')
@@ -490,23 +491,38 @@ def test_round3_away_lock(monkeypatch, who, state, recent, expected):
         factory.set_owner_id(None)
 
 
-def test_no_24_hour_lock_after_his_location_turn(monkeypatch):
-    """Was: a location turn locked his later turns private for 24 hours. 12/14 (item 23, Chris: "remove it"): the
-    lock is gone. The very next at-home turn of his may be judged general again; the turn that read the place (and
-    any turn while he is away) still stays private."""
+def test_location_lock_expires_after_24_hours(monkeypatch):
+    from aerys_v2.services import location_guard as guard
+    now = 100.0
+    monkeypatch.setattr(guard.time, 'monotonic', lambda: now)
+    guard.mark_location_turn(values=['Springfield'], person_id=OWNER)
+    assert guard.RECENT_LOCATION_TURNS == {OWNER: 100.0}
+    now += 24 * 60 * 60 - 1
+    assert guard.recent_location_turn(OWNER)
+    now += 1
+    assert not guard.recent_location_turn(OWNER)
+
+
+def test_his_place_may_be_kept_and_the_24_hour_lock_still_holds(monkeypatch):
+    """12/14 (item 23) says the two things together: after his location turn his place MAY become a memory (her
+    memory, his call), AND his next at-home DM turn is still not relabelled public for 24 hours (who SEES where
+    he is: unchanged, Chris didn't ask for that)."""
     from types import SimpleNamespace
     from aerys_v2 import service
     from aerys_v2.services import location_guard as guard
     from aerys_v2.services.content_privacy import content_privacy_of
-    assert not hasattr(guard, 'recent_location_turn') and not hasattr(guard, 'RECENT_LOCATION_TURNS')
-    factory.set_owner_id(OWNER)
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
+    owner = '00000000-0000-0000-0000-000000000001'
+    factory.set_owner_id(owner)
+    now = 100.0
+    monkeypatch.setattr(guard.time, 'monotonic', lambda: now)
 
     class InlineThread:
         def __init__(self, target, **kw): self.target = target
         def start(self): self.target()
     monkeypatch.setattr(service.threading, 'Thread', InlineThread)
 
-    def retag(marker):
+    def retag():
         msg = service._human_turn('How was the drive?', 'private', 'test-id')
 
         class Graph:
@@ -515,22 +531,29 @@ def test_no_24_hour_lock_after_his_location_turn(monkeypatch):
             def update_state(self, config, values, **kw):
                 nonlocal msg
                 msg = values['messages'][0]
-        token = guard.LOCATION_TURN.set(marker)
+        token = guard.LOCATION_TURN.set(set())          # a NEW turn: nothing read in it
         try:
-            service._reclassify_content_privacy(Graph(), {'configurable': {'identity': {'user_id': OWNER}}},
+            service._reclassify_content_privacy(Graph(), {'configurable': {'identity': {'user_id': owner}}},
                                                 'test-id', 'How was the drive?', 'Long', lambda _: 'public')
         finally:
             guard.LOCATION_TURN.reset(token)
         return content_privacy_of(msg)
+    written = []
+    tool = build_remember_tool(lambda record: written.append(record) or 'insert', owner_person_id=owner)
+    said = CURRENT_TURN_TEXT.set("I'm in Springfield this week")
     try:
-        first = set()
-        guard.LOCATION_TURN.set(first)
-        guard.mark_location_turn(values=['Springfield'])
-        assert retag(first) == 'private'          # the turn that read his place
-        assert retag(set()) == 'public'           # the next turn, a second later: no lock
+        guard.mark_location_turn(values=['Springfield'], person_id=owner)       # his turn reads his city
+        fact = 'Was in Springfield on Dec 14, 2026'
+        assert tool.invoke({'fact': fact}, config={'configurable': {'identity': dict(PRIVATE, user_id=owner)}}) \
+            == f'Kept: {fact}'
+        assert written and written[0]['his_own'] is True
+        now += 60
+        assert retag() == 'private'               # a minute later, at home: still private (the lock)
+        now += 24 * 60 * 60
+        assert retag() == 'public'                # a day later: the lock has run out
     finally:
+        CURRENT_TURN_TEXT.reset(said)
         factory.set_owner_id(None)
-
 
 def test_nearby_marker_records_places_only():
     from aerys_v2.services import location_guard as guard
@@ -539,6 +562,7 @@ def test_nearby_marker_records_places_only():
     tool.invoke({}, config={'configurable': {'identity': PRIVATE}})
     assert guard.LOCATION_TURN.get() == {'location', 'place:Springfield', 'place:Illinois',
         'place:Example Street', 'place:Example Quarter'}
+    assert OWNER in guard.RECENT_LOCATION_TURNS
     # 12/14 (item 23): what the read marked is HIS place: refused in anyone else's turn, his to keep in his own
     assert guard.location_memory_blocked('Was in Springfield on Dec 14, 2026')
     assert not guard.location_memory_blocked('Was in Springfield on Dec 14, 2026', his_own=True)
