@@ -1422,8 +1422,8 @@ def test_328_on_the_backup_model_with_nothing_read_she_says_so_once_and_never_pa
                        TurnResult(stale, [], fallback=True), TurnResult(stale, [], fallback=True),
                        TurnResult("TELL: Winds are up to 40 mph now.", ["get_weather"], fallback=True),   # it DID read
                        TurnResult(stale, [], fallback=True), TurnResult("QUIET", [], fallback=True)])
-    for i in range(1, 8):
-        life.tick_at(NOW + timedelta(minutes=30 * i))
+    counted = [life.tick_at(NOW + timedelta(minutes=30 * i))["told"] for i in range(1, 8)]
+    assert counted == [1, 1, 0, 0, 1, 1, 0] and "next run" not in COULD_NOT_CHECK     # counted as told; no false promise
     assert _tells(life) == ["Rainy, winds around 19 mph. No new storm warnings.", COULD_NOT_CHECK,
                             "Winds are up to 40 mph now.", COULD_NOT_CHECK]
     log = [e["outcome"] for e in life.store.rows[1].run_log]

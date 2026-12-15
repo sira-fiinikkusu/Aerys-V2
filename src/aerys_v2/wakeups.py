@@ -72,7 +72,7 @@ STATUSES = ("active", "paused", "ended", "missed")
 NOT_FROM_WAKE = "Not done: not from a wake-up; tell him instead."
 #: #328: what a check tells him when the local fallback model answered and no tool ran (it read nothing).
 COULD_NOT_CHECK = ("I couldn't run this check properly just now: I'm on my backup model and couldn't read "
-                   "anything, so I have nothing new. I'll try again at the next run.")
+                   "anything, so I have nothing new.")       # no promise of a next run: a one-off has none
 COULD_NOT_CHECK_OUTCOME = "told (could not check: the backup model read nothing)"
 #: What a wake turn's graph never carries, two tools only. save_contact_email decides who she may email
 #: later, which is not a check's to settle (his fence answers on her email reach are their own items), and
@@ -1797,7 +1797,7 @@ class WakeUps:
         if release:
             self.store.release(w.id, w.claim_token)
         out["ran"] += 1
-        out["told"] += int(outcome == "told" or (answer.kind == "end" and bool(answer.text)))
+        out["told"] += int(outcome.startswith("told") or (answer.kind == "end" and bool(answer.text)))
         out["failed"] += int(failed)
         log.info("wake-up %s run %s: %s%s", w.id, run, outcome,
                  f" -> {fields['status']}" if "status" in fields else "")
