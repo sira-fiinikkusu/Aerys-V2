@@ -500,12 +500,6 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         his_own = is_his_own_turn(caller, owner_person_id,
                                   thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
                                   said=CURRENT_TURN_TEXT.get())
-        # 12/15 (final review of the merged batch): since the tap after her own reading is gone for memory, a
-        # place could reach here straight from a page she read in his turn. After a read, a place is his own only
-        # when it is in HIS words this turn; a place that came from the page keeps the old block, as before.
-        if his_own and READ_THIS_TURN.get() and trust_for(
-                text, CURRENT_TURN_TEXT.get(), names=(caller.get("display_name"),)) != "owner":
-            his_own = False
         if location_memory_blocked(text, his_own=his_own):
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
