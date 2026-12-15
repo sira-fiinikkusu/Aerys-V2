@@ -709,15 +709,31 @@ def _g3_result_text(request, result) -> str:
 
 def _g3_before(request, gate, basis):
     """None: not G3's call (the guard goes on as before). ('refuse', ToolMessage): not sent. Otherwise a token
-    _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send."""
+    _g3_after takes: ('draft', ...) to record a shown draft, ('send', ...) for a claimed send, ('ledger', ...) for a
+    clean-turn send that goes without a claimed draft (fence item 18: every recipient already emailed with his yes;
+    or, with G3 off, her confirmed=true as before), recorded in the sent ledger (email_sent.py) once it went."""
     from aerys_v2 import email_drafts as ed
+    from aerys_v2 import email_sent as es
     name = request.tool_call.get('name')
-    drafts, required = ed.current()
-    if name not in ('draft_email', 'send_email') or (drafts is None and not required):
+    if name not in ('draft_email', 'send_email'):
         return None
+    drafts, required = ed.current()
     conf = request.runtime.config.get('configurable') or {}
     thread = str(conf.get('thread_id') or '')
     args = dict(request.tool_call.get('args') or {})
+
+    def known_or(refusal):
+        # Fence item 18 (Chris 12/14): only where his yes on the shown draft is what's missing, and only on a clean
+        # turn (after outside text, on a wake-up or a job's return, his button still decides: basis isn't clean).
+        if es.all_known(args.get('to')):
+            return ('ledger', request, basis, es.KNOWN, thread)
+        return ('refuse', _refusal(request, refusal)) if refusal else None
+
+    if name == 'send_email' and basis == CLEAN_TURN and drafts is None and not required:
+        # G3 off: her confirmed=true decides as before (or the recipients are known); either way it is recorded.
+        return known_or(None) or ('ledger', request, basis, es.FLAG, thread)
+    if drafts is None and not required:
+        return None
     mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
     turn = ed.CURRENT_TURN.get()                    # (his turn's id, his words), set by the service
     human_id = str(turn[0]) if turn else ''
@@ -733,14 +749,14 @@ def _g3_before(request, gate, basis):
         log.warning('G3: the drafts table could not be read; nothing sent', exc_info=True)
         return ('refuse', _refusal(request, ed.DOWN))
     if not row or row[1] != mail:
-        return ('refuse', _refusal(request, ed.NOT_SHOWN))
+        return known_or(ed.NOT_SHOWN)
     draft_id, _, shown_before, state, fresh = row
     if not fresh:
-        return ('refuse', _refusal(request, ed.TOO_OLD))
+        return known_or(ed.TOO_OLD)
     if state != 'shown':
-        return ('refuse', _refusal(request, ed.ALREADY))
+        return ('refuse', _refusal(request, ed.ALREADY))       # never twice, a known recipient included
     if not turn or not human_id or human_id == shown_before or not ed.plain_yes(str(turn[1] or '')):
-        return ('refuse', _refusal(request, ed.NO_YES))
+        return known_or(ed.NO_YES)
     try:
         claimed = drafts.claim(draft_id, thread)
     except Exception:
@@ -754,6 +770,7 @@ def _g3_before(request, gate, basis):
 def _g3_after(token, result):
     """Record what happened; returns the basis for the receipt (or None to keep the guard's). Never raises."""
     from aerys_v2 import email_drafts as ed
+    from aerys_v2 import email_sent as es
     try:
         if token[0] == 'draft':
             _, drafts, thread, mail, human_id, basis = token
@@ -765,7 +782,18 @@ def _g3_after(token, result):
             text = _g3_result_text(request, result) if result is not None else ''
             state = 'sent' if text.startswith('Sent:') else 'shown' if ed.definitely_not_sent(text) else 'failed'
             drafts.finish(draft_id, state)
+            if state == 'sent':                     # his yes on the draft he was shown: she has written to them
+                es.record_sent((request.tool_call.get('args') or {}).get('to'), es.HIS_YES,
+                               str((request.runtime.config.get('configurable') or {}).get('thread_id') or ''))
             return f'{basis}+{ed.CONFIRMED_DRAFT}' if basis else ed.CONFIRMED_DRAFT
+        if token[0] == 'ledger':
+            _, request, basis, how, thread = token
+            text = _g3_result_text(request, result) if result is not None else ''
+            if text.startswith('Sent:'):
+                es.record_sent((request.tool_call.get('args') or {}).get('to'), how, thread)
+            if how == es.KNOWN:
+                return f'{basis}+{es.KNOWN}' if basis else es.KNOWN
+            return None
     except Exception:
         log.warning('G3: could not record the draft or the send', exc_info=True)
     return None
@@ -860,6 +888,10 @@ def action_executor(tools, *, skill_middleware=None, owner_only=None):
             result = str(tool.invoke(tool_args, config=config))
         finally:
             CURRENT_TURN_TEXT.reset(token)
+        if tool.name == 'send_email' and result.startswith('Sent:'):
+            # His tap on the exact mail: she has written to them with his yes (fence item 18, email_sent.py).
+            from aerys_v2 import email_sent as es
+            es.record_sent(tool_args.get('to'), es.HIS_TAP, row.thread_id)
         prefixes = {
             'remember': ('Kept:', 'Already kept:'),
             'sticky_note': ('Note is up on the sticky displays',),

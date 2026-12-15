@@ -1920,7 +1920,8 @@ EMAIL_OVERLAY = (
     "send_email to write. CALL search_email IMMEDIATELY when the owner asks "
     "about your email, whether something arrived, or anything 'in your inbox'; "
     "read_email before summarizing any message — never summarize mail you "
-    "haven't read. Sending is a two-step ritual, no exceptions: draft_email "
+    "haven't read. Someone you have already emailed with his yes, you can "
+    "write to with send_email directly. A new person is two steps: draft_email "
     "first, show the owner the exact draft, and call send_email with "
     "confirmed=true ONLY after the owner explicitly approves that draft in "
     "their most recent message. Never invent a recipient address — if the "
@@ -3392,6 +3393,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
                 required=settings.email_draft_gate)
     if settings.email_draft_gate:
         log.info("G3 email draft gate armed | table %s", "reachable by url" if settings.database_url else "MISSING: clean sends refused")
+    # Fence item 18 (Chris 12/14): who she has already emailed with his yes (email_sent.py; migration 041). No
+    # database: nobody is known, and every send to anyone asks as before.
+    from aerys_v2 import email_sent as _es
+    _es.install(_es.SentLedger(settings.database_url) if settings.database_url else None)
     if outside_gate is not None:
         outside_gate.executors[OUTSIDE_ACTION] = action_executor(
             tools, skill_middleware=skill_layers,
