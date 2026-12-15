@@ -106,8 +106,7 @@ MEMBER_DESCRIPTION = (
 # refuses continue_home_job and cancel_async_task (wakeups.WAKE_FENCE).
 HOME_JOBS_WAKE_OVERLAY = (
     "Long jobs (building something, deep research, organizing files) go to your home machine: "
-    "start_async_task with subagent_type \"home\" and a full description of the job; start it directly, "
-    "your home machine reads its own skills there. It runs in the "
+    "start_async_task with subagent_type \"home\" and a full description of the job. It runs in the "
     "background and Chris is told when it's done (\"I'm done\"), so don't promise to report back yourself. "
     "update_async_task changes a running job; check_async_task and list_async_tasks say how his jobs are "
     "going, including what one is doing right now. If a tool says it's waiting for Chris's tap, tell him "
