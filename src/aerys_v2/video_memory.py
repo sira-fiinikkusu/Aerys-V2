@@ -247,7 +247,9 @@ def _remember(library, writer, who, cid, entry, note, identity, *, his_own: bool
         return
     record = {
         "person_id": who, "fact": fact, "key_label": f"aerys.watched.video_{cid}",
-        "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
+        # A sealed room is private by membership (as remember and the extractor's seal_rows say).
+        "privacy_level": "private" if (identity.get("privacy_context") == "private"
+                                       or identity.get("sealed_room")) else "public",
         "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False, "supersede_key": True,
         "his_own": his_own,
         "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),

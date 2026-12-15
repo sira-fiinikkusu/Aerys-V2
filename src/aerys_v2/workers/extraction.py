@@ -1785,8 +1785,9 @@ def run_extraction(
         failed_row_ids: set[str] = set()
 
         for group in groups:
+            his_own = his_group(group, owner_person_id)
             observations, reply = _extract_group(llm, group, stats, asking_ok=stated is not None,
-                                                 his_own=his_group(group, owner_person_id))
+                                                 his_own=his_own)
             if observations is None:
                 # TRUNCATION only, now that a complete non-answer is recovered in
                 # _extract_group. Never stage anything for this group, and never
@@ -1831,7 +1832,10 @@ def run_extraction(
                         "event_date": event_date,
                         "embedding": embedding_to_pgvector(embedder(content)),
                         "source_platform": group["source_platform"],
-                        "privacy_level": observation_privacy(obs, group),
+                        # 12/14 (item 23): a place from his own turn lands private, as in triage_memory
+                        "privacy_level": PRIVATE_LEVEL if his_own and has_place(
+                            (obs.get("key_label"), obs.get("value_text"), content, obs.get("context"),
+                             obs.get("source_text"), event_date)) else observation_privacy(obs, group),
                         # original message time, not now() — the h.created_at lesson
                         "created_at": group["latest"]["created_at_raw"],
                         "source_thread": group["source_thread"],

@@ -253,9 +253,9 @@ def test_triage_lands_a_place_only_when_told_it_is_his_and_always_private():
 
 # ── (C) the extractor ───────────────────────────────────────────────────────────────────────────
 
-def _obs(key, value, quote):
+def _obs(key, value, quote, privacy="private"):
     return {"key_label": key, "value_text": value, "source_text": quote, "context": "", "event_date": "Dec 3",
-            "privacy_level": "private", "replaces": ""}
+            "privacy_level": privacy, "replaces": ""}
 
 
 def _extract(rows, replies, *, owner=OWNER, v2=True):
@@ -276,10 +276,37 @@ HIS_VISIT = _obs("event.visit", "Was at 12 Oak Street on Dec 3, 2026", SAID_PLAC
 @pytest.mark.parametrize("channel,privacy", [("discord_dm", "private"), ("guild", "public"),
                                              ("telegram_dm", "private"), ("desk", "private")])
 def test_the_extractor_keeps_a_place_from_his_own_typing_private(channel, privacy):
+    """The observation arrives at the room's level (a guild one says public): only the place makes it private."""
+    obs = _obs("event.visit", "Was at 12 Oak Street on Dec 3, 2026", SAID_PLACE, privacy=privacy)
     stats, inserted = _extract([row(OWNER, SAID_PLACE, platform=channel, privacy=privacy, thread="person:owner")],
-                               [[HIS_VISIT]])
+                               [[obs]])
     assert stats["inserted"] == 1 and stats["rejected"] == {}
     assert "12 Oak Street" in inserted[0]["content"] and inserted[0]["privacy_level"] == "private"
+
+
+def test_a_guild_fact_without_a_place_shape_keeps_the_rooms_level():
+    """Kael's call (b): what he says in a public room without an address, coordinates or a right-now shape is kept
+    at that room's level, like anything else he says there."""
+    said = "I liked the conference in Springfield"
+    obs = _obs("event.conference", "Liked the conference in Springfield", said, privacy="public")
+    stats, inserted = _extract([row(OWNER, said, platform="guild", privacy="public", thread="person:owner")],
+                               [[obs]])
+    assert stats["inserted"] == 1 and inserted[0]["privacy_level"] == "public"
+
+
+@pytest.mark.parametrize("value,said,level", [
+    ("Was at 12 Oak Street on Dec 3, 2026", SAID_PLACE, "private"),
+    ("Liked the conference in Springfield", "I liked the conference in Springfield", "public"),
+])
+def test_shadow_extraction_stages_his_place_private(value, said, level):
+    """run_extraction (shadow, v2_memories_staging) forces a place from his own turn private, as triage does."""
+    staging = lease_conn(holder="brain", routes=[("FROM v2_turns", [
+        row(OWNER, said, platform="guild", privacy="public", thread="person:owner")])])
+    prod = FakeConn([("FROM memories m", [])])
+    ex.run_extraction(prod, staging, FakeLlm([json.dumps([_obs("event.visit", value, said, privacy="public")])]),
+                      lambda t: [0.5], owner_person_id=OWNER)
+    (params,) = [p for s, p in staging.calls if "v2_memories_staging" in s]
+    assert params["privacy_level"] == level
 
 
 def test_the_extractor_keeps_where_he_says_someone_else_is():
@@ -333,6 +360,38 @@ def test_the_extractor_refuses_an_address_from_her_lookup_answer():
         [row(OWNER, "I need a pharmacy", platform="discord_dm", thread="person:owner", reply=reply)],
         [[_obs("aerys.told.pharmacy", "Aerys told him a pharmacy is at 12 Oak Street", reply)]])
     assert inserted == [] and stats["rejected"] == {"location": 1}
+
+
+@pytest.mark.parametrize("owner,warned", [(None, True), (OWNER, False)])
+def test_the_worker_says_once_when_no_owner_is_configured(monkeypatch, caplog, owner, warned):
+    import argparse
+
+    from aerys_v2.workers import __main__ as worker
+    monkeypatch.setattr(worker, "run_boot_assertions", lambda s: None)
+    monkeypatch.setattr(worker, "_run_once", lambda s, live=False: {"sources": {}})
+    settings = Settings(_env_file=None, anthropic_api_key="synthetic", embeddings_api_key="synthetic",
+                        memories_database_url="postgresql://synthetic/a", database_url="postgresql://synthetic/b",
+                        owner_person_id=owner)
+    caplog.set_level("WARNING")
+    assert worker._extraction_main(settings, argparse.Namespace(once=True, live=False)) == 0
+    assert ("no owner configured" in caplog.text) is warned
+
+
+def test_kaels_line_never_keeps_a_place_not_even_a_bare_address():
+    from unittest.mock import MagicMock
+
+    from aerys_v2.services.a2a_memory import a2a_memory_writer_for
+    cfg = Settings(_env_file=None, anthropic_api_key="synthetic", embeddings_api_key="synthetic",
+                   memories_database_url="postgresql://synthetic/a", owner_person_id=OWNER)
+    reply = "Noted, I will remember that for later today."
+    for text in ("Chris was at 12 Oak Street this morning", "Chris is currently in Springfield"):
+        connect = MagicMock()
+        a2a_memory_writer_for(cfg, embed=lambda t: [0.1], connect=connect, synchronous=True)("kael:line", text, reply)
+        connect.assert_not_called()
+    connect = MagicMock()                                          # the control: no place, it is written
+    a2a_memory_writer_for(cfg, embed=lambda t: [0.1], connect=connect, synchronous=True)(
+        "kael:line", "The build finished and the deploy went well", reply)
+    connect.assert_called_once()
 
 
 def test_the_worker_passes_the_owner_to_the_extractor(monkeypatch):
@@ -418,7 +477,9 @@ def video(monkeypatch, real_writer):
     video_memory.configure(library=db.connect, memory_writer=writer, judge=Judge(), narrator=Narrator(note),
                            owner=OWNER)
 
-    def watch(identity, thread, said):
+    def watch(identity, thread, said, note=None):
+        if note is not None:
+            video_memory._state["narrator"] = Narrator(note)
         video_memory.after_watch(clip_id=CID, frames=["f"], timeline="t", identity=identity, thread=thread,
                                  said=said, wait=True)
         return db.entries[(str(identity.get("user_id")), CID)]["summary"]
@@ -433,6 +494,22 @@ def test_his_video_place_lands_through_the_real_writer_private(video):
     (params,) = _inserted(conn)
     assert "Springfield Hilton" in params["content"] and params["privacy_level"] == "private"
     assert params["key_label"].startswith("aerys.watched.video_")
+
+
+PLAIN = "A house at night with lights on the hedge.\nThe clip shows blue lights on the hedge."
+GUILD = dict(HIS_DM, privacy_context="public", channel_kind="guild", channel_id="guild-1")
+
+
+@pytest.mark.parametrize("identity,note,level", [
+    (GUILD, None, "private"),                                   # his guild channel, a place: forced private
+    (GUILD, PLAIN, "public"),                                   # his guild channel, no place: the room's level
+    (dict(GUILD, sealed_room="room-1"), PLAIN, "private"),      # a sealed room: private by membership
+])
+def test_his_video_memory_level_follows_the_room_and_the_place(video, identity, note, level):
+    watch, conn = video
+    assert watch(identity, "person:owner", "look at this", note=note)
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == level
 
 
 @pytest.mark.parametrize("identity,thread,said", [
