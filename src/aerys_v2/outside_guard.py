@@ -43,8 +43,8 @@ HOLDING_READERS = READERS - UNHELD_READERS
 # my_pending_requests stays outside REACH_OUT: withdrawing only narrows permission.
 REACH_OUT = frozenset({'send_message', 'send_email', 'start_async_task', 'update_async_task', 'message_kael',
                       'sticky_note', 'log_gap', 'control_alarm', 'remember', 'save_contact_email', 'write_file', 'edit_file'})
-#: D29 #1 (2026-11-11): her own home jobs' results are trusted for her notes and for asking Kael (since #324, 12/14,
-#: starting or changing her jobs after them goes too: OWN_READS); sending to people after them still waits for his tap.
+#: D29 #1 (2026-11-11): her own home jobs' results are trusted for her notes and for asking Kael; sending to people,
+#: and starting or changing a job, after them still waits for his tap.
 HOME_JOB_READERS = frozenset({'check_async_task', 'list_async_tasks'})
 #: Board #276 (the owner, 2026-11-29): a finished home job reports back to her, and she takes a turn on
 #: it. That turn's origin: her own home job's result, screened before it reached her. It is outside
