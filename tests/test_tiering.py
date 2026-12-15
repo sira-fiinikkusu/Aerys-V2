@@ -386,7 +386,10 @@ def test_overlay_only_mentions_armed_tools():
     # 12/14 trim: the timer teaches itself (its own description, which keeps "NEVER ask which device" for the
     # one-way satellite); the overlay no longer names it, and the timer is still armed with ha_token
     assert "timer" not in home_only
-    assert "timer" in {t.name for t in action_tools_for(settings_with(ha_token="ha-token"))}
+    armed = {t.name: t for t in action_tools_for(settings_with(ha_token="ha-token"))}
+    assert "timer" in armed
+    # the rule the overlay used to carry now has to be in the tool she reads (a one-way satellite can't answer)
+    assert "ask which device" in " ".join(armed["timer"].description.split())
     both = action_overlay_for(
         settings_with(ha_token="ha-token", embeddings_api_key="or-key")
     )

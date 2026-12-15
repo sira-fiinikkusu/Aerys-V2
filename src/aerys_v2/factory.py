@@ -1804,7 +1804,7 @@ VOICE_ACK_OVERLAY = (
 # instruction, which must never leak from this graph), and bias against
 # unnecessary tool use so banter stays banter (cross-review note: tool-armed
 # graphs drift procedural without a behavioral hint).
-# 12/14 trim: "Never [softly] or [quietly]" is gone from here; no_whisper (spoken.py) strips those tags
+# 12/14 trim: the line forbidding the two whisper tags is gone from here; no_whisper (spoken.py) strips those tags
 # from every voice reply, so the line guarded nothing the code doesn't. The D34/D55 brevity lines stay
 # word for word.
 VOICE_BANTER_OVERLAY = (
