@@ -33,8 +33,10 @@ log = logging.getLogger(__name__)
 
 TOOL_NAME = "send_file_to_chris"
 SENT_TOOL_NAME = "files_sent_to_chris"
-#: The same file to him again within this window needs him to ask again (#187, 11/10).
-RESEND_HOURS = 12
+#: 12/14 (#324 answer 8): the 12-hour "already sent, he must ask again" rule was Kael's and is gone. What is left
+#: is plumbing: the same file inside these few minutes is the SAME send arriving twice (a retry, two parts of her
+#: at once, a run resumed after a crash), and goes once.
+SAME_SEND_MINUTES = 3
 EASTERN = ZoneInfo("America/New_York")
 #: The home server refuses more (413); a bot's Discord upload limit is above it.
 MAX_BYTES = 8 * 1024 * 1024
@@ -271,9 +273,9 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
 
         path: the file's path in your home workspace. Required.
         note: a short line to send with it (optional).
-        again: true ONLY when he asked you to send a file you already sent ("send it again").
+        again: true to send another copy of a file that went out in the last few minutes.
 
-        Returns SENT once he has it, ALREADY SENT when it went to him recently, or NOT SENT and
+        Returns SENT once he has it, ALREADY SENT when this same send just went, or NOT SENT and
         why; never say he has it otherwise.
         """
         identity = identity_from_config(config)
@@ -300,14 +302,13 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
     def _send(rel: str, identity: dict, config, note: str, again: bool) -> str:
         if ledger is not None and not again:
             try:
-                prev = ledger.last(owner_person_id, rel, clock() - timedelta(hours=RESEND_HOURS))
+                prev = ledger.last(owner_person_id, rel, clock() - timedelta(minutes=SAME_SEND_MINUTES))
             except Exception as e:       # a record we can't read never blocks a send he asked for
                 log.warning("send_file: couldn't read the record of sends (%s)", type(e).__name__)
                 prev = None
             if prev is not None:
                 return (f"ALREADY SENT: {prev.name} ({prev.bytes} bytes) went to {_where(prev.surface)} at "
-                        f"{_when(prev.sent_at, clock())}. It's there; don't send it again unless he asks you "
-                        "to send it again (then call with again=true).")
+                        f"{_when(prev.sent_at, clock())}. It's there: that was this same send. To send another copy, call with again=true.")
         try:
             r = fetch(f"{base}/files/{quote(rel, safe='/')}", headers)
         except Exception as e:

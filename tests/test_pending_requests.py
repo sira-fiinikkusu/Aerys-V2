@@ -123,7 +123,7 @@ def test_expiry_wins_at_store_boundary(desk, monkeypatch):
     store, approvals, tool = desk
     aid = approvals.request('job', 'Example job')
     original = store.withdraw
-    monkeypatch.setattr(store, 'withdraw', lambda aid, now: original(aid, now + timedelta(hours=1)))
+    monkeypatch.setattr(store, 'withdraw', lambda aid, now: original(aid, now + timedelta(days=1, hours=1)))
     assert 'Not withdrawn' in tool.invoke({'action': 'withdraw', 'approval_id': aid})
     assert store.get(aid).status == 'pending'
 

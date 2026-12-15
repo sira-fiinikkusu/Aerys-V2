@@ -284,7 +284,7 @@ def test_a_note_without_a_gist_line_gets_no_memory():
     assert video_memory.memory_fact(name="Chris", when=when, duration=11.0,
                                     note='A sign reads "Welcome home." The garage has three doors.') is None
     assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="   ") is None
-    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 600 + "\nmore") is None
+    assert video_memory.memory_fact(name="Chris", when=when, duration=11.0, note="x" * 1000 + "\nmore") is None
     assert "5-minute video" in video_memory.memory_fact(name="Chris", when=when, duration=300.0, note="Nice.\nMore.")
 
 

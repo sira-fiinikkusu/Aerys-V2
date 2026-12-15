@@ -200,7 +200,7 @@ class Reach:
 
 @dataclass
 class Prefs:
-    budget: int = 3
+    budget: int = 5
     muted: list = field(default_factory=list)
     hold_since: datetime | None = None   # a nap: he said so at hold_since...
     hold_until: datetime | None = None   # ...and it lasts until he talks to her again, or this
@@ -878,7 +878,7 @@ class ReachDesk:
     delivers it when its window opens (or retries a failure), and an answer he asked for is
     never dropped. said(row, text) records in her thread what she actually said."""
 
-    def __init__(self, store: ReachStore, deliverer: Deliverer, *, budget_default: int = 3,
+    def __init__(self, store: ReachStore, deliverer: Deliverer, *, budget_default: int = 5,
                  quiet: Callable[[datetime], bool] | None = None, morning_hour: int = 9,
                  meeting_hold: Callable[[], datetime | None] | None = None,
                  replied_since: Callable[[datetime], bool] | None = None,

@@ -384,14 +384,14 @@ def test_an_unsure_voice_with_only_her_home_job_results_still_asks():
     assert records[0]['trust'] == 'assistant'
 
 
-@pytest.mark.parametrize('fact', ['my api key is sk-ant-api03-' + 'A' * 40, 'x' * 600, 'is the library open on sundays?'])
+@pytest.mark.parametrize('fact', ['my api key is sk-ant-api03-' + 'A' * 40, 'x' * 1000, 'is the library open on sundays?'])
 def test_a_fact_remember_would_refuse_never_reaches_his_button(fact):
     """Secret-shaped (never shown on a card), too long, or a question: refused at once, no card, nothing kept."""
     records, row, out = _card_and_tap(TEXT, fact, [_page()])
     assert row is None and records == [] and 'kept' in str(getattr(out, 'content', out)).lower()
 
 
-@pytest.mark.parametrize('fact', ['my api key is sk-ant-api03-' + 'A' * 40, 'x' * 600, 'is the library open on sundays?'])
+@pytest.mark.parametrize('fact', ['my api key is sk-ant-api03-' + 'A' * 40, 'x' * 1000, 'is the library open on sundays?'])
 def test_his_tap_does_not_bypass_the_remember_tools_own_refusals(fact):
     """Even a card row carrying such a fact (an old row, a bug upstream) gets the tool's own refusal after the tap."""
     from aerys_v2.tools.remember import build_remember_tool

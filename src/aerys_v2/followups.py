@@ -46,7 +46,7 @@ CHECKIN_FOR = timedelta(hours=4)          # an unasked check-in that can't go by
 PLAN_GRACE = timedelta(hours=1)           # check in this long after the time he said
 PLAN_HORIZON = timedelta(days=14)
 PLAN_CONFIDENCE = 0.8
-ASK_HORIZON = timedelta(days=60)
+ASK_HORIZON = timedelta(days=365)
 MINER_BATCH = 40
 HANDING_GRACE = timedelta(minutes=2)      # a row left 'handing' this long is reconciled with the desk
 UNASKED = ("appointment", "plan")
@@ -334,7 +334,7 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
                 if due <= now + timedelta(minutes=1):
                     return "NOT DONE: that time isn't in the future."
                 if due > now + ASK_HORIZON:
-                    return "NOT DONE: that's more than 60 days out; pick a nearer time."
+                    return "NOT DONE: that's more than a year out; pick a nearer time."
                 row = store.add("asked", what, _utc(due), now, his_words=" ".join((his_words or "").split())[:300])
                 return f"Set: you'll check back on {what} at {due.astimezone(EASTERN):%a %b %d, %I:%M %p}."
             return 'NOT DONE: action must be "add", "list" or "cancel".'

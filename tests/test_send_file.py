@@ -238,7 +238,7 @@ from datetime import datetime, timedelta, timezone
 
 from aerys_v2.factory import SPECIALIST_CHARTER
 from aerys_v2.tools.send_file import (
-    RESEND_HOURS,
+    SAME_SEND_MINUTES,
     SENT_TOOL_NAME,
     FileSend,
     FileSends,
@@ -285,10 +285,12 @@ def test_the_same_file_again_is_refused_and_says_when_it_went():
     clock = Clock()
     rig = RecordedRig(clock=clock)
     assert rig.call(DISCORD).startswith("SENT")
-    clock.at = T0 + timedelta(minutes=59)                    # 11:13 PM: the voice question
+    clock.at = T0 + timedelta(minutes=2)                     # the same send arriving twice (a retry)
     said = rig.call(DISCORD)
     assert said.startswith("ALREADY SENT") and "10:14 PM today" in said and "his Discord DM" in said
     assert len(rig.sent) == 1 and len(rig.got) == 1          # nothing fetched, nothing sent the second time
+    clock.at = T0 + timedelta(minutes=59)                    # 12/14: an hour later she may simply send it again
+    assert rig.call(DISCORD).startswith("SENT") and len(rig.sent) == 2
 
 
 def test_he_can_ask_for_it_again():
@@ -302,7 +304,7 @@ def test_after_the_window_it_sends_without_asking_again():
     clock = Clock()
     rig = RecordedRig(clock=clock)
     rig.call(DISCORD)
-    clock.at = T0 + timedelta(hours=RESEND_HOURS, minutes=1)
+    clock.at = T0 + timedelta(minutes=SAME_SEND_MINUTES + 1)
     assert rig.call(DISCORD).startswith("SENT") and len(rig.sent) == 2
 
 

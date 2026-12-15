@@ -36,7 +36,7 @@ from typing import Callable
 log = logging.getLogger(__name__)
 
 STATUSES = ("pending", "approved", "declined", "expired", "withdrawn")
-DEFAULT_FOR = timedelta(minutes=30)
+DEFAULT_FOR = timedelta(days=1)       # was 30 minutes (Kael's); his #324 answer 10: an ask he doesn't see in time shouldn't die
 LONGEST_FOR = timedelta(days=7)
 SUMMARY_CHARS = 300
 DETAIL_CHARS = 1200

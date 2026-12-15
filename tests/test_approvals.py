@@ -206,7 +206,7 @@ def test_the_message_says_what_and_until_when():
     aid = d.approvals.request("message", "First message to Sam · Discord: sam_42", detail="Hey Sam, Chris asked me to say hi.")
     text = message_text(d.store.rows[aid])
     assert "Sam · Discord: sam_42" in text and "Hey Sam" in text and "no answer is a no" in text
-    assert f"<t:{int((NOW + timedelta(minutes=30)).timestamp())}:t>" in text
+    assert f"<t:{int((NOW + timedelta(days=1)).timestamp())}:t>" in text    # a day, not 30 minutes (12/14)
 
 
 def test_the_owner_is_looked_up_fresh_at_every_tap():

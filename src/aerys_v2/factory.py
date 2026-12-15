@@ -989,6 +989,15 @@ def deep_gate_for(settings: Settings) -> Callable[[], bool] | None:
             # same "pool is a drop-in later" note) as context_fn_for above.
             with psycopg.connect(settings.database_url) as conn:
                 with conn.cursor() as cur:
+                    cap = int(settings.deep_daily_cap or 0)
+                    if cap <= 0:
+                        # No cap (his 12/14 ruling): count the turn, never refuse it.
+                        cur.execute(
+                            "INSERT INTO v2_model_usage (day, tier, call_count) "
+                            "VALUES (CURRENT_DATE, 'deep', 1) "
+                            "ON CONFLICT (day, tier) DO UPDATE "
+                            "SET call_count = v2_model_usage.call_count + 1, updated_at = now()")
+                        return True
                     cur.execute(
                         "INSERT INTO v2_model_usage (day, tier, call_count) "
                         "VALUES (CURRENT_DATE, 'deep', 1) "
@@ -996,7 +1005,7 @@ def deep_gate_for(settings: Settings) -> Callable[[], bool] | None:
                         "SET call_count = v2_model_usage.call_count + 1, updated_at = now() "
                         "WHERE v2_model_usage.call_count < %s "
                         "RETURNING call_count",
-                        (settings.deep_daily_cap,),
+                        (cap,),
                     )
                     return cur.fetchone() is not None
         except Exception:

@@ -56,7 +56,7 @@ CURRENT_TURN_TEXT: contextvars.ContextVar[str] = contextvars.ContextVar("aerys_c
 #: the same mid-thought cut back, one layer down and invisible, inside the
 #: vector rather than the text — which is worse, because nothing would show it.
 #: If it ever needs to rise, raise the portable embedder first.
-FACT_LIMIT = 500
+FACT_LIMIT = 900   # was 500. 12/14 (#324 answer 6: raise it): about 225 tokens, still inside the portable embedder's 256
 KEY_LABEL_TIMEOUT_S = 2.0
 #: D105 r9 (Codex): there is no overlap ratio any more. A fact is his words only when EVERY content word in it is
 #: in what he said (filler, pronouns, contraction endings and his own name excepted): a 20% allowance was where a
@@ -441,7 +441,7 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         Say it was kept ONLY if this tool replied "Kept:". Recalling what you
         already know needs no tool.
 
-        ONE fact per call, and keep it under 500 characters. If there are several
+        ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
         separately, so a paragraph holding four facts is four calls, not one. A
         longer one is refused rather than trimmed; nothing is ever half-kept.

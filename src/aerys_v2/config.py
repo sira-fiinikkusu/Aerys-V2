@@ -536,7 +536,7 @@ class Settings(BaseSettings):
     # in v2_reach_prefs). reach_room_devices = 'office=<device_id>,...': the satellite to
     # speak through in each room the house can place him in (ids stay in the environment).
     # reach_follow_through_min: a spoken message he doesn't answer gets a text copy.
-    reach_daily_budget: int = 3
+    reach_daily_budget: int = 5      # his 12/14: "move to 5" (was 3, his 11/08 starting point)
     reach_room_devices: str = ""
     reach_follow_through_min: int = 5
     # The quiet surface (company mode): an HA notify service ("mobile_app_<device>"), shown on his
@@ -605,7 +605,7 @@ class Settings(BaseSettings):
     wakeup_max_active: int = 10
     wakeup_min_interval_minutes: int = 5
     wakeup_default_days: int = 7
-    wakeup_max_days: int = 90
+    wakeup_max_days: int = 365
     wakeup_step_limit: int = 40
     wakeup_timeout_minutes: float = 10.0
     # HER WELCOME-HOME HELLO (welcome.py; board #178; the owner, 2026-11-09: "the 30+ minutes
@@ -968,7 +968,9 @@ class Settings(BaseSettings):
     # 003) when database_url is set — V1's aerys_model_usage 10/day opus cap,
     # minus its check-then-increment race. Cap hit -> silently costs nothing:
     # the turn downgrades to standard and the downgrade is logged.
-    deep_daily_cap: int = 10
+    # 12/14 (his #324 answer 22: "agreed remove it, this is back from n8n when we were using API"): 0 = no cap.
+    # Deep turns ride his plan. The count per day is still recorded; a positive number caps again.
+    deep_daily_cap: int = 0
 
 
 # =============================================================================

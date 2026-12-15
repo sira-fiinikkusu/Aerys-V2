@@ -1257,7 +1257,7 @@ def reach_desk_for(settings, graph, *, face_push=None):
         PostgresReachStore(settings.database_url),
         Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
                   notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None),
-        budget_default=int(getattr(settings, "reach_daily_budget", 3)),
+        budget_default=int(getattr(settings, "reach_daily_budget", 5)),
         quiet=watch.quiet(start_h, end_h) if watch is not None else (lambda now: in_quiet_hours(now, start_h, end_h)),
         morning_hour=morning_h,
         meeting_hold=meeting_hold_fn_for(settings),

@@ -35,7 +35,7 @@ from aerys_v2.tickets import ask_surface, label, line_text
 
 log = logging.getLogger(__name__)
 
-MESSAGE_LIMIT = 2000  # a shoulder-tap, not a document — long context belongs in a gap
+MESSAGE_LIMIT = 8000  # was 2000 (Kael's cap on her line to him; #324 answer 7: remove)
 
 LINE_DOWN = (
     "NOT DELIVERED: Kael's line is down right now (his session is probably "

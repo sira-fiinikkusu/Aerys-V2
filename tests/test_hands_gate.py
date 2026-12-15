@@ -281,7 +281,7 @@ def test_declined_or_unanswered_is_dropped_never_done_and_she_hears_why():
     assert row.status == "dropped"
     b2 = Box()
     b2.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
-    b2.clock["now"] = NOW + timedelta(minutes=31)
+    b2.clock["now"] = NOW + timedelta(days=1, minutes=1)
     assert b2.watcher.tick()["dropped"] == 1 and not b2.done
     assert "didn't answer in time" in b2.notes[-1][1]
 
@@ -781,7 +781,7 @@ def test_him_raising_it_again_himself_is_never_held():
 def test_a_request_that_ran_out_or_was_withdrawn_isnt_a_no():
     b = Box()
     b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
-    b.clock["now"] = NOW + timedelta(minutes=31)                 # expired unanswered
+    b.clock["now"] = NOW + timedelta(days=1, minutes=1)          # expired unanswered
     b.watcher.tick()
     v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "Waiting for Chris" in v.text and len(b.approval_store.rows) == 2

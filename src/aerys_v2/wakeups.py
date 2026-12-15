@@ -8,7 +8,7 @@ text; meetings respected). The acceptance test: "track this flight tonight": she
 minutes from about an hour before arrival, tells him on a delay or the landing, and ends it herself.
 
 Rails (Settings; the owner: "we can adjust later"): at most 10 active, fires at least 5 minutes
-apart, a 7-day default end and a 90-day maximum; per run a step limit (40) and a wall-clock
+apart, a 7-day default end and a 365-day maximum; per run a step limit (40) and a wall-clock
 limit (10 minutes).
 
 The record is v2_wakeups (migration 030). The runner is a 60 s tick like follow-ups. A wake-up is
@@ -57,8 +57,8 @@ LATE = timedelta(minutes=15)         # a fire this late still runs, once; later 
 FAIL_LIMIT = 3
 LOG_KEEP = 10
 NOTE_CHARS = 1000
-SUMMARY_CHARS = 600
-HEADLINE_CHARS = 600
+SUMMARY_CHARS = 2000
+HEADLINE_CHARS = 2000    # was 600 (Kael's); well clear of what she writes (#324 answer 3)
 INTERVAL_FIRES = 12                  # the minimum interval is checked over this many upcoming fires
 ONE_OFF_SLACK = timedelta(hours=1)   # a one-off's default end leaves room to retry a failed run
 SOURCE, TOPIC = "wakeup", "wake-ups"
@@ -151,7 +151,7 @@ class WakeRails:
     max_active: int = 10
     min_interval: timedelta = timedelta(minutes=5)
     default_end: timedelta = timedelta(days=7)
-    max_end: timedelta = timedelta(days=90)
+    max_end: timedelta = timedelta(days=365)
     steps: int = 40
     timeout: timedelta = timedelta(minutes=10)
 
@@ -160,7 +160,7 @@ class WakeRails:
         return cls(max_active=int(getattr(settings, "wakeup_max_active", 10)),
                    min_interval=timedelta(minutes=int(getattr(settings, "wakeup_min_interval_minutes", 5))),
                    default_end=timedelta(days=int(getattr(settings, "wakeup_default_days", 7))),
-                   max_end=timedelta(days=int(getattr(settings, "wakeup_max_days", 90))),
+                   max_end=timedelta(days=int(getattr(settings, "wakeup_max_days", 365))),
                    steps=int(getattr(settings, "wakeup_step_limit", 40)),
                    timeout=timedelta(minutes=float(getattr(settings, "wakeup_timeout_minutes", 10))))
 
@@ -769,7 +769,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
         at: a one-off: an Eastern date and time in ISO form ("2026-11-12T21:00"), in the future.
         cron: recurring instead: 5 fields (minute hour day-of-month month weekday) in Eastern time,
           like "*/15 20-23 * * *" (every 15 minutes, 8 to 11:59 PM). At least 5 minutes between runs.
-        until: when it ends at the latest (Eastern ISO); default 7 days from now, at most 90.
+        until: when it ends at the latest (Eastern ISO); default 7 days from now, at most a year.
         id: which wake-up, for every action but add and list (list shows the ids).
         message_to, message: for add, when HE asks you to message someone at that time ("remind Sam at
           2"): who (as for send_message) and the exact words. His ask is the approval, so at its time

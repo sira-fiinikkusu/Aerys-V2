@@ -30,7 +30,7 @@ SKIP = 'skip'
 
 #: Mirrors tools.remember.FACT_LIMIT. A memory sitting at EXACTLY the limit is the
 #: fingerprint of a fact that was cut rather than one that happened to fit.
-FACT_LIMIT = 500
+FACT_LIMIT = 900
 
 #: The public surfaces, same set the room block itself fences on.
 PUBLIC = frozenset({'guild', 'telegram_group'})
