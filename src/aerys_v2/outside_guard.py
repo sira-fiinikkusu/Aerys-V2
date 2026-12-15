@@ -1,10 +1,10 @@
 """D27/D28: outside text can inform a turn, but cannot authorize a reach-out to someone else.
 
 #324 (Chris 12/14, "your i'd do works"): after only her OWN reads (a page, an email, a document, an image, her
-home jobs' reports), her memory, her notes, her gap reports, her notes and tickets to Kael and her home jobs go
-without his tap; messages and email to other people, a saved address, the alarm and her skill files still wait.
-Whose turn it is (a relay, a room, a shared surface, an unsure voice, someone else, an unattended run) still
-holds everything, whatever she read.
+home jobs' reports), her memory, her notes, her gap reports, her notes to Kael and her updates to a Kael ticket go
+without his tap. Messages and email to other people, a saved address, the alarm, her skill files, cancelling a Kael
+ticket and her home jobs still wait as before. Whose turn it is (a relay, a room, a shared surface, an unsure voice,
+someone else, an unattended run, a job's return, Kael's line) still holds all of it, whatever she read.
 
 Completed reader receipts in the current input count for all reach-outs.
 Prior outside-read AI replies also count, for skill writes only. Sibling calls share
@@ -64,15 +64,41 @@ D62_CARVE_OUT = 'owner_carve_out_D62'
 D64_CARVE_OUT = 'owner_carve_out_D64'
 #: #324 (Chris 12/14 on item 17, "your i'd do works"; and "why are we still treating her like porcelain?"): after
 #: reading a page, an email or a document, her own things go without his tap: her memory, a sticky note, a gap report,
-#: a note or a ticket change to Kael, starting or changing her own home job (the D10 gate, next in line, still decides
-#: WHO may start one). A message or an email to someone else, saving an address, the alarm and her skill files still
-#: wait (item 17: "Keep it only for messages and email to other people"; the rest are not covered by his answer).
+#: a note to Kael, an update to a Kael ticket. Still waiting, as before: a message or an email to someone else (item 17:
+#: "Keep it only for messages and email to other people"), saving an address, the alarm, her skill files (not covered
+#: by his answer), cancelling a Kael ticket (a page must not withdraw an ask he has open with Kael) and her home jobs
+#: (Kael's round 2, 12/14: page words would reach her home machine unlabeled, filed there as his; that one goes to
+#: Chris with the facts: fence-audit tap-report "For Chris: home jobs after she read outside text").
 OWN_READS = 'own_reads_324'
-FREE_AFTER_OWN_READS = frozenset({'remember', 'sticky_note', 'log_gap', 'message_kael', 'kael_tickets',
-                                  'start_async_task', 'update_async_task'})
+FREE_AFTER_OWN_READS = frozenset({'remember', 'sticky_note', 'log_gap', 'message_kael', 'kael_tickets'})
+#: kael_tickets goes only for this action (cancel keeps the tap).
+FREE_TICKET_ACTIONS = frozenset({'update'})
 #: Her own reads in this turn: what she read, as opposed to whose turn it is (a relay, a room, a shared surface, an
-#: unsure voice, another asker, an unattended run, a home job's return), which still holds every reach-out.
+#: unsure voice, another asker, an unattended run, a home job's return, Kael's line), which the #324 rule never frees.
+#: (D29, older, still lets her memory and her note to Kael go on a turn whose only outside text is her own home job's
+#: result, a job's return included.)
 OWN_READ_SOURCES = HOLDING_READERS | HOME_JOB_READERS
+#: How a job's return is named on the fact she keeps from it (a source name the remember tool records).
+HOME_JOB_RETURN_READ = 'home_job_return'
+
+
+def _free_after_own_reads(name, args) -> bool:
+    if name == 'kael_tickets':
+        return str((args or {}).get('action') or '').strip().lower() in FREE_TICKET_ACTIONS
+    return name in FREE_AFTER_OWN_READS
+
+
+def _kaels_line(conf) -> bool:
+    """Round 2 (12/14): a 'kael:' thread carries Chris's id with Kael's words. It is not his turn, so the #324 rule
+    never frees anything there. The same mark the rest of the code reads (hands_gate._line, tickets, rooms,
+    home_jobs.continue_home_job), compared without case. His lens, his panel and his desk come on threads of their
+    own, so they keep the rule."""
+    return str((conf or {}).get('thread_id') or '').strip().lower().startswith('kael:')
+
+
+def _read_names(sources):
+    """The names a kept fact records for what she read: a reader's own name; a job's return as HOME_JOB_RETURN_READ."""
+    return sorted({HOME_JOB_RETURN_READ if s == HOME_JOB_RETURN else str(s) for s in sources})
 
 #: G4: every reader's answer reaches her marked as outside text, here, in one place, the same short way for
 #: every reader (prompt layout is behavior: never vary it per tool). Before, only read_web_page and his Gmail
@@ -290,7 +316,7 @@ def _remember_card(request, gate, conf, sources, args):
     # Code-captured, never hers: what the person actually said this turn (the quote check runs against it after the
     # tap) and the code-owned names of what she read.
     turn_words = str(CURRENT_TURN_TEXT.get() or '')
-    read_first = sorted(str(n) for n in sources) if isinstance(sources, (set, list, tuple)) else []
+    read_first = _read_names(sources) if isinstance(sources, (set, list, tuple)) else []
     why = [notice(sources)] if sources else []
     if was_it_you:
         heard = ' '.join(canonical_fact(turn_words).replace('```', "'''").split())
@@ -364,10 +390,11 @@ def _decide(request, gate):
                             'Not saved: I can only write my own skills, under /skills/<name>/. Nothing changed.'), None
     if name in TRUSTED_AFTER_HOME_JOBS and set(sources) <= HOME_JOB_RESULTS:
         return None, D29_OWN_JOB_RESULTS
-    own_reads = set(sources) <= OWN_READ_SOURCES
+    own_reads = set(sources) <= OWN_READ_SOURCES and not _kaels_line(conf)
     if name == 'remember':
         if not own_reads:
-            # Whose turn it is (a relay, a room, a shared surface, someone else, an unattended run): his tap keeps it.
+            # Whose turn it is (a relay, a room, a shared surface, someone else, an unattended run, Kael's line): his
+            # tap keeps it.
             return _remember_card(request, gate, conf, sources, args)
         # #324: after her own reads she keeps it herself. Whose words it is stays decided by what he actually said
         # this turn (the remember tool's quote check), and what she read travels with the fact (READ_THIS_TURN).
@@ -388,10 +415,10 @@ def _decide(request, gate):
     # still waits for his tap.
     if name == 'start_async_task' and set(sources) <= READERS and _owner_typed_on_discord(conf, gate):
         return None, D64_CARVE_OUT
-    if name in FREE_AFTER_OWN_READS and own_reads:
-        # #324: her notes, her gap reports, her word to Kael and her home jobs go after her own reads. A home job
-        # call handed on here still meets the D10 gate (home_job_middleware, mounted after this guard), which
-        # decides who may start or change one exactly as on a turn without reads.
+    if own_reads and _free_after_own_reads(name, args):
+        # #324: her notes, her gap reports, her word to Kael and an update to a Kael ticket go after her own reads.
+        # Not her home jobs (they fall through to the D10 call below, tainted, as before) and not cancelling a
+        # ticket: a page must not be able to withdraw an ask he has open with Kael.
         return None, OWN_READS
     if name == 'send_email':
         # D28 (11/11, the follow-through): after outside text an email waits for his tap. The button
@@ -443,7 +470,7 @@ def _kept_reads(request, basis):
     records the same on the fact through action_executor (KEPT_AFTER_READING). () for anything else."""
     if request.tool_call.get('name') != 'remember' or basis not in (OWN_READS, D29_OWN_JOB_RESULTS):
         return ()
-    return tuple(sorted(s for s in sources_for(request) if s in HOLDING_READERS))
+    return tuple(_read_names(s for s in sources_for(request) if s in HOLDING_READERS or s == HOME_JOB_RETURN))
 
 
 def _checked(request, gate):
