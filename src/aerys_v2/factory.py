@@ -977,6 +977,9 @@ def deep_gate_for(settings: Settings) -> Callable[[], bool] | None:
     logged at arm time so a metered box missing its DB is visible, not silent.
     Failure direction on DB trouble: False (deep is a luxury; a broken counter
     must fail toward the cheap tier, never toward uncounted opus spend).
+
+    12/14 (his ruling: no cap): deep_daily_cap <= 0 means count only. Every deep
+    turn is allowed, and a count that can't be written never costs her the turn.
     """
     if settings.database_url is None:
         log.info("deep tier cap UNENFORCED — no DATABASE_URL, v2_model_usage unavailable")
@@ -1009,6 +1012,10 @@ def deep_gate_for(settings: Settings) -> Callable[[], bool] | None:
                     )
                     return cur.fetchone() is not None
         except Exception:
+            if int(settings.deep_daily_cap or 0) <= 0:
+                # No cap to protect: a count that could not be written never costs her the deep turn.
+                log.warning("deep-turn count could not be written; no cap is set, so the turn stays deep", exc_info=True)
+                return True
             log.warning("deep-cap check failed — failing toward standard", exc_info=True)
             return False
 

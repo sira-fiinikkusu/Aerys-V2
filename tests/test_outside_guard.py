@@ -1041,3 +1041,16 @@ def test_any_other_alarm_call_after_outside_text_still_waits(args):
     result = outside_guard(req, lambda r: pytest.fail('direct execution'), gate=b.gate)
     assert 'Waiting' in result.content
     assert len(b.approval_store.rows) == 1
+
+
+# 12/14: a card lives a day now; an alarm card stays at 30 minutes (his tap tomorrow on yesterday's "disarm"
+# would act on a house that has moved on).
+def test_an_alarm_card_stays_short_while_other_cards_live_a_day():
+    from datetime import timedelta
+    b = Box(executors={OUTSIDE_ACTION: action_executor([])})
+    page = [ToolMessage(content='private page words', name='read_web_page', tool_call_id='r')]
+    outside_guard(request(page, name='control_alarm', args={'action': 'disarm'}), lambda r: pytest.fail('ran'), gate=b.gate)
+    outside_guard(request(page, name='sticky_note', args={'value': 'x'}), lambda r: pytest.fail('ran'), gate=b.gate)
+    alarm, note = sorted(b.approval_store.rows.values(), key=lambda r: r.id)
+    assert alarm.expires_at - alarm.requested_at == timedelta(minutes=30)
+    assert note.expires_at - note.requested_at == timedelta(days=1)

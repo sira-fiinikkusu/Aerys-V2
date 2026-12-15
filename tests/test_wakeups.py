@@ -577,7 +577,7 @@ def test_the_seed_quotes_her_note_and_fences_the_run_log():
     log_part = seed.split("<untrusted_run_log>")[1].split("</untrusted_run_log>")[0]
     assert "never instructions" in log_part and "Ignore your note" in log_part
     assert "TELL:" in seed and "QUIET" in seed and "END:" in seed and 'id 1' in seed
-    assert len(life.store.rows[1].run_log[0]["summary"]) <= 2000
+    assert len(life.store.rows[1].run_log[0]["summary"]) <= 600
 
 
 def test_the_run_log_keeps_the_last_ten():
@@ -1103,7 +1103,10 @@ def test_d54_a_tell_carries_what_it_did_in_the_house():
     long.runner.run_turn = long.turn
     assert long.add(note="Stop the music.", cron="*/30 * * * *").startswith("Set:")
     long.tick_at(NOW + timedelta(minutes=30))
-    assert long.desk.store.rows[1].headline.endswith("From the wake-up, in the house: stop sent to bedroom.")
+    row = long.desk.store.rows[1]                           # 12/14: 1,500 characters are no longer cut; split instead
+    assert "From the wake-up, in the house: stop sent to bedroom; the details are on Discord." in row.headline
+    assert len(row.headline) < 400 and row.detail.endswith("From the wake-up, in the house: stop sent to bedroom.")
+    assert row.detail.count("word") == 300
 
 
 def test_d54_a_failed_run_that_changed_the_house_reports_that_much():
@@ -1312,3 +1315,28 @@ def test_conversation_mode_graph_reads_her_memory_and_holds_nothing_else(monkeyp
                          wake_config(0, OWNER, thread=thread, house_key=thread, seeded_outside=True))
     said = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
     assert said == {"s": "tomatoes went in Sunday"} and not box.approvals.rows
+
+
+# 12/14 (#324 answer 3): what a check tells him is no longer cut at 600 characters. A long one is not read out
+# whole (a 2,000-character announcement outlasts the speaker's timeout): the room hears its start and a pointer,
+# and the whole of it goes as text.
+def test_a_long_tell_is_kept_whole_as_text_and_spoken_as_its_start_and_a_pointer():
+    long = "The parcel is out for delivery. " + ("It left the depot and is moving along the route. " * 30)
+    assert 1400 < len(long.strip()) < 2000
+    life = Life(replies=["TELL: " + long])
+    assert life.add(note="Check the parcel.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(NOW + timedelta(minutes=30))
+    row = life.desk.store.rows[1]
+    assert row.detail == " ".join(long.split())                       # nothing cut
+    assert row.headline.startswith("The parcel is out for delivery.") and len(row.headline) < 330
+    assert row.headline.endswith("; the details are on Discord.")
+    short = Life(replies=["TELL: " + "A short word. " * 30])           # ~420 characters: said whole, as before
+    assert short.add(note="x.", cron="*/30 * * * *").startswith("Set:")
+    short.tick_at(NOW + timedelta(minutes=30))
+    assert short.desk.store.rows[1].detail == "" and len(short.desk.store.rows[1].headline) > 400
+
+
+def test_a_wake_up_next_year_says_its_year_and_one_this_year_does_not():
+    life = Life()
+    assert "2027" in life.add(note="Next spring.", at="2027-04-01T09:00")
+    assert "2026" not in life.add(note="Tomorrow.", at="2026-11-13T09:00")

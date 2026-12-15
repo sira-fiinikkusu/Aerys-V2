@@ -480,7 +480,9 @@ def message_text(a: Approval) -> str:
     body = f"**Aerys needs your OK** ({a.kind})\n{a.summary}"
     if a.detail:
         body += f"\n\n{a.detail}"
-    return (body + f"\n\nAnswer by <t:{when}:t> (<t:{when}:R>); no answer is a no.")[:1990]
+    # A card can now live a day (12/14): past a few hours the bare clock time would read as today's.
+    style = "t" if a.expires_at - a.requested_at <= timedelta(hours=6) else "f"
+    return (body + f"\n\nAnswer by <t:{when}:{style}> (<t:{when}:R>); no answer is a no.")[:1990]
 
 
 def outcome_text(a: Approval) -> str:

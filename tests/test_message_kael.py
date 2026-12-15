@@ -43,7 +43,7 @@ class TestDelivery:
         tool = make_tool(handler)
         tool.invoke({"message": "  a \n\n b  " + "x" * 20000})
         assert '"a b' in seen["body"]
-        assert len(seen["body"]) < 8200  # MESSAGE_LIMIT + JSON envelope
+        assert 3700 < len(seen["body"]) < 3900  # MESSAGE_LIMIT (3700: what the line carries whole) + JSON envelope
 
 
 class TestHonestFailures:

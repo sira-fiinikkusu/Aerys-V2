@@ -482,3 +482,35 @@ def test_a_telegram_photo_goes_to_chat_like_a_discord_image():
 
     assert build_router(Boom(), "soul")(PHOTO_MARKER).route == "chat"
     assert not plausibly_references_media(f"{PHOTO_MARKER} haha look")
+
+
+# 12/14 (his #324 answer 22): no deep cap. 0 = count only; a count that can't be written never costs her the turn.
+def test_no_deep_cap_counts_and_always_allows_even_when_the_count_cannot_be_written(monkeypatch):
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from aerys_v2 import factory
+
+    ran = []
+
+    class Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None): ran.append((" ".join(sql.split()), params))
+        def fetchone(self): return None           # what "the cap held" looks like on the capped path
+
+    class Conn(Cur):
+        def cursor(self): return Cur()
+
+    monkeypatch.setattr(psycopg, "connect", lambda url: Conn())
+    allow = factory.deep_gate_for(SimpleNamespace(database_url="postgresql://x/y", deep_daily_cap=0))
+    assert allow() is True and "call_count <" not in ran[-1][0] and ran[-1][1] is None
+    capped = factory.deep_gate_for(SimpleNamespace(database_url="postgresql://x/y", deep_daily_cap=10))
+    assert capped() is False and "call_count < %s" in ran[-1][0] and ran[-1][1] == (10,)
+
+    def down(url):
+        raise OSError("db down")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    assert allow() is True and capped() is False

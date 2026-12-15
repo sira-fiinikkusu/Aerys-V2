@@ -47,6 +47,14 @@ PLAN_GRACE = timedelta(hours=1)           # check in this long after the time he
 PLAN_HORIZON = timedelta(days=14)
 PLAN_CONFIDENCE = 0.8
 ASK_HORIZON = timedelta(days=365)
+
+
+def _when(dt, now) -> str:
+    """A due time for her to read; the year is said when it isn't this one (check-backs reach a year out)."""
+    local = dt.astimezone(EASTERN)
+    fmt = "%a %b %d, %I:%M %p" if local.year == now.astimezone(EASTERN).year else "%a %b %d %Y, %I:%M %p"
+    return local.strftime(fmt)
+
 MINER_BATCH = 40
 HANDING_GRACE = timedelta(minutes=2)      # a row left 'handing' this long is reconciled with the desk
 UNASKED = ("appointment", "plan")
@@ -312,7 +320,7 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
                 if not rows:
                     return "Nothing to check back on."
                 return "Checking back on: " + "; ".join(
-                    f"#{r.id} {r.about} ({r.due_at.astimezone(EASTERN):%a %b %d, %I:%M %p})" for r in rows)
+                    f"#{r.id} {r.about} ({_when(r.due_at, now)})" for r in rows)
             if act == "cancel":
                 row = store.get(int(id or 0))
                 if row is None or row.kind != "asked" or row.status not in ("waiting", "handing"):
@@ -336,7 +344,7 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
                 if due > now + ASK_HORIZON:
                     return "NOT DONE: that's more than a year out; pick a nearer time."
                 row = store.add("asked", what, _utc(due), now, his_words=" ".join((his_words or "").split())[:300])
-                return f"Set: you'll check back on {what} at {due.astimezone(EASTERN):%a %b %d, %I:%M %p}."
+                return f"Set: you'll check back on {what} at {_when(due, now)}."
             return 'NOT DONE: action must be "add", "list" or "cancel".'
         except Exception:
             log.warning("check_back %s failed", act, exc_info=True)

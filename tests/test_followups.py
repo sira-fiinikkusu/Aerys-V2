@@ -90,6 +90,8 @@ def test_an_asked_check_back_isnt_muted_or_budgeted_and_goes_quietly_at_night():
 def test_the_tool_refuses_what_it_cant_honor():
     life = Life()
     assert "isn't in the future" in life.tool.invoke({"action": "add", "when": "2026-11-10T13:00", "about": "x"})
+    spring = Life()                                          # 12/14: next spring works, and says its year
+    assert "2027" in spring.tool.invoke({"action": "add", "when": "2027-03-01T09:00", "about": "x"})
     assert "more than a year" in life.tool.invoke({"action": "add", "when": "2028-03-01T09:00", "about": "x"})
     assert "ISO" in life.tool.invoke({"action": "add", "when": "tomorrow-ish", "about": "x"})
     assert "say what" in life.tool.invoke({"action": "add", "when": "2026-11-11T09:00", "about": "  "})

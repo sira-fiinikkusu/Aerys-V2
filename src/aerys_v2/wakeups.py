@@ -57,8 +57,12 @@ LATE = timedelta(minutes=15)         # a fire this late still runs, once; later 
 FAIL_LIMIT = 3
 LOG_KEEP = 10
 NOTE_CHARS = 1000
-SUMMARY_CHARS = 2000
-HEADLINE_CHARS = 2000    # was 600 (Kael's); well clear of what she writes (#324 answer 3)
+SUMMARY_CHARS = 600      # her own run log, re-read on every fire (ten entries): left as it was
+#: Was 600 (Kael's); #324 answer 3: well clear of what she writes. Past SPOKEN_WHOLE the room hears the start and
+#: a pointer, and the whole of it goes as text (a 2000-character announcement outlasts the speaker's timeout).
+HEADLINE_CHARS = 2000
+SPOKEN_WHOLE = 600
+SPOKEN_LEAD = 280
 INTERVAL_FIRES = 12                  # the minimum interval is checked over this many upcoming fires
 ONE_OFF_SLACK = timedelta(hours=1)   # a one-off's default end leaves room to retry a failed run
 SOURCE, TOPIC = "wakeup", "wake-ups"
@@ -204,10 +208,13 @@ def _clip(text, n: int) -> str:
     return flat if len(flat) <= n else flat[: n - 1].rstrip() + "…"
 
 
-def _local(dt: datetime | None, tz=EASTERN) -> str:
+def _local(dt: datetime | None, tz=EASTERN, now: datetime | None = None) -> str:
+    """`now` (the tool's own clock): wake-ups reach a year out, so the year is said when it isn't this one."""
     if dt is None:
         return "(not set)"
-    return dt.astimezone(tz).strftime("%a %b %d, %I:%M %p").replace(" 0", " ")
+    local = dt.astimezone(tz)
+    other_year = now is not None and local.year != now.astimezone(tz).year
+    return local.strftime("%a %b %d %Y, %I:%M %p" if other_year else "%a %b %d, %I:%M %p").replace(" 0", " ")
 
 
 def _zone(name) -> ZoneInfo:
@@ -609,13 +616,13 @@ def own_wake_id(configurable: dict) -> int | None:
         return None
 
 
-def _describe(w: Wakeup) -> str:
+def _describe(w: Wakeup, now: datetime | None = None) -> str:
     tz = _zone(w.tz)
-    when = (f"once at {_local(w.at, tz)}" if w.kind == "once"
-            else f"on cron \"{w.cron}\" (Eastern), next {_local(w.next_run_at, tz)}")
+    when = (f"once at {_local(w.at, tz, now)}" if w.kind == "once"
+            else f"on cron \"{w.cron}\" (Eastern), next {_local(w.next_run_at, tz, now)}")
     state = w.status if w.status != "paused" else f"paused: {w.paused_reason or 'paused'}"
     pinned = (f" (with his message to {(w.pinned_send or {}).get('name') or 'someone'})" if w.pinned_send else "")
-    return f"#{w.id} [{state}] {when}, until {_local(w.until, tz)}, {w.runs} run(s){pinned}: {_clip(w.note, 160)}"
+    return f"#{w.id} [{state}] {when}, until {_local(w.until, tz, now)}, {w.runs} run(s){pinned}: {_clip(w.note, 160)}"
 
 
 def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id: str | None = None,
@@ -711,7 +718,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
         log.info("wake-up %s set (%s%s)", w.id, w.kind, ", his message pinned" if pinned else "")
         sends = (f" At its time it sends {pinned['name']} exactly: \"{pinned['text']}\" (his ask is the approval; "
                  "send those words, unchanged, with send_message)." if pinned else "")
-        return f"Set: wake-up {_describe(w)}. It ends {_local(w.until)} unless you end it sooner.{sends}"
+        return f"Set: wake-up {_describe(w, now)}. It ends {_local(w.until, now=now)} unless you end it sooner.{sends}"
 
     def update(w, at, cron, until, now, unattended, note=""):
         if w.status not in ("active", "paused"):
@@ -757,7 +764,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             fields["next_run_at"] = first
         store.update(w.id, **fields)
         log.info("wake-up %s updated (%s)", w.id, ", ".join(sorted(k for k in fields if k in ("at", "cron", "until"))))
-        return f"Updated: wake-up {_describe(store.get(w.id))}."
+        return f"Updated: wake-up {_describe(store.get(w.id), now)}."
 
     @tool
     def wake_me(action: str, note: str = "", at: str = "", cron: str = "", until: str = "", id: int = 0,
@@ -809,7 +816,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                             else "NOT DONE: from a wake-up you can only list.")
             if act == "list":
                 rows = store.open()
-                return ("Wake-ups: " + "; ".join(_describe(w) for w in rows)) if rows else "No wake-ups set."
+                return ("Wake-ups: " + "; ".join(_describe(w, now) for w in rows)) if rows else "No wake-ups set."
             if act == "add":
                 pinned, why = pinned_for(message_to, message, conf, identity)
                 if why:
@@ -1047,7 +1054,7 @@ class WakeGate:
 # narrowing that turn's tools: "this kneecaps her ability to do something with the result of the data."
 # So this turn has ALL her tools and her memory, on a graph of its own. What it runs under are the rules
 # already set for a run he isn't in, nothing new: the D54 house rules (never the alarm, locks or garage
-# on her own; no house change after she reads outside text in the run), each tool's own "unattended"
+# on her own), each tool's own "unattended"
 # rule, and the outside guard (reaching other people, or starting or changing a job, waits for his tap).
 
 
@@ -1414,8 +1421,8 @@ CONTRACT = (
     "or a nap, and at night a text that buzzes his phone and can wake him.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
     "how he hears from you. From a wake-up you may act in the house (lights, switches, music) when the job calls "
-    "for it, and he hears about every change; never the alarm, locks or the garage (those wait for him), and no "
-    "house change after you read outside text in this run. You can't keep memories or set new wake-ups; put "
+    "for it, and he hears about every change; never the alarm, locks or the garage (those wait for him). "
+    "You can set another wake-up from here when the job needs one. You can't keep memories from a wake-up; put "
     "what he should know in TELL. Anything that would reach someone else waits for his tap, "
     "except a message he asked for when this was set (shown above, when there is one). "
     "To change when this one runs next, call wake_me with action \"update\" and id {id} (a new cron, at or "
@@ -1619,7 +1626,21 @@ class WakeUps:
                             type(e).__name__)
         if answer.kind in ("tell", "end") and answer.text:
             try:
-                self._owed(w, _clip(answer.text, HEADLINE_CHARS), f"wake:{w.id}:{run}", urgency=answer.urgency)
+                said = _clip(answer.text, HEADLINE_CHARS)
+                if len(said) > SPOKEN_WHOLE:
+                    from aerys_v2.kael_line import _text_surface_name
+                    from aerys_v2.reach import pointer_line
+
+                    # D54: what she did in the house is always said, however long her own words ran.
+                    house = _house_line(did) if did else ""
+                    words = said[: -len(house)].rstrip() if house and said.endswith(house) else said
+                    lead = _clip(words, SPOKEN_LEAD).rstrip(" .;:,…")
+                    if house:
+                        lead = f"{lead}. {house}".rstrip(" .")
+                    self._owed(w, pointer_line(lead, "the details are", _text_surface_name(self.desk)),
+                               f"wake:{w.id}:{run}", detail=said, urgency=answer.urgency)
+                else:
+                    self._owed(w, said, f"wake:{w.id}:{run}", urgency=answer.urgency)
             except Exception as e:
                 # Not told: not done. A recurring one runs again at its next fire; a one-off tries again.
                 # (The error's type only: a database error can quote the row, and the row is her words.)

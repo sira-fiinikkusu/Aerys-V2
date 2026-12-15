@@ -281,6 +281,8 @@ def test_declined_or_unanswered_is_dropped_never_done_and_she_hears_why():
     assert row.status == "dropped"
     b2 = Box()
     b2.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
+    b2.clock["now"] = NOW + timedelta(hours=6)              # 12/14: a card lives a day; hours later it still waits
+    assert b2.watcher.tick()["dropped"] == 0
     b2.clock["now"] = NOW + timedelta(days=1, minutes=1)
     assert b2.watcher.tick()["dropped"] == 1 and not b2.done
     assert "didn't answer in time" in b2.notes[-1][1]

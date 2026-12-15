@@ -392,10 +392,15 @@ def _decide(request, gate):
         from aerys_v2.hands_gate import _key
         payload = {'tool': name, 'tool_args': args, 'identity': identity,
                    'what': f'{name} after reading outside text'}
+        # A card lives a day now (12/14). Arming or disarming is about the house as it is this half hour: his
+        # tap tomorrow on yesterday's "disarm" would act on a house that has moved on, so this card stays short.
+        from datetime import timedelta
+
+        short = timedelta(minutes=30) if name == 'control_alarm' else None
         verdict = gate._ask(OUTSIDE_ACTION, 'outside:' + _key(thread, payload), thread, payload,
                             kind='outside text', summary=f'Approve {name}',
                             detail=notice(sources) + '\n\n' + json.dumps(args, ensure_ascii=False),
-                            what=payload['what'])
+                            what=payload['what'], ask_for=short)
     return _answer(request, verdict, conf)
 
 

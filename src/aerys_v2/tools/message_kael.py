@@ -35,7 +35,10 @@ from aerys_v2.tickets import ask_surface, label, line_text
 
 log = logging.getLogger(__name__)
 
-MESSAGE_LIMIT = 8000  # was 2000 (Kael's cap on her line to him; #324 answer 7: remove)
+#: Was 2000 (Kael's cap on her line to him; #324 answer 7: remove). Now as much as the line carries whole: the desk
+#: channel shows 4000 characters of a ping and a ticket's outbox holds 3800 (tickets.LINE_LIMIT, OUTBOX_LIMIT),
+#: so more than this would be cut on the wire while she is told it was delivered.
+MESSAGE_LIMIT = 3700
 
 LINE_DOWN = (
     "NOT DELIVERED: Kael's line is down right now (his session is probably "

@@ -666,7 +666,8 @@ class HandsGate:
             return decided.astimezone(EASTERN).strftime("%-I:%M %p")
         return None
 
-    def _ask(self, action, base_key, thread_id, args, *, kind, summary, detail, what, himself=False, approvers=None) -> Verdict:
+    def _ask(self, action, base_key, thread_id, args, *, kind, summary, detail, what, himself=False, approvers=None,
+             ask_for: timedelta | None = None) -> Verdict:
         if action not in self.executors:
             return Verdict(False, CANT_ASK_HOME if action == HOME_JOB else CANT_ASK_MESSAGE)
         if len(detail) > DETAIL_CHARS:
@@ -713,7 +714,7 @@ class HandsGate:
             attempt = last.attempt + 1 if last is not None else 1
             # The button is keyed by exactly what it shows: two turns asking different things at
             # once get two buttons, and only the one whose row is recorded stays.
-            approval_id = self.approvals.request(kind, summary, detail, expires_in=self.ask_for,
+            approval_id = self.approvals.request(kind, summary, detail, expires_in=ask_for or self.ask_for,
                                                  key=f"{base_key}:{attempt}:{_key(args)}",
                                                  **({"approvers": approvers} if approvers is not None else {}))
             try:
