@@ -204,3 +204,14 @@ def test_review2_moving_its_time_from_anywhere_leaves_its_scope_alone():
     assert said.startswith("Updated:") and "only what anyone could" not in said
     assert store.get(w.id).own_scope is True                           # the instructions are still the ones he gave
 
+
+def test_final_note_and_timing_together_move_the_scope_only_when_the_whole_update_lands():
+    store = MemoryWakeupStore()
+    w = set_one(store, DM, f"person:{OWNER}")
+    bad = _rewrite(store, w.id, GUILD, "guild:900000000000000001",
+                   args={"action": "update", "id": w.id, "note": "A new note.", "cron": "not a cron"})
+    assert bad.startswith("NOT DONE") and store.get(w.id).own_scope is True and store.get(w.id).note == w.note
+    ok = _rewrite(store, w.id, GUILD, "guild:900000000000000001",
+                  args={"action": "update", "id": w.id, "note": "A new note.", "cron": "0 * * * *"})
+    assert ok.startswith("Updated:") and store.get(w.id).own_scope is False and store.get(w.id).note == "A new note."
+

@@ -202,9 +202,9 @@ class Wakeup:
     #: again (a stale run that lost its lease included). Changed only by spend_pin.
     pinned_send: dict | None = None
     pinned_spent: str | None = None
-    #: #324 item 14, round 2 (migration 042): whether it was set plainly by him in a private place (set_privately),
-    #: fixed when it is set. Only then does it run with his own recall scope; otherwise, and for every wake-up set
-    #: before this was recorded, it reads the public view.
+    #: #324 item 14 (migration 042): whether its instructions were last written plainly by him in a private place
+    #: (set_privately): recorded when it is set, and again whenever its note is rewritten. Only then does it run
+    #: with his own recall scope; otherwise, and for every wake-up set before this was recorded, the public view.
     own_scope: bool = False
 
 
