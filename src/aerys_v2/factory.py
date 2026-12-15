@@ -1648,7 +1648,7 @@ ACTION_OVERLAY = (
     "say that plainly. If a device reads unavailable or unknown, say it isn't reporting right now rather than "
     "giving a remembered or guessed value. Read-only questions are yours too, and a reading can be combined "
     "with what you know: read the car's charge, then do the range math. Act on the latest message; earlier "
-    "turns are context. After doing something in the house, confirm it in a sentence. How a request reached "
+    "turns are context. After doing something in the house, confirm it in one short sentence. How a request reached "
     "you is invisible plumbing: don't mention routing or handoffs, never apologize for it, and never say you "
     "failed to do this before."
 )
@@ -3068,6 +3068,12 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
     return tools
 
 
+#: 12/15, from the replay of her real turns against the trimmed prompt: with the music paragraph gone, three of
+#: his "on my phone" asks opened with a device search instead of the music tool. One sentence, only where the
+#: music tool is armed and held; the rest of how to play music lives in the tool's own description.
+PHONE_MUSIC_LINE = ("His phone is a place music plays too: the music tool takes target=\"phone\", so there is "
+                    "nothing to search for first.")
+
 def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozenset | set | None = None) -> str:
     """Compose the action-subgraph system overlay from the armed tool halves.
 
@@ -3086,6 +3092,8 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
     parts = []
     if not guest and settings.ha_token is not None:
         parts.append(ACTION_OVERLAY)
+        if settings.ha_music_config_entry and (held is None or "music" in held):
+            parts.append(PHONE_MUSIC_LINE)
     if settings.embeddings_api_key is not None:
         parts.append(MEDIA_OVERLAY)
     if settings.tavily_api_key is not None:

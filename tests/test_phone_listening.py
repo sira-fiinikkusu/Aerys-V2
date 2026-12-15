@@ -44,4 +44,9 @@ def test_the_older_rules_are_still_there():
 def test_the_overlay_no_longer_restates_the_music_tool():
     s = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), ha_token=SecretStr("ha"),
                  ha_music_config_entry="entry-1")
-    assert "music" not in action_overlay_for(s)
+    over = action_overlay_for(s)
+    # 12/15: one sentence came back after the replay (his "on my phone" asks opened with a device search)
+    from aerys_v2.factory import PHONE_MUSIC_LINE
+    assert over.count("music") == PHONE_MUSIC_LINE.count("music") and PHONE_MUSIC_LINE in over
+    bare = Settings(_env_file=None, anthropic_api_key=SecretStr("sk-test"), ha_token=SecretStr("ha"))
+    assert "music" not in action_overlay_for(bare)                  # not armed: never named
