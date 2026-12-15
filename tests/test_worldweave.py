@@ -164,18 +164,36 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
     prose = "search: is what I do when I can't sit still.\nToday I can sit still, and that feels like enough for now."
     out = W.notes_time("now", model=Model(prose), **NOTES_KW)
     assert out["reads"] == [] and out["paragraph"] == prose
-    looker = Model(*["search: a"] * W.NOTES_ROUNDS, "My few lines.")
-    out = W.notes_time("now", model=looker, **NOTES_KW)
-    assert len(looker.seen) == W.NOTES_ROUNDS + 1 and out["paragraph"] == "My few lines." and len(out["reads"]) == W.NOTES_ROUNDS
-    assert W.CLOSING in looker.seen[-1][-1].content
+    # 12/14 (his #324 answer 12): her time bounds a sitting, and she is told it; no hidden count of looks.
+    def two_minute_looks():
+        t = {"now": 0.0}
+
+        def tick():
+            t["now"] += 60.0                      # the loop reads the clock once to start, then once per look
+            return t["now"] * 2
+        return tick
+
+    looks = W.NOTES_MINUTES // 2                   # at two minutes a look, this many fill her time
+    looker = Model(*["search: a"] * looks, "My few lines.")
+    out = W.notes_time("now", model=looker, ticks=two_minute_looks(), **NOTES_KW)
+    assert out["paragraph"] == "My few lines." and len(out["reads"]) == looks and len(looker.seen) == looks + 1
+    assert W.TIME_OPEN.format(minutes=W.NOTES_MINUTES) in looker.seen[0][-1].content     # told at the start
+    assert W.TIME_USED.format(used=2, minutes=W.NOTES_MINUTES) in looker.seen[1][-1].content   # and after each look
+    assert W.CLOSING in looker.seen[-1][-1].content and W.CLOSING not in looker.seen[-2][-1].content
     for turn in looker.seen:                       # never two human messages in a row
         kinds = [type(x).__name__ for x in turn[1:]]
         assert all(a != b for a, b in zip(kinds, kinds[1:])), kinds
-    stuck = Model(*["search: a"] * (W.NOTES_ROUNDS + 1))
-    assert W.notes_time("now", model=stuck, **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
-    lead = Model(*["search: a"] * W.NOTES_ROUNDS, "One more check:\nread: home/x.md")
-    out = W.notes_time("now", model=lead, **NOTES_KW)
+    quick = Model(*["search: a"] * 40, "Forty looks, still in time.")      # 40 fast looks: more than the old 24
+    out = W.notes_time("now", model=quick, ticks=lambda: 0.0, **NOTES_KW)
+    assert out["paragraph"] == "Forty looks, still in time." and len(out["reads"]) == 40
+    stuck = Model(*["search: a"] * (looks + 1))
+    assert W.notes_time("now", model=stuck, ticks=two_minute_looks(), **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
+    lead = Model(*["search: a"] * looks, "One more check:\nread: home/x.md")
+    out = W.notes_time("now", model=lead, ticks=two_minute_looks(), **NOTES_KW)
     assert out["paragraph"] == "" and out["steps"][-1].startswith("One more check"), "also with a lead-in line"
+    runaway = Model(*["search: a"] * (W.RUNAWAY_LOOKS + 5))                 # a clock that never moves: the backstop
+    out = W.notes_time("now", model=runaway, ticks=lambda: 0.0, **NOTES_KW)
+    assert len(out["reads"]) == W.RUNAWAY_LOOKS and out["paragraph"] == ""
     parts = []
     m = Model('Let me look.\nread: [path: "home/long.md"] (part 2)', "Done.")
     out = W.notes_time("now", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: parts.append((p, part)) or "y")
@@ -320,9 +338,9 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
     assert row["sitting"] == "notes" and json.loads(row["steps"]) == ["search: this week", "I read the search results only. Quiet week."]
     assert set(json.loads(row["snapshot"])) == {"taken_at", "clock"}, "no headlines, no house: only his notes are in front of her"
     FakeConn.saved = []
-    world[:] = ["search: a"] * (W.NOTES_ROUNDS + 1)              # she looked all sitting and never wrote: still kept
+    world[:] = ["search: a"] * (W.RUNAWAY_LOOKS + 1)             # she looked all sitting and never wrote: still kept
     assert W.run_sitting(_settings(), "notes", now=NOW)["status"] == "saved"
-    assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.NOTES_ROUNDS + 1
+    assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.RUNAWAY_LOOKS + 1
     FakeConn.saved = []
     world[:] = ["I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note.\nsearch: keys", "Nothing much today."]
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "held"} and FakeConn.saved == [], "a secret in an early step"
@@ -336,13 +354,24 @@ def test_pairs_keep_only_well_formed_entities():
 
 def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_keeps_its_own():
     """Chris 12/13 15:41: one long note is four parts; eight looks could not hold two days read through."""
-    assert W.NOTES_ROUNDS >= 3 * W.LOOK_ROUNDS
+    assert W.NOTES_MINUTES >= 3 * W.SITTING_MINUTES
     reader = Model(*[f"read: home/day.md part {n}" for n in range(1, 13)], "I read three days whole.")
     out = W.notes_time("now", model=reader, **NOTES_KW)
     assert len(out["reads"]) == 12 and out["paragraph"] == "I read three days whole."
-    sitter = Model(*["search: a"] * (W.LOOK_ROUNDS + 3), "never reached")
-    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, soul="S", search=NOTES_KW["search"], read=NOTES_KW["read"])
-    assert len(out["reads"]) == W.LOOK_ROUNDS, "a world sitting is still closed after its own count"
+    # 12/14 (his #324 answer 12): a world sitting is closed by its own TIME, which she is told, not by a count.
+    t = {"n": 0}
+
+    def three_minutes_a_look():
+        t["n"] += 1
+        return (t["n"] - 1) * 180.0
+
+    looks = -(-W.SITTING_MINUTES // 3)                       # looks that fill a sitting at three minutes each
+    sitter = Model(*["search: a"] * (looks + 3), "never reached")
+    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, soul="S",
+                search=NOTES_KW["search"], read=NOTES_KW["read"], clock=three_minutes_a_look)
+    assert len(out["reads"]) == looks, "a world sitting is closed when its time is up"
+    assert W.TIME_OPEN.format(minutes=W.SITTING_MINUTES) in sitter.seen[0][-1].content
+    assert W.CLOSING in sitter.seen[looks][-1].content
 
 
 def test_she_starts_with_his_newest_notes_by_date_as_quoted_data_or_with_nothing():
@@ -360,7 +389,8 @@ def test_she_starts_with_his_newest_notes_by_date_as_quoted_data_or_with_nothing
     for recent in (None, lambda: "", lambda: "   ", broken):
         m = Model("Not today.")
         W.notes_time("Sunday", model=m, recent=recent, **NOTES_KW)
-        assert m.seen[0][-1].content == "Now: Sunday.", "no list is no list: nothing is invented"
+        assert m.seen[0][-1].content == "Now: Sunday.\n\n" + W.TIME_OPEN.format(minutes=W.NOTES_MINUTES), \
+            "no list is no list: nothing is invented (only her time is added)"
 
 
 def test_the_newest_notes_list_is_names_and_dates_only_and_fails_to_nothing():
