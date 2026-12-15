@@ -41,8 +41,10 @@ _AFTER = ("please", "thanks", "thank you", "now", "thx", "ty")
 
 
 def digest(to: str, subject: str, body: str) -> str:
-    """The mail exactly as send_email sends it: recipients (lowercased, in order), collapsed subject, trimmed body."""
-    addrs = ",".join(a.strip().lower() for a in str(to or "").split(",") if a.strip())
+    """The mail as send_email sends it: the set of recipients (lowercased, trimmed, sorted, without duplicates: the
+    same people in another order is the same mail, fence 18 review 2), collapsed subject, trimmed body. Also the
+    send-once key (email_sent.mail_key)."""
+    addrs = ",".join(sorted({a.strip().lower() for a in str(to or "").split(",") if a.strip()}))
     subj = " ".join(str(subject or "").split())
     text = str(body or "").strip()
     return hashlib.sha256("\x1f".join((addrs, subj, text)).encode()).hexdigest()

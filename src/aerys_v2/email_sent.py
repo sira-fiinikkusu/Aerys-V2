@@ -1,12 +1,11 @@
 """Fence item 18 (Chris 12/14, "same here"): someone she has already emailed with his yes, she can write to again
 without asking. A new person still waits for his yes (item 19, unchanged).
 
-WHO gets that freedom (his_own_turn, below; Kael's ruling after review r1): only a turn the door itself calls him,
-his own typed text or his voice as a strong named match (hands_gate.asker in HIMSELF), in a private room (a Discord
-or Telegram DM, his desk, a voice turn through the token-authed door), never on Kael's line, a wake-up, a job's
-return or his glasses lens. prepare_origin (outside_guard.py) writes the answer once per turn on the outside-text
-holder (HIS_OWN); the guard and send_email both read it there (turn_is_his). No owner configured: no answer, so no
-freedom.
+WHO gets that freedom (his_own_turn, below; Kael's rulings after reviews r1 and r2): only a turn the door itself
+calls him, hands_gate.asker in HIMSELF (his own typed text, or his voice as a strong named match), and not an
+unattended run, a wake-up, a job's return, Kael's line, his glasses lens, a shared surface or a shared room.
+prepare_origin (outside_guard.py) writes the answer once per turn on the outside-text holder (HIS_OWN); the guard and
+send_email both read it there (turn_is_his). No owner configured: no answer, so no freedom.
 
 "Already emailed with his yes" is this ledger (v2_email_sent, migration 041), and only this: a row that makes an
 address known is written when the mail tool says 'Sent:' for a send that went on his yes to the draft he was shown
@@ -20,14 +19,16 @@ Sends that went because every recipient was already known are written too (how='
 her own confirmed=true with the draft gate off (how='confirmed_flag'), so each email that went is on record. Neither
 makes anyone known.
 
-Send once (review r1 #5, the send_message reservation): a known-recipient send reserves its exact mail (the set of
-recipients, the collapsed subject, the trimmed body) before it goes. The same mail while that attempt is unresolved,
-or within ten minutes of it (sent, or broken off and so maybe gone), is refused as already sent. A definite refusal
-before or by the mail server releases it. A different mail goes through.
+Send once (reviews r1 #5 and r2): every clean-turn send to recipients who are all known, whichever branch it takes
+(straight to a known recipient, or the shown draft claimed), and every send of a shown draft he said yes to, reserves
+its exact mail (the drafts digest: the recipient set, the collapsed subject, the trimmed body) in one record before it
+goes. The same mail pending, sent or broken off (so maybe gone) within ten minutes is refused as already sent; a
+pending one older than that is stale (a crash, a lost finish) and may be taken again. A definite refusal releases it.
+A different mail goes through.
 
 Fails to today's behaviour: no ledger, or one that can't be read, means nobody is known (a new-recipient send, as
 before); a record that can't be written is logged and never changes what the send said. A reservation that can't be
-made refuses the send (it might be a second one).
+made refuses a send under the new freedom (it might be a second one); on his yes or her flag it leaves today's rule.
 """
 from __future__ import annotations
 
@@ -48,7 +49,9 @@ HOWS = (HIS_YES, HIS_TAP, KNOWN, FLAG, OTHER_YES)
 #: The outside-text holder's key for "this turn is his own" (written by outside_guard.prepare_origin).
 HIS_OWN = "his_own_turn"
 
-#: How long a finished known-recipient send blocks the exact same mail (send_message's window).
+#: How long an attempt blocks the exact same mail: a finished one (sent, or broken off and so maybe gone) as in
+#: send_message, and a pending one too, so a reservation left pending by a crash or a failed finish() is stale after
+#: this and may be taken again (review 2; the same 10 minutes email_drafts.STALE gives a 'sending' draft claim).
 WINDOW = timedelta(minutes=10)
 TWICE = "NOT SENT: that exact mail was just sent (or may have gone); I won't send it twice."
 RESERVE_DOWN = "NOT SENT: I couldn't check whether this exact mail already went, so nothing was sent."
@@ -64,56 +67,62 @@ def recipients(to) -> list[str]:
     return [normalize(a) for a in str(to or "").split(",") if a.strip()]
 
 
-def kael_line(thread_id) -> bool:
-    """Kael's line (a kael: thread, any case, as turns.derive_channel compares) carries Chris's id but isn't him."""
-    return str(thread_id or "").strip().lower().startswith("kael:")
-
-
-def _private_room(identity: dict, thread_id) -> bool:
-    """A DM (Discord or Telegram, channel_kind 'dm': text_one_loop_eligible's test), his desk, or a voice turn through
-    the token-authed door (privacy_context 'private', which that door sets). Never a guild channel or a group."""
-    from aerys_v2.state import is_desk_surface, is_voice_turn
+def _shared_room(conf: dict, identity: dict) -> bool:
+    """A room other people are in: a Discord guild channel or a Telegram group (anything but a DM there: the test
+    service.text_one_loop_eligible uses), or a turn the room sink marked as having others in it (the guard's 'room'
+    source)."""
     platform = str(identity.get("platform") or "").strip().lower()
-    if platform in _TEXT_PLATFORMS:
-        return str(identity.get("channel_kind") or "").strip().lower() == "dm"
-    if is_desk_surface(identity):
+    if platform in _TEXT_PLATFORMS and str(identity.get("channel_kind") or "").strip().lower() != "dm":
         return True
-    if is_voice_turn(identity, thread_id):
-        return identity.get("privacy_context") == "private"
-    return False
+    room = conf.get("room_sink") if isinstance(conf.get("room_sink"), dict) else {}
+    return bool(room.get("outside"))
 
 
-def his_own_turn(identity, thread_id, owner, members=None) -> bool:
-    """The one test for "this turn is him" (fence item 18): see the module docstring. Fails closed."""
+def his_own_turn(conf, owner, members=None, shared_surface_ids=()) -> bool:
+    """Fence item 18: is this turn Chris himself? Not defined afresh (review 2): the door's own verdict,
+    hands_gate.asker(identity, thread, owner, members) in HIMSELF (his typed text, or his voice as a strong named
+    match), and none of: an unattended run, a wake-up (platform "wake"), a job's return, Kael's line
+    (outside_guard._kaels_line, any case), his glasses lens (round 2), a shared surface (the Sticky, or a device in the
+    configured shared-surface ids: outside_guard.origin_sources' own test), or a shared room. conf is the turn's
+    configurable (identity, thread_id, room_sink). Fails closed: no owner, or an error, is not him."""
     from aerys_v2.hands_gate import HIMSELF, asker
+    from aerys_v2.outside_guard import _kaels_line
     from aerys_v2.state import is_lens_surface
-    ident = identity if isinstance(identity, dict) else {}
-    if not owner or kael_line(thread_id):
+    conf = conf if isinstance(conf, dict) else {}
+    ident = conf.get("identity") if isinstance(conf.get("identity"), dict) else {}
+    if not owner or _kaels_line(conf):
         return False
     if (ident.get("unattended") or ident.get("home_job_return")
             or str(ident.get("platform") or "").strip().lower() == "wake" or is_lens_surface(ident)):
         return False
-    if not _private_room(ident, thread_id):
+    if ident.get("surface") == "sticky" or ident.get("device_id") in (shared_surface_ids or ()):
+        return False
+    if _shared_room(conf, ident):
         return False
     try:
-        return asker(ident, thread_id, owner, members) in HIMSELF
+        return asker(ident, conf.get("thread_id", ""), owner, members) in HIMSELF
     except Exception:
         log.warning("email: could not tell who is asking; not his own turn", exc_info=True)
         return False
 
 
 def turn_is_his(configurable) -> bool:
-    """What prepare_origin decided for this turn. Anything missing (no owner, no holder): False."""
-    holder = (configurable or {}).get("outside_text") if isinstance(configurable, dict) else None
-    return isinstance(holder, dict) and holder.get(HIS_OWN) is True
+    """What prepare_origin decided for this turn, and no room with others in it now. Anything missing: False."""
+    if not isinstance(configurable, dict):
+        return False
+    holder = configurable.get("outside_text")
+    if not isinstance(holder, dict) or holder.get(HIS_OWN) is not True:
+        return False
+    room = configurable.get("room_sink") if isinstance(configurable.get("room_sink"), dict) else {}
+    return not room.get("outside")
 
 
 def mail_key(to, subject, body) -> str:
-    """The exact mail for send-once: the set of recipients, the subject as sent (collapsed), the body (trimmed)."""
-    addrs = ",".join(sorted(set(recipients(to))))
-    subj = " ".join(str(subject or "").split())
-    text = str(body or "").strip()
-    return hashlib.sha256("\x1f".join((addrs, subj, text)).encode()).hexdigest()
+    """The exact mail for send-once: the SAME key as the G3 draft digest (email_drafts.digest: the recipient set
+    lowercased, sorted, without duplicates; the subject as sent; the trimmed body), so the shown-draft path and the
+    known-recipient path reserve one and the same mail (review 2)."""
+    from aerys_v2.email_drafts import digest
+    return digest(to, subject, body)
 
 
 class SentLedger:
@@ -156,9 +165,8 @@ class SentLedger:
         with self._c() as c:
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 41))", ("v2_email_send_once:" + key,))
             existing = c.execute(
-                "SELECT id FROM v2_email_send_once WHERE mail_hash = %s AND (status = 'pending' OR "
-                "(status IN ('ok', 'failed') AND attempted_at >= now() - interval '10 minutes')) LIMIT 1",
-                (key,)).fetchone()
+                "SELECT id FROM v2_email_send_once WHERE mail_hash = %s AND status IN ('pending', 'ok', 'failed') "
+                "AND attempted_at >= now() - interval '10 minutes' LIMIT 1", (key,)).fetchone()
             if existing:
                 return None
             return c.execute("INSERT INTO v2_email_send_once (mail_hash) VALUES (%s) RETURNING id",
@@ -174,10 +182,11 @@ class SentLedger:
 class MemorySentLedger:
     """The same contract in memory (tests, and a body with no database)."""
 
-    def __init__(self):
+    def __init__(self, now=None):
         self.rows: list[dict] = []
         self.attempts: list[dict] = []
         self.lock = threading.Lock()
+        self.now = now or (lambda: datetime.now(timezone.utc))
 
     def known(self, addresses) -> set[str]:
         have = {r["address"] for r in self.rows if r["how"] in MAKES_KNOWN}
@@ -191,9 +200,8 @@ class MemorySentLedger:
 
     def reserve(self, key: str):
         with self.lock:
-            now = datetime.now(timezone.utc)
-            if any(a["key"] == key and (a["status"] == "pending"
-                                        or (a["status"] in ("ok", "failed") and a["time"] >= now - WINDOW))
+            now = self.now()
+            if any(a["key"] == key and a["status"] in ("pending", "ok", "failed") and a["time"] >= now - WINDOW
                    for a in self.attempts):
                 return None
             self.attempts.append({"key": key, "time": now, "status": "pending"})

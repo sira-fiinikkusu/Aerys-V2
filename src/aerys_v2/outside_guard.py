@@ -750,12 +750,21 @@ def _g3_before(request, gate, basis):
         # a turn of his own, and only with no video read in it (Kael, review r1).
         return his and not _unheld_read(request, conf) and es.all_known(args.get('to'))
 
-    def go_known():
-        # Send once (review r1 #5): the exact mail is reserved before it goes.
+    def reserved(required):
+        # Send once (reviews r1 #5 and r2): ONE record, one key (the drafts digest), for every branch that sends. Under
+        # the new freedom (required) a reservation that can't be made refuses; on his yes or her flag it is taken
+        # when it can be (a mail that just went is never sent again), and its own record being down leaves today's
+        # rule as it was (the draft claim still guards his yes).
         verdict, attempt = es.reserve(args.get('to'), args.get('subject'), args.get('body'))
-        if verdict != 'go':
-            return ('refuse', _refusal(request, es.TWICE if verdict == 'twice' else es.RESERVE_DOWN))
-        return ('ledger', request, basis, es.KNOWN, thread, attempt)
+        if verdict == 'go':
+            return None, attempt
+        if verdict == 'twice':
+            return ('refuse', _refusal(request, es.TWICE)), None
+        return (('refuse', _refusal(request, es.RESERVE_DOWN)) if required else None), None
+
+    def go_known():
+        refused, attempt = reserved(True)
+        return refused or ('ledger', request, basis, es.KNOWN, thread, attempt)
 
     def known_or(refusal):
         if known():
@@ -769,7 +778,8 @@ def _g3_before(request, gate, basis):
         if not _confirmed(args.get('confirmed')):
             from aerys_v2.tools.email_tool import UNCONFIRMED_REFUSAL
             return ('refuse', _refusal(request, UNCONFIRMED_REFUSAL))
-        return ('ledger', request, basis, es.FLAG, thread, None)
+        refused, attempt = reserved(False)
+        return refused or ('ledger', request, basis, es.FLAG, thread, attempt)
     if drafts is None and not required:
         return None
     mail = ed.digest(args.get('to'), args.get('subject'), args.get('body'))
@@ -802,15 +812,22 @@ def _g3_before(request, gate, basis):
         if not known():
             return ('refuse', _refusal(request, ed.NO_YES))
         how = es.KNOWN
-    # A known recipient's mail that IS the shown draft claims it too, so a later yes can't send it a second time.
+    # The send-once record first (review 2: the shown-draft path and the known-recipient path are one choke point,
+    # so alternating them, or two calls on different branches at once, never sends the same mail twice); then the
+    # draft is claimed, so a later yes can't send it again either. A claim that fails releases the reservation.
+    refused, attempt = reserved(how == es.KNOWN)
+    if refused:
+        return refused
     try:
         claimed = drafts.claim(draft_id, thread)
     except Exception:
         log.warning('G3: the draft could not be claimed; nothing sent', exc_info=True)
+        es.finish(attempt, 'cleared')
         return ('refuse', _refusal(request, ed.DOWN))
     if not claimed:
+        es.finish(attempt, 'cleared')
         return ('refuse', _refusal(request, ed.ALREADY))
-    return ('send', drafts, draft_id, request, basis, how)
+    return ('send', drafts, draft_id, request, basis, how, attempt)
 
 
 def _confirmed(value) -> bool:
@@ -829,9 +846,10 @@ def _g3_after(token, result):
                 drafts.record(thread, mail, human_id)
             return None
         if token[0] == 'send':
-            _, drafts, draft_id, request, basis, how = token
+            _, drafts, draft_id, request, basis, how, attempt = token
             text = _g3_result_text(request, result) if result is not None else ''
             state = 'sent' if text.startswith('Sent:') else 'shown' if ed.definitely_not_sent(text) else 'failed'
+            es.finish(attempt, {'sent': 'ok', 'shown': 'cleared', 'failed': 'failed'}[state])
             drafts.finish(draft_id, state)
             if state == 'sent':                     # his yes on the draft he was shown (or known already)
                 es.record_sent((request.tool_call.get('args') or {}).get('to'), how,
@@ -975,4 +993,4 @@ def prepare_origin(config, owner, shared_surface_ids=None, members=None):
     holder['origin'] = origin_sources(conf.get('identity') or {}, conf.get('thread_id'),
                                       owner, shared_surface_ids or (), members)
     # Fence item 18: the one answer to "is this turn him?", read by the guard and by send_email (email_sent.py).
-    holder[es.HIS_OWN] = es.his_own_turn(conf.get('identity') or {}, conf.get('thread_id'), owner, members)
+    holder[es.HIS_OWN] = es.his_own_turn(conf, owner, members, shared_surface_ids or ())

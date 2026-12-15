@@ -49,6 +49,12 @@ HELD = {
                                         "speaker": {"id": "chris"}, "privacy_context": "private"}, HIS_THREAD),
     "the panel (a bare /ask)": ({"user_id": OWNER, "privacy_context": "private"}, HIS_THREAD),
     "the Sticky": ({"user_id": OWNER, "surface": "sticky", "privacy_context": "private"}, HIS_THREAD),
+    "the Sticky, his voice a strong named match": ({"user_id": OWNER, "surface": "sticky", "voice": True,
+                                                    "speaker": {"id": "chris"}, "privacy_context": "private"},
+                                                   HIS_THREAD),
+    "a shared speaker, his voice a strong named match": ({"user_id": OWNER, "device_id": "kitchen-speaker",
+                                                          "voice": True, "speaker": {"id": "chris"},
+                                                          "privacy_context": "private"}, HIS_THREAD),
     "the CLI": ({"user_id": "cli-operator", "display_name": "Chris (CLI)"}, "cli"),
     "an unsure voice": ({"user_id": OWNER, "voice": True, "speaker": {"id": "chris", "unsure": True},
                          "privacy_context": "private"}, HIS_THREAD),
@@ -67,6 +73,7 @@ HELD = {
     "Kael's line in capitals": (DM, "KAEL:Desk"),
 }
 MEMBERS = {MEMBER: "home"}
+SHARED = ("kitchen-speaker",)          # the configured shared-surface ids (outside_guard.origin_sources' test)
 
 
 def people(platform, address):
@@ -140,8 +147,13 @@ def mail(to=SAM, **kw):
 def config(identity=DM, thread=HIS_THREAD, owner=OWNER, members=MEMBERS, **extra):
     """A turn's config as the action loop prepares it: prepare_origin runs (origin sources and HIS_OWN)."""
     conf = {"configurable": {"outside_text": {}, "thread_id": thread, "identity": dict(identity), **extra}}
-    prepare_origin(conf, owner, (), members)
+    prepare_origin(conf, owner, SHARED, members)
     return conf
+
+
+def own(identity, thread=HIS_THREAD, owner=OWNER, **extra):
+    """email_sent.his_own_turn on a bare turn config, as prepare_origin calls it."""
+    return es.his_own_turn({"identity": identity, "thread_id": thread, **extra}, owner, MEMBERS, SHARED)
 
 
 def his():
@@ -153,20 +165,30 @@ def his():
 @pytest.mark.parametrize("surface", sorted(FREE))
 def test_his_own_turn_is_his_typed_text_or_strong_voice_in_a_private_room(surface):
     identity, thread = FREE[surface]
-    assert es.his_own_turn(identity, thread, OWNER, MEMBERS) is True
+    assert own(identity, thread) is True
 
 
 @pytest.mark.parametrize("surface", sorted(HELD))
 def test_every_other_surface_is_not_his_own_turn(surface):
     identity, thread = HELD[surface]
-    assert es.his_own_turn(identity, thread, OWNER, MEMBERS) is False
+    assert own(identity, thread) is False
 
 
 def test_the_flags_alone_take_his_own_turn_away():
     # A DM identity the door would call him, carrying a wake-up, job-return or lens mark, is still not him.
     for flag in ({"unattended": True}, {"home_job_return": True}, {"surface": "lens"}):
-        assert es.his_own_turn({**DM, **flag}, HIS_THREAD, OWNER, MEMBERS) is False
-    assert es.his_own_turn(DM, HIS_THREAD, None) is False and es.his_own_turn(DM, HIS_THREAD, "") is False
+        assert own({**DM, **flag}) is False
+    assert own(DM, owner=None) is False and own(DM, owner="") is False
+    # review 2: a shared surface, even with the door's own verdict saying it is him
+    voice = {"user_id": OWNER, "voice": True, "speaker": {"id": "chris"}, "privacy_context": "private"}
+    assert own(voice) is True
+    assert own({**voice, "surface": "sticky"}) is False and own({**voice, "device_id": "kitchen-speaker"}) is False
+    # a room with others in it (the room sink's mark), at prepare time and at call time
+    assert own(DM, room_sink={"outside": True}) is False
+    conf = config()["configurable"]
+    assert es.turn_is_his(conf) is True
+    conf["room_sink"] = {"outside": True}
+    assert es.turn_is_his(conf) is False
 
 
 def test_no_owner_configured_means_no_turn_is_his():
@@ -677,7 +699,8 @@ def test_the_postgres_send_once_sql():
     assert led.reserve(key) == 3
     lock, look, insert = c.executed
     assert lock[0].startswith("SELECT pg_advisory_xact_lock") and key in lock[1][0]
-    assert "FROM v2_email_send_once WHERE mail_hash = %s" in look[0] and "status = 'pending'" in look[0]
+    assert "FROM v2_email_send_once WHERE mail_hash = %s" in look[0]
+    assert "status IN ('pending', 'ok', 'failed') AND attempted_at >= now() - interval '10 minutes'" in look[0]
     assert "interval '10 minutes'" in look[0] and insert[0].startswith("INSERT INTO v2_email_send_once")
     c2 = Conn(ones=[(7,)])
     led2, _ = pg(c2)
@@ -707,3 +730,178 @@ def test_her_text_says_the_rule():
     for text in (EMAIL_OVERLAY, t.send.description, t.draft.description):
         assert "already emailed with his yes" in " ".join(text.split())
     assert "no exceptions" not in EMAIL_OVERLAY
+
+
+# ---- review 2: a stuck reservation, and ONE send-once choke point -----------------------------------------------
+
+class Clock:
+    def __init__(self):
+        from datetime import datetime, timezone
+        self.t = datetime(2026, 12, 15, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.t
+
+    def step(self, minutes):
+        from datetime import timedelta
+        self.t += timedelta(minutes=minutes)
+
+
+def test_a_pending_reservation_left_by_a_crash_goes_stale_after_ten_minutes():
+    clock = Clock()
+    led = es.MemorySentLedger(now=clock)
+    key = es.mail_key(SAM, "Saturday", "See you at six.")
+    assert led.reserve(key) == 1                    # a crash: never finished
+    clock.step(9)
+    assert led.reserve(key) is None                 # still maybe going
+    clock.step(2)
+    assert led.reserve(key) == 2                    # stale: the mail may be taken again
+    led.finish(2, "ok")
+    clock.step(5)
+    assert led.reserve(key) is None                 # sent five minutes ago
+    clock.step(6)
+    assert led.reserve(key) == 3
+
+
+def test_through_the_guard_a_stuck_reservation_does_not_refuse_the_mail_forever():
+    g3_on()
+    clock = Clock()
+    led = es.MemorySentLedger(now=clock)
+    led.record([SAM], es.HIS_YES, "t0")
+    es.install(led)
+    led.reserve(es.mail_key(SAM, "Saturday", "See you at six."))   # left pending (a lost finish)
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    assert outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent")).content == es.TWICE
+    clock.step(11)
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+
+
+def test_the_draft_digest_and_the_send_once_key_are_one_canonical_form():
+    one = es.mail_key(f"{SAM}, {KIT}", "Saturday", "See you at six.")
+    assert one == es.mail_key(f" {KIT.upper()} ,{SAM}, {SAM}", "  Saturday ", "See you at six.\n")
+    assert one == ed.digest(f"{KIT}, {SAM}", "Saturday", "See you at six.")
+
+
+def test_sequence_1_a_direct_send_then_the_same_mail_as_a_draft_never_goes_twice():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert out.content == es.TWICE
+    ed.CURRENT_TURN.set(("h2", "yes"))                                  # nor with his yes, ten minutes over
+    out = outside_guard(req([ASK], "send_email", mail(confirmed=True)), lambda r: pytest.fail("sent twice"))
+    assert out.content == es.TWICE and len(t.smtp.sent) == 1
+
+
+def test_sequence_2_a_draft_then_a_draft_never_sends_the_same_mail_twice():
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")   # claim path
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))     # the same mail drafted again
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert out.content == es.TWICE
+    outside_guard(req([ASK], "draft_email", mail(body="Something else.")), runs(t.draft))   # another draft newest
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert out.content == es.TWICE and len(t.smtp.sent) == 1
+
+
+def test_sequence_3_the_same_people_in_another_order_are_the_same_mail():
+    g3_on()
+    ledger((SAM, es.HIS_YES), (KIT, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail(to=f"{SAM}, {KIT}")), runs(t.draft))
+    assert outside_guard(req([ASK], "send_email", mail(to=f"{SAM}, {KIT}")), runs(t.send)).content.startswith("Sent:")
+    out = outside_guard(req([ASK], "send_email", mail(to=f"{KIT}, {SAM}")), lambda r: pytest.fail("sent twice"))
+    assert out.content in (ed.ALREADY, es.TWICE)
+    # and with no draft at all, in another thread: the one record still knows it
+    out = outside_guard(req([ASK], "send_email", mail(to=f"{KIT}, {SAM}"), thread=f"{HIS_THREAD}:2"),
+                        lambda r: pytest.fail("sent twice"))
+    assert out.content == es.TWICE and len(t.smtp.sent) == 1
+
+
+def test_sequence_4_two_calls_at_once_on_different_branches_send_once():
+    import threading
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))     # thread A has the shown draft
+    entered, release, out = threading.Event(), threading.Event(), {}
+
+    def slow(r):
+        entered.set()
+        assert release.wait(5)
+        return runs(t.send)(r)
+
+    def claim_branch():
+        ed.CURRENT_TURN.set(("h1", ASK.content))
+        out["a"] = outside_guard(req([ASK], "send_email", mail()), slow)
+
+    a = threading.Thread(target=claim_branch)
+    a.start()
+    assert entered.wait(5)                                               # A holds the draft and is sending
+    out["b"] = outside_guard(req([ASK], "send_email", mail(), thread=f"{HIS_THREAD}:2"),   # B: the direct branch
+                             lambda r: pytest.fail("sent twice at once"))
+    release.set()
+    a.join(5)
+    assert out["a"].content.startswith("Sent:") and out["b"].content == es.TWICE and len(t.smtp.sent) == 1
+
+
+def test_sequence_4_the_other_way_round():
+    import threading
+    g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    entered, release, out = threading.Event(), threading.Event(), {}
+
+    def slow(r):
+        entered.set()
+        assert release.wait(5)
+        return runs(t.send)(r)
+
+    def direct_branch():
+        ed.CURRENT_TURN.set(("h1", ASK.content))
+        out["b"] = outside_guard(req([ASK], "send_email", mail(), thread=f"{HIS_THREAD}:2"), slow)
+
+    b = threading.Thread(target=direct_branch)
+    b.start()
+    assert entered.wait(5)
+    out["a"] = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice at once"))
+    release.set()
+    b.join(5)
+    assert out["b"].content.startswith("Sent:") and out["a"].content == es.TWICE and len(t.smtp.sent) == 1
+
+
+def test_a_failed_claim_releases_the_reservation():
+    d = g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    d.claim = lambda draft_id, thread: False                            # someone else took the draft
+    assert outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent")).content == ed.ALREADY
+    del d.claim
+    d.rows.clear()                                                       # no draft now: the direct branch
+    assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
+
+
+def test_a_yes_to_a_new_person_still_sends_when_the_send_once_record_is_down():
+    g3_on()
+    led = ledger()
+
+    def down(key):
+        raise ConnectionError("db down")
+
+    led.reserve = down
+    t = tools()
+    assert draft_then_yes(t).content.startswith("Sent:")                 # today's rule on his yes, unchanged
