@@ -54,7 +54,8 @@ import json
 import uuid
 from typing import Any, Callable, Sequence
 
-from aerys_v2.services.location_guard import LOCATION_REFUSAL, location_memory_blocked
+from aerys_v2.services.location_guard import (LOCATION_REFUSAL, has_place, location_memory_blocked,
+                                              place_observation_blocked)
 from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text,
                                             secret_kind)
 from aerys_v2.services.memory import embedding_to_pgvector
@@ -233,8 +234,10 @@ def correct(
     owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
     owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
     """
-    # 12/14 (item 23): his own place may be kept when he is the one typing (owner); anyone else's stays out.
-    if location_memory_blocked(value, his_own=owner) or location_memory_blocked(fact, his_own=owner):
+    # 12/14 (item 23): a place may be kept when he is the one typing (owner: his own Discord account). Anyone
+    # else's turn keeps the old block, plus the street-address check every other writer runs (it was missing here).
+    if (location_memory_blocked(value, his_own=owner) or location_memory_blocked(fact, his_own=owner)
+            or place_observation_blocked((value,), his_own=owner)):
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
@@ -247,8 +250,11 @@ def correct(
     if row is None:
         return _not_found(fact)
     old_id, old_content, key_label, context, privacy_level, created_at = row
-    if any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context)):
+    if (any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context))
+            or place_observation_blocked((key_label, context), his_own=owner)):   # copied into the new row
         return LOCATION_REFUSAL
+    if has_place((value, key_label, context)):
+        privacy_level = "private"     # 12/14: a memory holding a place never lands public, whatever the old row was
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
     # neither the reply nor the audit repeats it.
@@ -305,8 +311,12 @@ def tell(
     room-not-person rule as resolver._privacy_for. Embeds before writing:
     a raising embedder means no row and an honest reply.
     """
-    if location_memory_blocked(fact, his_own=owner):    # 12/14: his own place may be kept (item 23)
+    # 12/14 (item 23): a place may be kept when he is the one typing; anyone else's turn keeps the old block plus
+    # the street-address check every other writer runs. A place he keeps lands private, whatever the room.
+    if location_memory_blocked(fact, his_own=owner) or place_observation_blocked((fact,), his_own=owner):
         return LOCATION_REFUSAL
+    if has_place((fact,)):
+        privacy_level = "private"
     # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)
     kind = memory_secret_kind(fact, owner_asked=owner)
     if kind:

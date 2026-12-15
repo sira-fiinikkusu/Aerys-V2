@@ -287,8 +287,8 @@ def refusal_for(text: str, *, owner_ask=None, his_own: bool = False) -> str | No
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
     can't be kept never reaches his button, and a secret never reaches a card). owner_ask (12/04): a no-argument
     check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes.
-    his_own (12/14, item 23): the card is the owner's (his tap settles an unsure voice), so his own place may be
-    kept; the default is the old location block."""
+    his_own (12/14, item 23): the card's turn is his own (is_his_own_turn), so a place may be kept; the default
+    is the old location block."""
     if location_memory_blocked(text, his_own=his_own):
         return LOCATION_REFUSAL
     kind = _secret_refusal(text, owner_ask)[0]
@@ -428,15 +428,25 @@ def owner_keep_ask(text: str, identity: dict, owner_person_id, turn: str) -> boo
 
 def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str = "",
                     said: str | None = None) -> bool:
-    """12/14 (item 23): Chris's own turn, for keeping a place of his. The identity is owner_person_id and not a voice
-    only assumed to be him (the test owner_asked_to_keep uses); not Kael's line (a kael: thread carries his id with
-    Kael's words: rooms.his_private_read says the same); and, when the caller knows the turn's words (said), some of
-    them are his (her wake-ups and job returns run under his id with none of his words)."""
-    if not owner_person_id or not isinstance(identity, dict) or identity.get(VOICE_OWNER_ASSUMED_KEY):
+    """12/14 (item 23): Chris himself, verified and present, for keeping a place. Not defined afresh: the door's own
+    verdict (hands_gate.asker) must say his typing (OWNER_TEXT: his Discord or Telegram account, his desk), a voice
+    matched to him by name (OWNER_VOICE: an untagged, unsure or assumed voice is VOICE_UNSURE), or his /ask line ON
+    HIS FACE (OWNER_ASK from his glasses or desk only: a plain /ask, the panel, a scheduled ASK_ONCE turn and Kael's
+    line all arrive as the same OWNER_ASK identity, and nothing in it tells them apart). Never: an unattended run or
+    a wake-up (platform "wake"), a job's return, a kael: thread (any case), or a turn whose words (said, when the
+    caller knows them) hold none of his."""
+    from aerys_v2.hands_gate import OWNER_ASK, OWNER_TEXT, OWNER_VOICE, asker
+    from aerys_v2.rooms import on_his_face
+
+    if not owner_person_id or not isinstance(identity, dict):
         return False
-    if str(thread or "").startswith("kael:") or (said is not None and not str(said).strip()):
+    if (identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake"
+            or identity.get("home_job_return")):
         return False
-    return str(identity.get("user_id") or "") == str(owner_person_id)
+    if str(thread or "").strip().lower().startswith("kael:") or (said is not None and not str(said).strip()):
+        return False
+    who = asker(identity, thread, owner_person_id)
+    return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
 
 
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
@@ -456,10 +466,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         Say it was kept ONLY if this tool replied "Kept:". Recalling what you
         already know needs no tool.
 
-        Places: where Chris himself is or has been may be kept when he is the one
-        talking to you (write it as where he was, with the date). Anyone else's
-        current whereabouts, street address or coordinates (a household member,
-        a guest, anyone he mentions) are theirs: never keep them.
+        Places: when Chris himself is the one talking to you, a place he tells
+        you may be kept (write where he was as where he was, with the date). It
+        is kept private. In anyone else's turn a place is not kept.
 
         ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
@@ -468,9 +477,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         """
         text = (fact or "").strip()
         caller = identity_from_config(config) if config else {}
-        # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): his own places may be kept, in
-        # his own turn (the owner, never a voice only assumed to be him). Anyone else's turn keeps the old block,
-        # and in his turn so does a place that is visibly someone else's (location_guard.someone_elses_place).
+        # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): in his own turn (is_his_own_turn)
+        # a place may be kept, private; anyone else's turn keeps the old block.
         his_own = is_his_own_turn(caller, owner_person_id,
                                   thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
                                   said=CURRENT_TURN_TEXT.get())
@@ -519,7 +527,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "person_id": person_id,
             "fact": text,
             "key_label": label,
-            "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
+            # A sealed room is private by membership: its facts land private, as the extractor's seal_rows does.
+            "privacy_level": "private" if (identity.get("privacy_context") == "private"
+                                           or identity.get("sealed_room")) else "public",
             "trust": _judged(trust_for(text, CURRENT_TURN_TEXT.get(), names=(identity.get("display_name"),)),
                              their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
             "read": sorted({str(n) for n in (((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)

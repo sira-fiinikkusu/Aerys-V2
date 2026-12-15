@@ -964,8 +964,8 @@ def build_home_control_tool(
         For him, get_state/history on his phone's location entities returns where he is
         and where he's been: history is his stops through the day, with times.
         An address can be looked up with search_web to see what's there.
-        Where he's been may become a memory of his; anyone else's current
-        whereabouts, street address or coordinates, never.
+        Where he's been may become a memory, kept private, when he is the one
+        talking to you; in anyone else's turn, never.
 
         get_state works on any entity. Writes only work on lights and switches
         on the beta allowlist — if the tool refuses, tell the user honestly and

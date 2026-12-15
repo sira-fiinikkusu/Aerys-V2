@@ -1,7 +1,11 @@
-"""Item 23 (Chris 12/14: "remove it, this wasnt my call, she is family"): where Chris himself is or has been may
-become her memory, in his own turn. Still kept out: anyone else's turn, and a place that is visibly someone else's
-(a household member's, a guest's). Every place here is invented ("12 Oak Street", 10.000, 20.000, Springfield);
-the names are made up too. Each test can fail: it runs the real guard, writer and triage, not a stand-in."""
+"""Item 23 (Chris 12/14: "remove it, this wasnt my call, she is family"). The rule, whole: in Chris's OWN turn
+(him, verified, present: tools.remember.is_his_own_turn, built on the door's own verdict hands_gate.asker) a place
+may become her memory, and it lands private. In any other turn the old block stands, unchanged. If he tells her
+where someone else is, that is his telling, to family, in his own turn: kept like anything else he tells her
+(Kael's call, 12/14, for Chris to overrule).
+
+Every place here is invented ("12 Oak Street", 10.000, 20.000, Springfield); so are the names. The remember,
+extractor and video tests run the REAL house writer and the REAL triage_memory over a fake connection."""
 import json
 from contextlib import contextmanager
 from datetime import datetime
@@ -10,19 +14,72 @@ import pytest
 
 from aerys_v2 import factory
 from aerys_v2.config import Settings
-from aerys_v2.services import location_guard as guard
-from aerys_v2.services.location_guard import (LOCATION_REFUSAL, LOCATION_TURN, location_memory_blocked,
-                                              mark_location_turn, place_observation_blocked, someone_elses_place)
-from aerys_v2.tools.remember import build_remember_tool
+from aerys_v2.services.location_guard import (LOCATION_REFUSAL, LOCATION_TURN, has_place, location_memory_blocked,
+                                              mark_location_turn, place_observation_blocked)
+from aerys_v2.state import HOUSEHOLD_VOICE_ID
+from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool, is_his_own_turn
+from aerys_v2.wakeups import return_identity, wake_identity
 from aerys_v2.workers import extraction as ex
 
 from test_extraction import CHRIS, ROBIN, FakeConn, FakeLlm, lease_conn, row
 
 OWNER = CHRIS
 GUEST = ROBIN
+MEMBER = "22222222-3333-4444-5555-666666666666"
 HIS_DM = {"user_id": OWNER, "display_name": "Chris", "privacy_context": "private", "platform": "discord",
-          "channel_id": "dm-1"}
-GUEST_DM = dict(HIS_DM, user_id=GUEST, display_name="Sam")
+          "channel_kind": "dm", "channel_id": "dm-1"}
+SAID = "I was out most of the day"
+
+#: The doors that ARE him (hands_gate.asker: OWNER_TEXT / OWNER_VOICE, or OWNER_ASK on his face).
+HIS_TURNS = {
+    "discord dm": (HIS_DM, "person:owner"),
+    "discord guild": (dict(HIS_DM, privacy_context="public", channel_kind="guild", channel_id="guild-1"),
+                      "person:owner"),
+    "telegram dm": (dict(HIS_DM, platform="telegram"), "person:owner"),
+    "desk": ({"user_id": OWNER, "display_name": "Chris", "privacy_context": "private", "surface": "desk"},
+             "person:owner"),
+    "lens": ({"user_id": OWNER, "display_name": "Chris", "privacy_context": "private", "surface": "lens"},
+             "glasses:owner"),
+    "named voice": ({"user_id": OWNER, "display_name": "Chris", "privacy_context": "private", "voice": True,
+                     "speaker": {"id": "chris", "confidence": 0.8}}, "person:owner"),
+}
+#: The turns that carry his id (or not) but are NOT him talking: each must store nothing.
+NOT_HIS_TURNS = {
+    "untagged voice (/v1/chat/completions)": ({"user_id": OWNER, "display_name": "Chris (Voice)",
+                                               "privacy_context": "private", "voice": True}, "person:owner", SAID),
+    "scheduled or plain /ask (ASK_ONCE)": ({"user_id": OWNER, "display_name": "Chris (HTTP)",
+                                            "privacy_context": "private"}, "http:default", "Write the morning note"),
+    "kael thread": ({"user_id": OWNER, "display_name": "Kael", "privacy_context": "private"}, "kael:line", SAID),
+    "KAEL thread": ({"user_id": OWNER, "display_name": "Kael", "privacy_context": "private"}, "KAEL:Line", SAID),
+    "kael thread on his face": ({"user_id": OWNER, "privacy_context": "private", "surface": "lens"}, "Kael:x", SAID),
+    "wake-up": (wake_identity(OWNER), "wake:morning", "Check the porch light"),
+    "job return": (return_identity(OWNER), "job:run-1", "Your home body's report"),
+    "assumed voice": ({"user_id": OWNER, "privacy_context": "private", "voice": True, "voice_owner_assumed": True,
+                       "speaker": {"id": "chris", "confidence": 0.3}}, "person:owner", SAID),
+    "unsure voice": ({"user_id": OWNER, "privacy_context": "private", "voice": True,
+                      "speaker": {"id": "chris", "confidence": 0.3, "unsure": True}}, "person:owner", SAID),
+    "his DM with none of his words": (HIS_DM, "person:owner", ""),
+    "a guest": (dict(HIS_DM, user_id=GUEST, display_name="Sam"), "person:guest", SAID),
+    "a household member": (dict(HIS_DM, user_id=MEMBER, display_name="Robin"), "person:member", SAID),
+    "the household voice": ({"user_id": HOUSEHOLD_VOICE_ID, "privacy_context": "private", "voice": True},
+                            "guest:satellite", SAID),
+    "no identity": ({}, "", SAID),
+}
+
+#: Sentences the review used against the old pattern check, both ways. Every one holds a place shape.
+PLACES = [
+    "Chris is currently in Springfield",
+    "Was at 12 Oak Street on Dec 3, 2026",
+    "Chris was at coordinates: 10.000, 20.000 on Dec 3, 2026",
+    "Was at McDonald's on 12 Oak Street",
+    "Dinner was at 12 Oak Street",
+    "Chris is at 12 Oak Street with his wife",
+    "Sam is staying at the Springfield Hilton",
+    "sam is staying at 12 Oak Street",
+    "Address for Sam: 12 Oak Street",
+    "Sam and Chris were at 10.000, 20.000",
+    "His wife is currently in Springfield",
+]
 
 
 @pytest.fixture(autouse=True)
@@ -31,71 +88,6 @@ def fresh_marker():
     yield
     LOCATION_TURN.reset(token)
 
-
-# ── whose place: the reading, as a table ────────────────────────────────────────────────────────
-
-@pytest.mark.parametrize("text,someone_else", [
-    ("Was at 12 Oak Street on Dec 3, 2026", False),
-    ("Chris is currently in Springfield", False),
-    ("Chris's current city is Springfield", False),
-    ("I'm staying at the Springfield Hilton this week", False),
-    ("Currently in Springfield for work", False),
-    ("Today he is currently at 12 Oak Street", False),
-    ("Dinner with Sam at 12 Oak Street", False),          # a name in another role: his place (can't see more)
-    ("Met Sam, who is staying at 12 Oak Street", False),  # a MISS: the name isn't the subject of the place
-    ("Sam now lives at 12 Oak Street", True),             # an adverb between the name and the verb
-    ("Sam works at 12 Oak Street", True),
-    ("Sam is staying at the Springfield Hilton", True),   # a Name as the subject
-    ("Sam's house is at 12 Oak Street", True),
-    ("Chris and Sam were at 10.000, 20.000", True),
-    ("His wife is currently in Springfield", True),       # a relation of his
-    ("A guest is staying at 12 Oak Street", True),
-    ("She is currently at 12 Oak Street", True),          # a third person who isn't him
-    ("They are currently in Springfield", True),
-])
-def test_whose_place(text, someone_else):
-    assert someone_elses_place(text) is someone_else
-    if location_memory_blocked(text):
-        assert location_memory_blocked(text, his_own=True) is someone_else
-
-
-def test_the_default_is_the_old_block():
-    for text in ("Chris is currently in Springfield", "coordinates: 10.000, 20.000"):
-        assert location_memory_blocked(text)
-        assert not location_memory_blocked(text, his_own=True)
-    mark_location_turn(["Springfield"])
-    assert location_memory_blocked("Was in Springfield on Dec 14, 2026")
-    assert not location_memory_blocked("Was in Springfield on Dec 14, 2026", his_own=True)
-    assert not location_memory_blocked("Likes tea", his_own=False)
-
-
-def test_pronouns_in_the_context_or_quote_never_refuse_his_own_place():
-    """(a) Kael 12/14: an extracted fact's context often calls Aerys "her", and the prompt itself writes the speaker
-    as "their"; only the fact itself (value_text) is read for pronouns. Relations and names are read everywhere."""
-    fact = "Was at the Springfield Hilton on Dec 3, 2026"
-    for context in ("came up while he asked her for directions", "mentioned while they planned the week"):
-        assert not place_observation_blocked((fact, context, "I'm staying at the Springfield Hilton"),
-                                             his_own=True, key_label="event.trip", fact=fact)
-    assert place_observation_blocked(("She is staying at the Springfield Hilton",), his_own=True,
-                                     key_label="event.trip", fact="She is staying at the Springfield Hilton")
-    assert place_observation_blocked((fact, "Sam is staying at 12 Oak Street"), his_own=True,
-                                     key_label="event.trip", fact=fact)
-    conn = FakeConn()
-    assert _triage(conn, his_own=True, context="came up while he asked her for directions") == "insert"
-
-
-def test_place_observation_blocked_keeps_her_words_and_relationships_out():
-    his = ("Was at 12 Oak Street on Dec 3, 2026",)
-    assert place_observation_blocked(his)                                  # not his turn: blocked
-    assert not place_observation_blocked(his, his_own=True, key_label="event.visit")
-    assert place_observation_blocked(his, his_own=True, key_label="aerys.told.pharmacy")
-    assert place_observation_blocked(his, his_own=True, key_label="relationship.sam.home")
-    assert place_observation_blocked(("Sam lives at 12 Oak Street",), his_own=True, key_label="event.visit",
-                                     fact="Sam lives at 12 Oak Street")
-    assert not place_observation_blocked(("Likes tea",))
-
-
-# ── the remember tool, through the REAL house writer and triage_memory ──────────────────────────
 
 class _Conn(FakeConn):
     def __enter__(self):
@@ -112,12 +104,12 @@ class _Conn(FakeConn):
 
 
 @pytest.fixture
-def house(monkeypatch):
-    """The real remember_writer_for over a fake psycopg connection; returns (tool for an owner, conn)."""
+def real_writer(monkeypatch):
+    """The real remember_writer_for (the house writer) over a fake psycopg connection: (writer, conn)."""
     import psycopg
 
     import aerys_v2.services.context as context
-    conn = _Conn()
+    conn = _Conn([("RETURNING id", [("new-row",)])])
 
     @contextmanager
     def connect(*a, **kw):
@@ -127,230 +119,336 @@ def house(monkeypatch):
     writer = factory.remember_writer_for(Settings(_env_file=None, anthropic_api_key="synthetic",
                                                   memories_database_url="postgresql://synthetic/synthetic",
                                                   embeddings_api_key="synthetic", owner_person_id=OWNER))
-    from aerys_v2.tools.remember import CURRENT_TURN_TEXT
-    token = CURRENT_TURN_TEXT.set("I was out most of the day")      # his words: he is the one talking
-    yield build_remember_tool(writer, owner_person_id=OWNER), conn
-    CURRENT_TURN_TEXT.reset(token)
+    return writer, conn
 
 
 def _inserted(conn):
     return [p for s, p in conn.calls if isinstance(s, str) and s.lstrip().upper().startswith("INSERT")]
 
 
-@pytest.mark.parametrize("fact", ["Chris is currently in Springfield", "Was at 12 Oak Street on Dec 3, 2026",
-                                  "Chris was at coordinates: 10.000, 20.000 on Dec 3, 2026"])
-def test_his_own_place_is_kept_via_remember(house, fact):
-    tool, conn = house
-    out = tool.invoke({"fact": fact}, config={"configurable": {"identity": HIS_DM}})
-    assert out == f"Kept: {fact}"
-    (params,) = _inserted(conn)
-    assert params["content"] == fact and params["person_id"] == OWNER
-    assert params["privacy_level"] == "private"          # a place kept in his DM lands private
-
-
-def test_a_place_his_phone_read_this_turn_is_kept_in_his_own_turn(house):
-    tool, conn = house
-    mark_location_turn(["Springfield", "Example Quarter"])
-    fact = "Was in Springfield on Dec 14, 2026"
-    assert tool.invoke({"fact": fact}, config={"configurable": {"identity": HIS_DM}}) == f"Kept: {fact}"
-    assert _inserted(conn)
-
-
-@pytest.mark.parametrize("identity", [GUEST_DM, dict(HIS_DM, voice=True, voice_owner_assumed=True), {}])
-def test_a_place_in_anyone_elses_turn_is_still_refused(house, identity):
-    tool, conn = house
-    out = tool.invoke({"fact": "Chris is currently in Springfield"}, config={"configurable": {"identity": identity}})
-    assert out == LOCATION_REFUSAL and conn.calls == []
-
-
-@pytest.mark.parametrize("thread,said", [("kael:line", "Chris is in Springfield this week"),   # Kael's words
-                                         ("person:owner", "")])                               # her wake-up/job turn
-def test_his_id_without_his_words_is_not_his_turn(house, thread, said):
-    """Kael's line and her own background turns run under his person id; neither is him talking."""
-    from aerys_v2.tools.remember import CURRENT_TURN_TEXT
-    tool, conn = house
+def _remember(writer, fact, identity, thread, said, owner=OWNER):
+    tool = build_remember_tool(writer, owner_person_id=owner)
     token = CURRENT_TURN_TEXT.set(said)
     try:
-        out = tool.invoke({"fact": "Chris is currently in Springfield"},
-                          config={"configurable": {"identity": HIS_DM, "thread_id": thread}})
-    finally:
-        CURRENT_TURN_TEXT.reset(token)
-    assert out == LOCATION_REFUSAL and conn.calls == []
-    token = CURRENT_TURN_TEXT.set("I'm in Springfield this week")
-    try:                                                    # the same fact, him talking on his own thread
-        assert tool.invoke({"fact": "Chris is currently in Springfield"}, config={"configurable": {
-            "identity": HIS_DM, "thread_id": "person:owner"}}) == "Kept: Chris is currently in Springfield"
+        return tool.invoke({"fact": fact}, config={"configurable": {"identity": identity, "thread_id": thread}})
     finally:
         CURRENT_TURN_TEXT.reset(token)
 
 
-@pytest.mark.parametrize("fact", ["Sam is staying at the Springfield Hilton right now",
-                                  "His wife is currently in Springfield", "A guest is staying at 12 Oak Street"])
-def test_someone_elses_place_is_refused_even_in_his_turn(house, fact):
-    """A whereabouts shape is refused by the tool itself; a bare street address (no shape the tool reads) by
-    triage_memory, whose refusal she reports as "did not pass memory checks". Either way nothing is written."""
-    tool, conn = house
-    out = tool.invoke({"fact": fact}, config={"configurable": {"identity": HIS_DM}})
+# ── the rule, as a table ────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text", PLACES)
+def test_every_place_is_kept_in_his_turn_and_refused_in_any_other(text):
+    assert has_place((text,)), "every sentence in the table holds a place"
+    assert place_observation_blocked((text,))                    # any other turn: refused
+    assert not place_observation_blocked((text,), his_own=True)  # his turn: kept
+    assert not location_memory_blocked(text, his_own=True)
+
+
+@pytest.mark.parametrize("text", PLACES)
+def test_every_place_lands_through_the_real_writer_in_his_turn_private(real_writer, text):
+    writer, conn = real_writer
+    assert _remember(writer, text, *HIS_TURNS["discord dm"], SAID) == f"Kept: {text}"
+    (params,) = _inserted(conn)
+    assert params["content"] == text and params["person_id"] == OWNER and params["privacy_level"] == "private"
+
+
+@pytest.mark.parametrize("text", PLACES)
+def test_every_place_is_refused_in_a_guests_turn(real_writer, text):
+    writer, conn = real_writer
+    out = _remember(writer, text, dict(HIS_DM, user_id=GUEST), "person:guest", SAID)
     assert out.startswith("Nothing was kept") and _inserted(conn) == []
 
 
-def test_a_record_without_his_own_keeps_the_old_block_at_the_writer(house, monkeypatch):
-    """The flag is code-set by the tool; a writer call that doesn't carry it (any other caller) is refused."""
-    import aerys_v2.services.context as context
-    writer = factory.remember_writer_for(Settings(_env_file=None, anthropic_api_key="synthetic",
-                                                  memories_database_url="postgresql://synthetic/synthetic",
-                                                  embeddings_api_key="synthetic"))
+def test_the_old_default_is_untouched():
+    """(b) a turn that is not his: the a2e68ce answers. The marker's place, a shape, and no place at all."""
+    mark_location_turn(["Springfield"])
+    assert location_memory_blocked("Was in Springfield on Dec 14, 2026")
+    assert location_memory_blocked("coordinates: 10.000, 20.000")
+    assert not location_memory_blocked("Likes tea")
+    assert not location_memory_blocked("Trip to Tampa until Nov 20, 2026")
+
+
+# ── (B) his own turn: the entry points ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("door", sorted(HIS_TURNS))
+def test_his_own_doors_keep_his_place_private(real_writer, door):
+    writer, conn = real_writer
+    identity, thread = HIS_TURNS[door]
+    assert is_his_own_turn(identity, OWNER, thread=thread, said=SAID)
+    fact = "Chris is currently in Springfield"
+    assert _remember(writer, fact, identity, thread, SAID) == f"Kept: {fact}"
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == "private"          # even from his guild channel: a place is never public
+
+
+@pytest.mark.parametrize("door", sorted(NOT_HIS_TURNS))
+def test_turns_that_are_not_him_store_nothing(real_writer, door):
+    writer, conn = real_writer
+    identity, thread, said = NOT_HIS_TURNS[door]
+    assert not is_his_own_turn(identity, OWNER, thread=thread, said=said)
+    out = _remember(writer, "Chris is currently in Springfield", identity, thread, said)
+    assert out == LOCATION_REFUSAL, out
+    assert _inserted(conn) == []
+
+
+def test_no_owner_configured_stores_nothing(real_writer):
+    writer, conn = real_writer
+    out = _remember(writer, "Chris is currently in Springfield", *HIS_TURNS["discord dm"], SAID, owner=None)
+    assert out == LOCATION_REFUSAL and _inserted(conn) == []
+
+
+def test_a_sealed_room_keeps_what_he_tells_her_private(real_writer):
+    """E(2): a sealed guild room is private by membership, as the extractor's seal_rows says; any fact."""
+    writer, conn = real_writer
+    sealed = dict(HIS_DM, privacy_context="public", channel_kind="guild", sealed_room="room-1")
+    assert _remember(writer, "Likes strong tea", sealed, "person:owner", SAID) == "Kept: Likes strong tea"
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == "private"
+
+
+def test_a_record_without_his_own_keeps_the_old_block_at_the_writer(real_writer):
+    """The flag is set by code (the tool, the video worker); a record that doesn't carry it is refused."""
+    writer, conn = real_writer
     record = {"person_id": OWNER, "fact": "Chris is currently in Springfield", "key_label": "event.visit",
-              "privacy_level": "private", "trust": "owner", "source_platform": "discord", "channel": None}
-    assert writer(record) == LOCATION_REFUSAL
+              "privacy_level": "public", "trust": "owner", "source_platform": "discord", "channel": None}
+    assert writer(record) == LOCATION_REFUSAL and _inserted(conn) == []
     assert writer({**record, "his_own": True}) in ("insert", "update", "replace")
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == "private"
 
 
-def test_the_key_labeler_labels_his_place_instead_of_falling_back_to_a_hash():
+def test_the_card_precheck_follows_the_same_rule():
+    from aerys_v2.tools.remember import refusal_for
+    assert refusal_for("Sam is currently in Springfield") == LOCATION_REFUSAL
+    assert refusal_for("Sam is currently in Springfield", his_own=True) is None
+
+
+def test_the_key_labeler_labels_a_place_instead_of_falling_back_to_a_hash():
     reply = json.dumps([{"key_label": "event.visit", "value_text": "Was at 12 Oak Street on Dec 3, 2026"}])
     assert ex.key_label_for("Was at 12 Oak Street on Dec 3, 2026", llm=FakeLlm([reply])) == "event.visit"
 
 
-def test_the_card_precheck_lets_his_place_through_and_no_one_elses():
-    from aerys_v2.tools.remember import refusal_for
-    assert refusal_for("Chris is currently in Springfield") == LOCATION_REFUSAL
-    assert refusal_for("Chris is currently in Springfield", his_own=True) is None
-    assert refusal_for("Sam is currently in Springfield", his_own=True) == LOCATION_REFUSAL
-
-
-# ── triage_memory and the extractor ─────────────────────────────────────────────────────────────
+# ── triage_memory ───────────────────────────────────────────────────────────────────────────────
 
 def _triage(conn, **kw):
     args = dict(person_id=OWNER, key_label="event.visit", value_text="Was at 12 Oak Street on Dec 3, 2026",
                 content="event.visit: Was at 12 Oak Street on Dec 3, 2026", context=None, event_date="Dec 3",
-                embedding="[0.1]", source_platform="discord", privacy_level="private",
+                embedding="[0.1]", source_platform="discord", privacy_level="public",
                 created_at="2026-12-03 12:00:00+00")
     args.update(kw)
     return ex.triage_memory(conn, **args)
 
 
-def test_triage_lands_his_place_only_when_told_it_is_his():
+def test_triage_lands_a_place_only_when_told_it_is_his_and_always_private():
     assert _triage(FakeConn()) == "skipped"
     conn = FakeConn()
-    assert _triage(conn, his_own=True) == "insert" and _inserted(conn)
-    assert _triage(FakeConn(), his_own=True, key_label="relationship.sam.home") == "skipped"
-    assert _triage(FakeConn(), his_own=True, value_text="Sam lives at 12 Oak Street",
-                   content="event.visit: Sam lives at 12 Oak Street") == "skipped"
+    assert _triage(conn, his_own=True) == "insert"
+    (params,) = _inserted(conn)
+    assert params["privacy_level"] == "private"
+    conn = FakeConn()
+    assert _triage(conn, his_own=True, value_text="Likes tea", content="event.visit: Likes tea") == "insert"
+    assert _inserted(conn)[0]["privacy_level"] == "public"      # no place: the room's level, as before
 
+
+# ── (C) the extractor ───────────────────────────────────────────────────────────────────────────
 
 def _obs(key, value, quote):
     return {"key_label": key, "value_text": value, "source_text": quote, "context": "", "event_date": "Dec 3",
             "privacy_level": "private", "replaces": ""}
 
 
-def _extract(person, observations, *, owner=OWNER, said="I was at 12 Oak Street today", reply=None):
-    prod = FakeConn([("FROM memories m", []), ("FROM n8n_chat_histories", [row(person, said, reply=reply)])])
+def _extract(rows, replies, *, owner=OWNER, v2=True):
+    """rows go through the v2_turns source (v2=True) or V1's n8n history (v2=False)."""
+    route = ("FROM v2_turns", rows) if v2 else ("FROM n8n_chat_histories", rows)
+    prod = FakeConn([("FROM memories m", [])] + ([] if v2 else [route]))
+    staging = lease_conn(holder="brain", routes=[route] if v2 else [])
     write = FakeConn([("RETURNING id", [("new",)])])
-    summary = ex.run_live_extraction(prod, lease_conn(holder="brain"), write, FakeLlm([json.dumps(observations)]),
+    summary = ex.run_live_extraction(prod, staging, write, FakeLlm([json.dumps(r) for r in replies]),
                                      lambda t: [0.5], owner_person_id=owner)
-    return summary["sources"]["prod_chat"], _inserted(write)
+    return summary["sources"]["v2_turns" if v2 else "prod_chat"], _inserted(write)
 
 
-HIS_VISIT = _obs("event.visit", "Was at 12 Oak Street on Dec 3, 2026", "I was at 12 Oak Street today")
+SAID_PLACE = "I was at 12 Oak Street today"
+HIS_VISIT = _obs("event.visit", "Was at 12 Oak Street on Dec 3, 2026", SAID_PLACE)
 
 
-def test_the_extractor_keeps_his_own_place():
-    stats, inserted = _extract(OWNER, [HIS_VISIT])
+@pytest.mark.parametrize("channel,privacy", [("discord_dm", "private"), ("guild", "public"),
+                                             ("telegram_dm", "private"), ("desk", "private")])
+def test_the_extractor_keeps_a_place_from_his_own_typing_private(channel, privacy):
+    stats, inserted = _extract([row(OWNER, SAID_PLACE, platform=channel, privacy=privacy, thread="person:owner")],
+                               [[HIS_VISIT]])
     assert stats["inserted"] == 1 and stats["rejected"] == {}
-    assert "12 Oak Street" in inserted[0]["content"] and inserted[0]["person_id"] == OWNER
+    assert "12 Oak Street" in inserted[0]["content"] and inserted[0]["privacy_level"] == "private"
 
 
-@pytest.mark.parametrize("person,owner", [(GUEST, OWNER), (OWNER, None)])
-def test_the_extractor_still_refuses_a_place_outside_his_turn(person, owner):
-    """A guest's lines (or no owner configured: nobody's lines are his) keep the old block."""
-    stats, inserted = _extract(person, [HIS_VISIT], owner=owner)
-    assert stats["inserted"] == 0 and inserted == [] and stats["rejected"] == {"location": 1}
-
-
-def test_a_group_holding_kaels_line_is_not_his():
-    group = {"person_id": OWNER, "messages": [{"source_thread": "person:owner"}, {"source_thread": "kael:line"}]}
-    assert not ex.his_group(group, OWNER)
-    assert ex.his_group({**group, "messages": group["messages"][:1]}, OWNER)
-    assert not ex.his_group({**group, "messages": group["messages"][:1]}, None)
-
-
-def test_the_extractor_refuses_someone_elses_place_in_his_lines():
+def test_the_extractor_keeps_where_he_says_someone_else_is():
     said = "Sam is staying at 12 Oak Street this week"
-    stats, inserted = _extract(OWNER, [_obs("event.visit", "Sam is staying at 12 Oak Street", said)], said=said)
+    stats, inserted = _extract([row(OWNER, said, platform="discord_dm", thread="person:owner")],
+                               [[_obs("event.visit", "Sam is staying at 12 Oak Street", said)]])
+    assert stats["inserted"] == 1 and inserted[0]["privacy_level"] == "private"
+
+
+@pytest.mark.parametrize("person,channel,thread,owner", [
+    (OWNER, "voice", "person:owner", OWNER),        # no speaker verdict in v2_turns: untagged can't be told apart
+    (OWNER, "http", "http:default", OWNER),         # a scheduled or plain /ask
+    (OWNER, "person", "person:owner", OWNER),       # an /ask on his person thread (the panel, a scheduled turn)
+    (OWNER, "glasses", "glasses:owner", OWNER),
+    (OWNER, "kael", "kael:line", OWNER),
+    (OWNER, "discord_dm", "KAEL:line", OWNER),      # a kael thread in any case, whatever the channel says
+    (OWNER, "portable", "portable:stick", OWNER),
+    (GUEST, "discord_dm", "person:guest", OWNER),
+    (OWNER, "discord_dm", "person:owner", None),    # no owner configured: nobody's rows are his
+])
+def test_the_extractor_refuses_a_place_from_rows_that_are_not_his_typing(person, channel, thread, owner):
+    stats, inserted = _extract([row(person, SAID_PLACE, platform=channel, thread=thread)], [[HIS_VISIT]],
+                               owner=owner)
     assert inserted == [] and stats["rejected"] == {"location": 1}
+
+
+def test_v1_history_rows_are_never_his_for_places():
+    stats, inserted = _extract([row(OWNER, SAID_PLACE)], [[HIS_VISIT]], v2=False)
+    assert inserted == [] and stats["rejected"] == {"location": 1}
+
+
+def test_his_typing_and_his_voice_in_one_pass_are_extracted_apart():
+    """His voice rows never cost his typed rows their place: the two are separate groups."""
+    voice_said = "I am at 10 Elm Road now"
+    rows = [row(OWNER, SAID_PLACE, id="1", platform="discord_dm", thread="person:owner"),
+            row(OWNER, voice_said, id="2", platform="voice", thread="person:owner")]
+    stats, inserted = _extract(rows, [[HIS_VISIT], [_obs("event.visit", "Was at 10 Elm Road", voice_said)]])
+    assert stats["groups"] == 2 and stats["inserted"] == 1 and stats["rejected"] == {"location": 1}
+    assert "12 Oak Street" in inserted[0]["content"]
+
+
+def test_grouping_is_unchanged_for_everyone_but_his_own_rows():
+    rows = [dict(zip(ex.SOURCE_COLUMNS, row(GUEST, f"line {i}", id=str(i), platform=p, thread="person:guest")))
+            for i, p in enumerate(("discord_dm", "voice", "http"))]
+    assert len(ex.group_by_person(rows, owner_person_id=OWNER)) == len(ex.group_by_person(rows)) == 1
 
 
 def test_the_extractor_refuses_an_address_from_her_lookup_answer():
     reply = "Aerys found a pharmacy at 12 Oak Street near you."
-    stats, inserted = _extract(OWNER, [_obs("aerys.told.pharmacy", "Aerys told him a pharmacy is at 12 Oak Street",
-                                            reply)], said="I need a pharmacy", reply=reply)
+    stats, inserted = _extract(
+        [row(OWNER, "I need a pharmacy", platform="discord_dm", thread="person:owner", reply=reply)],
+        [[_obs("aerys.told.pharmacy", "Aerys told him a pharmacy is at 12 Oak Street", reply)]])
     assert inserted == [] and stats["rejected"] == {"location": 1}
 
 
-def test_the_worker_passes_the_owner_to_the_extractor():
-    import inspect
+def test_the_worker_passes_the_owner_to_the_extractor(monkeypatch):
+    """Runs _run_once with the connections and models faked, and reads what the extraction pass was given."""
+    import psycopg
+
     from aerys_v2.workers import __main__ as worker
-    source = inspect.getsource(worker._run_once)
-    assert source.count("owner_person_id=settings.owner_person_id") == 2
+    seen = {}
+
+    @contextmanager
+    def connect(*a, **kw):
+        yield FakeConn()
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(worker, "extraction_llm", lambda s: None)
+    monkeypatch.setattr(worker, "openrouter_embedder", lambda key: None)
+    monkeypatch.setattr(worker, "stated_check", lambda s: None)
+    for name in ("run_live_extraction", "run_extraction"):
+        monkeypatch.setattr(worker, name, lambda *a, _n=name, **kw: seen.setdefault(_n, kw) and {"sources": {}})
+    settings = Settings(_env_file=None, anthropic_api_key="synthetic", embeddings_api_key="synthetic",
+                        memories_database_url="postgresql://synthetic/a", database_url="postgresql://synthetic/b",
+                        owner_person_id=OWNER)
+    for live in (True, False):
+        try:
+            worker._run_once(settings, live=live)
+        except Exception:  # noqa: BLE001 -- what runs after the pass is not what this test reads
+            pass
+    assert seen["run_live_extraction"]["owner_person_id"] == OWNER
+    assert seen["run_extraction"]["owner_person_id"] == OWNER
 
 
-# ── /aerys-tell, /aerys-correct and her video memory ────────────────────────────────────────────
+# ── (E, F) /aerys-tell and /aerys-correct ──────────────────────────────────────────────────────
 
-def test_tell_keeps_his_place_and_refuses_anyone_elses():
+def test_tell_keeps_his_place_private_and_refuses_anyone_elses_address():
     from test_discord_commands import FakeConn as SlashConn
-    from aerys_v2.transports.discord_commands import correct, tell
-    fact = "Chris is currently in Springfield"
+    from aerys_v2.transports.discord_commands import tell
     conn = SlashConn()
-    assert tell(conn, OWNER, fact, lambda t: [0.1], "private") == LOCATION_REFUSAL and conn.calls == []
+    assert tell(conn, OWNER, "Was at 12 Oak Street today", lambda t: [0.1], "public", owner=True) != LOCATION_REFUSAL
+    assert conn.writes()[0][1]["privacy_level"] == "private"
     conn = SlashConn()
-    assert tell(conn, OWNER, fact, lambda t: [0.1], "private", owner=True) != LOCATION_REFUSAL and conn.writes()
+    assert tell(conn, GUEST, "Sam lives at 12 Oak Street", lambda t: [0.1], "private") == LOCATION_REFUSAL
+    assert conn.calls == []                         # F: a bare street address, refused on the default path too
     conn = SlashConn()
-    assert tell(conn, OWNER, "Sam is currently in Springfield", lambda t: [0.1], "private",
-                owner=True) == LOCATION_REFUSAL and conn.calls == []
-    assert correct(SlashConn(), OWNER, "old fact", fact, lambda t: [0.1]) == LOCATION_REFUSAL
+    assert tell(conn, GUEST, "Likes tea", lambda t: [0.1], "public") != LOCATION_REFUSAL
+    assert conn.writes()[0][1]["privacy_level"] == "public"
 
 
-def test_video_keep_end_to_end_with_his_place(monkeypatch, caplog):
-    """The real _keep worker: his video's note with his place is stored and its memory record carries his_own; a
-    guest's identity on the same note is refused before anything is stored."""
-    from aerys_v2 import video_memory
+def test_correct_onto_a_public_row_lands_private_when_it_holds_a_place():
+    from test_discord_commands import CREATED, FakeConn as SlashConn
+    from aerys_v2.transports.discord_commands import correct
+    old = ("mem-1", "likes tea", "basic.note", "chat", "public", CREATED)
+
+    def replaced(conn):
+        (params,) = [p for s, p in conn.writes() if p and "old_id" in p]
+        return params
+    conn = SlashConn([("ILIKE", [old])])
+    assert "12 Oak Street" in correct(conn, OWNER, "tea", "Was at 12 Oak Street today", lambda t: [0.1], owner=True)
+    assert replaced(conn)["privacy_level"] == "private"
+    conn = SlashConn([("ILIKE", [old])])
+    assert correct(conn, GUEST, "tea", "Sam lives at 12 Oak Street", lambda t: [0.1]) == LOCATION_REFUSAL
+    assert conn.writes() == []
+    conn = SlashConn([("ILIKE", [old])])
+    correct(conn, OWNER, "tea", "likes green tea", lambda t: [0.1], owner=True)
+    assert replaced(conn)["privacy_level"] == "public"      # no place: the old row's level, as before
+
+
+# ── (D) her memory of a video he sent, through the REAL writer and triage ───────────────────────
+
+@pytest.fixture
+def video(monkeypatch, real_writer):
+    from aerys_v2 import video_library, video_memory
     from test_video_library import FakeDB
-    from test_video_memory import CID, Judge, Narrator, Writer
-    note = "Chris is currently at the Springfield Hilton.\nThe clip shows the hotel lobby at night."
+    from test_video_memory import CID, Judge, Narrator
+    writer, conn = real_writer
     db = FakeDB()
-    db.entries[(OWNER, CID)] = {"summary": "", "first_seen": datetime(2026, 12, 3), "duration": 20.0}
-    from aerys_v2 import video_library
-    monkeypatch.setattr(video_library, "entry_for", lambda lib, person_id, clip_id: db.entries.get((person_id, clip_id)))
+    note = "Chris is currently at the Springfield Hilton.\nThe clip shows the hotel lobby at night."
+    for who in (OWNER, GUEST):
+        db.entries[(who, CID)] = {"summary": "", "first_seen": datetime(2026, 12, 3), "duration": 20.0}
+    monkeypatch.setattr(video_library, "entry_for",
+                        lambda lib, person_id, clip_id: db.entries.get((person_id, clip_id)))
     monkeypatch.setattr(video_library, "describe", lambda lib, person_id, clip_id, summary:
                         db.entries[(person_id, clip_id)].update(summary=summary))
     monkeypatch.setattr(video_library, "mark_memory_kept", lambda lib, person_id, clip_id: None)
-    writer = Writer()
-    try:
-        video_memory.configure(library=db.connect, memory_writer=writer, judge=Judge(), narrator=Narrator(note),
-                               owner=OWNER)
-        look = {"clip_id": CID, "frames": ["f"], "timeline": "t"}
-        video_memory._keep(look, dict(HIS_DM), next(video_memory._seq))
-        assert db.entries[(OWNER, CID)]["summary"] == note
-        (record,) = writer.records
-        assert record["his_own"] is True and record["person_id"] == OWNER
-        video_memory._keep(look, dict(GUEST_DM), next(video_memory._seq))
-        assert len(writer.records) == 1 and "a place" in caplog.text
-    finally:
-        video_memory.configure(library=None, memory_writer=None)
-        video_memory._applied.clear()
+    video_memory.configure(library=db.connect, memory_writer=writer, judge=Judge(), narrator=Narrator(note),
+                           owner=OWNER)
+
+    def watch(identity, thread, said):
+        video_memory.after_watch(clip_id=CID, frames=["f"], timeline="t", identity=identity, thread=thread,
+                                 said=said, wait=True)
+        return db.entries[(str(identity.get("user_id")), CID)]["summary"]
+    yield watch, conn
+    video_memory.configure(library=None, memory_writer=None)
+    video_memory._applied.clear()
 
 
-def test_video_note_with_his_place_is_kept_and_a_guests_is_not(caplog):
+def test_his_video_place_lands_through_the_real_writer_private(video):
+    watch, conn = video
+    assert watch(HIS_DM, "person:owner", "look at this").startswith("Chris is currently at")
+    (params,) = _inserted(conn)
+    assert "Springfield Hilton" in params["content"] and params["privacy_level"] == "private"
+    assert params["key_label"].startswith("aerys.watched.video_")
+
+
+@pytest.mark.parametrize("identity,thread,said", [
+    (dict(HIS_DM, user_id=GUEST, display_name="Sam"), "person:guest", "look at this"),   # a guest's video
+    (HIS_DM, "kael:line", "look at this"),                                                # Kael's line
+    (HIS_DM, "person:owner", ""),                                                         # none of his words
+    (wake_identity(OWNER), "wake:x", "watch this"),
+])
+def test_a_video_place_from_a_turn_that_is_not_his_is_never_stored(video, caplog, identity, thread, said):
+    watch, conn = video
+    assert watch(identity, thread, said) == ""
+    assert _inserted(conn) == [] and "a place" in caplog.text
+
+
+def test_video_refusal_follows_the_rule():
     from aerys_v2 import video_memory
-    note = "Chris is currently at the Springfield Hilton.\nThe clip shows the hotel lobby at night."
+    note = "Sam is currently at the Springfield Hilton.\nThe clip shows the hotel lobby."
     assert video_memory.refusal(note) == "a place"
     assert video_memory.refusal(note, his_own=True) is None
-    assert video_memory.refusal("Sam is currently at the Springfield Hilton.\nA lobby.", his_own=True) == "a place"
-    video_memory.configure(library=None, memory_writer=None, owner=OWNER)
-    try:
-        assert video_memory._his_own(HIS_DM)
-        assert not video_memory._his_own(GUEST_DM)
-        assert not video_memory._his_own(dict(HIS_DM, voice_owner_assumed=True))
-    finally:
-        video_memory.configure(library=None, memory_writer=None)
-    assert not video_memory._his_own(HIS_DM)                # no owner configured: nobody's video is his

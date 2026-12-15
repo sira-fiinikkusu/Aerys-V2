@@ -133,6 +133,16 @@ def _identity() -> dict:
         return {}
 
 
+def _thread() -> str:
+    """This turn's thread id; '' outside a run."""
+    try:
+        from langgraph.config import get_config
+
+        return str(((get_config() or {}).get("configurable") or {}).get("thread_id") or "")
+    except RuntimeError:
+        return ""
+
+
 def _caller() -> str:
     """Who this turn is for (the library is kept per person, like her memory); '' outside a run."""
     return str(_identity().get("user_id") or "")
@@ -225,8 +235,10 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
             # owner 12/07 10:59: her private note of what it shows is written now, for her memory, off the turn
             try:
                 from aerys_v2 import video_memory
+                from aerys_v2.tools.remember import CURRENT_TURN_TEXT
                 video_memory.after_watch(clip_id=cid, frames=[f["jpeg"] for f in look.get("frames", [])],
-                                         timeline=timeline(look, reply_guidance=False), identity=_identity())
+                                         timeline=timeline(look, reply_guidance=False), identity=_identity(),
+                                         thread=_thread(), said=CURRENT_TURN_TEXT.get())
                 # (the identity is for who and privacy downstream; the note writer sees only frames + timeline)
             except Exception:
                 log.warning("watch_video: the private note couldn't be started; not in memory", exc_info=True)
