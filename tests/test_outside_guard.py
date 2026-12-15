@@ -1457,9 +1457,11 @@ def test_on_a_job_return_her_memory_goes_by_d29_and_records_the_report():
     assert records[0]['read'] == ['home_job_return'] and records[0]['trust'] == 'assistant'
     category = ['trust:assistant', 'remember', *('from:' + n for n in records[0]['read'])]
     assert source_mark({'category': category}) == ('read', "(saved after she read: her home job's report)")
-    # With a page read beside it, the card records both, the job's return by the name the tool keeps.
-    records, row, _ = _card_and_tap(identity, fact, [_page()], thread=thread, said='')
-    assert row is not None and records[0]['read'] == ['home_job_return', 'read_web_page']
+    # With a page read beside it (#324 item 14 round 2, review 1: nobody is there to tap a card), it goes with no card
+    # too, and records both, the job's return by the name the tool keeps.
+    records, row, out = _card_and_tap(identity, fact, [_page()], thread=thread, said='')
+    assert row is None and _basis(out) == 'own_job_return_note'
+    assert records[0]['read'] == ['home_job_return', 'read_web_page'] and records[0]['trust'] == 'assistant'
     b = Box()
     b.gate.executors[OUTSIDE_ACTION] = action_executor([])
     note = request([], name='sticky_note', args={'value': 'milk'}, sink={'origin': origin_sources(identity, thread, OWNER)})

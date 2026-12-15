@@ -73,7 +73,13 @@ _READ_WHAT = {"read_web_page": "a web page", "web_search": "a web search", "read
               "read_file": "a file", "browse": "a web page",
               # Round 2 (12/14): her own home jobs' reports, read back or reported back on a job's return.
               "home_job_return": "her home job's report", "check_async_task": "her home job's report",
-              "list_async_tasks": "her home jobs' reports"}
+              "list_async_tasks": "her home jobs' reports",
+              # #324 item 14 round 2 (review 1): the readers that still showed as "an outside source", a video she
+              # watched on a run nobody is in, and a run that started from outside text.
+              "search_web": "a web search", "read_document": "a document", "analyze_image": "an image",
+              "read_his_email": "an email", "search_his_email": "an email", "youtube_summary": "a video",
+              "watch_video": "a video", "grab_still": "a video", "recall_video": "a video",
+              "read_video_text": "a video", "find_in_video": "a video", "outside_seed": "outside text it started from"}
 #: What each mark means, said once under the lines (only for the marks shown).
 SOURCE_NOTES = {
     "hers": (f"Lines marked {HER_WORDS_LABEL} are what you (Aerys) said at the time, not verified facts and not "

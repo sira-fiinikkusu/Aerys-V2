@@ -23,7 +23,7 @@ from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, RETURN_SHOW, ret
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
 from aerys_v2.tools.send_message import MessageSender, MessageSends, build_send_message_tool
-from aerys_v2.wakeups import (NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
+from aerys_v2.wakeups import (NOT_FROM_WAKE, NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
                               close_house_record, mark_return_over, open_house_record, return_config,
                               return_identity, return_middleware, return_tools, wake_identity)
 from aerys_v2.kael_line import DELIVERY_LABEL, DELIVERY_MARK, _said_to_owner
@@ -134,16 +134,18 @@ def test_the_table_what_runs_what_waits_for_his_tap_and_what_is_refused():
     # that reaches nobody. This is her whole set, not a read-out.
     for cid in ("light", "music", "remember", "kael", "timer", "list", "draft", "followup", "memory", "prefs"):
         assert table[cid] == "ran", (cid, table[cid])
-    # The only two things fenced off: the room's microphone with nobody there, and his own delivery settings.
-    for cid in ("mic", "mute"):
-        assert table[cid] == NOT_ON_A_RETURN, (cid, table[cid])
+    # Fenced off: his own delivery settings; and, as on a wake-up and with its words (#324 item 14 round 2, review 4),
+    # the room's microphone with nobody there and a new contact address (no card for it either).
+    assert table["mute"] == NOT_ON_A_RETURN, table["mute"]
+    for cid in ("mic", "contact"):
+        assert table[cid] == NOT_FROM_WAKE, (cid, table[cid])
     # Never on her own, by the standing house rule (D54): locks, the garage, the alarm. No button either.
     for cid in ("lock", "garage", "alarm"):
         assert table[cid] == NOT_ON_ITS_OWN, (cid, table[cid])
     # Reaches other people or leaves a mark outside her: his tap.
-    for cid in ("email", "sticky", "gap", "contact"):
+    for cid in ("email", "sticky", "gap"):
         assert table[cid] == "waits for his tap", (cid, table[cid])
-    assert rows == 4 and "control_alarm" not in ran and "send_email" not in ran
+    assert rows == 3 and "control_alarm" not in ran and "send_email" not in ran and "save_contact_email" not in ran
 
 
 def test_after_she_reads_outside_text_in_the_turn_a_house_change_still_runs():
@@ -153,7 +155,9 @@ def test_after_she_reads_outside_text_in_the_turn_a_house_change_still_runs():
                                  ("look", "home_control", {"operation": "get_state", "entity_id": "light.office"}),
                                  ("remember", "remember", {"value": "x"})])
     assert out["read"] == "ran" and out["light"] == "ran" and out["look"] == "ran"
-    assert out["remember"] == "waits for his tap"            # a web read is not her own job's result
+    # #324 item 14, round 2: her note goes with no card on a return too (nobody is there to tap it), kept as hers
+    # and marked with what she read (tests/test_wake_memory.py checks the record)
+    assert out["remember"] == "ran"
 
 
 def test_a_web_read_in_a_job_return_turn_reaches_her_as_outside_text():

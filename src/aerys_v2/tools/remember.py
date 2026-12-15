@@ -301,6 +301,12 @@ class read_this_turn:
         return False
 
 
+def nobody_spoke(identity) -> bool:
+    """#324 item 14: a run nobody is in (her own wake-up, a brief, a job's return) holds no words of his, whatever a
+    context variable says, so nothing kept there can be his words or his ask."""
+    return bool((identity or {}).get("unattended")) if isinstance(identity, dict) else False
+
+
 def refusal_for(text: str, *, owner_ask=None, his_own: bool = False) -> str | None:
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
     can't be kept never reaches his button, and a secret never reaches a card). owner_ask (12/04): a no-argument
@@ -429,8 +435,8 @@ def owner_asked_to_keep(text: str, identity: dict, owner_person_id: str | None) 
     caller IS the owner (owner_person_id, not a voice that was only assumed to be him) and his own words this turn
     ask to keep exactly this (owner_keep_ask). Then the write skips Jev's said-code question; the shapes (cards,
     keys, tokens...) still refuse."""
-    if identity.get(VOICE_OWNER_ASSUMED_KEY):
-        return False
+    if identity.get(VOICE_OWNER_ASSUMED_KEY) or nobody_spoke(identity):
+        return False                      # nobody asked on a run he isn't in (#324 item 14)
     return owner_keep_ask(text, identity, owner_person_id, CURRENT_TURN_TEXT.get())
 
 
@@ -541,6 +547,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             # the stable hash key, which carries no words, so his ask is still kept (Codex on b52ed4a).
             log.warning("remember: generated key label carried a secret; using stable hash key")
             label = key_label_for(text)
+        # On a run nobody is in (her own wake-up) no words of his are in the turn: what she keeps is hers.
+        said = "" if nobody_spoke(identity) else CURRENT_TURN_TEXT.get()
         record = {
             "person_id": person_id,
             "fact": text,
@@ -548,8 +556,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             # A sealed room is private by membership: its facts land private, as the extractor's seal_rows does.
             "privacy_level": "private" if (identity.get("privacy_context") == "private"
                                            or identity.get("sealed_room")) else "public",
-            "trust": _judged(trust_for(text, CURRENT_TURN_TEXT.get(), names=(identity.get("display_name"),)),
-                             their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
+            "trust": _judged(trust_for(text, said, names=(identity.get("display_name"),)),
+                             their_words, text, said, identity.get("display_name")),
             "read": sorted({str(n) for n in [*(((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
                                               or ()), *READ_THIS_TURN.get()] if _SOURCE_NAME.fullmatch(str(n))}),
             # a fact kept from his desk window is marked as from the desk (it has no platform), not "unknown"

@@ -3490,10 +3490,11 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     action_graph.hands_watcher = (home_jobs.watcher if home_jobs is not None else
                                   HandsWatcher(outside_gate) if outside_gate is not None else None)
     # HER WAKE-UPS (wakeups.py; D40/D41, 11/12): a wake turn runs unattended on a graph of its own,
-    # built here by the same builder from these same tools (the guest graph's pattern), with her
-    # memory taken out and the house tools' writes refused (wake_tools), behind this same gate seen
-    # through WakeGate. The outside guard runs before any tool, so the forbidden writes that are
-    # reach-outs are refused by that view of the gate before a button is raised for them.
+    # built here by the same builder from these same tools (the guest graph's pattern), with what a
+    # wake-up never does taken out (wake_tools: a new contact address, the room's microphone; her memory
+    # is hers here since 12/14, #324 item 14) and the house tools carrying the D54 rules, behind this
+    # same gate seen through WakeGate. The outside guard runs before any tool, so the forbidden writes
+    # that are reach-outs are refused by that view of the gate before a button is raised for them.
     action_graph.wake_graph = None
     if getattr(settings, "wakeups", False) and settings.database_url and settings.owner_person_id is not None:
         from aerys_v2.wakeups import WakeGate, wake_middleware, wake_tools
@@ -3503,9 +3504,9 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         # her cards on a wake-up only while he is in the office (his 12/02 ruling)
         wake_list = wake_copy(wake_tools(tools), settings)
         wake_models, _ = _action_engine(settings, wake_list)
-        # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
-        # up herself is the no-search one there: told to look something up with nothing to look with, she would
-        # either stall or pretend she had.
+        # A wake turn holds her searches whenever her main graph does (12/14), and then carries the same line about
+        # what she brings up herself. With neither search armed the line is the no-search one: told to look
+        # something up with nothing to look with, she would either stall or pretend she had.
         searches = {getattr(t, "name", "") for t in wake_list} & {"search_memory", "search_history"}
         wake_overlay = overlay if searches else overlay.replace(VOLUNTEERED_RECALL_WITH_SEARCH, VOLUNTEERED_RECALL_NO_SEARCH)
         action_graph.wake_graph = build(

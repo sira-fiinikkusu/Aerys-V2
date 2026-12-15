@@ -281,9 +281,9 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         identity = identity_from_config(config)
         if str(identity.get("user_id") or "") != str(owner_person_id):
             return "NOT SENT: files from her home machine go only to Chris, when he asks."
-        if identity.get("unattended"):
-            # A wake-up (D40) reaches him only through the desk, which keeps his quiet hours.
-            return "NOT SENT: from a wake-up, say where the file is in what you tell him; he can ask for it."
+        # #324 item 14 (Chris 12/14, "yes give her back all of it"): a run he isn't in (her own wake-up, a job's
+        # return) may hand him a file too. It goes to his Discord DM at once, day or night: the reach desk carries
+        # no files, so quiet hours don't hold it, and her wake-up's CONTRACT tells her so, so the choice is hers.
         rel = _relative(path)
         if not rel:
             return "NOT SENT: say which file: its path in your home workspace."

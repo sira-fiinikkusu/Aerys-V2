@@ -125,13 +125,31 @@ def test_a_stranger_gets_no_scope_at_all():
     (voice(speaker={"id": "chris", "band": "unsure"}), "", "not sure whose voice"),
     (voice(speaker=None), "", "not sure whose voice"),
     (voice(device_id="sticky-kitchen"), "", "shared screen"),
-    ({**dm(), "platform": "wake", "unattended": True}, "", "wake-up"),
+    # 12/14 (#324 item 14): his own wake-up is his own line now (test_a_wake_up_is_his_own_line below); the glasses'
+    # conversation mode runs on the same identity with someone else's speech in it, and keeps the public view
+    ({**dm(), "platform": "wake", "unattended": True}, "conversation:s:1", "wake-up"),
+    ({**dm(), "platform": "wake"}, "", "wake-up"),               # half a wake identity is not one
+    ({**dm(), "unattended": True}, "", "wake-up"),
     (dm(), "kael:line", "Kael's line"),
     ({"user_id": CHRIS, "privacy_context": "private"}, "", "private lines"),   # an /ask with no surface
 ])
 def test_a_private_turn_we_are_not_sure_of_gets_only_the_public_view(identity, thread, why):
     scope = rs.scope_for(identity, thread, shared_surfaces={"sticky-kitchen"})
     assert not scope.own and scope.levels == ("public",) and why in scope.unsure
+
+
+def test_a_wake_up_is_his_own_line():
+    """#324 item 14 (Chris 12/14, "yes give her back all of it"): only he can set a wake-up, and rooms.his_private_read
+    already treats one as his own line; recall now does too (his DMs and private facts included)."""
+    from aerys_v2.wakeups import return_identity, wake_identity
+    for ident, thread in ((wake_identity(CHRIS, own_scope=True), "wake:7"),
+                          (wake_identity(CHRIS, own_scope=True), "brief:2026-12-14"),
+                          (return_identity(CHRIS), "home-return:run-1")):
+        scope = rs.scope_for(ident, thread)
+        assert scope.own and scope.person_id == CHRIS and scope.levels == ("public", "private") and not scope.unsure
+    # round 2: only when its identity says so (how it was set: tests/test_wake_scope.py); fail-closed otherwise
+    scope = rs.scope_for(wake_identity(CHRIS), "wake:7")
+    assert not scope.own and scope.levels == ("public",) and "wasn't set in one of his own private" in scope.unsure
 
 
 def test_a_sure_voice_and_his_glasses_get_their_own_rows():
@@ -583,13 +601,14 @@ def test_armed_on_the_household_graph_only_and_named_only_when_armed():
     assert "search_history" in action_overlay_for(only_turns)
 
 
-def test_a_wake_up_never_carries_them_and_her_own_past_chats_need_no_tap():
-    """D98 (Chris 11/25 11:30): searching her own past chats never holds her next action for a tap."""
+def test_a_wake_up_carries_them_and_her_own_past_chats_need_no_tap():
+    """D98 (Chris 11/25 11:30): searching her own past chats never holds her next action for a tap. 12/14 (#324
+    item 14, "yes give her back all of it"): a wake-up carries all three (tests/test_wake_memory.py runs them)."""
     from aerys_v2 import service
     from aerys_v2.outside_guard import READERS
     from aerys_v2.wakeups import WAKE_DROPPED
 
-    assert {"search_memory", "search_history", "recap_recent"} <= WAKE_DROPPED
+    assert not {"search_memory", "search_history", "recap_recent"} & WAKE_DROPPED
     assert "recap_recent" not in READERS, "her own recent turns never hold her next action for a tap"
     assert "search_history" not in READERS and "search_memory" not in READERS
     assert "read_web_page" in READERS   # the web still counts as outside text

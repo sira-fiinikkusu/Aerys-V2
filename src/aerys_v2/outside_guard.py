@@ -59,7 +59,16 @@ REFUSAL = 'Not done: I could not check the outside-text guard, so nothing happen
 #: as response_metadata['basis'], and from there into the turn's tool_calls). A tool that decides for itself
 #: (send_message, through D12) adds its own with note_basis; both together read 'clean_turn+confirmed_draft'.
 CLEAN_TURN = 'clean_turn'
+#: #324 item 14 (12/14, his answer "yes give her back all of it"): her own note from a wake-up she set herself.
+OWN_WAKE_NOTE = 'own_wake_up_note'
 D29_OWN_JOB_RESULTS = 'own_home_job_results_D29'
+#: #324 item 14, round 2: the same on a job's return when she also read something besides the job's report.
+OWN_RETURN_NOTE = 'own_job_return_note'
+#: The origin a wake-up's identity gives a turn (origin_sources below).
+UNATTENDED_WAKE_UP = 'unattended wake-up'
+#: #324 item 14, round 2: whose-turn sources (everything but her own reads) noted on the turn's holder for a wake_me
+#: call, so a wake-up records whether it was set plainly by him in a private place (wakeups.set_privately).
+WAKE_SET_SOURCES = 'wake_set_sources'
 D62_CARVE_OUT = 'owner_carve_out_D62'
 D64_CARVE_OUT = 'owner_carve_out_D64'
 #: #324 (Chris 12/14 on item 17, "your i'd do works"; and "why are we still treating her like porcelain?"): after
@@ -276,12 +285,30 @@ def origin_sources(identity, thread_id, owner, shared_surface_ids=(), members=No
             or identity.get('device_id') in shared_surface_ids):
         sources.append('shared surface')
     # D40/D41 (wakeups.py): a wake-up she set herself runs with nobody there. Whatever it read or
-    # was told, reaching anyone from it waits for his tap.
+    # was told, reaching anyone else from it waits for his tap (her own note does not: _own_unattended_note).
     if identity.get('home_job_return'):
         sources.append(HOME_JOB_RETURN)         # her own job reporting back: he isn't in this turn either
     elif identity.get('unattended'):
-        sources.append('unattended wake-up')
+        sources.append(UNATTENDED_WAKE_UP)
     return sources
+
+
+def _own_unattended_note(conf, sources) -> str | None:
+    """#324 item 14: which of her own runs nobody is in this is, for a note she keeps there: OWN_WAKE_NOTE for one of
+    her wake-ups (or another turn she takes herself on the wake graph: a brief, a welcome home), OWN_RETURN_NOTE for
+    a home job reporting back; None for anything else. Run as him, with nothing else in it but what she read herself:
+    another speaker, a voice, a room or a relay in the turn is not this, nor the glasses' conversation mode."""
+    identity = conf.get('identity') or {}
+    if not identity.get('unattended') or str(identity.get('platform') or '') != 'wake':
+        return None
+    from aerys_v2.services.recall_search import CONVERSATION_THREAD
+    if str(conf.get('thread_id') or '').startswith(CONVERSATION_THREAD):
+        return None                     # the glasses' conversation mode: another person's speech is in that turn
+    # origin_sources adds 'outside speaker' for anyone but him, so whose identity it is gets checked there too.
+    whose = set(sources) - HOLDING_READERS
+    if identity.get('home_job_return'):
+        return OWN_RETURN_NOTE if whose == {HOME_JOB_RETURN} else None
+    return OWN_WAKE_NOTE if whose == {UNATTENDED_WAKE_UP} else None
 
 
 def sources_for(request):
@@ -462,6 +489,9 @@ def _decide(request, gate):
         holder['outside_read'] = True
     if holder is not None and (sources or name in HOLDING_READERS):
         holder['untrusted_read'] = True
+    if name == 'wake_me' and holder is not None:
+        # #324 item 14, round 2: who and where this turn is, for a wake-up set in it (wakeups.set_privately).
+        holder[WAKE_SET_SOURCES] = sorted(s for s in sources if s not in HOLDING_READERS)
     reaches = name in REACH_OUT or (name == 'kael_tickets' and
                                    args.get('action', '').strip().lower() in ('update', 'cancel'))
     if name == 'control_alarm' and _alarm_look(args):
@@ -494,6 +524,15 @@ def _decide(request, gate):
     if name in TRUSTED_AFTER_HOME_JOBS and set(sources) <= HOME_JOB_RESULTS:
         return None, D29_OWN_JOB_RESULTS
     own_reads = set(sources) <= OWN_READ_SOURCES and not _kaels_line(conf)
+    own_note = _own_unattended_note(conf, sources) if name == 'remember' else None
+    if own_note is not None:
+        # #324 item 14 (Chris 12/14, "yes give her back all of it"): a run nobody is in (her wake-up; round 2: a job's
+        # return after she also read something) keeps what it learned with no card. Nobody is there to tap one in
+        # time, and a card left waiting on an unattended run is a quiet failure. It is kept as hers, never his words
+        # (no words of his are in the turn: tools/remember.py), marked as from the run (its platform) and with what
+        # she read first (_kept_reads, READ_THIS_TURN, as for her own reads). The tool's own refusals stand:
+        # secrets, a place he is, over-long facts, questions.
+        return None, own_note
     if name == 'remember':
         if not own_reads:
             # Whose turn it is (a relay, a room, a shared surface, someone else, an unattended run, Kael's line): his
@@ -584,10 +623,21 @@ def _decide(request, gate):
 
 def _kept_reads(request, basis):
     """#324: the code-owned names of what she read, for a remember let through after them with no card; the card path
-    records the same on the fact through action_executor (KEPT_AFTER_READING). () for anything else."""
-    if request.tool_call.get('name') != 'remember' or basis not in (OWN_READS, D29_OWN_JOB_RESULTS):
+    records the same on the fact through action_executor (KEPT_AFTER_READING). () for anything else.
+    #324 item 14: the same for her note on a run nobody is in (OWN_WAKE_NOTE, OWN_RETURN_NOTE). On such a run a video
+    she watched is recorded too (it holds nothing, but it is where the words may have come from), and a seed that
+    carried outside text (D92) as 'outside_seed'."""
+    if request.tool_call.get('name') != 'remember' or basis not in (OWN_READS, D29_OWN_JOB_RESULTS, OWN_WAKE_NOTE,
+                                                                    OWN_RETURN_NOTE):
         return ()
-    return tuple(_read_names(s for s in sources_for(request) if s in HOLDING_READERS or s == HOME_JOB_RETURN))
+    names = {s for s in sources_for(request) if s in HOLDING_READERS or s == HOME_JOB_RETURN}
+    conf = request.runtime.config.get('configurable') or {}
+    if (conf.get('identity') or {}).get('unattended'):
+        names |= {m.name for m in request.state['messages'] if isinstance(m, ToolMessage) and m.name in UNHELD_READERS}
+        names |= {str(c) for c in (conf.get('carried_sources') or ()) if str(c) in UNHELD_READERS}
+        if (conf.get('outside_text') or {}).get('seed_outside'):
+            names.add('outside_seed')
+    return tuple(_read_names(names))
 
 
 def _checked(request, gate):

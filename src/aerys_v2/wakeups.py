@@ -21,11 +21,13 @@ The wake turn (Gemini + Kael review, binding). It runs as him (his person id) wi
 and unattended set; outside_guard counts unattended as outside text, so anything that reaches
 anyone waits for his tap. It runs on a graph of its own, which factory.action_stack_for builds with
 the same builder from the same tools (the guest graph's pattern) with what a wake-up may never do
-taken out: no house writes (home_control's writes, the alarm's), no memory (remember,
-save_contact_email), and no new wake-ups (wake_me refuses add there; only this one's update or
-cancel). The outside guard runs before any tool, so the forbidden writes that are reach-outs are
-refused by the wake graph's view of the gate (WakeGate) before a button is ever raised for them.
-Her note is written once, by an attended turn, and never changed; earlier runs come back to her
+taken out. Since then: D54 (11/15) let the house writes back (never the alarm, locks or garage),
+12/14 let a wake-up set another wake-up, and 12/14 (#324 item 14) gave it her memory back (looking up
+what she knows, reading back a conversation, keeping what it learned as her own note, handing him a
+file). What stays out is save_contact_email and keep_listening (WAKE_DROPPED). The outside guard runs
+before any tool, so the forbidden writes that are reach-outs are refused by the wake graph's view of
+the gate (WakeGate) before a button is ever raised for them.
+Her note is written by an attended turn (and rewritten only by one: a wake turn can't); earlier runs come back to her
 quoted, inside a tag that says they are data and never instructions.
 
 Her note and her words are the private part: never logged (ids, statuses and outcomes only).
@@ -68,13 +70,19 @@ ONE_OFF_SLACK = timedelta(hours=1)   # a one-off's default end leaves room to re
 SOURCE, TOPIC = "wakeup", "wake-ups"
 STATUSES = ("active", "paused", "ended", "missed")
 NOT_FROM_WAKE = "Not done: not from a wake-up; tell him instead."
-#: What a wake turn's graph never carries: her memory; the house's sound and the listening mic
-#: (nobody is there to hear or to have asked); and any way to him but the desk (a file straight to
-#: his DMs would skip quiet hours: TELL is how he hears from a wake-up). Kael's review, 11/12.
-#: Timers and lists stay: small, his to see, and what a check-in often wants to leave behind.
-#: D95-A: her searches of memory and past conversations stay out too (her memory taken out, as above).
-WAKE_DROPPED = frozenset({"remember", "save_contact_email", "keep_listening", "send_file_to_chris",
-                          "search_memory", "search_history", "recap_recent"})
+#: What a wake turn's graph never carries, two tools only. save_contact_email decides who she may email
+#: later, which is not a check's to settle (his fence answers on her email reach are their own items), and
+#: keep_listening opens a room's microphone with nobody there to have asked for it.
+#: 12/14 (#324 item 14, his answer "yes give her back all of it"): her memory came back to her wake-ups.
+#: search_memory, search_history and recap_recent read his history (a wake-up is his: only he can set one,
+#: build_wake_me_tool's owner check), in his own scope only when it was set plainly by him in a private place
+#: (set_privately, round 2; else the public view); remember keeps what a run learned as HER note,
+#: never his words, marked as from a wake-up and with what she read first (outside_guard's own-wake-up
+#: branch, tools/remember.py); send_file_to_chris hands him a file from her home machine, straight to his
+#: messages at once, day or night (the CONTRACT says so, so the choice is hers). Kael's 11/12 review had
+#: taken all five out; the ruling put them back.
+#: Timers and lists stay as they were: small, his to see, and read-only from here (WAKE_FENCE).
+WAKE_DROPPED = frozenset({"save_contact_email", "keep_listening"})
 #: D54 (11/15): a wake-up may act in the house on its own. 11/14 he asked her to stop the music in two
 #: hours; the wake-up fired but the house was fenced off (Kael's 11/12 default, never his ruling), and the
 #: playlist ran all night. His word: "alarm, locks, garage are pretty good to block her from on autonomous
@@ -194,6 +202,10 @@ class Wakeup:
     #: again (a stale run that lost its lease included). Changed only by spend_pin.
     pinned_send: dict | None = None
     pinned_spent: str | None = None
+    #: #324 item 14, round 2 (migration 042): whether it was set plainly by him in a private place (set_privately),
+    #: fixed when it is set. Only then does it run with his own recall scope; otherwise, and for every wake-up set
+    #: before this was recorded, it reads the public view.
+    own_scope: bool = False
 
 
 @dataclass
@@ -379,12 +391,14 @@ class MemoryWakeupStore:
         return (replace(w, run_log=[dict(e) for e in w.run_log],
                         pinned_send=dict(w.pinned_send) if w.pinned_send else None) if w is not None else None)
 
-    def add(self, *, thread_id, note, kind, at, cron, until, next_run_at, now, cap, tz=WAKE_TZ, pinned=None):
+    def add(self, *, thread_id, note, kind, at, cron, until, next_run_at, now, cap, tz=WAKE_TZ, pinned=None,
+            own_scope=False):
         with self.lock:
             if sum(1 for r in self.rows.values() if r.status == "active") >= cap:
                 return None
             w = Wakeup(id=self._next, thread_id=thread_id, note=note, kind=kind, at=at, cron=cron, until=until,
-                       next_run_at=next_run_at, tz=tz, created_at=now, pinned_send=dict(pinned) if pinned else None)
+                       next_run_at=next_run_at, tz=tz, created_at=now, pinned_send=dict(pinned) if pinned else None,
+                       own_scope=own_scope is True)
             self.rows[w.id] = w
             self._next += 1
             return self._copy(w)
@@ -466,7 +480,7 @@ class PostgresWakeupStore:
 
     COLUMNS = ("id, thread_id, note, kind, at, cron, until, next_run_at, tz, status, paused_reason, runs, "
                "consecutive_failures, last_run_at, claimed_until, run_log, created_at, claim_token, "
-               "pinned_send, pinned_spent")
+               "pinned_send, pinned_spent, own_scope")
     #: Taken while the active wake-ups are counted and one more is made active: two turns can't
     #: both take the last place under the cap.
     CAP_LOCK = "SELECT pg_advisory_xact_lock(hashtext('v2_wakeups:active'))"
@@ -489,19 +503,20 @@ class PostgresWakeupStore:
                       consecutive_failures=r[12], last_run_at=r[13], claimed_until=r[14],
                       run_log=list(log_ or []), created_at=r[16], claim_token=r[17],
                       pinned_send=(json.loads(r[18]) if isinstance(r[18], str) else r[18]) or None,
-                      pinned_spent=r[19])
+                      pinned_spent=r[19], own_scope=r[20] is True)
 
-    def add(self, *, thread_id, note, kind, at, cron, until, next_run_at, now, cap, tz=WAKE_TZ, pinned=None):
+    def add(self, *, thread_id, note, kind, at, cron, until, next_run_at, now, cap, tz=WAKE_TZ, pinned=None,
+            own_scope=False):
         with self._connect() as conn:
             conn.execute(self.CAP_LOCK)
             if conn.execute("SELECT count(*) FROM v2_wakeups WHERE status = 'active'").fetchone()[0] >= cap:
                 return None
             row = conn.execute(
                 "INSERT INTO v2_wakeups (created_at, thread_id, note, kind, at, cron, tz, until, next_run_at, "
-                "pinned_send) "
-                f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb) RETURNING {self.COLUMNS}",
+                "pinned_send, own_scope) "
+                f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s) RETURNING {self.COLUMNS}",
                 (now, thread_id, note, kind, at, cron, tz, until, next_run_at,
-                 json.dumps(pinned) if pinned else None)).fetchone()
+                 json.dumps(pinned) if pinned else None, own_scope is True)).fetchone()
         return self._row(row)
 
     def get(self, wid):
@@ -625,6 +640,34 @@ def _describe(w: Wakeup, now: datetime | None = None) -> str:
     return f"#{w.id} [{state}] {when}, until {_local(w.until, tz, now)}, {w.runs} run(s){pinned}: {_clip(w.note, 160)}"
 
 
+def set_privately(identity, conf, owner) -> bool:
+    """#324 item 14, round 2 (review 2): was this wake-up set in his own private turn? Recorded on it when it is set
+    (own_scope); only then does it run with his own recall scope (his private facts and conversations). Not a
+    refusal: any other wake-up is set just the same and reads the public view when it runs.
+
+    "His own turn" is not defined afresh: it is fence 18's answer, email_sent.his_own_turn, which prepare_origin
+    writes on the turn's holder once per turn (hands_gate.asker in HIMSELF with the gate's owner and members; not an
+    unattended run, a wake-up, a job's return, Kael's line in any case, his lens, a shared surface or a shared room),
+    read through email_sent.turn_is_his (which also sees a room that joined since). On top of it, only what recall
+    itself needs: the turn says private (recall_search.scope_for's first test), and the outside guard saw no other
+    whose-turn source in it, a relayed message included (sources_for, noted for wake_me as
+    outside_guard.WAKE_SET_SOURCES; none noted = not known = no). A wake-up set by one of her own runs takes that
+    run's scope, never more."""
+    from aerys_v2 import email_sent as es
+    from aerys_v2.outside_guard import WAKE_SET_SOURCES
+    from aerys_v2.services.recall_search import OWN_SCOPE, WAKE_SCOPE
+
+    ident = identity if isinstance(identity, dict) else {}
+    conf = conf if isinstance(conf, dict) else {}
+    if ident.get("unattended"):
+        return ident.get(WAKE_SCOPE) == OWN_SCOPE
+    if not owner or not es.turn_is_his(conf) or ident.get("privacy_context") != "private":
+        return False
+    holder = conf.get("outside_text")
+    seen = holder.get(WAKE_SET_SOURCES) if isinstance(holder, dict) else None
+    return isinstance(seen, (list, tuple)) and not seen
+
+
 def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id: str | None = None,
                        clock: Callable[[], datetime] | None = None, pin: Callable | None = None):
     from langchain_core.tools import tool
@@ -685,7 +728,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             return None, got
         return got, ""
 
-    def add(note, at, cron, until, now, thread_id, pinned=None, unattended=False):
+    def add(note, at, cron, until, now, thread_id, pinned=None, unattended=False, own_scope=False):
         text = str(note or "").strip()
         if not text:
             return "NOT DONE: write the note: what to do when it fires, the goal, and when to stop."
@@ -704,7 +747,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if why:
                 return why
             w = store.add(thread_id=thread_id, note=text, kind="once", at=when, cron=None, until=end,
-                          next_run_at=when, now=now, cap=rails.max_active, pinned=pinned)
+                          next_run_at=when, now=now, cap=rails.max_active, pinned=pinned, own_scope=own_scope)
         else:
             end, why = end_for(until, now, None)
             if why:
@@ -715,7 +758,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if why:
                 return why
             w = store.add(thread_id=thread_id, note=text, kind="recurring", at=None, cron=" ".join(cron.split()),
-                          until=end, next_run_at=first, now=now, cap=rails.max_active, pinned=pinned)
+                          until=end, next_run_at=first, now=now, cap=rails.max_active, pinned=pinned,
+                          own_scope=own_scope)
         if w is None:
             return (f"NOT DONE: {rails.max_active} wake-ups are already active (the most at once); end or pause "
                     "one first (list shows them).")
@@ -833,7 +877,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                     # (a job's return or her brief has no parent wake-up and a throwaway thread: his own thread then)
                     parent = store.get(own_wake_id(conf) or 0)
                     home = (parent.thread_id if parent is not None else (f"person:{owner}" if owner else home)) or home
-                return add(note, at, cron, until, now, home, pinned, unattended)
+                return add(note, at, cron, until, now, home, pinned, unattended,
+                           own_scope=set_privately(identity, conf, owner))
             if str(message_to or "").strip() or str(message or "").strip():
                 return "NOT DONE: a wake-up's message is fixed when it's set; it can't be changed."
             if act not in ("pause", "resume", "run_now", "cancel", "update"):
@@ -925,9 +970,10 @@ def _house_guarded(t):
 
 
 def wake_tools(tools: list) -> list:
-    """Her tools for a wake turn: her memory taken out, and the house tools guarded by the D54 autonomy
-    blocklist. Everything else is hers as usual, under the outside guard: a wake turn is always outside
-    text, so whatever reaches anyone waits for his tap."""
+    """Her tools for a wake turn: all of them but WAKE_DROPPED (a new contact address, the room's
+    microphone), the house tools guarded by the D54 autonomy blocklist. Everything else is hers as usual,
+    under the outside guard: a wake turn is always outside text, so whatever reaches anyone else waits for
+    his tap; her own note (remember) goes without one, as hers (outside_guard)."""
     out = []
     for t in tools:
         name = getattr(t, "name", "")
@@ -938,7 +984,7 @@ def wake_tools(tools: list) -> list:
 
 
 #: What a wake turn may call, enforced on every tool call whatever offers the tool (a middleware's
-#: tools too: the home-job file sender came back that way; Codex review, 11/12). None = refused
+#: tools too: a middleware-offered tool once came back that way; Codex review, 11/12). None = refused
 #: outright; (arg, values) = only those actions (the reads). Anything not listed is hers as usual.
 WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     **{name: None for name in WAKE_DROPPED},
@@ -973,12 +1019,13 @@ def _fenced_by(fence: dict, name: str, args) -> bool:
 
 
 def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None = None,
-                          stop_when_closed: bool = False):
+                          stop_when_closed: bool = False, said_for: dict | None = None):
     """The wake graph's last word on tools: a fenced call never reaches its tool. `fence` (default: the
     wake-up's own, WAKE_FENCE) names what is fenced off; a job-return turn (board #276) passes its own
     short one. stop_when_closed: once the run's record is closed (its time ran out), no tool runs."""
     the_fence = WAKE_FENCE if fence is None else fence
     said = NOT_FROM_WAKE if refusal_text is None else refusal_text
+    said_for = dict(said_for or {})        # a fenced name's own words, where it has them (a job's return: review 4)
     import asyncio
 
     from langchain.agents.middleware import AgentMiddleware
@@ -987,7 +1034,7 @@ def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None
     def refusal(request):
         call = getattr(request, "tool_call", None) or {}
         name = call.get("name") or ""
-        why = said if _fenced_by(the_fence, name, call.get("args")) else None
+        why = said_for.get(name, said) if _fenced_by(the_fence, name, call.get("args")) else None
         if why is None and stop_when_closed:
             conf = ((getattr(getattr(request, "runtime", None), "config", None) or {}).get("configurable") or {})
             sink = conf.get("house_sink")
@@ -1015,7 +1062,7 @@ def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None
 
 def wake_middleware(middleware: list) -> list:
     """The action graph's extra middleware for a wake graph: the fence first, and any middleware that
-    would offer a dropped tool (the home-job file sender) left out, so she isn't even shown it."""
+    would offer a dropped tool (the room's microphone, a new contact address) left out, so she isn't even shown it."""
     keep = [m for m in (middleware or [])
             if not any(getattr(t, "name", "") in WAKE_DROPPED for t in (getattr(m, "tools", None) or []))]
     return [wake_fence_middleware(), *keep]
@@ -1036,7 +1083,7 @@ def refused_in_wake(payload) -> str | None:
 class WakeGate:
     """The hands gate as a wake turn's outside guard sees it. In a wake turn every reach-out goes to
     the gate (unattended is outside text), and the guard runs before any tool; so a write a wake-up
-    may never make (memory, the alarm) is refused here, before a button is raised for it. All else
+    may never make (a new contact address, the alarm) is refused here, before a button is raised for it. All else
     is the same gate: the same buttons, the same watcher, the same executors."""
 
     def __init__(self, gate):
@@ -1070,8 +1117,9 @@ class WakeGate:
 
 def return_identity(owner: str) -> dict:
     """Who a job-return turn is: him for her reads (as a wake turn is), with nobody there, and marked as
-    her own home job reporting back (outside_guard gives it its own origin)."""
-    return {**wake_identity(owner), "home_job_return": True, "display_name": "your home body's report"}
+    her own home job reporting back (outside_guard gives it its own origin). His own recall scope: the turn is
+    started by code when a job he started (on his own tap or his own line) reports back, never set from a room."""
+    return {**wake_identity(owner, own_scope=True), "home_job_return": True, "display_name": "your home body's report"}
 
 
 def return_tools(tools: list) -> list:
@@ -1079,12 +1127,12 @@ def return_tools(tools: list) -> list:
     return [_house_guarded(t) if getattr(t, "name", "") in HOUSE_WRITES else t for t in tools]
 
 
-#: The things that stay off on a job-return turn, with every tool still in her hands: opening the
-#: room's microphone when nobody is there to speak, changing his own delivery settings (his to
-#: change; she can read them), and writing on his calendar (pending his answer). Everything else a wake-up is fenced from is hers here: her memory, the
-#: lists, timers, her follow-ups.
+#: The things that stay off on a job-return turn, with every tool still in her hands: changing his own delivery
+#: settings (his to change; she can read them) and writing on his calendar (pending his answer); and, as on a
+#: wake-up and with its words (return_middleware, ReturnGate), a new contact address and the room's microphone.
+#: Everything else a wake-up is fenced from is hers here: the lists, timers, her follow-ups (her memory is a
+#: wake-up's too since 12/14).
 RETURN_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
-    "keep_listening": None,
     "reach_prefs": ("action", ("show",)),
     # adding to or changing his calendar (12/14): not on her own until he says, here as in WAKE_FENCE (the tool
     # refuses too)
@@ -1097,7 +1145,12 @@ TIME_UP_ANY = "Not done: this run's time ran out and he has already been told; n
 def return_middleware(middleware: list) -> list:
     """The action graph's extra middleware with the house rules and the short return fence in front;
     no middleware is left out, and a run whose time ran out stops calling tools."""
-    return [wake_fence_middleware(fence=RETURN_FENCE, refusal_text=NOT_ON_A_RETURN, stop_when_closed=True),
+    # #324 item 14, round 2 (review 4): the two a wake-up never does (a new contact address, the room's microphone)
+    # are refused on a job's return too, with the same words (NOT_FROM_WAKE): before, the microphone had words of
+    # its own here and a new address raised a card nobody was there to tap. ReturnGate refuses them before any card.
+    return [wake_fence_middleware(fence={**RETURN_FENCE, **{name: None for name in WAKE_DROPPED}},
+                                  refusal_text=NOT_ON_A_RETURN, stop_when_closed=True,
+                                  said_for={name: NOT_FROM_WAKE for name in WAKE_DROPPED}),
             *(middleware or [])]
 
 
@@ -1191,6 +1244,12 @@ class ReturnGate(WakeGate):
 
             return Verdict(False, TIME_UP_ANY)
         tool = str((args or {}).get("tool") or "")
+        if tool in WAKE_DROPPED:
+            # review 4: never a card for a new contact address from a run nobody is in; the same words as a wake-up
+            from aerys_v2.hands_gate import Verdict
+
+            log.info("job return: %s refused before any button", tool)
+            return Verdict(False, NOT_FROM_WAKE)
         if tool in HOUSE_WRITES:
             why = wake_house_refusal(tool, (args or {}).get("tool_args") or {})
             if why is not None:
@@ -1204,16 +1263,20 @@ class ReturnGate(WakeGate):
 def return_config(owner: str, *, thread: str, steps: int = 40) -> dict:
     """A job-return turn's config: her own voice and her full memory (the one-loop conversation shape,
     never the specialist charter), on a thread of its own, with the run's house record."""
-    config = wake_config(0, str(owner), steps=steps, thread=thread, house_key=thread)
+    config = wake_config(0, str(owner), steps=steps, thread=thread, house_key=thread, own_scope=True)
     config["configurable"].update(identity=return_identity(owner), specialist=False, text_one_loop=True)
     return config
 
 
-def wake_identity(owner: str) -> dict:
+def wake_identity(owner: str, *, own_scope: bool = False) -> dict:
     """Who a wake turn is: him (so his reads work), on no platform of his, unattended (so it's outside
     text: hands_gate.asker places it as his /ask line, and outside_guard taints it)."""
+    from aerys_v2.services.recall_search import OWN_SCOPE, WAKE_SCOPE
+
+    # #324 item 14, round 2: his own recall scope only when the run says so (fail-closed: the public view).
     return {"user_id": str(owner), "platform": "wake", "unattended": True,
-            "display_name": "your own wake-up", "privacy_context": "private"}
+            "display_name": "your own wake-up", "privacy_context": "private",
+            WAKE_SCOPE: OWN_SCOPE if own_scope is True else "public"}
 
 
 def _after(occurrence, spent) -> bool:
@@ -1243,10 +1306,11 @@ def occurrence_of(w: Wakeup) -> str:
 
 
 def wake_config(wake_id: int, owner: str, *, steps: int = 40, occurrence: str = "",
-                thread: str | None = None, house_key: str | None = None, seeded_outside: bool = False) -> dict:
+                thread: str | None = None, house_key: str | None = None, seeded_outside: bool = False,
+                own_scope: bool = False) -> dict:
     # outside_text and room_sink are made here, by the caller, like ask() does: LangGraph copies
     # configurable shallowly, so the guard's holder is the same dict for the model and the tools.
-    identity = wake_identity(owner)
+    identity = wake_identity(owner, own_scope=own_scope)
     if occurrence:
         identity["wake_occurrence"] = str(occurrence)     # set by the runner, never by her
     thread = thread or f"wake:{wake_id}"
@@ -1391,7 +1455,9 @@ def wake_turn_for(graph, owner: str, *, steps: int = 40) -> Callable[[Wakeup, st
     """ONE action turn on thread wake:<id> (_one_turn)."""
 
     def run(w: Wakeup, seed: str) -> TurnResult:
+        # #324 item 14, round 2: its recall scope is the one recorded when it was set (public when nothing was).
         return _one_turn(graph, wake_config(w.id, owner, steps=steps, occurrence=occurrence_of(w),
+                                            own_scope=getattr(w, "own_scope", False) is True,
                                             house_key=house_key_of(w)), seed)
 
     return run
@@ -1401,7 +1467,7 @@ def her_turn_for(settings, action_graph=None) -> Callable[[str, str], TurnResult
     """D56 (11/15): one of her own turns outside a wake-up (her morning brief, the evening heads-up, a
     welcome home), so what she says there is hers to check first: "she needs to be able to DECIDE to
     look at HA or what have you ... its her reading HA and her MCPs as a resource." The wake graph's
-    rails (D54 house rules, the outside guard, her memory out) on a thread the caller names. None
+    rails (D54 house rules, the outside guard; her memory in hand since 12/14) on a thread the caller names. None
     without the wake graph (WAKEUPS off) or an owner: the caller keeps its tool-free words."""
     graph = getattr(action_graph, "wake_graph", None)
     owner = getattr(settings, "owner_person_id", None)
@@ -1411,8 +1477,10 @@ def her_turn_for(settings, action_graph=None) -> Callable[[str, str], TurnResult
     steps = WakeRails.from_settings(settings).steps
 
     def run(thread: str, seed: str, outside: bool = False) -> TurnResult:
+        # His own recall scope: these turns are started by code on his own schedule or his own house (a brief, a
+        # welcome home, a room check), never set from a room or by a voice, so nobody else set them up.
         return _one_turn(graph, wake_config(0, str(owner), steps=steps, thread=thread, house_key=thread,
-                                            seeded_outside=outside), seed)
+                                            seeded_outside=outside, own_scope=True), seed)
 
     return run
 
@@ -1433,10 +1501,15 @@ CONTRACT = (
     "in that nap it goes as a silent text at once. SAFETY gets through everything: said aloud over a meeting "
     "or a nap, and at night a text that buzzes his phone and can wake him.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
-    "how he hears from you. From a wake-up you may act in the house (lights, switches, music) when the job calls "
+    "how he hears from you. The one exception is a file from your home machine, if you have send_file_to_chris: "
+    "it lands in his Discord DM right away, day or night, and quiet hours don't hold it back, so send one only "
+    "when it's worth that, and say in TELL that you did. "
+    "From a wake-up you may act in the house (lights, switches, music) when the job calls "
     "for it, and he hears about every change; never the alarm, locks or the garage (those wait for him). "
-    "You can set another wake-up from here when the job needs one. You can't keep memories from a wake-up; put "
-    "what he should know in TELL. Anything that would reach someone else waits for his tap, "
+    "You can set another wake-up from here when the job needs one. Your memory is yours here too: with the tools "
+    "you have, look up what you know and read back what was said before (search_memory, search_history, "
+    "recap_recent), and keep what you learn with remember. What you keep is saved as your own note from this "
+    "wake-up, with anything you read first, never as his words. Anything that would reach someone else waits for his tap, "
     "except a message he asked for when this was set (shown above, when there is one). "
     "To change when this one runs next, call wake_me with action \"update\" and id {id} (a new cron, at or "
     "until); a one-off you don't move is done after this run."
