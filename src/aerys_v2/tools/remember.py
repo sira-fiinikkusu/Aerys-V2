@@ -280,7 +280,25 @@ def _bounded_label(labeler, fact):
 #: code-owned names of what she read before asking to keep this (a web page, an email...). Recorded on the fact
 #: so recall can say where it came from; it never changes whose words it is.
 KEPT_AFTER_READING = "kept_after_reading"
+#: #324: the same names when no card was raised (Chris 12/14: after her own reads she keeps a fact herself). Set ONLY by
+#: outside_guard, around the one remember call it let through after those reads (never by a turn, never from her
+#: arguments). Recorded on the fact exactly as a card's are; it never changes whose words it is.
+READ_THIS_TURN: contextvars.ContextVar[tuple] = contextvars.ContextVar("aerys_read_before_keeping", default=())
 _SOURCE_NAME = re.compile(r"[a-z_]{1,40}")
+
+
+class read_this_turn:
+    """outside_guard's: READ_THIS_TURN holds READS for the call inside the with block, and is put back after."""
+
+    def __init__(self, reads):
+        self.reads, self.token = tuple(str(n) for n in reads), None
+
+    def __enter__(self):
+        self.token = READ_THIS_TURN.set(self.reads)
+
+    def __exit__(self, *exc):
+        READ_THIS_TURN.reset(self.token)
+        return False
 
 
 def refusal_for(text: str, *, owner_ask=None) -> str | None:
@@ -496,8 +514,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
             "trust": _judged(trust_for(text, CURRENT_TURN_TEXT.get(), names=(identity.get("display_name"),)),
                              their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
-            "read": sorted({str(n) for n in (((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
-                                            or ()) if _SOURCE_NAME.fullmatch(str(n))}),
+            "read": sorted({str(n) for n in [*(((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
+                                              or ()), *READ_THIS_TURN.get()] if _SOURCE_NAME.fullmatch(str(n))}),
             # a fact kept from his desk window is marked as from the desk (it has no platform), not "unknown"
             "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
             "channel": identity.get("channel_id"),

@@ -1736,15 +1736,26 @@ def test_on_the_action_path_a_bounce_inside_the_armed_correction_keeps_the_relay
 @pytest.mark.parametrize("router_name", ["chat", "action"])
 def test_an_armed_rerun_after_an_outside_read_still_needs_his_tap(router_name):
     # Codex #2: pass 1 reads outside text and falsely claims a send; the rerun starts from his turn again,
-    # and a send there still waits for approval (the first pass's read rides along).
+    # and a send there still waits for approval (the first pass's read rides along). #324 (12/14): a note to Kael
+    # no longer waits after her own read, so the send here is an email to someone, which still does.
+    from langchain_core.tools import tool
+
+    mailed = []
+
+    @tool
+    def send_email(to: str, subject: str, body: str) -> str:
+        """Send an email."""
+        mailed.append(to)
+        return "Sent: to " + to
+
     agent, ran = real_agent([
         call("search_web", query="door code"),                           # pass 1: an outside read
-        AIMessage(content="I've sent it to Kael."),                      # ...and a false claim
-        call("message_kael", message="the door code"),                   # the armed rerun reaches out
+        AIMessage(content="I've emailed Sam."),                          # ...and a false claim
+        call("send_email", to="sam@example.com", subject="code", body="the door code"),   # the armed rerun
         AIMessage(content="That needs your OK first."),
-    ], [UNBACKED_ACT])
-    out = run("tell kael what the page says", action=agent, router=route(router_name))
-    assert ran["search_web"] == ["door code"] and ran["message_kael"] == []
+    ], [UNBACKED_ACT], send_email)
+    out = run("email sam what the page says", action=agent, router=route(router_name))
+    assert ran["search_web"] == ["door code"] and mailed == []
     assert out == "That needs your OK first."
 
 

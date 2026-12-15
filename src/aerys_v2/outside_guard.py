@@ -1,4 +1,10 @@
-"""D27/D28: outside text can inform a turn, but cannot authorize a reach-out.
+"""D27/D28: outside text can inform a turn, but cannot authorize a reach-out to someone else.
+
+#324 (Chris 12/14, "your i'd do works"): after only her OWN reads (a page, an email, a document, an image, her
+home jobs' reports), her memory, her notes, her gap reports, her notes and tickets to Kael and her home jobs go
+without his tap; messages and email to other people, a saved address, the alarm and her skill files still wait.
+Whose turn it is (a relay, a room, a shared surface, an unsure voice, someone else, an unattended run) still
+holds everything, whatever she read.
 
 Completed reader receipts in the current input count for all reach-outs.
 Prior outside-read AI replies also count, for skill writes only. Sibling calls share
@@ -37,8 +43,8 @@ HOLDING_READERS = READERS - UNHELD_READERS
 # my_pending_requests stays outside REACH_OUT: withdrawing only narrows permission.
 REACH_OUT = frozenset({'send_message', 'send_email', 'start_async_task', 'update_async_task', 'message_kael',
                       'sticky_note', 'log_gap', 'control_alarm', 'remember', 'save_contact_email', 'write_file', 'edit_file'})
-#: D29 #1 (2026-11-11): her own home jobs' results are trusted for her notes and for asking Kael;
-#: sending to people and starting or changing jobs after them still waits for his tap.
+#: D29 #1 (2026-11-11): her own home jobs' results are trusted for her notes and for asking Kael (since #324, 12/14,
+#: starting or changing her jobs after them goes too: OWN_READS); sending to people after them still waits for his tap.
 HOME_JOB_READERS = frozenset({'check_async_task', 'list_async_tasks'})
 #: Board #276 (the owner, 2026-11-29): a finished home job reports back to her, and she takes a turn on
 #: it. That turn's origin: her own home job's result, screened before it reached her. It is outside
@@ -56,6 +62,17 @@ CLEAN_TURN = 'clean_turn'
 D29_OWN_JOB_RESULTS = 'own_home_job_results_D29'
 D62_CARVE_OUT = 'owner_carve_out_D62'
 D64_CARVE_OUT = 'owner_carve_out_D64'
+#: #324 (Chris 12/14 on item 17, "your i'd do works"; and "why are we still treating her like porcelain?"): after
+#: reading a page, an email or a document, her own things go without his tap: her memory, a sticky note, a gap report,
+#: a note or a ticket change to Kael, starting or changing her own home job (the D10 gate, next in line, still decides
+#: WHO may start one). A message or an email to someone else, saving an address, the alarm and her skill files still
+#: wait (item 17: "Keep it only for messages and email to other people"; the rest are not covered by his answer).
+OWN_READS = 'own_reads_324'
+FREE_AFTER_OWN_READS = frozenset({'remember', 'sticky_note', 'log_gap', 'message_kael', 'kael_tickets',
+                                  'start_async_task', 'update_async_task'})
+#: Her own reads in this turn: what she read, as opposed to whose turn it is (a relay, a room, a shared surface, an
+#: unsure voice, another asker, an unattended run, a home job's return), which still holds every reach-out.
+OWN_READ_SOURCES = HOLDING_READERS | HOME_JOB_READERS
 
 #: G4: every reader's answer reaches her marked as outside text, here, in one place, the same short way for
 #: every reader (prompt layout is behavior: never vary it per tool). Before, only read_web_page and his Gmail
@@ -224,6 +241,10 @@ REMEMBER_WAS_IT_YOU_MEANS = ("Approve = yes, that was me, and keep it. Only word
 HEARD_SHOWN = 300                         # how much of what the speaker heard the card shows
 REMEMBER_FENCE_REFUSAL = ('Not kept: a fact holding ' + '```' + " can't be shown exactly on his card. "
                           'Say it without the triple backticks.')
+#: #324: the same refusal where no card is raised (kept after her own reads). Kept as it was before his ruling; whether
+#: it should go now that no card has to show the fact is a question for Chris (fence audit 12/14).
+REMEMBER_FENCE_AFTER_READING = ('Not kept: a fact kept after reading a page, an email or a document can\'t hold '
+                                + '```' + '. Say it without the triple backticks.')
 
 
 def canonical_fact(value) -> str:
@@ -343,8 +364,16 @@ def _decide(request, gate):
                             'Not saved: I can only write my own skills, under /skills/<name>/. Nothing changed.'), None
     if name in TRUSTED_AFTER_HOME_JOBS and set(sources) <= HOME_JOB_RESULTS:
         return None, D29_OWN_JOB_RESULTS
+    own_reads = set(sources) <= OWN_READ_SOURCES
     if name == 'remember':
-        return _remember_card(request, gate, conf, sources, args)
+        if not own_reads:
+            # Whose turn it is (a relay, a room, a shared surface, someone else, an unattended run): his tap keeps it.
+            return _remember_card(request, gate, conf, sources, args)
+        # #324: after her own reads she keeps it herself. Whose words it is stays decided by what he actually said
+        # this turn (the remember tool's quote check), and what she read travels with the fact (READ_THIS_TURN).
+        if '```' in canonical_fact(args.get('fact')):
+            return _refusal(request, REMEMBER_FENCE_AFTER_READING), None
+        return None, OWN_READS
     # D62 (Chris 11/18 10:20: "she shouldnt be hitting privacy gates when i message her on discord"):
     # after reading outside text, her note to Kael goes straight when HE asked in his own typed words
     # on Discord, as D58 lets her Discord message to him go. Kael reads her notes as observations,
@@ -359,6 +388,11 @@ def _decide(request, gate):
     # still waits for his tap.
     if name == 'start_async_task' and set(sources) <= READERS and _owner_typed_on_discord(conf, gate):
         return None, D64_CARVE_OUT
+    if name in FREE_AFTER_OWN_READS and own_reads:
+        # #324: her notes, her gap reports, her word to Kael and her home jobs go after her own reads. A home job
+        # call handed on here still meets the D10 gate (home_job_middleware, mounted after this guard), which
+        # decides who may start or change one exactly as on a turn without reads.
+        return None, OWN_READS
     if name == 'send_email':
         # D28 (11/11, the follow-through): after outside text an email waits for his tap. The button
         # shows the exact mail; his tap is the confirmation, and the watcher sends exactly that, once
@@ -404,10 +438,19 @@ def _decide(request, gate):
     return _answer(request, verdict, conf)
 
 
+def _kept_reads(request, basis):
+    """#324: the code-owned names of what she read, for a remember let through after them with no card; the card path
+    records the same on the fact through action_executor (KEPT_AFTER_READING). () for anything else."""
+    if request.tool_call.get('name') != 'remember' or basis not in (OWN_READS, D29_OWN_JOB_RESULTS):
+        return ()
+    return tuple(sorted(s for s in sources_for(request) if s in HOLDING_READERS))
+
+
 def _checked(request, gate):
-    """_decide, failing closed: (refusal, basis). Its own errors never escape."""
+    """_decide, failing closed: (refusal, basis, kept reads). Its own errors never escape."""
     try:
-        return _decide(request, gate)
+        refused, basis = _decide(request, gate)
+        return refused, basis, (() if refused is not None else _kept_reads(request, basis))
     except Exception:
         try:
             holder = request.runtime.config.get('configurable', {}).get('outside_text')
@@ -418,7 +461,16 @@ def _checked(request, gate):
                 holder['guard_error'] = True
         except Exception:
             pass
-        return _refusal(request, REFUSAL), None
+        return _refusal(request, REFUSAL), None, ()
+
+
+def _reading(reads):
+    """#324: what she read rides with the one remember call it was let through for (remember.READ_THIS_TURN)."""
+    from contextlib import nullcontext
+    if not reads:
+        return nullcontext()
+    from aerys_v2.tools.remember import read_this_turn
+    return read_this_turn(reads)
 
 
 def note_basis(config, tool_call_id, code):
@@ -478,16 +530,18 @@ def _after(request, result, basis):
 
 def outside_guard(request, handler, *, gate=None):
     """Shared guard for ToolNode and AgentMiddleware. Its own errors never escape."""
-    refused, basis = _checked(request, gate)
+    refused, basis, reads = _checked(request, gate)
     if refused is not None:
         return refused
     g3 = _g3_before(request, gate, basis)
     if g3 is None:
-        return _after(request, handler(request), basis)
+        with _reading(reads):
+            return _after(request, handler(request), basis)
     if g3[0] == 'refuse':
         return g3[1]
     try:
-        result = handler(request)
+        with _reading(reads):
+            result = handler(request)
     except BaseException:
         _g3_after(g3, None)
         raise
@@ -602,16 +656,18 @@ def outside_middleware(gate=None):
 
         async def awrap_tool_call(self, request, handler):
             # Same decision function, without blocking the event loop on approval I/O.
-            refused, basis = await asyncio.to_thread(_checked, request, gate)
+            refused, basis, reads = await asyncio.to_thread(_checked, request, gate)
             if refused is not None:
                 return refused
             g3 = await asyncio.to_thread(_g3_before, request, gate, basis)
             if g3 is None:
-                return _after(request, await handler(request), basis)
+                with _reading(reads):
+                    return _after(request, await handler(request), basis)
             if g3[0] == 'refuse':
                 return g3[1]
             try:
-                result = await handler(request)
+                with _reading(reads):
+                    result = await handler(request)
             except BaseException:
                 await asyncio.to_thread(_g3_after, g3, None)
                 raise
