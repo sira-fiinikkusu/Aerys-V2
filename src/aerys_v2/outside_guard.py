@@ -798,7 +798,8 @@ def _g3_before(request, gate, basis):
         return ('refuse', _refusal(request, ed.DOWN))
     if not row or row[1] != mail:
         return known_or(ed.NOT_SHOWN)
-    draft_id, _, shown_before, state, fresh = row
+    draft_id, _, shown_before, state, fresh, *rest = row
+    recent = bool(rest[0]) if rest else True        # no answer on how recent: as if it just went (fails closed)
     # A yes in a turn that isn't his own still sends as today, but makes nobody known (Kael, review r1).
     how = es.HIS_YES if his else es.OTHER_YES
     if not fresh:
@@ -806,9 +807,13 @@ def _g3_before(request, gate, basis):
             return ('refuse', _refusal(request, ed.TOO_OLD))
         how = es.KNOWN
     if state != 'shown':
-        # The draft he said yes to has gone (or been claimed). A known recipient may be written the same words again
-        # later: the send-once record decides (ten minutes), so an old sent draft never refuses her forever (review 3).
-        return go_known() if known() else ('refuse', _refusal(request, ed.ALREADY))
+        # The draft he said yes to has gone, is going, or broke off. Being sent, broken off (it may have gone) or
+        # sent within the last ten minutes: never again (final review: the send-once record alone can't be trusted
+        # here, it may have been down for that send). A draft that went longer ago than that no longer refuses a
+        # known recipient forever (review 3): the send-once record decides.
+        if state == 'sent' and not recent and known():
+            return go_known()
+        return ('refuse', _refusal(request, ed.ALREADY))
     if how != es.KNOWN and (not turn or not human_id or human_id == shown_before
                             or not ed.plain_yes(str(turn[1] or ''))):
         if not known():
@@ -955,18 +960,35 @@ def action_executor(tools, *, skill_middleware=None, owner_only=None):
             config['configurable'][KEPT_AFTER_READING] = read_first
         token = CURRENT_TURN_TEXT.set(approved_words)
         tool_args = dict(row.args['tool_args'])
+        attempt = None
         if tool.name == 'send_email':
             # His tap on the button that showed this exact mail is the confirmation.
             tool_args = {k: str(tool_args.get(k) or '') for k in ('to', 'subject', 'body')}
+            # The same send-once record as every other send (final review): a mail that just went on a clean turn
+            # is not sent again by a tap on its card, nor the other way round. The record being down never stops
+            # his tap.
+            from aerys_v2 import email_drafts as ed
+            from aerys_v2 import email_sent as es
+            verdict, attempt = es.reserve(tool_args['to'], tool_args['subject'], tool_args['body'])
+            if verdict == 'twice':
+                CURRENT_TURN_TEXT.reset(token)
+                return False, es.TWICE
             tool_args['confirmed'] = True
         try:
             result = str(tool.invoke(tool_args, config=config))
+        except BaseException:
+            if attempt is not None:
+                es.finish(attempt, 'failed')
+            raise
         finally:
             CURRENT_TURN_TEXT.reset(token)
-        if tool.name == 'send_email' and result.startswith('Sent:'):
-            # His tap on the exact mail: she has written to them with his yes (fence item 18, email_sent.py).
-            from aerys_v2 import email_sent as es
-            es.record_sent(tool_args.get('to'), es.HIS_TAP, row.thread_id)
+        if tool.name == 'send_email':
+            if attempt is not None:
+                es.finish(attempt, 'ok' if result.startswith('Sent:') else
+                          'cleared' if ed.definitely_not_sent(result) else 'failed')
+            if result.startswith('Sent:'):
+                # His tap on the exact mail: she has written to them with his yes (fence item 18, email_sent.py).
+                es.record_sent(tool_args.get('to'), es.HIS_TAP, row.thread_id)
         prefixes = {
             'remember': ('Kept:', 'Already kept:'),
             'sticky_note': ('Note is up on the sticky displays',),

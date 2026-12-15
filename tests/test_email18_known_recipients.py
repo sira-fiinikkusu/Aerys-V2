@@ -310,7 +310,8 @@ class Drafts:
 
     def newest(self, thread):
         rows = [r for r in self.rows if r["thread"] == thread]
-        return (rows[-1]["id"], rows[-1]["digest"], rows[-1]["human"], rows[-1]["state"], True) if rows else None
+        return ((rows[-1]["id"], rows[-1]["digest"], rows[-1]["human"], rows[-1]["state"], True,
+                 getattr(self, "recent", True)) if rows else None)
 
     def claim(self, draft_id, thread):
         r = next(r for r in self.rows if r["id"] == draft_id)
@@ -443,7 +444,7 @@ def test_the_draft_he_said_yes_to_never_goes_twice_even_to_a_known_recipient():
     t = tools()
     assert draft_then_yes(t, to=SAM).content.startswith("Sent:")
     again = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
-    assert again.content == es.TWICE and len(t.smtp.sent) == 1
+    assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
 
 
 def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_yes_cannot_send_it_again():
@@ -458,7 +459,7 @@ def test_a_known_recipients_mail_that_is_the_shown_draft_claims_it_so_a_later_ye
     assert led.rows[-1]["how"] == es.KNOWN
     ed.CURRENT_TURN.set(("h2", "ok"))
     again = outside_guard(req([ASK], "send_email", mail(confirmed=True)), lambda r: pytest.fail("sent twice"))
-    assert again.content == es.TWICE and len(t.smtp.sent) == 1
+    assert again.content == ed.ALREADY and len(t.smtp.sent) == 1
 
 
 def test_the_drafts_table_down_still_refuses_a_clean_send_as_today():
@@ -930,7 +931,10 @@ def test_review3_an_old_sent_draft_never_refuses_a_known_recipient_forever():
     assert outside_guard(req([ASK], "send_email", mail()), runs(t.send)).content.startswith("Sent:")
     assert d.rows[0]["state"] == "sent"
     soon = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
-    assert soon.content == es.TWICE and len(t.smtp.sent) == 1
+    assert soon.content == ed.ALREADY and len(t.smtp.sent) == 1
+    d.recent = False                                 # the draft's state is now older than ten minutes
+    still = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert still.content == es.TWICE                 # the send-once record still remembers it for its own window
     clock.step(11)
     later = outside_guard(req([ASK], "send_email", mail()), runs(t.send))
     assert later.content.startswith("Sent:") and len(t.smtp.sent) == 2
@@ -960,4 +964,74 @@ def test_review3_with_the_gate_off_her_flag_to_a_known_person_goes_as_before_whe
     assert out.content.startswith("Sent:") and len(t.smtp.sent) == 1
     none = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent"))
     assert none.content == es.RESERVE_DOWN          # the freedom itself still needs the record
+
+
+# --- final review (12/15) -----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("state", ["sending", "failed"])
+def test_final_a_draft_being_sent_or_broken_off_never_goes_again_even_when_the_record_was_down(state):
+    """The yes-path send could not reserve (the record was down), so nothing is in it. The draft's own state still
+    refuses a known recipient's second copy, however old."""
+    d = g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    d.rows[0]["state"] = state
+    for recent in (True, False):
+        d.recent = recent
+        out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+        assert out.content == ed.ALREADY
+
+
+def test_final_a_drafts_store_that_does_not_say_how_recent_is_read_as_just_sent():
+    d = g3_on()
+    ledger((SAM, es.HIS_YES))
+    t = tools()
+    ed.CURRENT_TURN.set(("h1", ASK.content))
+    outside_guard(req([ASK], "draft_email", mail()), runs(t.draft))
+    d.rows[0]["state"] = "sent"
+    five = d.newest
+    d.newest = lambda thread: five(thread)[:5]
+    out = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert out.content == ed.ALREADY
+
+
+def _tap_box(t):
+    from test_hands_gate import Box
+    return Box(executors={OUTSIDE_ACTION: action_executor([t.send])})
+
+
+def test_final_his_tap_and_a_clean_send_of_the_same_mail_go_once_in_either_order():
+    g3_on()
+    led = ledger((SAM, es.HIS_YES))
+    t = tools()
+    b = _tap_box(t)
+    # the card first, then the same mail on a clean turn before ten minutes are up
+    outside_guard(req([ASK, READ], "send_email", mail()), lambda r: pytest.fail("sent"), gate=b.gate)
+    b.tap(); b.watcher.tick(); b.watcher.tick()
+    assert len(t.smtp.sent) == 1 and led.attempts[-1]["status"] == "ok"
+    again = outside_guard(req([ASK], "send_email", mail()), lambda r: pytest.fail("sent twice"))
+    assert again.content == es.TWICE and len(t.smtp.sent) == 1
+    # the other order: a clean send to a known person, then a tap on a card for the same words
+    other = mail(body="A different note.")
+    assert outside_guard(req([ASK], "send_email", other), runs(t.send)).content.startswith("Sent:")
+    b2 = _tap_box(t)
+    outside_guard(req([ASK, READ], "send_email", other), lambda r: pytest.fail("sent"), gate=b2.gate)
+    b2.tap(); b2.watcher.tick(); b2.watcher.tick()
+    assert len(t.smtp.sent) == 2                     # the tap did not send it a second time
+
+
+def test_final_his_tap_still_sends_when_the_send_once_record_is_down():
+    g3_on()
+    led = ledger()
+
+    def down(key):
+        raise RuntimeError("no table")
+    led.reserve = down
+    t = tools()
+    b = _tap_box(t)
+    outside_guard(req([ASK, READ], "send_email", mail(to=NEW)), lambda r: pytest.fail("sent"), gate=b.gate)
+    b.tap(); b.watcher.tick(); b.watcher.tick()
+    assert len(t.smtp.sent) == 1 and t.smtp.sent[0]["To"] == NEW
 

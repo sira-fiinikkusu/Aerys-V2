@@ -102,13 +102,15 @@ class EmailDrafts:
                       (str(thread_id), mail_digest, str(human_id or "")))
 
     def newest(self, thread_id: str):
-        """(id, digest, human_id, state, fresh) of the newest draft in the thread, or None. A stale claim (a crash
-        between claim and finish) is marked failed first."""
+        """(id, digest, human_id, state, fresh, recent) of the newest draft in the thread, or None. A stale claim (a
+        crash between claim and finish) is marked failed first. recent: its state changed within STALE (fence 18: a
+        draft sent that recently is never sent again; an older sent one may be, to a known recipient)."""
         with self.connect(self.url, connect_timeout=5) as c:
             c.execute("UPDATE v2_email_drafts SET state = 'failed', state_at = now() "
                       "WHERE thread_id = %s AND state = 'sending' AND state_at < now() - %s", (str(thread_id), STALE))
-            row = c.execute("SELECT id, digest, human_id, state, created_at > now() - %s FROM v2_email_drafts "
-                            "WHERE thread_id = %s ORDER BY id DESC LIMIT 1", (FRESH, str(thread_id))).fetchone()
+            row = c.execute("SELECT id, digest, human_id, state, created_at > now() - %s, state_at > now() - %s "
+                            "FROM v2_email_drafts WHERE thread_id = %s ORDER BY id DESC LIMIT 1",
+                            (FRESH, STALE, str(thread_id))).fetchone()
         return tuple(row) if row else None
 
     def claim(self, draft_id: int, thread_id: str) -> bool:
