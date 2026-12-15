@@ -234,7 +234,17 @@ def test_a_wake_turn_may_set_a_wake_up_and_otherwise_changes_only_itself():
     assert life.tool.invoke({"action": "add", "note": "Look again at 9.", "at": "2026-11-13T21:00"},
                             config=wake).startswith("Set:")
     assert len(life.store.rows) == 3 and life.store.rows[3].thread_id == life.store.rows[1].thread_id
-    life.store.update(3, status="ended")
+    assert life.store.rows[3].pinned_send is None
+    # The rails hold from a check: spacing, no message to someone else without his tap, ten at once.
+    assert "at least 5 minutes" in life.tool.invoke({"action": "add", "note": "Again.", "at": "2026-11-12T18:02"}, config=wake)
+    assert life.tool.invoke({"action": "add", "note": "Tell Sam.", "at": "2026-11-13T21:00", "message_to": "Sam",
+                             "message": "hi"}, config=wake).startswith("NOT DONE")
+    for n in range(7):
+        assert life.tool.invoke({"action": "add", "note": f"Filler {n}.", "at": "2026-11-14T21:00"}, config=wake).startswith("Set:")
+    assert "already active" in life.tool.invoke({"action": "add", "note": "Eleventh.", "at": "2026-11-14T22:00"}, config=wake)
+    for wid in range(3, 11):
+        life.store.update(wid, status="ended")
+    assert len(life.store.rows) == 10
     assert life.tool.invoke({"action": "list"}, config=wake).startswith("Wake-ups:")
     for act in ({"action": "update", "id": 2, "cron": "0 * * * *"}, {"action": "cancel", "id": 2},
                 {"action": "pause", "id": 1}, {"action": "run_now", "id": 1}, {"action": "resume", "id": 1}):
@@ -1338,5 +1348,20 @@ def test_a_long_tell_is_kept_whole_as_text_and_spoken_as_its_start_and_a_pointer
 
 def test_a_wake_up_next_year_says_its_year_and_one_this_year_does_not():
     life = Life()
-    assert "2027" in life.add(note="Next spring.", at="2027-04-01T09:00")
-    assert "2026" not in life.add(note="Tomorrow.", at="2026-11-13T09:00")
+    said = life.add(note="Next spring.", at="2027-04-01T09:00")
+    assert said.startswith("Set:") and "2027" in said
+    said = life.add(note="Tomorrow.", at="2026-11-13T09:00")
+    assert said.startswith("Set:") and "2026" not in said
+
+
+def test_a_long_tell_with_many_house_changes_still_speaks_in_one_breath_and_keeps_its_punctuation_clean():
+    life = Life()
+    did = [f"light {n} in the long hallway turned off." for n in range(12)]
+    life.turn = lambda w, seed: TurnResult("TELL: Heads up! " + "word " * 300, ["home_control"], did)
+    life.runner.run_turn = life.turn
+    assert life.add(note="Close up.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(NOW + timedelta(minutes=30))
+    row = life.desk.store.rows[1]
+    assert len(row.headline) <= 600 and "From the wake-up, in the house:" in row.headline
+    assert "!." not in row.headline and "?." not in row.headline and not row.headline.startswith(".")
+    assert row.headline.endswith("; the details are on Discord.") and row.detail.count("word") == 300

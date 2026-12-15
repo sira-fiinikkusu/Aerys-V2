@@ -685,7 +685,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             return None, got
         return got, ""
 
-    def add(note, at, cron, until, now, thread_id, pinned=None):
+    def add(note, at, cron, until, now, thread_id, pinned=None, unattended=False):
         text = str(note or "").strip()
         if not text:
             return "NOT DONE: write the note: what to do when it fires, the goal, and when to stop."
@@ -695,7 +695,9 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             return ('NOT DONE: give exactly one of at (a one-off, an Eastern time like "2026-11-12T21:00") or cron '
                     '(recurring, 5 fields in Eastern time, like "*/15 20-23 * * *").')
         if str(at or "").strip():
-            when, why = at_for(at, now, False)
+            # From an unattended run the minimum spacing holds for a new one-off too (review 2: a check could
+            # otherwise chain one-offs seconds apart).
+            when, why = at_for(at, now, unattended)
             if why:
                 return why
             end, why = end_for(until, now, when)
@@ -763,7 +765,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                 return why
             fields["next_run_at"] = first
         store.update(w.id, **fields)
-        log.info("wake-up %s updated (%s)", w.id, ", ".join(sorted(k for k in fields if k in ("at", "cron", "until"))))
+        log.info("wake-up %s updated (%s)", w.id, ", ".join(sorted(k for k in fields if k in ("note", "at", "cron", "until"))))
         return f"Updated: wake-up {_describe(store.get(w.id), now)}."
 
     @tool
@@ -813,7 +815,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                     return "NOT DONE: from a wake-up you can list, set a new wake-up, or update or cancel this one."
                 if act in ("update", "cancel") and (mine is None or int(id or 0) != mine):
                     return (f"NOT DONE: from a wake-up you can only change this one (#{mine})." if mine is not None
-                            else "NOT DONE: from a wake-up you can only list.")
+                            else "NOT DONE: from this turn you can list wake-ups or set a new one.")
             if act == "list":
                 rows = store.open()
                 return ("Wake-ups: " + "; ".join(_describe(w, now) for w in rows)) if rows else "No wake-ups set."
@@ -824,9 +826,10 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                 home = str(conf.get("thread_id") or "")
                 if unattended:
                     # a check's child reports where its parent does: the parent's own conversation
+                    # (a job's return or her brief has no parent wake-up and a throwaway thread: his own thread then)
                     parent = store.get(own_wake_id(conf) or 0)
-                    home = (parent.thread_id if parent is not None else home) or home
-                return add(note, at, cron, until, now, home, pinned)
+                    home = (parent.thread_id if parent is not None else (f"person:{owner}" if owner else home)) or home
+                return add(note, at, cron, until, now, home, pinned, unattended)
             if str(message_to or "").strip() or str(message or "").strip():
                 return "NOT DONE: a wake-up's message is fixed when it's set; it can't be changed."
             if act not in ("pause", "resume", "run_now", "cancel", "update"):
@@ -1634,9 +1637,10 @@ class WakeUps:
                     # D54: what she did in the house is always said, however long her own words ran.
                     house = _house_line(did) if did else ""
                     words = said[: -len(house)].rstrip() if house and said.endswith(house) else said
-                    lead = _clip(words, SPOKEN_LEAD).rstrip(" .;:,…")
+                    room = max(80, min(SPOKEN_LEAD, SPOKEN_WHOLE - len(house) - 40))    # the whole line stays speakable
+                    lead = _clip(words, room).rstrip(" .;:,…!?")
                     if house:
-                        lead = f"{lead}. {house}".rstrip(" .")
+                        lead = (f"{lead}. {house}" if lead else house).rstrip(" .")
                     self._owed(w, pointer_line(lead, "the details are", _text_surface_name(self.desk)),
                                f"wake:{w.id}:{run}", detail=said, urgency=answer.urgency)
                 else:
