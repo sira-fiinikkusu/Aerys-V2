@@ -3068,7 +3068,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
     return tools
 
 
-def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
+def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozenset | set | None = None) -> str:
     """Compose the action-subgraph system overlay from the armed tool halves.
 
     The prompt must only mention tools that EXIST this boot — telling the model
@@ -3076,6 +3076,8 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
     V1 hallucinated-tool-call failure with extra steps. guest mirrors
     action_tools_for: drops only the HOME overlay, so a non-owner's model is told
     about media + search (which it has) but never house tools (which it doesn't).
+    held: the tool names a narrower graph of hers actually holds (the wake graph); None means everything
+    armed. Only the memory searches depend on it: with neither held, she gets the no-search recall line.
 
     12/14 trim: most tools are taught by their own descriptions now (the timer, music, page reading, the
     cart, log_gap, remember, message_kael, reach_prefs, wake_me); this keeps how the pieces fit, honesty
@@ -3089,10 +3091,16 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
     if settings.tavily_api_key is not None:
         parts.append(SEARCH_OVERLAY)
     if not guest:
-        recall = search_recall_overlay(memory=bool(settings.memories_database_url),
-                                       history=bool(settings.database_url))
+        memory, history = bool(settings.memories_database_url), bool(settings.database_url)
+        if held is not None:
+            memory, history = memory and "search_memory" in held, history and "search_history" in held
+        recall = search_recall_overlay(memory=memory, history=history)
         if recall:
             parts.append(recall)
+        elif held is not None:
+            # A graph without her searches (a wake turn): told to look something up with nothing to look
+            # with, she would either stall or pretend she had. The whole paragraph goes, not just its middle.
+            parts.append(VOLUNTEERED_RECALL_NO_SEARCH)
     else:
         # A guest's tool side holds no memory search, and "can't look anything up" would be untrue of the
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
@@ -3107,6 +3115,22 @@ def action_overlay_for(settings: Settings, *, guest: bool = False) -> str:
     if not guest and settings.email_app_password is not None and settings.email_address:
         parts.append(EMAIL_OVERLAY)
     return "\n\n".join(parts)
+
+
+def wake_overlay_for(settings: Settings, held, *, home_jobs: bool = False) -> str:
+    """The overlay for her own unattended wake turns: the owner's, naming only what the wake graph holds.
+
+    12/14: the wake graph used to get the main overlay with one sentence swapped, so it still told her to
+    use search_memory and search_history (WAKE_DROPPED), the timer (WAKE_FENCE refuses it), remember, and
+    the home-job file sender, continue_home_job and cancel_async_task, none of which a wake turn can use.
+    held: the tool names on the wake graph (wake_tools' list). home_jobs: her home machine is armed; the
+    wake turn gets only the part of that paragraph it can act on."""
+    overlay = action_overlay_for(settings, held=frozenset(held))
+    if home_jobs:
+        from aerys_v2.home_jobs import HOME_JOBS_WAKE_OVERLAY
+
+        overlay = "\n\n".join(part for part in (overlay, HOME_JOBS_WAKE_OVERLAY) if part)
+    return overlay
 
 
 def _action_engine(settings: Settings, tools: list) -> tuple[object, Callable[..., object]]:
@@ -3288,10 +3312,9 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         wake_list = wake_copy(wake_tools(tools), settings)
         wake_models, _ = _action_engine(settings, wake_list)
         # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
-        # up herself is the no-search one there: told to look something up with nothing to look with, she would
-        # either stall or pretend she had.
-        searches = {getattr(t, "name", "") for t in wake_list} & {"search_memory", "search_history"}
-        wake_overlay = overlay if searches else overlay.replace(VOLUNTEERED_RECALL_WITH_SEARCH, VOLUNTEERED_RECALL_NO_SEARCH)
+        # up herself is the no-search one there, and the overlay names only the tools this graph holds.
+        wake_overlay = wake_overlay_for(settings, {getattr(t, "name", "") for t in wake_list},
+                                        home_jobs=home_jobs is not None)
         action_graph.wake_graph = build(
             wake_models, soul, wake_list,
             context_fn=context_fn_for(settings, profile_only=True),

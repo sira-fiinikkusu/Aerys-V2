@@ -102,13 +102,17 @@ MEMBER_DESCRIPTION = (
 
 # 12/14 trim: the file sender and its record teach themselves (send_file_to_chris and files_sent_to_chris,
 # tools/send_file.py: "a file your home job made", "don't send a file again because he asked about it").
-HOME_JOBS_OVERLAY = (
+# Split in two so a wake turn is told only what it can do: it holds no file sender, and the wake fence
+# refuses continue_home_job and cancel_async_task (wakeups.WAKE_FENCE).
+HOME_JOBS_WAKE_OVERLAY = (
     "Long jobs (building something, deep research, organizing files) go to your home machine: "
     "start_async_task with subagent_type \"home\" and a full description of the job. It runs in the "
     "background and Chris is told when it's done (\"I'm done\"), so don't promise to report back yourself. "
     "update_async_task changes a running job; check_async_task and list_async_tasks say how his jobs are "
     "going, including what one is doing right now. If a tool says it's waiting for Chris's tap, tell him "
     "it's waiting on his button, not that it started."
+)
+HOME_JOBS_OVERLAY = HOME_JOBS_WAKE_OVERLAY + (
     " cancel_async_task stops one. When a job checks in, tell him plainly what it's done and what's left "
     "and ask whether to keep going; call continue_home_job only on his clear keep-going, never on your own."
 )

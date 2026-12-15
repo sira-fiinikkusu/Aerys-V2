@@ -707,8 +707,53 @@ def test_a_wake_turn_is_not_told_to_look_up_what_it_cannot(monkeypatch):
     assert all(factory.VOLUNTEERED_RECALL_WITH_SEARCH in o and factory.VOLUNTEERED_RECALL_NO_SEARCH not in o for o in main)
     assert all(factory.VOLUNTEERED_RECALL_NO_SEARCH in o and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in o for o in wake)
     assert all("come back from a lookup" not in o for o in wake)
+    # 12/14: the whole recall paragraph goes, not just its middle sentence (it named both searches)
+    assert all("search_memory" not in o and "search_history" not in o for o in wake)
     # her gap 209: the ask-don't-fill line rides along on both (a wake turn hears unclear names too)
     assert all(o.count(factory.ASK_DONT_FILL) == 1 for o in main + wake)
+
+
+def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
+    """12/14 (prompt review): the wake graph used to get her main overlay with one sentence swapped, so it still
+    told her to use her memory searches, remember, the timer, the home-job file sender, continue_home_job and
+    cancel_async_task: tools a wake turn doesn't hold (WAKE_DROPPED; the file sender's middleware is left out)
+    or that WAKE_FENCE refuses outright. Its overlay now names only what it can use."""
+    import re
+
+    import aerys_v2.factory as factory
+    from aerys_v2.home_jobs import HOME_JOBS_OVERLAY, HOME_JOBS_WAKE_OVERLAY
+    from aerys_v2.wakeups import WAKE_DROPPED, WAKE_FENCE, wake_tools
+
+    def named(n):
+        @tool(n)
+        def f(x: str = "") -> str:
+            """placeholder"""
+            return "ok"
+        return f
+
+    armed = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", wakeups=True, followups=True,
+                     memories_database_url="postgresql://u:p@localhost:1/aerys", embeddings_api_key="e",
+                     ha_token="ha", ha_music_config_entry="entry-1", tavily_api_key="tv",
+                     firecrawl_api_key="fc", email_app_password="pw", email_address="her@example.com")
+    every = [named(n) for n in ("home_control", "search_entities", "music", "timer", "remember", "search_memory",
+                                "search_history", "recap_recent", "keep_listening", "search_web",
+                                "read_web_page", "analyze_image", "wake_me", "check_back", "reach_prefs",
+                                "search_email", "send_email")]
+    held = {t.name for t in wake_tools(every)}
+    wake = factory.wake_overlay_for(armed, held, home_jobs=True)
+    main = "\n\n".join((factory.action_overlay_for(armed), HOME_JOBS_OVERLAY))
+    off_limits = {name for name, rule in WAKE_FENCE.items() if rule is None} | {"files_sent_to_chris"}
+    assert WAKE_DROPPED <= off_limits
+
+    def mentioned(text):
+        return {name for name in off_limits if re.search(rf"\b{re.escape(name)}\b", text)}
+
+    assert mentioned(wake) == set()
+    assert mentioned(main), "the check can fail: her main overlay names some of these"
+    assert HOME_JOBS_WAKE_OVERLAY in wake and HOME_JOBS_OVERLAY not in wake
+    assert HOME_JOBS_OVERLAY.startswith(HOME_JOBS_WAKE_OVERLAY)
+    assert factory.VOLUNTEERED_RECALL_NO_SEARCH in wake
+    assert factory.VOLUNTEERED_RECALL_WITH_SEARCH not in wake
 
 
 def test_next_fire_is_strictly_after():
