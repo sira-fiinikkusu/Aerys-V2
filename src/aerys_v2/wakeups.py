@@ -70,6 +70,18 @@ ONE_OFF_SLACK = timedelta(hours=1)   # a one-off's default end leaves room to re
 SOURCE, TOPIC = "wakeup", "wake-ups"
 STATUSES = ("active", "paused", "ended", "missed")
 NOT_FROM_WAKE = "Not done: not from a wake-up; tell him instead."
+#: #328: what a check tells him when the local fallback model answered and no tool ran (it read nothing).
+COULD_NOT_CHECK = ("I couldn't run this check properly just now: I'm on my backup model and couldn't read "
+                   "anything, so I have nothing new. I'll try again at the next run.")
+#: #328: a run's outcome when it would have told him word for word what this check last told him.
+SAME_AS_LAST = "quiet (the same words as last time)"
+
+
+def _same_words(a, b) -> bool:
+    """Word for word the same, whatever the spacing, case or closing punctuation. Empty is never the same."""
+    def flat(x):
+        return " ".join(str(x or "").lower().split()).rstrip(" .!…")
+    return bool(flat(a)) and flat(a) == flat(b)
 #: What a wake turn's graph never carries, two tools only. save_contact_email decides who she may email
 #: later, which is not a check's to settle (his fence answers on her email reach are their own items), and
 #: keep_listening opens a room's microphone with nobody there to have asked for it.
@@ -213,6 +225,7 @@ class TurnResult:
     text: str
     tools: list = field(default_factory=list)
     house: list = field(default_factory=list)      # D54: what it did in the house ("Done: ..." lines)
+    fallback: bool = False                         # #328: the turn was answered by the local fallback model
 
 
 def _clip(text, n: int) -> str:
@@ -1441,6 +1454,9 @@ def _one_turn(graph, config: dict, seed: str) -> TurnResult:
     _ed.CURRENT_TURN.set(None)                     # G3: no turn of his here
     LOCATION_TURN.set(set())
     TRAVEL_ZONE.set({})
+    from aerys_v2.factory import LOCAL_FALLBACK_FIRED
+
+    LOCAL_FALLBACK_FIRED.set(False)                # per-turn, as ask() does (this turn runs on its own thread)
     result, _ = _run_action_gated(graph, [HumanMessage(content=seed)], config)
     messages = result["messages"]
     last = messages[-1] if messages else None
@@ -1449,7 +1465,8 @@ def _one_turn(graph, config: dict, seed: str) -> TurnResult:
     # What it did in the house is the run's record (every write as it ran), not a read of the messages. The
     # run's owner closes the record; this is what it held when the turn finished.
     did = house_snapshot(config["configurable"].get("house_sink"))
-    return TurnResult(said, [c.get("name") for c in extract_tool_calls(messages) if c.get("name")], did)
+    return TurnResult(said, [c.get("name") for c in extract_tool_calls(messages) if c.get("name")], did,
+                      fallback=bool(LOCAL_FALLBACK_FIRED.get()))
 
 
 def wake_turn_for(graph, owner: str, *, steps: int = 40) -> Callable[[Wakeup, str], TurnResult]:
@@ -1501,6 +1518,8 @@ CONTRACT = (
     "would have been said aloud wait until he's up instead). TIMELY is the same, except that it never waits: "
     "in that nap it goes as a silent text at once. SAFETY gets through everything: said aloud over a meeting "
     "or a nap, and at night a text that buzzes his phone and can wake him.\n"
+    "A TELL that says word for word what this check last told him is not sent (it isn't news): tell him what "
+    "changed, or stay QUIET. SAFETY always goes.\n"
     "Nobody is waiting on this turn, so don't ask questions, and don't message Chris any other way: TELL is "
     "how he hears from you. The one exception is a file from your home machine, if you have send_file_to_chris: "
     "it lands in his Discord DM right away, day or night, and quiet hours don't hold it back, so send one only "
@@ -1704,6 +1723,19 @@ class WakeUps:
                 room = max(0, HEADLINE_CHARS - len(line) - 1)
                 answer = replace(answer, text=f"{_clip(answer.text, room) if room else ''} {line}".strip())
         outcome = {"tell": "told", "quiet": "quiet", "end": "ended"}.get(answer.kind) or error or "failed (no answer line)"
+        # #328 (12/15). On 12/15 00:00-02:31 her storm check sent him the same weather line six times: the shared plan
+        # had run out, the local fallback model answered, it read nothing (no tool ran), and it passed on the last
+        # run's words. Two things follow, neither for a safety tell (that always goes as she wrote it) nor for a run
+        # that changed the house (he always hears that):
+        if answer.kind == "tell" and answer.urgency != "safety" and not did:
+            if result is not None and result.fallback and not result.tools:
+                # nothing was read on the backup model: she says so, in place of old news
+                answer = replace(answer, text=COULD_NOT_CHECK)
+                outcome = "told (could not check: the backup model read nothing)"
+            last = next((e for e in reversed(w.run_log or []) if str(e.get("outcome") or "").startswith("told")), None)
+            if last is not None and _same_words(last.get("summary"), _clip(answer.text, SUMMARY_CHARS)):
+                # word for word what he was last told from this check: not news, so it stays quiet
+                answer, outcome = Answer("quiet", answer.text), SAME_AS_LAST
         if answer.kind == "fail" and did:
             try:                       # a failed run that still changed the house: he hears that much
                 self._owed(w, _house_line(did),

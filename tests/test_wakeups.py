@@ -1400,3 +1400,59 @@ def test_a_long_tell_with_many_house_changes_still_speaks_in_one_breath_and_keep
     assert len(row.headline) <= 600 and "From the wake-up, in the house:" in row.headline
     assert "!." not in row.headline and "?." not in row.headline and not row.headline.startswith(".")
     assert row.headline.endswith("; the details are on Discord.") and row.detail.count("word") == 300
+
+
+# --- #328 (12/15): a check on the backup model repeated old news six times in one night -----------------------------
+
+def _tells(life):
+    return [r.headline for r in life.desk.store.rows.values()]
+
+
+def test_328_the_same_words_as_last_time_stay_quiet_and_new_words_go():
+    from aerys_v2.wakeups import SAME_AS_LAST
+    same = "TELL: Rainy, winds around 19 mph, steady but not dangerous. No new storm warnings."
+    life = Life(replies=[same, same, "TELL: rainy, winds around 19 mph, steady but not dangerous.  No new storm warnings",
+                         "TELL: A tornado warning was just issued for the county.", same])
+    assert life.add(note="Storm check.", cron="*/30 * * * *").startswith("Set:")
+    for i in range(1, 6):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    log = [e["outcome"] for e in life.store.rows[1].run_log]
+    assert log == ["told", SAME_AS_LAST, SAME_AS_LAST, "told", "told"]         # back to the old words IS news again
+    assert len(_tells(life)) == 3 and life.store.rows[1].status == "active"
+    assert life.store.rows[1].run_log[1]["summary"].startswith("Rainy")           # what she said is still on record
+
+
+def test_328_a_safety_tell_goes_every_time_even_word_for_word():
+    same = "TELL safety: Tornado warning for the county until 2:15. Take cover now."
+    life = Life(replies=[same, same])
+    assert life.add(note="Storm check.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(NOW + timedelta(minutes=30)); life.tick_at(NOW + timedelta(minutes=60))
+    assert len(_tells(life)) == 2 and [e["outcome"] for e in life.store.rows[1].run_log] == ["told", "told"]
+
+
+def test_328_on_the_backup_model_with_nothing_read_she_says_so_once():
+    from aerys_v2.wakeups import COULD_NOT_CHECK, SAME_AS_LAST
+    life = Life()
+    stale = "TELL: Rainy, winds around 19 mph. No new storm warnings."
+    seq = [TurnResult(stale, ["get_weather"]), TurnResult(stale, [], fallback=True), TurnResult(stale, [], fallback=True),
+           TurnResult("TELL: Winds are up to 40 mph now.", ["get_weather"], fallback=True),      # it DID read: hers to tell
+           TurnResult("QUIET", [], fallback=True)]
+    life.runner.run_turn = lambda w, seed: seq.pop(0)
+    assert life.add(note="Storm check.", cron="*/30 * * * *").startswith("Set:")
+    for i in range(1, 6):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    assert _tells(life) == ["Rainy, winds around 19 mph. No new storm warnings.", COULD_NOT_CHECK,
+                            "Winds are up to 40 mph now."]
+    log = [e["outcome"] for e in life.store.rows[1].run_log]
+    assert log[1].startswith("told (could not check") and log[2] == SAME_AS_LAST and log[3] == "told" and log[4] == "quiet"
+
+
+def test_328_a_run_that_changed_the_house_always_tells_him_even_with_the_same_words():
+    same = "TELL: Turned the porch light off."
+    life = Life()
+    seq = [TurnResult(same, ["home_control"], ["Done: porch light off"]), TurnResult(same, ["home_control"], ["Done: porch light off"])]
+    life.runner.run_turn = lambda w, seed: seq.pop(0)
+    assert life.add(note="Porch light.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(NOW + timedelta(minutes=30)); life.tick_at(NOW + timedelta(minutes=60))
+    assert len(_tells(life)) == 2
+
