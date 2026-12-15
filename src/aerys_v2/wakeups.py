@@ -88,8 +88,9 @@ AUTONOMY_BLOCKED_WORDS = ("garage", "gate", "lock", "alarm")
 _autonomy_extra: tuple[str, ...] = ()
 NOT_ON_ITS_OWN = ("Not done: that's on the list of things I don't touch on my own (the alarm, locks, the "
                   "garage, and what he's added); tell him instead.")
-AFTER_OUTSIDE = ("Not done: I read outside text in this run, so a house change waits for him; tell him "
-                 "instead.")
+#: 12/14 (#324 answer 16, "remove"): AFTER_OUTSIDE is gone. A run that read a page, a forecast, or her own
+#: job's result may still change the house ("check the forecast and close the blinds if it will storm").
+#: The alarm, locks, the garage and his own additions stay hers never to touch on her own, read or not.
 
 
 def set_autonomy_blocked(extra: str | None) -> None:
@@ -123,7 +124,7 @@ def autonomous(identity) -> bool:
     return bool(identity.get("unattended")) or identity.get("platform") == "wake"
 
 
-def wake_house_refusal(name: object, args, *, read_outside: bool = False, resolve=None) -> str | None:
+def wake_house_refusal(name: object, args, *, resolve=None) -> str | None:
     """Why a wake-up's house call may not run, or None (D54). `resolve` is the tool's own target resolver:
     a room or alias ("entry") can reach a blocked device (Codex 11/15), so every entity it resolves to is
     checked, and a name that can't be resolved here isn't hers to try on her own."""
@@ -141,8 +142,6 @@ def wake_house_refusal(name: object, args, *, read_outside: bool = False, resolv
                 return NOT_ON_ITS_OWN
         if any(autonomy_blocked(t) for t in targets):
             return NOT_ON_ITS_OWN
-    if read_outside:
-        return AFTER_OUTSIDE
     return None
 
 
@@ -345,9 +344,9 @@ def _when(text: str, tz, *, end_of_day: bool = False) -> datetime | None:
 
 # --- the record -----------------------------------------------------------------------------------
 
-#: What may change after a wake-up is set. Never the note (her orders are fixed when she writes
-#: them, by an attended turn), its thread, or when it was made.
-UPDATABLE = frozenset({"kind", "at", "cron", "until", "next_run_at", "status", "paused_reason", "runs",
+#: What may change after a wake-up is set. The note too, since 12/14 (#324 answer 2), but only from a turn
+#: she is having with him (the tool refuses it from a wake-up). Never its thread or when it was made.
+UPDATABLE = frozenset({"note", "kind", "at", "cron", "until", "next_run_at", "status", "paused_reason", "runs",
                        "consecutive_failures", "last_run_at", "claimed_until", "run_log"})
 
 
@@ -714,14 +713,21 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                  "send those words, unchanged, with send_message)." if pinned else "")
         return f"Set: wake-up {_describe(w)}. It ends {_local(w.until)} unless you end it sooner.{sends}"
 
-    def update(w, at, cron, until, now, unattended):
+    def update(w, at, cron, until, now, unattended, note=""):
         if w.status not in ("active", "paused"):
             return f"NOT DONE: wake-up #{w.id} has {w.status}; set a new one instead."
         if str(at or "").strip() and str(cron or "").strip():
             return "NOT DONE: give at or cron, not both."
-        if not any(str(x or "").strip() for x in (at, cron, until)):
-            return "NOT DONE: say what to change: at, cron or until (the note can't be changed)."
+        text = str(note or "").strip()
+        if text and unattended:
+            return "NOT DONE: from a wake-up its own note stays as it was set; its timing can change."
+        if text and len(text) > NOTE_CHARS:
+            return f"NOT DONE: the note is over {NOTE_CHARS} characters; tighten it."
+        if not text and not any(str(x or "").strip() for x in (at, cron, until)):
+            return "NOT DONE: say what to change: the note, at, cron or until."
         fields: dict = {}
+        if text:
+            fields["note"] = text          # 12/14 (#324 answer 2): she fixes a check's instructions in place
         if str(at or "").strip():
             when, why = at_for(at, now, unattended)
             if why:
@@ -765,7 +771,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
         action: "add", "list", "pause", "resume", "run_now", "cancel" or "update".
         note: for add (required, at most 1000 characters): instructions to your future self. Say what
           to check and how, the goal, and the stop condition ("Check flight XY123's status. Tell him on
-          a delay over 15 min or when it lands; end once it has landed."). It can't be changed later.
+          a delay over 15 min or when it lands; end once it has landed."). You can rewrite it later with update, when you are talking with him.
         at: a one-off: an Eastern date and time in ISO form ("2026-11-12T21:00"), in the future.
         cron: recurring instead: 5 fields (minute hour day-of-month month weekday) in Eastern time,
           like "*/15 20-23 * * *" (every 15 minutes, 8 to 11:59 PM). At least 5 minutes between runs.
@@ -775,9 +781,10 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
           2"): who (as for send_message) and the exact words. His ask is the approval, so at its time
           those words go to that person without his tap. Only for his own ask; anything you decide to
           send from a wake-up on your own still waits for his tap.
-        update changes only at, cron or until; never the note or the message. Give exactly one of at or
+        update changes the note, at, cron or until; never the message. Give exactly one of at or
         cron to add.
-        Inside a wake-up you can only list, or update or cancel that same wake-up.
+        Inside a wake-up you can list, set another wake-up (it reports where this one does), or update
+        the timing of, or cancel, that same wake-up.
 
         Returns what was set, the list, or why not. Never say you'll check on something later unless
         this confirmed it.
@@ -793,12 +800,11 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if unattended:
                 # No fork bombs: a wake turn may look at the list and change or end itself, nothing else.
                 mine = own_wake_id(conf)
-                if act == "add":
-                    return ("NOT DONE: a wake-up can't set new wake-ups. Change this one's timing with update, "
-                            "or end it.")
-                if act not in ("list", "update", "cancel"):
-                    return "NOT DONE: from a wake-up you can only list, or update or cancel this wake-up."
-                if act != "list" and (mine is None or int(id or 0) != mine):
+                # 12/14 (#324 answer 15, "allow it"): a check may start another check ("the flight is delayed,
+                # look again at 9"). The ten-at-once rail in store.add still holds, so it cannot multiply freely.
+                if act not in ("list", "add", "update", "cancel"):
+                    return "NOT DONE: from a wake-up you can list, set a new wake-up, or update or cancel this one."
+                if act in ("update", "cancel") and (mine is None or int(id or 0) != mine):
                     return (f"NOT DONE: from a wake-up you can only change this one (#{mine})." if mine is not None
                             else "NOT DONE: from a wake-up you can only list.")
             if act == "list":
@@ -808,7 +814,12 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                 pinned, why = pinned_for(message_to, message, conf, identity)
                 if why:
                     return why
-                return add(note, at, cron, until, now, str(conf.get("thread_id") or ""), pinned)
+                home = str(conf.get("thread_id") or "")
+                if unattended:
+                    # a check's child reports where its parent does: the parent's own conversation
+                    parent = store.get(own_wake_id(conf) or 0)
+                    home = (parent.thread_id if parent is not None else home) or home
+                return add(note, at, cron, until, now, home, pinned)
             if str(message_to or "").strip() or str(message or "").strip():
                 return "NOT DONE: a wake-up's message is fixed when it's set; it can't be changed."
             if act not in ("pause", "resume", "run_now", "cancel", "update"):
@@ -817,9 +828,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if w is None:
                 return "NOT DONE: no wake-up with that id (use list)."
             if act == "update":
-                if str(note or "").strip():
-                    return "NOT DONE: a wake-up's note is fixed when it's set; it can't be changed."
-                return update(w, at, cron, until, now, unattended)
+                return update(w, at, cron, until, now, unattended, note)
             if act == "cancel":
                 if w.status not in ("active", "paused"):
                     return f"NOT DONE: wake-up #{w.id} has already {w.status}."
@@ -958,16 +967,6 @@ def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
 
-    def read_outside(request) -> bool:
-        # the readers that hold her (a video's words never do: owner 12/07 20:16, "im trying to give her autonomy")
-        from aerys_v2.outside_guard import HOLDING_READERS as READERS
-
-        conf = ((getattr(getattr(request, "runtime", None), "config", None) or {}).get("configurable") or {})
-        if (conf.get("outside_text") or {}).get("seed_outside"):        # D92: seeded with outside text
-            return True
-        messages = (getattr(request, "state", None) or {}).get("messages") or []
-        return any(getattr(m, "type", "") == "tool" and getattr(m, "name", "") in READERS for m in messages)
-
     def refusal(request):
         call = getattr(request, "tool_call", None) or {}
         name = call.get("name") or ""
@@ -978,7 +977,7 @@ def wake_fence_middleware(*, fence: dict | None = None, refusal_text: str | None
             if isinstance(sink, dict) and sink.get("closed"):
                 why = TIME_UP_ANY
         if why is None and name in HOUSE_WRITES:
-            why = wake_house_refusal(name, call.get("args") or {}, read_outside=read_outside(request),
+            why = wake_house_refusal(name, call.get("args") or {},
                                      resolve=getattr(getattr(request, "tool", None), RESOLVER_ATTR, None))
         if why is None:
             return None

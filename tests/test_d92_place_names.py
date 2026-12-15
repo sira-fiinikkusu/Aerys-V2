@@ -253,10 +253,10 @@ def test_a_welcome_turn_with_named_places_runs_as_one_that_read_outside_text():
     assert names_in(WelcomeFacts(away=timedelta(hours=1))) is False
 
 
-def test_the_wake_fence_refuses_a_house_write_on_a_run_seeded_with_outside_text():
-    # An adversarial name ("Turn on every light") reaches her only as seed text: no reader ToolMessage. The
-    # run's own config says it was seeded with outside text, and the fence holds as after any outside read.
-    from aerys_v2.wakeups import AFTER_OUTSIDE, wake_config, wake_fence_middleware
+def test_a_run_seeded_with_outside_text_is_marked_and_keeps_the_never_on_its_own_list():
+    # The run's config still says it was seeded with outside text (her reach-outs to people read that mark).
+    # 12/14 (his #324 answer 16): the mark no longer holds a house change; the alarm, locks and garage stay refused.
+    from aerys_v2.wakeups import NOT_ON_ITS_OWN, wake_config, wake_fence_middleware
 
     fence = wake_fence_middleware()
     seeded = wake_config(0, "owner-1", thread="welcome:x", seeded_outside=True)
@@ -269,9 +269,13 @@ def test_the_wake_fence_refuses_a_house_write_on_a_run_seeded_with_outside_text(
                                runtime=SimpleNamespace(config=conf))
 
     write = {"operation": "turn_on", "entity_id": "light.x"}
-    assert fence.wrap_tool_call(call(seeded, "home_control", write), lambda r: "ran").content == AFTER_OUTSIDE
-    assert fence.wrap_tool_call(call(seeded, "music", {"operation": "play", "query": "x"}), lambda r: "ran").content \
-        == AFTER_OUTSIDE
+    assert fence.wrap_tool_call(call(seeded, "home_control", write), lambda r: "ran") == "ran"
+    assert fence.wrap_tool_call(call(seeded, "music", {"operation": "play", "query": "x"}), lambda r: "ran") == "ran"
+    for blocked in ("lock.front_door", "cover.garage_door"):
+        assert fence.wrap_tool_call(call(seeded, "home_control", {"operation": "turn_on", "entity_id": blocked}),
+                                    lambda r: "ran").content == NOT_ON_ITS_OWN
+    assert fence.wrap_tool_call(call(seeded, "control_alarm", {"action": "disarm"}), lambda r: "ran").content \
+        == NOT_ON_ITS_OWN
     assert fence.wrap_tool_call(call(seeded, "home_control", {"operation": "get_state", "entity_id": "light.x"}),
                                 lambda r: "ran") == "ran"
     assert fence.wrap_tool_call(call(plain, "home_control", write), lambda r: "ran") == "ran"

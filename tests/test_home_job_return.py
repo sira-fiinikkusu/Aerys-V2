@@ -23,7 +23,7 @@ from aerys_v2.home_notices import (DATA_ONLY, HOME_RETURN_NOTE, RETURN_SHOW, ret
                                    returns_for, rewrite_sender_for)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, OUTSIDE_ACTION, action_executor, origin_sources
 from aerys_v2.tools.send_message import MessageSender, MessageSends, build_send_message_tool
-from aerys_v2.wakeups import (AFTER_OUTSIDE, NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
+from aerys_v2.wakeups import (NOT_ON_A_RETURN, NOT_ON_ITS_OWN, TIME_UP_ANY, ReturnGate,
                               close_house_record, mark_return_over, open_house_record, return_config,
                               return_identity, return_middleware, return_tools, wake_identity)
 from aerys_v2.kael_line import DELIVERY_LABEL, DELIVERY_MARK, _said_to_owner
@@ -146,12 +146,13 @@ def test_the_table_what_runs_what_waits_for_his_tap_and_what_is_refused():
     assert rows == 4 and "control_alarm" not in ran and "send_email" not in ran
 
 
-def test_after_she_reads_outside_text_in_the_turn_a_house_change_waits_for_him():
+def test_after_she_reads_outside_text_in_the_turn_a_house_change_still_runs():
+    # 12/14 (his #324 answer 16, "remove"): the read no longer holds the house. What reaches people still waits.
     out, _, ran, _, _ = run_one([("read", "search_web", {"value": "prices"}),
                                  ("light", "home_control", {"operation": "turn_on", "entity_id": "light.office"}),
                                  ("look", "home_control", {"operation": "get_state", "entity_id": "light.office"}),
                                  ("remember", "remember", {"value": "x"})])
-    assert out["read"] == "ran" and out["light"] == AFTER_OUTSIDE and out["look"] == "ran"
+    assert out["read"] == "ran" and out["light"] == "ran" and out["look"] == "ran"
     assert out["remember"] == "waits for his tap"            # a web read is not her own job's result
 
 

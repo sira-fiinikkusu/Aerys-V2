@@ -225,13 +225,16 @@ def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_memory_stay
     assert len(box.approvals.rows) == 0                     # no button: not for a refused write, not for a look
 
 
-def test_a_wake_turn_cannot_set_wake_ups_and_changes_only_itself():
+def test_a_wake_turn_may_set_a_wake_up_and_otherwise_changes_only_itself():
     life = Life()
     assert life.add(note="Check the parcel. Tell on delivery; end then.", cron="*/30 * * * *").startswith("Set:")
     assert life.add(note="Another job.", at="2026-11-13T09:00").startswith("Set:")
     wake = wake_config(1, OWNER)
-    assert life.tool.invoke({"action": "add", "note": "spawn", "cron": "*/5 * * * *"}, config=wake).startswith("NOT DONE")
-    assert len(life.store.rows) == 2
+    # 12/14 (his #324 answer 15, "allow it"): a check may start another check; it reports where its parent does.
+    assert life.tool.invoke({"action": "add", "note": "Look again at 9.", "at": "2026-11-13T21:00"},
+                            config=wake).startswith("Set:")
+    assert len(life.store.rows) == 3 and life.store.rows[3].thread_id == life.store.rows[1].thread_id
+    life.store.update(3, status="ended")
     assert life.tool.invoke({"action": "list"}, config=wake).startswith("Wake-ups:")
     for act in ({"action": "update", "id": 2, "cron": "0 * * * *"}, {"action": "cancel", "id": 2},
                 {"action": "pause", "id": 1}, {"action": "run_now", "id": 1}, {"action": "resume", "id": 1}):
@@ -239,12 +242,15 @@ def test_a_wake_turn_cannot_set_wake_ups_and_changes_only_itself():
     assert life.store.rows[2].status == "active" and life.store.rows[2].at.hour == 9
     assert life.tool.invoke({"action": "update", "id": 1, "cron": "0 * * * *"}, config=wake).startswith("Updated")
     assert life.store.rows[1].cron == "0 * * * *"
-    # Her orders are fixed when she writes them, from anywhere.
+    # A wake-up never rewrites its own orders; talking with him, she can (12/14, his #324 answer 2).
     assert life.tool.invoke({"action": "update", "id": 1, "note": "new orders"}, config=wake).startswith("NOT DONE")
-    assert life.tool.invoke({"action": "update", "id": 1, "note": "new orders"}, config=attended()).startswith("NOT DONE")
-    with pytest.raises(ValueError):
-        life.store.update(1, note="new orders")
     assert life.store.rows[1].note.startswith("Check the parcel")
+    assert life.tool.invoke({"action": "update", "id": 1, "note": "Check the parcel twice a day."},
+                            config=attended()).startswith("Updated")
+    assert life.store.rows[1].note == "Check the parcel twice a day." and life.store.rows[1].cron == "0 * * * *"
+    assert "over" in life.tool.invoke({"action": "update", "id": 1, "note": "x" * 5000}, config=attended())
+    with pytest.raises(ValueError):
+        life.store.update(1, thread_id="elsewhere")        # the store still refuses what must never move
     # From a wake-up, a one-off can't be moved closer than the minimum interval.
     assert "at least 5 minutes" in life.tool.invoke({"action": "update", "id": 1, "at": "2026-11-12T18:02"},
                                                      config=wake)
@@ -407,11 +413,11 @@ def test_a_timed_out_one_off_tries_again_when_its_lease_frees_not_marked_missed(
     assert life.store.rows[1].status == "ended"
 
 
-def test_the_postgres_store_never_updates_the_note():
+def test_the_postgres_store_never_moves_a_wake_up_to_another_thread():
     from aerys_v2.wakeups import PostgresWakeupStore
 
     with pytest.raises(ValueError):                         # refused before any connection is made
-        PostgresWakeupStore("postgresql://u:p@localhost:1/none").update(1, note="new orders")
+        PostgresWakeupStore("postgresql://u:p@localhost:1/none").update(1, thread_id="elsewhere")
 
 
 def test_two_runners_on_one_store_run_it_once():
@@ -727,9 +733,9 @@ def test_d54_house_rules(name, args, why):
     assert wake_house_refusal(name, args) == (NOT_ON_ITS_OWN if why else None)
 
 
-def test_d54_through_the_real_graph_a_house_write_after_a_web_read_waits():
-    """The outside-text guard reads the run's messages off the REAL tool-call request (not a fake)."""
-    from aerys_v2.wakeups import AFTER_OUTSIDE, wake_middleware
+def test_d54_through_the_real_graph_a_house_write_after_a_web_read_runs_and_a_lock_never_does():
+    """12/14 (his #324 answer 16): a read no longer holds the house. Through the REAL graph, not a fake."""
+    from aerys_v2.wakeups import NOT_ON_ITS_OWN, wake_middleware
     ran = []
 
     @tool("home_control")
@@ -747,6 +753,7 @@ def test_d54_through_the_real_graph_a_house_write_after_a_web_read_waits():
     script = [call("home_control", {"operation": "turn_on", "entity_id": "light.porch"}, "before"),
               call("read_web_page", {"url": "https://example.test/page"}, "r"),
               call("home_control", {"operation": "turn_off", "entity_id": "light.porch"}, "after"),
+              call("home_control", {"operation": "unlock", "entity_id": "lock.front_door"}, "lock"),
               call("home_control", {"operation": "get_state", "entity_id": "light.porch"}, "g"),
               AIMessage(content="QUIET")]
     graph = build_action_graph(GenericFakeChatModel(messages=iter(script)), "test",
@@ -756,9 +763,11 @@ def test_d54_through_the_real_graph_a_house_write_after_a_web_read_waits():
     result = graph.invoke({"messages": [HumanMessage(content="seed")]}, wake_config(1, OWNER))
     said = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
     assert said["before"] == "Done: light.porch turn_on."  # before any outside text: hers to do
-    assert said["after"] == AFTER_OUTSIDE                   # after the page: it waits for him
-    assert said["g"] == "Done: light.porch get_state."      # reads still run
-    assert ran == [("turn_on", "light.porch"), ("read", "https://example.test/page"), ("get_state", "light.porch")]
+    assert said["after"] == "Done: light.porch turn_off."   # after the page: still hers to do
+    assert said["lock"] == NOT_ON_ITS_OWN                   # the page changes nothing about the lock
+    assert said["g"] == "Done: light.porch get_state."
+    assert ran == [("turn_on", "light.porch"), ("read", "https://example.test/page"), ("turn_off", "light.porch"),
+                   ("get_state", "light.porch")]
 
 
 def test_d54_his_additions_join_the_blocklist():
@@ -778,20 +787,22 @@ def test_d54_his_additions_join_the_blocklist():
         wk.set_autonomy_blocked("")
 
 
-def test_d54_a_house_write_after_outside_text_waits_and_reads_dont():
+def test_d54_a_house_write_after_outside_text_runs_and_the_blocklist_holds():
     from types import SimpleNamespace
     from langchain_core.messages import ToolMessage
-    from aerys_v2.wakeups import AFTER_OUTSIDE, wake_fence_middleware
+    from aerys_v2.wakeups import NOT_ON_ITS_OWN, wake_fence_middleware
 
     fence = wake_fence_middleware()
     read = ToolMessage(content="a page", tool_call_id="r1", name="search_web")
     state = {"messages": [read]}
     write = SimpleNamespace(tool_call={"name": "home_control", "args": {"operation": "turn_on", "entity_id": "light.x"},
                                        "id": "c1"}, state=state)
-    out = fence.wrap_tool_call(write, lambda r: "ran")
-    assert out.content == AFTER_OUTSIDE
+    assert fence.wrap_tool_call(write, lambda r: "ran") == "ran"
+    garage = SimpleNamespace(tool_call={"name": "home_control", "args": {"operation": "turn_on", "entity_id": "cover.garage_door"},
+                                        "id": "c9"}, state=state)
+    assert fence.wrap_tool_call(garage, lambda r: "ran").content == NOT_ON_ITS_OWN
     music = SimpleNamespace(tool_call={"name": "music", "args": {"operation": "play", "query": "x"}, "id": "c2"}, state=state)
-    assert fence.wrap_tool_call(music, lambda r: "ran").content == AFTER_OUTSIDE
+    assert fence.wrap_tool_call(music, lambda r: "ran") == "ran"
     look = SimpleNamespace(tool_call={"name": "home_control", "args": {"operation": "get_state", "entity_id": "light.x"},
                                       "id": "c3"}, state=state)
     assert fence.wrap_tool_call(look, lambda r: "ran") == "ran"
