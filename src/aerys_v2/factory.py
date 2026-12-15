@@ -949,6 +949,19 @@ def _safe_display_name(name: object) -> str:
     return cleaned[:64] or "Unknown Caller"
 
 
+def second_person(settings: Settings) -> bool:
+    """Is there someone besides the owner an unsure voice clip could be (his 11/30 ruling): someone else on the
+    action stack, or someone else's voice mapped to a person. The owner-only middleware and calendar_edit's own
+    check read this one answer."""
+    from aerys_v2.config import speaker_person_map
+
+    owner = settings.owner_person_id
+    if not owner:
+        return False
+    return (len(action_allowlist_for(settings) or ()) > 1
+            or any(str(p) != str(owner) for p in speaker_person_map(settings).values()))
+
+
 def action_allowlist_for(settings: Settings) -> frozenset[str] | None:
     """Who may reach the ACTION stack (house control + every tool) — the auth gate
     ask() enforces. The owner is ALWAYS in the set; settings.house_control_person_ids
@@ -2870,8 +2883,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
             # ADDING AND CHANGING (fence audit item 4, owner 12/14): his own calendars, named apart in
-            # HA_CALENDAR_WRITE_ENTITIES. Owner only (owner_only.OWNER_ONLY): the household reads his
-            # calendar, but what is written here lands on it. Not in HOUSEHOLD_TOOLS. No remove.
+            # HA_CALENDAR_WRITE_ENTITIES. Owner only (owner_only.OWNER_ONLY, and the tool's own fail-closed
+            # check with the same unsure-voice rule): the household reads his calendar, but what is written
+            # here lands on it. Not in HOUSEHOLD_TOOLS. No remove.
             from aerys_v2.tools.calendar_edit import build_calendar_edit_tool, write_set
 
             _writable = write_set(settings.ha_calendar_write_entities, calendar_set(settings.ha_calendar_entities))
@@ -2879,7 +2893,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 tools.append(build_calendar_edit_tool(
                     base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
                     entities=_writable, owner_person_id=str(settings.owner_person_id or ""),
-                    conn_factory=conn_factory))
+                    unsure_voice=second_person(settings), conn_factory=conn_factory))
 
         if settings.ha_music_config_entry:
             # MUSIC (07-01 Play Music reborn, owner ask post-n8n-retirement):
@@ -3381,10 +3395,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         # The unsure-voice rule (his 11/30 ruling) only while there is a second person an unsure clip could
         # belong to: someone else on the action stack, or someone else's voice mapped to a person. With
         # nobody else configured an unsure clip is his, as it has been since 9/22.
-        from aerys_v2.config import speaker_person_map
-        second = (len(action_allowlist_for(settings) or ()) > 1
-                  or any(str(p) != str(owner) for p in speaker_person_map(settings).values()))
-        extra["outer_middleware"] = [owner_only_middleware(owner, unsure_voice=second)]
+        extra["outer_middleware"] = [owner_only_middleware(owner, unsure_voice=second_person(settings))]
     extra.update(outside_gate=outside_gate, guard_owner=str(settings.owner_person_id or ""))
     main_build = dict(
         context_fn=context_fn_for(settings, profile_only=True),

@@ -11,8 +11,9 @@ Where it can write: the calendars named in HA_CALENDAR_WRITE_ENTITIES, and only 
 the read allowlist (HA_CALENDAR_ENTITIES). Nothing in Home Assistant tells his own calendar from a shared
 one he can write to, so the list is named, as the read list is. Empty = the tool doesn't exist.
 
-Who: the owner. The read is open to the household (11/29), but an event written here lands on HIS
-calendar, so the write is his alone (owner_only.OWNER_ONLY, which also asks an unsure voice to lean him).
+Who: the owner, and nobody when no owner is configured or the caller has no id (fail closed, as wake_me).
+The read is open to the household (11/29), but an event written here lands on HIS calendar, so the write
+is his alone (owner_only.OWNER_ONLY; the tool asks the same questions itself, the unsure voice included).
 A run he isn't in (a wake-up, a job's return, her own brief) does not write here: that question is his.
 
 How, with Home Assistant's own calls:
@@ -20,24 +21,29 @@ How, with Home Assistant's own calls:
   change  websocket calendar/event/update, by the event's uid (the same call the dinner plan uses). Home
           Assistant replaces the whole event, so everything not being changed is carried over from what
           the calendar holds. Home Assistant offers this only on calendars whose integration can change an
-          event (supported_features has UPDATE_EVENT); a calendar without it says so and nothing is sent.
-          An event that repeats is never changed from here: an edit by uid alone moves the whole series.
+          event (supported_features has UPDATE_EVENT). An event that repeats is never changed from here:
+          an edit by uid alone moves the whole series. Its read does not show guests, reminders or
+          conference links, so on a calendar from an outside account (anything but local_calendar, read
+          off the entity registry) a change says those may not have survived.
 
-Every write goes to v2_outbox first (kind 'ha_write', executing -> succeeded / failed), and after a write
-the calendar is read back, so what she says is what the calendar holds. A request that may have reached
-Home Assistant without an answer is "MAY HAVE GONE", never "failed": she has no remove to clean up a
-second copy, so nothing here is ever sent twice.
+Every write goes to v2_outbox first (kind 'ha_write', executing -> succeeded / failed) under a key made from
+what it writes, so the same write asked twice meets the table's UNIQUE key instead of reaching Home
+Assistant twice. After a write the calendar is read back, and "Done:" is said only when every value asked
+for is on it. A request that may have reached Home Assistant without an answer is "MAY HAVE GONE", never
+"failed": she has no remove to clean up a second copy, so nothing here is ever sent twice.
 
-Times are Eastern: a time with no offset is Eastern; one with an offset is taken as given.
+Times are Eastern: a time with no offset is Eastern; one with an offset is the instant given. Every length
+and window is worked out in UTC, so a clock change never stretches or reverses an event, and a time that
+does not exist (the spring-forward hour) is refused.
 Failure posture: honest strings, never raises.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
-import uuid
 from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -51,23 +57,37 @@ from aerys_v2.tools.calendar_events import _label, _parse_when
 
 log = logging.getLogger(__name__)
 
+UTC = timezone.utc
 TOOL_NAME = "calendar_edit"
 #: The only prefix a write that is on the calendar returns (home_control's word, so the same checks read it).
 WRITE_OK_PREFIX = "Done:"
-#: Home Assistant took the write, but reading the calendar back did not show it.
+#: Home Assistant took the write, but reading the calendar back did not show all of it.
 NOT_SEEN_PREFIX = "Accepted, not seen yet:"
 MAY_HAVE_GONE = "MAY HAVE GONE: the connection"      # service.MAY_HAVE_GONE and turns' failure signal read this
 CREATE_EVENT, UPDATE_EVENT = 1, 4                     # Home Assistant's CalendarEntityFeature bits
 LOOK_AHEAD_DAYS = 31                                  # where a change looks for the event when no day is given
 DEFAULT_LENGTH = timedelta(hours=1)                   # a timed event given no end
 LISTED_MAX = 8
+MAYBE_HOLD_MIN = 10                                   # a write that may have gone holds its twin off this long
 REMOVE_WORDS = ("remove", "delete", "cancel", "clear", "drop", "erase")
+SAFE_PLATFORMS = ("local_calendar",)                  # calendars whose whole event Home Assistant shows
 NOT_ATTENDED = ("Not done: I don't write on his calendar from a run he isn't in (a wake-up or a job's "
                 "return). Nothing was added or changed. Tell him what you would put on it instead.")
+NO_OWNER = ("Not done: only Chris can write on his calendar, and no owner is set up here, so nothing was "
+            "added or changed.")
+OUTSIDE_CAUTION = (" That calendar comes from an outside account (or I couldn't tell where it comes from), and a "
+                   "change replaces the whole event: details Home Assistant doesn't show me, like guests or "
+                   "reminders, may not have survived. Tell him that.")
+#: The read failures, worded so turns._TOOL_FAILURE_SIGNALS counts them as failures.
+READ_FAILED = "I couldn't read the calendar"
 
 
 class NotSent(Exception):
     """The websocket command never left: no connection, or Home Assistant never took the key."""
+
+
+class NoSuchTime(ValueError):
+    """A wall time that does not happen in Eastern: the hour the clocks jump in spring."""
 
 
 def write_set(write_csv: str, read: tuple[str, ...]) -> tuple[str, ...]:
@@ -117,22 +137,38 @@ def _ws_call_default(base_url: str, token: str, timeout_s: float = 8.0) -> Calla
     return call
 
 
+def eastern(naive: datetime) -> datetime:
+    """A wall time read as Eastern, as an instant in UTC. Raises NoSuchTime for the hour skipped in spring
+    (2:30 on the night the clocks jump from 2 to 3 never happens). The hour repeated in autumn is the first."""
+    naive = naive.replace(fold=0)
+    instant = naive.replace(tzinfo=EASTERN).astimezone(UTC)
+    if instant.astimezone(EASTERN).replace(tzinfo=None) != naive:
+        raise NoSuchTime(naive.strftime("%Y-%m-%d %H:%M"))
+    return instant
+
+
+_DATE = re.compile(r"\d{4}-\d\d-\d\d")
+_DATETIME = re.compile(r"(\d{4}-\d\d-\d\d)[ T](\d{1,2})(:\d\d(?::\d\d(?:\.\d+)?)?)(Z|[+-]\d\d:?\d\d)?")
+_SHORT = re.compile(r"(\d{1,2}):(\d\d)")
+
+
 def parse_when(text: str) -> tuple[datetime | None, date | None]:
-    """'2026-12-20' (a day: all day) or '2026-12-20 15:00' / '2026-12-20T15:00' (a time; Eastern unless an
-    offset is given). (None, None) when it isn't one of those."""
+    """'2026-12-20' (a day: all day) or '2026-12-20 15:00' / '2026-12-20T9:30' / with an offset (a time, as
+    an instant in UTC; Eastern unless an offset is given). (None, None) for anything else, a compact
+    '20261220' included. Raises NoSuchTime for an Eastern wall time that doesn't happen."""
     t = re.sub(r"\s+", " ", str(text or "").strip())
     if not t:
         return None, None
-    if re.fullmatch(r"\d{4}-\d\d-\d\d", t):
-        try:
-            return None, date.fromisoformat(t)
-        except ValueError:
-            return None, None
     try:
-        dt = datetime.fromisoformat(t)
+        if _DATE.fullmatch(t):
+            return None, date.fromisoformat(t)
+        m = _DATETIME.fullmatch(t)
+        if not m:
+            return None, None
+        dt = datetime.fromisoformat(f"{m[1]}T{int(m[2]):02d}{m[3]}{m[4] or ''}")
     except ValueError:
         return None, None
-    return (dt if dt.tzinfo else dt.replace(tzinfo=EASTERN)), None
+    return (dt.astimezone(UTC) if dt.tzinfo else eastern(dt)), None
 
 
 def _fmt_t(dt: datetime) -> str:
@@ -155,65 +191,108 @@ def say_span(start: datetime | date, end: datetime | date) -> str:
     return f"{_fmt_d(start)}, all day" if last <= start else f"{_fmt_d(start)} through {_fmt_d(last)}, all day"
 
 
-def _same_offset(start: datetime, end: datetime) -> tuple[datetime, datetime]:
-    """Both ends in the start's fixed UTC offset: Home Assistant refuses a start and an end in two time
-    zones, which an event across a daylight-saving change would otherwise be."""
-    fixed = timezone(start.utcoffset() or timedelta(0))
+def _send_pair(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Both instants written in the start's Eastern UTC offset: Home Assistant refuses a start and an end in
+    two time zones, which an event across a clock change would otherwise be. The instants don't move."""
+    fixed = timezone(start.astimezone(EASTERN).utcoffset() or timedelta(0))
     return start.astimezone(fixed), end.astimezone(fixed)
 
 
 def _ev_span(ev: dict) -> tuple[datetime | date, datetime | date] | None:
+    """An event's start and end: instants in UTC for a timed one (an offset-less time is Eastern), days for an
+    all-day one (end exclusive)."""
     s_dt, s_day = _parse_when(ev.get("start"))
     e_dt, e_day = _parse_when(ev.get("end"))
     if s_dt is not None:
-        s_dt = s_dt if s_dt.tzinfo else s_dt.replace(tzinfo=EASTERN)
-        e_dt = (e_dt if e_dt.tzinfo else e_dt.replace(tzinfo=EASTERN)) if e_dt is not None else s_dt
+        s_dt = (s_dt if s_dt.tzinfo else s_dt.replace(tzinfo=EASTERN)).astimezone(UTC)
+        e_dt = (e_dt if e_dt.tzinfo else e_dt.replace(tzinfo=EASTERN)).astimezone(UTC) if e_dt is not None else s_dt
         return s_dt, e_dt
     if s_day is not None:
         return s_day, (e_day or s_day + timedelta(days=1))
     return None
 
 
+def _starts_on(span, day: date) -> bool:
+    first = span[0]
+    return (first.astimezone(EASTERN).date() if isinstance(first, datetime) else first) == day
+
+
+def _norm(value: object) -> str:
+    return " ".join(str(value or "").split())
+
+
 def _same_title(a: object, b: object) -> bool:
-    return " ".join(str(a or "").split()).casefold() == " ".join(str(b or "").split()).casefold()
+    return _norm(a).casefold() == _norm(b).casefold()
 
 
-def _same_start(a: datetime | date, b: datetime | date) -> bool:
+def _same_time(a: datetime | date | None, b: datetime | date | None) -> bool:
     if isinstance(a, datetime) and isinstance(b, datetime):
-        return a == b                      # aware datetimes compare as instants
-    return not isinstance(a, datetime) and not isinstance(b, datetime) and a == b
+        return a.astimezone(UTC) == b.astimezone(UTC)
+    return a is not None and not isinstance(a, datetime) and not isinstance(b, datetime) and a == b
+
+
+def _key(*parts: object) -> str:
+    """The outbox idempotency key: what the write is, so the same write twice is the same key."""
+    raw = json.dumps([str(p) for p in parts], ensure_ascii=False)
+    return "calendar_edit:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
 def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, ...], owner_person_id: str = "",
-                             client: httpx.Client | None = None, conn_factory=None,
+                             unsure_voice: bool = False, client: httpx.Client | None = None, conn_factory=None,
                              ws_call: Callable[[dict], tuple[bool, object]] | None = None,
                              now_fn: Callable[[], datetime] | None = None):
-    """Close over config and return the calendar_edit tool. Test seams: an httpx.Client on a MockTransport,
-    ws_call(payload) -> (success, result) (raise NotSent for a command that never left), a fake outbox
-    conn_factory, and now_fn."""
+    """Close over config and return the calendar_edit tool. unsure_voice: a second person is configured, so
+    a voice only assumed to be his must lean him (the same flag the owner-only middleware gets). Test seams:
+    an httpx.Client on a MockTransport, ws_call(payload) -> (success, result) (raise NotSent for a command
+    that never left), a fake outbox conn_factory, and now_fn."""
     from langchain_core.tools import tool
 
-    from aerys_v2.owner_only import refusal_for
+    from aerys_v2.owner_only import REFUSAL, refusal_for
     from aerys_v2.state import identity_from_config
 
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=10.0)
     ws = ws_call or _ws_call_default(base_url, token)
-    now = now_fn or (lambda: datetime.now(EASTERN))
+    now = now_fn or (lambda: datetime.now(UTC))
+    owner = str(owner_person_id or "")
 
-    def _outbox(payload: dict) -> int | None:
+    # --- the outbox -------------------------------------------------------------------------------------------
+
+    def _claim(key: str, payload: dict, verb: str) -> tuple[int | None, str | None]:
+        """Write the row first. (row, None) to go on; (None, why) when the same write is already under way or
+        may have gone a moment ago. With no table, or a table that fails, the write goes on unrecorded."""
         if conn_factory is None:
-            return None
+            return None, None
         try:
             with conn_factory() as conn, conn.cursor() as cur:
                 cur.execute("INSERT INTO v2_outbox (kind, payload, idempotency_key, status) "
-                            "VALUES ('ha_write', %s::jsonb, %s, 'executing') RETURNING id",
-                            (json.dumps(payload), str(uuid.uuid4())))
-                return cur.fetchone()[0]
+                            "VALUES ('ha_write', %s::jsonb, %s, 'executing') "
+                            "ON CONFLICT (idempotency_key) DO NOTHING RETURNING id", (json.dumps(payload), key))
+                got = cur.fetchone()
+                if got:
+                    return got[0], None
+                # The same write before. A finished one may go again: the calendar was read just now and the
+                # event isn't there, so he took it off or it never landed. One in flight, or one that may have
+                # gone a moment ago, holds.
+                cur.execute("UPDATE v2_outbox SET status = 'executing', payload = %s::jsonb, last_error = NULL, "
+                            "attempts = attempts + 1, updated_at = now() WHERE idempotency_key = %s "
+                            "AND status IN ('succeeded', 'failed') AND NOT (coalesce(last_error, '') LIKE "
+                            f"'sent, no answer%%' AND updated_at > now() - interval '{MAYBE_HOLD_MIN} minutes') "
+                            "RETURNING id", (json.dumps(payload), key))
+                got = cur.fetchone()
+                if got:
+                    return got[0], None
+                cur.execute("SELECT status FROM v2_outbox WHERE idempotency_key = %s", (key,))
+                got = cur.fetchone()
         except Exception:
-            log.warning("calendar_edit: outbox insert failed; the write goes on unrecorded", exc_info=True)
-            return None
+            log.warning("calendar_edit: outbox write failed; the write goes on unrecorded", exc_info=True)
+            return None, None
+        if not got or got[0] == "executing":
+            return None, f"Not done: this same event is already being {verb} right now. Nothing was sent again."
+        return None, (f"Not done: this same event was {verb} a few minutes ago with no answer back from Home "
+                      "Assistant, so it may be there already. Nothing was sent again. Read the calendar; if it "
+                      "still isn't right in a few minutes, try again.")
 
     def _outbox_done(row: int | None, status: str, error: str | None = None) -> None:
         if row is None:
@@ -225,10 +304,10 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         except Exception:
             log.warning("calendar_edit: outbox update failed for row %s", row, exc_info=True)
 
+    # --- reading Home Assistant -------------------------------------------------------------------------------
+
     def _which(calendar: str) -> str | None:
         want = str(calendar or "").strip().lower()
-        if not want:
-            return entities[0]
         for e in entities:
             if want in (e.lower(), _label(e).lower(), e.split(".", 1)[-1].lower()):
                 return e
@@ -246,8 +325,18 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         except Exception:
             return None
 
+    def _platform(entity: str) -> str | None:
+        """The integration behind the calendar, off Home Assistant's entity registry; None when unknown."""
+        try:
+            ok, res = ws({"type": "config/entity_registry/get", "entity_id": entity})
+        except Exception:
+            return None
+        if not ok or not isinstance(res, dict):
+            return None
+        return str(res.get("platform") or "") or None
+
     def _events(entity: str, first: datetime, last: datetime) -> list[dict]:
-        q = urlencode({"start": first.isoformat(), "end": last.isoformat()})
+        q = urlencode({"start": first.astimezone(UTC).isoformat(), "end": last.astimezone(UTC).isoformat()})
         r = http.get(f"{base}/api/calendars/{entity}?{q}", headers=headers)
         r.raise_for_status()
         rows = r.json()
@@ -255,55 +344,76 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
 
     def _window(start: datetime | date, end: datetime | date) -> tuple[datetime, datetime]:
         if isinstance(start, datetime):
-            return start - timedelta(minutes=1), end + timedelta(minutes=1)
-        return (datetime.combine(start, time(0), EASTERN), datetime.combine(end, time(0), EASTERN))
+            return start.astimezone(UTC) - timedelta(minutes=1), end.astimezone(UTC) + timedelta(minutes=1)
+        return datetime.combine(start, time(0), EASTERN), datetime.combine(end, time(0), EASTERN)
 
-    def _find(entity: str, summary: str, start: datetime | date, end: datetime | date,
-              uid: str | None = None) -> dict | None | bool:
-        """The event on the calendar with this title and start (and uid, when given). False when the
-        calendar could not be read."""
+    def _read(entity: str, start, end) -> list[dict] | None:
         try:
-            rows = _events(entity, *_window(start, end))
+            return _events(entity, *_window(start, end))
         except Exception:
-            return False
-        for ev in rows:
-            span = _ev_span(ev)
-            if span is None or not _same_title(ev.get("summary"), summary) or not _same_start(span[0], start):
-                continue
-            if uid is not None and ev.get("uid") not in (None, uid):
-                continue
-            return ev
-        return None
+            return None
+
+    def _missing(ev: dict, want: dict) -> list[str]:
+        """The asked-for values the calendar doesn't show on this event."""
+        span = _ev_span(ev) or (None, None)
+        out = []
+        for field, value in want.items():
+            if field == "title" and not _same_title(ev.get("summary"), value):
+                out.append("the title")
+            elif field == "start" and not _same_time(span[0], value):
+                out.append("the start")
+            elif field == "end" and not _same_time(span[1], value):
+                out.append("the end")
+            elif field == "where" and _norm(ev.get("location")) != _norm(value):
+                out.append("the place")
+            elif field == "notes" and _norm(ev.get("description")) != _norm(value):
+                out.append("the notes")
+        return out
+
+    # --- times ------------------------------------------------------------------------------------------------
 
     def _times(start_text: str, end_text: str, *, keep: tuple | None = None):
-        """(start, end, error). start/end are both aware datetimes or both dates (end exclusive)."""
-        if start_text.strip():
-            s_dt, s_day = parse_when(start_text)
-            if s_dt is None and s_day is None:
-                return None, None, (f"Not done: I could not read '{start_text}' as a time. Give it as "
-                                    "2026-12-20 15:00 for a time (Eastern), or 2026-12-20 for all day.")
-            start = s_dt or s_day
-        elif keep is not None:
-            start = keep[0]
-        else:
-            return None, None, "Not done: adding an event needs its start: 2026-12-20 15:00, or 2026-12-20 for all day."
-        timed = isinstance(start, datetime)
-        if end_text.strip():
-            et = end_text.strip()
-            if timed and re.fullmatch(r"\d{1,2}:\d\d", et):
-                et = f"{start.astimezone(EASTERN).date().isoformat()} {et}"
-            e_dt, e_day = parse_when(et)
-            if timed and e_dt is None:
-                return None, None, (f"Not done: the start is a time, so the end must be one too "
-                                    f"('{end_text}' isn't). Give it as 2026-12-20 16:00 or 16:00.")
-            if not timed and e_day is None:
-                return None, None, (f"Not done: an all-day event ends on a day ('{end_text}' isn't one). "
-                                    "Give its last day, as 2026-12-22.")
-            end = e_dt if timed else e_day + timedelta(days=1)          # she names the last day; HA's end is the day after
-        elif keep is not None and isinstance(keep[0], datetime) == timed:
-            end = start + (keep[1] - keep[0])                           # a moved event keeps its length
-        else:
-            end = start + DEFAULT_LENGTH if timed else start + timedelta(days=1)
+        """(start, end, error): both instants in UTC, or both days (end exclusive)."""
+        try:
+            if start_text.strip():
+                s_dt, s_day = parse_when(start_text)
+                if s_dt is None and s_day is None:
+                    return None, None, (f"Not done: I could not read '{start_text}' as a time. Give it as "
+                                        "2026-12-20 15:00 for a time (Eastern), or 2026-12-20 for all day.")
+                start = s_dt or s_day
+            elif keep is not None:
+                start = keep[0]
+            else:
+                return None, None, ("Not done: adding an event needs its start: 2026-12-20 15:00, or 2026-12-20 "
+                                    "for all day.")
+            timed = isinstance(start, datetime)
+            if end_text.strip():
+                short = _SHORT.fullmatch(end_text.strip())
+                if timed and short:
+                    h, m = int(short[1]), int(short[2])
+                    if h > 23 or m > 59:
+                        return None, None, f"Not done: '{end_text}' isn't a time of day. Nothing was sent."
+                    # the start's own day in Eastern; at or before the start it means the day after
+                    day = start.astimezone(EASTERN).date()
+                    end = eastern(datetime.combine(day, time(h, m)))
+                    if end <= start:
+                        end = eastern(datetime.combine(day + timedelta(days=1), time(h, m)))
+                else:
+                    e_dt, e_day = parse_when(end_text)
+                    if timed and e_dt is None:
+                        return None, None, (f"Not done: the start is a time, so the end must be one too "
+                                            f"('{end_text}' isn't). Give it as 2026-12-20 16:00 or 16:00.")
+                    if not timed and e_day is None:
+                        return None, None, (f"Not done: an all-day event ends on a day ('{end_text}' isn't one). "
+                                            "Give its last day, as 2026-12-22.")
+                    end = e_dt if timed else e_day + timedelta(days=1)  # she names the last day; HA's end is the day after
+            elif keep is not None and isinstance(keep[0], datetime) == timed:
+                end = start + (keep[1] - keep[0])                       # a moved event keeps its length (in UTC)
+            else:
+                end = start + DEFAULT_LENGTH if timed else start + timedelta(days=1)
+        except NoSuchTime as e:
+            return None, None, (f"Not done: {e} doesn't exist that night: the clocks jump from 2 to 3. "
+                                "Nothing was sent. Ask him which time he means.")
         if end <= start:
             return None, None, "Not done: the end comes before the start. Nothing was sent."
         return start, end, None
@@ -312,8 +422,10 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         """Could the request have reached Home Assistant? Only a failure to connect says it did not."""
         return not isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, NotSent))
 
+    # --- add --------------------------------------------------------------------------------------------------
+
     def _add(entity: str, title: str, start_text: str, end_text: str, where: str, notes: str) -> str:
-        summary = " ".join(str(title or "").split())
+        summary = _norm(title)
         if not summary:
             return "Not done: adding an event needs its title."
         start, end, err = _times(start_text, end_text)
@@ -324,12 +436,15 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if feats is not None and not feats & CREATE_EVENT:
             return (f"Not done: Home Assistant says the {label} calendar doesn't take new events. "
                     "Nothing was added.")
-        have = _find(entity, summary, start, end)
-        if isinstance(have, dict):
+        rows = _read(entity, start, end)
+        if rows is None:
+            return f"Not done: {READ_FAILED} to check it isn't already there. Nothing was added."
+        if any(_same_title(ev.get("summary"), summary) and _same_time((_ev_span(ev) or (None,))[0], start)
+               for ev in rows):
             return f"Already on the {label} calendar: {summary}, {say_span(start, end)}. Nothing was added."
         body: dict[str, Any] = {"entity_id": entity, "summary": summary}
         if isinstance(start, datetime):
-            s, e = _same_offset(start, end)
+            s, e = _send_pair(start, end)
             body.update(start_date_time=s.isoformat(), end_date_time=e.isoformat())
         else:
             body.update(start_date=start.isoformat(), end_date=end.isoformat())
@@ -338,8 +453,11 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if notes.strip():
             body["description"] = notes.strip()
         when = say_span(start, end)
-        row = _outbox({"op": "calendar_add", "entity": entity, "summary": summary,
-                       "start": str(start), "end": str(end)})
+        row, held = _claim(_key("add", entity, summary.casefold(), start.isoformat()),
+                           {"op": "calendar_add", "entity": entity, "summary": summary,
+                            "start": start.isoformat(), "end": end.isoformat()}, "added")
+        if held:
+            return held
         try:
             r = http.post(f"{base}/api/services/calendar/create_event", headers=headers, json=body)
         except Exception as e:
@@ -351,80 +469,150 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             return f"Not done: Home Assistant is unreachable right now ({type(e).__name__}). Nothing was added."
         if r.status_code != 200:
             _outbox_done(row, "failed", str(r.status_code))
-            return (f"Not done: Home Assistant refused the event ({r.status_code}): {r.text[:300]} "
-                    "Nothing was added.")
+            return (f"Not done: adding the event failed — Home Assistant said ({r.status_code}): "
+                    f"{' '.join(r.text[:300].split())} Nothing was added.")
         _outbox_done(row, "succeeded")
-        seen = _find(entity, summary, start, end)
-        if isinstance(seen, dict):
-            span = _ev_span(seen) or (start, end)
-            loc = str(seen.get("location") or "").strip()
-            return (f"{WRITE_OK_PREFIX} on the {label} calendar now: {seen.get('summary') or summary}, "
-                    f"{say_span(*span)}" + (f", at {loc}" if loc else "") + ". Read back from the calendar.")
+        want: dict[str, Any] = {"end": end}
+        if where.strip():
+            want["where"] = where.strip()
+        if notes.strip():
+            want["notes"] = notes.strip()
+        back = _read(entity, start, end)
+        if back is None:
+            return (f"{NOT_SEEN_PREFIX} Home Assistant took {summary} ({when}) for the {label} calendar, but reading "
+                    "it back didn't work. Say that; look again before saying it's there, and don't add it again "
+                    "unless it still isn't there.")
+        same = [ev for ev in back if _same_title(ev.get("summary"), summary)
+                and _same_time((_ev_span(ev) or (None,))[0], start)]
+        good = [ev for ev in same if not _missing(ev, want)]
+        if good:
+            loc = _norm(good[0].get("location"))
+            return (f"{WRITE_OK_PREFIX} on the {label} calendar now: {good[0].get('summary') or summary}, "
+                    f"{say_span(*_ev_span(good[0]))}" + (f", at {loc}" if loc else "")
+                    + ". Read back from the calendar.")
+        gap = ", ".join(_missing(same[0], want)) if same else "the event"
         return (f"{NOT_SEEN_PREFIX} Home Assistant took {summary} ({when}) for the {label} calendar, but reading "
-                "the calendar back it isn't showing yet. Say that, and look again before saying it's there; "
-                "don't add it again unless it still isn't there.")
+                f"the calendar back it isn't showing {gap} yet. Say that; look again before saying it's there, "
+                "and don't add it again unless it still isn't there.")
 
-    def _change(entity: str, event: str, day: str, title: str, start_text: str, end_text: str,
-                where: str, notes: str) -> str:
-        label = _label(entity)
-        name = " ".join(str(event or "").split())
+    # --- change -----------------------------------------------------------------------------------------------
+
+    def _change(named: str | None, event: str, day: str, event_start: str, title: str, start_text: str,
+                end_text: str, where: str, notes: str) -> str:
+        name = _norm(event)
         if not name:
             return ("Not done: say which event to change: its title as the calendar shows it (event), "
-                    "and the day it is on now (day) if you know it.")
+                    "and the day it starts on now (day) if you know it.")
         if not any(str(x or "").strip() for x in (title, start_text, end_text, where, notes)):
             return "Not done: nothing to change was given (a new title, start, end, place or notes)."
-        if day.strip():
-            _, on = parse_when(day.strip()[:10])
-            if on is None:
-                return f"Not done: I could not read '{day}' as a day. Give it as 2026-12-20."
-            first = datetime.combine(on, time(0), EASTERN)
-            last = first + timedelta(days=1)
-        else:
-            first = now()
-            last = first + timedelta(days=LOOK_AHEAD_DAYS)
-        feats = _features(entity)
-        if feats is not None and not feats & UPDATE_EVENT:
-            return (f"Not done: Home Assistant can't change events on the {label} calendar: that calendar's "
-                    "connection to Home Assistant takes new events but has no way to change one. Nothing "
-                    "was changed. Tell him; he can move it himself.")
+        on: date | None = None
+        at: datetime | None = None
         try:
-            rows = _events(entity, first, last)
-        except httpx.TransportError as e:
-            return (f"Not done: Home Assistant is unreachable right now ({type(e).__name__}), so I couldn't find "
-                    "the event. Nothing was changed.")
-        except Exception as e:
-            return f"Not available: I couldn't read the {label} calendar to find it ({type(e).__name__}). Nothing was changed."
-        hits = [ev for ev in rows if _same_title(ev.get("summary"), name)]
-        where_looked = f"on {_fmt_d(first.date())}" if day.strip() else f"in the next {LOOK_AHEAD_DAYS} days"
+            if day.strip():
+                d_dt, d_day = parse_when(day)
+                if d_dt is None and d_day is None:
+                    return f"Not done: I could not read '{day}' as a day. Give it as 2026-12-20."
+                on = d_dt.astimezone(EASTERN).date() if d_dt is not None else d_day
+            if event_start.strip():
+                short = _SHORT.fullmatch(event_start.strip())
+                if short:
+                    if on is None:
+                        return "Not done: a start time alone needs the day too (day). Nothing was changed."
+                    if int(short[1]) > 23 or int(short[2]) > 59:
+                        return f"Not done: '{event_start}' isn't a time of day. Nothing was changed."
+                    at = eastern(datetime.combine(on, time(int(short[1]), int(short[2]))))
+                else:
+                    at, _ = parse_when(event_start)
+                    if at is None:
+                        return (f"Not done: I could not read '{event_start}' as the time it starts now. Give it as "
+                                "15:00 with the day, or 2026-12-20 15:00.")
+                    on = on or at.astimezone(EASTERN).date()
+        except NoSuchTime as e:
+            return f"Not done: {e} doesn't exist that night: the clocks jump from 2 to 3. Nothing was changed."
+        if on is not None:
+            first = datetime.combine(on, time(0), EASTERN)
+            last = datetime.combine(on + timedelta(days=1), time(0), EASTERN)
+            where_looked = f"on {_fmt_d(on)}"
+        else:
+            first = now().astimezone(UTC)
+            last = first + timedelta(days=LOOK_AHEAD_DAYS)
+            where_looked = f"in the next {LOOK_AHEAD_DAYS} days"
+        hits: list[tuple[str, dict]] = []
+        titles: set[str] = set()
+        for entity in ([named] if named else list(entities)):
+            try:
+                rows = _events(entity, first, last)
+            except httpx.TransportError as e:
+                return (f"Not done: Home Assistant is unreachable right now ({type(e).__name__}), so I couldn't "
+                        "find the event. Nothing was changed.")
+            except Exception as e:
+                return (f"Not done: {READ_FAILED} ({_label(entity)}) to find the event ({type(e).__name__}), so "
+                        "I won't guess. Nothing was changed.")
+            for ev in rows:
+                span = _ev_span(ev)
+                if span is None:
+                    continue
+                titles.add(_norm(ev.get("summary")))
+                if not _same_title(ev.get("summary"), name):
+                    continue
+                if on is not None and not _starts_on(span, on):
+                    continue                                    # began another day and runs into this one
+                if at is not None and not _same_time(span[0], at):
+                    continue
+                hits.append((entity, ev))
         if not hits:
-            titles = sorted({str(ev.get("summary") or "").strip() for ev in rows if ev.get("summary")})[:LISTED_MAX]
-            return (f"Not found: nothing called '{name}' on the {label} calendar {where_looked}."
-                    + (f" What is there: {'; '.join(titles)}." if titles else "") + " Nothing was changed.")
-        if any(h.get("rrule") or h.get("recurrence_id") for h in hits):
+            listed = sorted(t for t in titles if t)[:LISTED_MAX]
+            where_cal = f"the {_label(named)} calendar" if named else "his calendars"
+            return (f"Not found: nothing called '{name}' starts on {where_cal} {where_looked}."
+                    + (f" What is there: {'; '.join(listed)}." if listed else "") + " Nothing was changed.")
+        if any(ev.get("rrule") or ev.get("recurrence_id") for _, ev in hits):
             # a weekly series shows as several events of one title: said as what it is, not as "which day"
             return (f"Not done: '{name}' repeats, and a change from here would move every one of them. Nothing "
                     "was changed. Tell him; he can change that one in his calendar.")
+        if len({entity for entity, _ in hits}) > 1:
+            found = "; ".join(f"{_label(e)}: {say_span(*_ev_span(ev))}" for e, ev in hits[:LISTED_MAX])
+            return (f"Not done: '{name}' is on more than one of his calendars ({found}). Say which calendar "
+                    "(calendar). Nothing was changed.")
         if len(hits) > 1:
-            whens = "; ".join(say_span(*s) for s in (_ev_span(h) for h in hits[:LISTED_MAX]) if s)
+            whens = "; ".join(say_span(*_ev_span(ev)) for _, ev in hits[:LISTED_MAX])
+            if on is not None:
+                return (f"Not done: {len(hits)} events called '{name}' start {where_looked} ({whens}). Say which by "
+                        "the time it starts now (event_start), and I'll change that one. Nothing was changed.")
             return (f"Not done: {len(hits)} events are called '{name}' {where_looked} ({whens}). Say which day "
-                    "and I'll change that one. Nothing was changed.")
-        ev = hits[0]
+                    "(day), and the time it starts now (event_start) if two share a day. Nothing was changed.")
+        entity, ev = hits[0]
+        label = _label(entity)
+        feats = _features(entity)
+        if feats is not None and not feats & UPDATE_EVENT:
+            reason = ("it takes new events, but its features don't include changing one" if feats & CREATE_EVENT
+                      else "its features don't include changing an event")
+            return (f"Not done: Home Assistant can't change events on the {label} calendar: {reason}. Nothing was "
+                    "changed. Tell him; he can move it himself.")
         old = _ev_span(ev)
         uid = str(ev.get("uid") or "")
         if old is None or not uid:
             return f"Not done: the {label} calendar didn't give me what I need to change '{name}'. Nothing was changed."
         start, end, err = _times(start_text, end_text, keep=old)
         if err:
-            return err
-        summary = " ".join(str(title or "").split()) or str(ev.get("summary") or name)
-        new_loc = where.strip() or str(ev.get("location") or "").strip()
+            return err.replace("Nothing was sent.", "Nothing was changed.")
+        summary = _norm(title) or str(ev.get("summary") or name)
+        new_loc = where.strip() or _norm(ev.get("location"))
         new_notes = notes.strip() or str(ev.get("description") or "").strip()
-        if (summary == str(ev.get("summary") or "") and _same_start(start, old[0]) and end == old[1]
-                and new_loc == str(ev.get("location") or "").strip()
-                and new_notes == str(ev.get("description") or "").strip()):
+        want: dict[str, Any] = {}
+        if _norm(title):
+            want["title"] = summary
+        if start_text.strip():
+            want["start"] = start
+        if start_text.strip() or end_text.strip():
+            want["end"] = end
+        if where.strip():
+            want["where"] = new_loc
+        if notes.strip():
+            want["notes"] = new_notes
+        if not _missing(ev, want):
             return f"Already so: {summary} on the {label} calendar is {say_span(start, end)}. Nothing was changed."
         if isinstance(start, datetime):
-            s, e = _same_offset(start, end)
+            s, e = _send_pair(start, end)
             span = {"dtstart": s.isoformat(), "dtend": e.isoformat()}
         else:
             span = {"dtstart": start.isoformat(), "dtend": end.isoformat()}
@@ -434,9 +622,15 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if new_notes:
             body["description"] = new_notes
         before = f"{ev.get('summary') or name}, {say_span(*old)}"
-        row = _outbox({"op": "calendar_change", "entity": entity, "uid": uid,
-                       "before": {"summary": ev.get("summary"), "start": str(old[0]), "end": str(old[1])},
-                       "after": {"summary": summary, "start": str(start), "end": str(end)}})
+        platform = _platform(entity)
+        row, held = _claim(_key("change", entity, uid, summary, start.isoformat(), end.isoformat(), new_loc, new_notes),
+                           {"op": "calendar_change", "entity": entity, "uid": uid,
+                            "before": {"summary": ev.get("summary"), "start": old[0].isoformat(),
+                                       "end": old[1].isoformat()},
+                            "after": {"summary": summary, "start": start.isoformat(), "end": end.isoformat()}},
+                           "changed")
+        if held:
+            return held
         try:
             ok, said = ws({"type": "calendar/event/update", "entity_id": entity, "uid": uid, "event": body})
         except Exception as e:
@@ -447,21 +641,31 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
             return f"Not done: Home Assistant is unreachable right now ({type(e).__name__}). Nothing was changed."
         if not ok:
             _outbox_done(row, "failed", str(said)[:300])
-            return f"Not done: Home Assistant refused the change: {said}. Nothing was changed."
+            return f"Not done: the change failed — Home Assistant said: {said}. Nothing was changed."
         _outbox_done(row, "succeeded")
-        seen = _find(entity, summary, start, end, uid=uid)
+        caution = "" if platform in SAFE_PLATFORMS else OUTSIDE_CAUTION
         now_is = f"{summary}, {say_span(start, end)}"
-        if isinstance(seen, dict):
-            span2 = _ev_span(seen) or (start, end)
+        back = _read(entity, start, end)
+        if back is None:
+            return (f"{NOT_SEEN_PREFIX} Home Assistant took the change ({before} to {now_is}) on the {label} "
+                    "calendar, but reading it back didn't work. Say that, and look again before saying it moved."
+                    + caution)
+        mine = [x for x in back if x.get("uid") == uid] or [
+            x for x in back if _same_title(x.get("summary"), summary)
+            and _same_time((_ev_span(x) or (None,))[0], start)]
+        if mine and not _missing(mine[0], want):
             return (f"{WRITE_OK_PREFIX} changed on the {label} calendar: {before} is now "
-                    f"{seen.get('summary') or summary}, {say_span(*span2)}. Read back from the calendar.")
-        return (f"{NOT_SEEN_PREFIX} Home Assistant took the change ({before} to {now_is}) on the {label} "
-                "calendar, but reading the calendar back it isn't showing yet. Say that, and look again "
-                "before saying it moved.")
+                    f"{mine[0].get('summary') or summary}, {say_span(*_ev_span(mine[0]))}. Read back from the "
+                    "calendar." + caution)
+        gap = ", ".join(_missing(mine[0], want)) if mine else "the changed event"
+        return (f"{NOT_SEEN_PREFIX} Home Assistant took the change ({before} to {now_is}) on the {label} calendar, "
+                f"but reading the calendar back it doesn't show {gap} yet. Say that, and look again before saying "
+                "it moved." + caution)
 
     @tool(TOOL_NAME)
     def calendar_edit(action: str, config: RunnableConfig, title: str = "", start: str = "", end: str = "",
-                      calendar: str = "", where: str = "", notes: str = "", event: str = "", day: str = "") -> str:
+                      calendar: str = "", where: str = "", notes: str = "", event: str = "", day: str = "",
+                      event_start: str = "") -> str:
         """Add an event to Chris's calendar, or change one that is on it. To see what is on his calendar,
         use calendar_events.
 
@@ -470,20 +674,29 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         start: when it starts, in Eastern time: "2026-12-20 15:00" for a time, or "2026-12-20" for an
           all-day event. For change, leave it empty to keep the time.
         end: when it ends: "2026-12-20 16:00" or just "16:00" for a timed event (an hour after the start if
-          left empty), or the last day for an all-day event ("2026-12-22"; the start day if left empty).
-          A changed start with no end keeps the event's length.
-        calendar: which of his calendars, when he names one. Left empty, the first of them.
+          left empty; a time at or before the start means the next day), or the last day for an all-day
+          event ("2026-12-22"; the start day if left empty). A changed start with no end keeps the length.
+        calendar: which of his calendars, when he names one. For add, left empty, the first of them; for
+          change, left empty, all of them are searched.
         where: the place, if there is one.
         notes: anything else to keep with the event.
         event: for change, the event's title as the calendar shows it now.
-        day: for change, the day it is on now ("2026-12-20"), so the right one is found. Left empty, the
-          next 31 days are searched.
+        day: for change, the day it starts on now ("2026-12-20"), so the right one is found. Left empty,
+          the next 31 days are searched.
+        event_start: for change, when two events with that title start the same day: the time this one
+          starts now ("15:00").
 
-        What comes back says what the calendar holds after the write, read back from it. If a change
-        can't be made there, it says why; tell him what it said.
+        A change replaces the whole event; details Home Assistant doesn't show me, like guests or
+        reminders, may not survive on a calendar from an outside account. What comes back says what the
+        calendar holds after the write, read back from it. If a change can't be made there, it says why;
+        tell him what it said.
         """
         identity = identity_from_config(config)
-        why = refusal_for(owner_person_id, TOOL_NAME, identity)
+        if not owner:
+            return NO_OWNER
+        if str(identity.get("user_id") or "") != owner:
+            return REFUSAL
+        why = refusal_for(owner, TOOL_NAME, identity, unsure_voice=unsure_voice)
         if why is not None:
             return why
         if identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake":
@@ -494,14 +707,15 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
                     "other things. Nothing was changed. Tell him which one, and he can remove it.")
         if act not in ("add", "change"):
             return f"Not done: there is no '{action}' here. Use add or change. Nothing was changed."
-        entity = _which(calendar)
-        if entity is None:
+        asked = str(calendar or "").strip()
+        named = _which(asked) if asked else None
+        if asked and named is None:
             names = ", ".join(_label(e) for e in entities)
             return f"Not done: I can write only to his {names} calendar{'s' if len(entities) > 1 else ''}. Nothing was changed."
         try:
             if act == "add":
-                return _add(entity, title, start, end, where, notes)
-            return _change(entity, event, day, title, start, end, where, notes)
+                return _add(named or entities[0], title, start, end, where, notes)
+            return _change(named, event, day, event_start, title, start, end, where, notes)
         except Exception as e:                    # never raise out of a tool: it would end her turn
             log.warning("calendar_edit failed", exc_info=True)
             return f"Not done: something went wrong here ({type(e).__name__}). Nothing more was changed."

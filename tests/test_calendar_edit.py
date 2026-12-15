@@ -1,11 +1,12 @@
 """calendar_edit (fence audit item 4, owner 12/14): she adds events to his calendar and changes them; she
 never removes one. Fakes all the way: a stand-in Home Assistant on an httpx.MockTransport (states, the
-calendar read, the create_event service) and a stand-in websocket for calendar/event/update. No network."""
+calendar read, the create_event service), a stand-in websocket (calendar/event/update and the entity
+registry), and a stand-in v2_outbox that keeps its CHECK and UNIQUE rules. No network."""
 
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
 import httpx
@@ -20,6 +21,7 @@ CAL = "calendar.personal_test"
 WORK = "calendar.work_test"
 LOCAL_ONLY = 1 | 2 | 4                      # create, delete, update (a local calendar)
 GOOGLE_LIKE = 1 | 2                         # create and delete, no update
+UTC = timezone.utc
 
 
 def cfg(identity):
@@ -27,6 +29,11 @@ def cfg(identity):
 
 
 HIM = cfg({"user_id": OWNER, "display_name": "Chris"})
+
+
+def et(y, mo, d, h=0, mi=0):
+    """An Eastern wall time as an aware datetime (the tests use only times that exist)."""
+    return datetime(y, mo, d, h, mi, tzinfo=EASTERN)
 
 
 def _when(raw: dict):
@@ -38,13 +45,18 @@ def _when(raw: dict):
 
 class House:
     """A stand-in Home Assistant: calendar states with their supported_features, the events on each calendar,
-    the create_event service, and the websocket update. It records every request it is sent."""
+    the create_event service, the websocket update (which REPLACES the event, as Home Assistant does) and the
+    entity registry. It records every request it is sent."""
 
     def __init__(self, features=None, keep_created=True):
         self.features = {CAL: LOCAL_ONLY, WORK: LOCAL_ONLY, **(features or {})}
+        self.platform = {CAL: "local_calendar", WORK: "local_calendar"}
         self.events = {CAL: [], WORK: []}
         self.calls, self.posts, self.ws_sent = [], [], []
         self.keep_created = keep_created
+        self.apply_updates = True          # False: the update is accepted but the calendar never shows it
+        self.drop_on_update = ()           # fields the calendar loses on an update ("location", ...)
+        self.drop_on_create = ()
         self.n = 0
 
     def add(self, entity, summary, start, end, **extra):
@@ -71,6 +83,7 @@ class House:
             entity = path.rsplit("/", 1)[1]
             q = parse_qs(request.url.query.decode())
             lo, hi = datetime.fromisoformat(q["start"][0]), datetime.fromisoformat(q["end"][0])
+            assert lo < hi, "a read window that ends before it starts"
             rows = [ev for ev in self.events.get(entity, [])
                     if _when(ev["start"]) < hi and _when(ev["end"]) > lo]
             return httpx.Response(200, json=rows)
@@ -84,37 +97,47 @@ class House:
                 if "start_date_time" in body:
                     s, e = (datetime.fromisoformat(body["start_date_time"]), datetime.fromisoformat(body["end_date_time"]))
                     assert s.utcoffset() == e.utcoffset(), "HA refuses two time zones"
+                    assert e > s, "HA refuses an end before the start"
                 else:
                     s, e = date.fromisoformat(body["start_date"]), date.fromisoformat(body["end_date"])
-                self.add(entity, body["summary"], s, e, location=body.get("location"),
-                         description=body.get("description"))
+                extra = {k: body.get(k) for k in ("location", "description") if k not in self.drop_on_create}
+                self.add(entity, body["summary"], s, e, **extra)
             return httpx.Response(200, json=[])
         return httpx.Response(404)
 
     def ws(self, payload):
+        entity = payload["entity_id"]
+        if payload["type"] == "config/entity_registry/get":
+            return True, {"entity_id": entity, "platform": self.platform.get(entity)}
         self.ws_sent.append(payload)
         assert payload["type"] == "calendar/event/update"
-        entity = payload["entity_id"]
         if not self.features.get(entity, 0) & 4:
             return False, "Calendar does not support event update"
         for i, ev in enumerate(self.events[entity]):
             if ev["uid"] == payload["uid"]:
                 new = payload["event"]
                 timed = "T" in new["dtstart"]
-                key = "dateTime" if timed else "date"
-                self.events[entity][i] = {**ev, "summary": new["summary"], "start": {key: new["dtstart"]},
-                                          "end": {key: new["dtend"]}, "location": new.get("location"),
-                                          "description": new.get("description")}
+                if timed:
+                    s, e = datetime.fromisoformat(new["dtstart"]), datetime.fromisoformat(new["dtend"])
+                    assert s.utcoffset() == e.utcoffset() and e > s
+                if self.apply_updates:
+                    key = "dateTime" if timed else "date"
+                    self.events[entity][i] = {"uid": ev["uid"], "summary": new["summary"],
+                                              "start": {key: new["dtstart"]}, "end": {key: new["dtend"]},
+                                              "location": None if "location" in self.drop_on_update else new.get("location"),
+                                              "description": new.get("description"),
+                                              "recurrence_id": None, "rrule": None}
                 return True, None
         return False, "Event not found"
 
 
 class Outbox:
-    """v2_outbox as its migration defines it: statuses outside its CHECK are refused, as Postgres would."""
+    """v2_outbox as its migration defines it: a status outside its CHECK is refused, and idempotency_key is
+    UNIQUE (INSERT ... ON CONFLICT DO NOTHING returns nothing). A row is 'recent' until a test ages it."""
     ALLOWED = {"pending", "awaiting_confirmation", "executing", "succeeded", "failed", "cancelled", "expired"}
 
     def __init__(self):
-        self.rows, self.last = {}, 0
+        self.rows, self.keys, self.last, self._got = {}, {}, 0, None
 
     def __call__(self):
         return self
@@ -130,30 +153,56 @@ class Outbox:
 
     def execute(self, sql, params):
         if sql.startswith("INSERT"):
-            assert "'ha_write'" in sql and "'executing'" in sql
+            assert "'ha_write'" in sql and "'executing'" in sql and "ON CONFLICT (idempotency_key) DO NOTHING" in sql
+            payload, key = params
+            if key in self.keys:
+                self._got = None
+                return
             self.last += 1
-            self.rows[self.last] = {"payload": json.loads(params[0]), "status": "executing", "error": None}
+            self.rows[self.last] = {"payload": json.loads(payload), "status": "executing", "error": None,
+                                    "key": key, "recent": True}
+            self.keys[key] = self.last
+            self._got = (self.last,)
+        elif sql.startswith("UPDATE v2_outbox SET status = 'executing'"):
+            assert "LIKE 'sent, no answer%%'" in sql          # psycopg's escaped percent
+            payload, key = params
+            rid = self.keys.get(key)
+            row = self.rows.get(rid)
+            maybe = row and (row["error"] or "").startswith("sent, no answer") and row["recent"]
+            if row and row["status"] in ("succeeded", "failed") and not maybe:
+                row.update(status="executing", error=None, payload=json.loads(payload), recent=True)
+                self._got = (rid,)
+            else:
+                self._got = None
+        elif sql.startswith("SELECT status"):
+            row = self.rows.get(self.keys.get(params[0]))
+            self._got = (row["status"],) if row else None
         else:
             if params[0] not in self.ALLOWED:
                 raise RuntimeError(f"violates check constraint: {params[0]}")
-            self.rows[params[2]].update(status=params[0], error=params[1])
+            self.rows[params[2]].update(status=params[0], error=params[1], recent=True)
 
     def fetchone(self):
-        return (self.last,)
+        return self._got
 
 
-NOW = datetime(2026, 12, 14, 9, 0, tzinfo=EASTERN)
+NOW = et(2026, 12, 14, 9)
 
 
-def make(house, *, entities=(CAL, WORK), owner=OWNER, box=None, client=None, ws=None):
+def make(house, *, entities=(CAL, WORK), owner=OWNER, box=None, client=None, ws=None, unsure_voice=False):
     client = client or httpx.Client(transport=httpx.MockTransport(house.handle))
     return build_calendar_edit_tool(base_url="http://ha.test", token="t", entities=entities, owner_person_id=owner,
-                                    client=client, conn_factory=box, ws_call=ws or house.ws, now_fn=lambda: NOW)
+                                    unsure_voice=unsure_voice, client=client, conn_factory=box,
+                                    ws_call=ws or house.ws, now_fn=lambda: NOW)
 
 
 @pytest.fixture
 def house():
     return House()
+
+
+def instants(body):
+    return datetime.fromisoformat(body["start_date_time"]), datetime.fromisoformat(body["end_date_time"])
 
 
 # --- add -------------------------------------------------------------------------------------------------------
@@ -167,16 +216,33 @@ def test_a_timed_add_sends_home_assistant_exactly_this_and_reads_it_back(house):
                             "location": "Main St office", "description": "bring the card"}]
     assert out.startswith("Done: on the personal test calendar now: Dentist, Sun Dec 20, 2026, 3:00 PM to 4:00 PM Eastern")
     assert "at Main St office" in out and "Read back from the calendar." in out
-    assert ("POST", "/api/services/calendar/create_event") in house.calls
     assert house.calls[-1][1] == f"/api/calendars/{CAL}"             # the read-back came after the write
 
 
-def test_an_end_given_as_a_time_and_a_named_calendar(house):
-    out = make(house).invoke({"action": "add", "title": "Standup", "start": "2026-12-21T09:30", "end": "09:45",
+def test_an_end_given_as_a_short_time_a_one_digit_hour_and_a_named_calendar(house):
+    out = make(house).invoke({"action": "add", "title": "Standup", "start": "2026-12-21 9:30", "end": "9:45",
                               "calendar": "work test"}, config=HIM)
-    assert house.posts[0]["entity_id"] == WORK and house.posts[0]["end_date_time"] == "2026-12-21T09:45:00-05:00"
+    assert house.posts[0]["entity_id"] == WORK
+    assert (house.posts[0]["start_date_time"], house.posts[0]["end_date_time"]) == (
+        "2026-12-21T09:30:00-05:00", "2026-12-21T09:45:00-05:00")
     assert "location" not in house.posts[0] and "description" not in house.posts[0]
     assert out.startswith("Done: on the work test calendar now: Standup")
+
+
+def test_a_short_end_at_or_before_the_start_is_the_next_day(house):
+    out = make(house).invoke({"action": "add", "title": "Late shift", "start": "2026-12-20 23:00", "end": "01:00"},
+                             config=HIM)
+    s, e = instants(house.posts[0])
+    assert e - s == timedelta(hours=2) and house.posts[0]["end_date_time"] == "2026-12-21T01:00:00-05:00"
+    assert out.startswith("Done:")
+
+
+def test_a_short_end_takes_the_starts_own_day_in_eastern(house):
+    # 22:00 Pacific on the 20th is 01:00 Eastern on the 21st: "23:00" is 23:00 Eastern on the 21st
+    make(house).invoke({"action": "add", "title": "Call", "start": "2026-12-20T22:00:00-08:00", "end": "23:00"},
+                       config=HIM)
+    s, e = instants(house.posts[0])
+    assert s == et(2026, 12, 21, 1) and e == et(2026, 12, 21, 23)
 
 
 def test_an_all_day_add_for_one_day_and_for_several(house):
@@ -189,20 +255,47 @@ def test_an_all_day_add_for_one_day_and_for_several(house):
     assert "Sat Dec 26, 2026 through Mon Dec 28, 2026, all day" in trip
 
 
-def test_a_time_with_an_offset_is_taken_as_given_and_said_in_eastern(house):
+def test_a_compact_date_is_never_read_as_a_midnight_event(house):
+    out = make(house).invoke({"action": "add", "title": "X", "start": "20261220"}, config=HIM)
+    assert out.startswith("Not done: I could not read '20261220'") and house.posts == []
+
+
+def test_a_time_with_an_offset_is_the_instant_given_and_said_in_eastern(house):
     out = make(house).invoke({"action": "add", "title": "Call", "start": "2026-12-20T12:00:00-08:00"}, config=HIM)
-    assert house.posts[0]["start_date_time"] == "2026-12-20T12:00:00-08:00"
+    s, e = instants(house.posts[0])
+    assert s == datetime(2026, 12, 20, 20, tzinfo=UTC) and e - s == timedelta(hours=1)
     assert "3:00 PM to 4:00 PM Eastern" in out
 
 
-def test_an_event_across_the_clock_change_goes_in_one_offset(house):
-    # 2026-11-01 02:00 Eastern the clocks go back: start is -04:00, end would be -05:00
-    make(house).invoke({"action": "add", "title": "Night shift", "start": "2026-11-01 00:30",
-                        "end": "2026-11-01 03:00"}, config=HIM)
-    body = house.posts[0]
-    s, e = datetime.fromisoformat(body["start_date_time"]), datetime.fromisoformat(body["end_date_time"])
+def test_an_event_across_the_autumn_change_goes_in_one_offset(house):
+    out = make(house).invoke({"action": "add", "title": "Night shift", "start": "2026-11-01 00:30",
+                              "end": "2026-11-01 03:00"}, config=HIM)
+    s, e = instants(house.posts[0])
     assert s.utcoffset() == e.utcoffset() == timedelta(hours=-4)
     assert e - s == timedelta(hours=3, minutes=30)                      # the same instants, one offset
+    assert out.startswith("Done:")
+
+
+def test_the_default_hour_is_a_real_hour_across_the_autumn_change(house):
+    make(house).invoke({"action": "add", "title": "Late", "start": "2026-11-01 01:30"}, config=HIM)
+    s, e = instants(house.posts[0])
+    assert e - s == timedelta(hours=1) and s.utcoffset() == timedelta(hours=-4)
+
+
+def test_the_spring_forward_hour_is_refused_plainly(house):
+    t = make(house)
+    for args in ({"action": "add", "title": "X", "start": "2026-03-08 02:30", "end": "2026-03-08 03:00"},
+                 {"action": "add", "title": "X", "start": "2026-03-08 01:30", "end": "2026-03-08 02:45"}):
+        out = t.invoke(args, config=HIM)
+        assert "doesn't exist that night: the clocks jump from 2 to 3" in out and out.startswith("Not done:"), out
+    assert house.posts == []
+
+
+def test_three_in_the_morning_on_the_spring_night_reads_back(house):
+    out = make(house).invoke({"action": "add", "title": "Early", "start": "2026-03-08 03:00", "end": "03:30"},
+                             config=HIM)
+    assert house.posts[0]["start_date_time"] == "2026-03-08T03:00:00-04:00"
+    assert out.startswith("Done:") and "3:00 AM to 3:30 AM Eastern" in out
 
 
 def test_what_she_cannot_read_as_a_time_is_never_sent(house):
@@ -211,7 +304,8 @@ def test_what_she_cannot_read_as_a_time_is_never_sent(house):
                  {"action": "add", "title": "X"},
                  {"action": "add", "start": "2026-12-20 10:00"},
                  {"action": "add", "title": "X", "start": "2026-12-20 10:00", "end": "2026-12-20 09:00"},
-                 {"action": "add", "title": "X", "start": "2026-12-20 10:00", "end": "2026-12-21"}):
+                 {"action": "add", "title": "X", "start": "2026-12-20 10:00", "end": "2026-12-21"},
+                 {"action": "add", "title": "X", "start": "2026-12-20 10:00", "end": "25:00"}):
         assert t.invoke(args, config=HIM).startswith("Not done:"), args
     assert house.posts == []
 
@@ -223,13 +317,34 @@ def test_the_same_event_twice_is_not_added_twice(house):
     assert again.startswith("Already on the personal test calendar") and len(house.posts) == 1
 
 
+def test_if_the_calendar_cannot_be_read_first_nothing_is_added(house):
+    from aerys_v2.service import _one_loop_outcome
+    from aerys_v2.turns import classify_tool_result
+
+    def handle(request):
+        return httpx.Response(500) if request.url.path.startswith("/api/calendars/") else house.handle(request)
+    out = make(house, client=httpx.Client(transport=httpx.MockTransport(handle))).invoke(
+        {"action": "add", "title": "X", "start": "2026-12-20 10:00"}, config=HIM)
+    assert out == "Not done: I couldn't read the calendar to check it isn't already there. Nothing was added."
+    assert house.posts == []
+    assert classify_tool_result(out, None) == "calendar_read_failed" and _one_loop_outcome(out) == "failed"
+
+
 def test_accepted_but_not_on_the_calendar_is_never_said_as_done():
     from aerys_v2.service import _one_loop_done_kinds
 
     house = House(keep_created=False)
     out = make(house).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
-    assert out.startswith("Accepted, not seen yet:") and "isn't showing yet" in out and "don't add it again" in out
+    assert out.startswith("Accepted, not seen yet:") and "isn't showing the event yet" in out
+    assert "don't add it again" in out
     assert _one_loop_done_kinds("calendar_edit", {"action": "add"}, out) == frozenset()
+
+
+def test_an_add_whose_place_did_not_land_is_not_done(house):
+    house.drop_on_create = ("location",)
+    out = make(house).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00",
+                              "where": "Main St office"}, config=HIM)
+    assert out.startswith("Accepted, not seen yet:") and "isn't showing the place yet" in out
 
 
 def test_a_calendar_that_takes_no_new_events_says_so_and_nothing_is_sent():
@@ -238,9 +353,9 @@ def test_a_calendar_that_takes_no_new_events_says_so_and_nothing_is_sent():
     assert out.startswith("Not done:") and "doesn't take new events" in out and house.posts == []
 
 
-def test_home_assistants_own_refusal_comes_back_as_it_is():
-    house = House()
-    house.features = {CAL: 1, WORK: 1}
+def test_home_assistants_own_refusal_comes_back_and_counts_as_a_failure(house):
+    from aerys_v2.service import _one_loop_outcome
+    from aerys_v2.turns import classify_tool_result
 
     def handle(request):
         if request.url.path.startswith("/api/states/"):
@@ -250,7 +365,8 @@ def test_home_assistants_own_refusal_comes_back_as_it_is():
         return house.handle(request)
     out = make(house, client=httpx.Client(transport=httpx.MockTransport(handle))).invoke(
         {"action": "add", "title": "X", "start": "2026-12-20"}, config=HIM)
-    assert out.startswith("Not done: Home Assistant refused the event (400)") and "does not support" in out
+    assert out.startswith("Not done: adding the event failed — Home Assistant said (400)") and "does not support" in out
+    assert classify_tool_result(out, None) == "ha_write_failed" and _one_loop_outcome(out) == "failed"
 
 
 # --- no remove -------------------------------------------------------------------------------------------------
@@ -258,7 +374,7 @@ def test_home_assistants_own_refusal_comes_back_as_it_is():
 
 @pytest.mark.parametrize("action", ["delete", "remove", "cancel", "clear", "remove_event"])
 def test_there_is_no_remove_and_nothing_reaches_home_assistant(house, action):
-    house.add(CAL, "Dentist", datetime(2026, 12, 20, 15, tzinfo=EASTERN), datetime(2026, 12, 20, 16, tzinfo=EASTERN))
+    house.add(CAL, "Dentist", et(2026, 12, 20, 15), et(2026, 12, 20, 16))
     out = make(house).invoke({"action": action, "event": "Dentist"}, config=HIM)
     assert out.startswith("Not done: I don't take events off his calendar") and "his to do" in out
     assert house.calls == [] and house.ws_sent == [] and len(house.events[CAL]) == 1
@@ -283,13 +399,37 @@ def test_the_write_list_is_only_calendars_she_already_reads():
 # --- who ---------------------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("identity", [
-    {"user_id": SAM, "display_name": "Sam"},                           # someone in the household
-    {"user_id": "voice-household"},                                    # a voice nobody placed
+ADD = {"action": "add", "title": "X", "start": "2026-12-20"}
+
+
+@pytest.mark.parametrize("config", [
+    cfg({"user_id": SAM, "display_name": "Sam"}),                      # someone in the household
+    cfg({"user_id": "voice-household"}),                               # a voice nobody placed
+    cfg({}),                                                           # no identity at all
+    cfg({"user_id": "", "display_name": "?"}),                         # an identity with no id
+    {},                                                                # no configurable
 ])
-def test_only_he_writes_on_his_calendar(house, identity):
-    out = make(house).invoke({"action": "add", "title": "X", "start": "2026-12-20"}, config=cfg(identity))
+def test_only_he_writes_on_his_calendar_and_a_caller_with_no_id_is_not_him(house, config):
+    out = make(house).invoke(ADD, config=config)
     assert out.startswith("Not done: only Chris can") and house.calls == []
+
+
+def test_with_no_owner_set_up_nobody_writes(house):
+    for owner in ("", None):
+        out = make(house, owner=owner).invoke(ADD, config=HIM)
+        assert out.startswith("Not done: only Chris can write on his calendar, and no owner is set up")
+    assert house.calls == []
+
+
+def test_an_unsure_voice_must_lean_him_when_someone_else_could_be_speaking(house):
+    assumed = {"user_id": OWNER, "voice": True, "voice_owner_assumed": True}
+    leaning = {**assumed, "speaker": {"leans_owner": True}}
+    out = make(house, unsure_voice=True).invoke(ADD, config=cfg(assumed))
+    assert out.startswith("Not done: I'm not sure it's him") and house.calls == []
+    assert make(house, unsure_voice=True).invoke(ADD, config=cfg(leaning)).startswith("Done:")
+    # with nobody else configured, an unsure clip is his, as everywhere else
+    assert make(house, unsure_voice=False).invoke(
+        {"action": "add", "title": "Y", "start": "2026-12-21"}, config=cfg(assumed)).startswith("Done:")
 
 
 def _unattended_configs():
@@ -302,19 +442,20 @@ def _unattended_configs():
             cfg(return_identity(OWNER))]
 
 
-def test_a_run_he_isnt_in_does_not_write(house):
-    from aerys_v2.wakeups import fenced
+def test_a_run_he_isnt_in_does_not_write_and_both_fences_hold_it(house):
+    from aerys_v2.wakeups import RETURN_FENCE, WAKE_FENCE, _fenced_by
 
     for config in _unattended_configs():
-        for args in ({"action": "add", "title": "X", "start": "2026-12-20"},
-                     {"action": "change", "event": "X", "start": "2026-12-21"}):
+        for args in (ADD, {"action": "change", "event": "X", "start": "2026-12-21"}):
             out = make(house).invoke(args, config=config)
             assert out.startswith("Not done: I don't write on his calendar from a run he isn't in"), (config, out)
     assert house.calls == [] and house.posts == [] and house.ws_sent == []
-    assert fenced("calendar_edit", {"action": "add"}) and fenced("calendar_edit", {"action": "change"})
+    for fence in (WAKE_FENCE, RETURN_FENCE):
+        for act in ("add", "change"):
+            assert _fenced_by(fence, "calendar_edit", {"action": act})
 
 
-# --- the outbox and the uncertain outcome ---------------------------------------------------------------------------
+# --- the outbox, the same write twice, and the uncertain outcome -----------------------------------------------------
 
 
 def test_every_write_is_written_down_first_and_closed_with_a_status_the_table_takes(house):
@@ -331,6 +472,22 @@ def test_every_write_is_written_down_first_and_closed_with_a_status_the_table_ta
     assert box.rows[2]["payload"]["uid"] == "uid-1"
 
 
+def test_the_key_is_what_is_written_so_the_same_write_meets_itself(house):
+    box = Outbox()
+    t = make(house, box=box)
+    t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    key = box.rows[1]["key"]
+    # the same add, a second tool and a different spelling: the same key, waiting while the first is in flight
+    box.rows[1]["status"] = "executing"
+    house.events[CAL].clear()
+    out = make(house, box=box).invoke({"action": "add", "title": " dentist ", "start": "2026-12-20T15:00:00-05:00"},
+                                      config=HIM)
+    assert out == "Not done: this same event is already being added right now. Nothing was sent again."
+    assert len(house.posts) == 1 and len(box.rows) == 1 and box.rows[1]["key"] == key
+    t.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 16:00"}, config=HIM)
+    assert len(box.rows) == 2 and box.rows[2]["key"] != key                   # another time: another key
+
+
 def _failing(house, error):
     def handle(request):
         if request.url.path == "/api/services/calendar/create_event":
@@ -345,14 +502,23 @@ def test_a_timeout_after_the_add_was_sent_is_may_have_gone_and_it_is_sent_once(h
     from aerys_v2.turns import classify_tool_result
 
     box = Outbox()
-    out = make(house, box=box, client=_failing(house, httpx.ReadTimeout)).invoke(
-        {"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    slow = make(house, box=box, client=_failing(house, httpx.ReadTimeout))
+    out = slow.invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
     assert out.startswith("MAY HAVE GONE: the connection to Home Assistant broke (ReadTimeout)")
     assert "may or may not be on the personal test calendar" in out
     assert len(house.posts) == 1                                         # never retried: she has no remove
     assert _one_loop_outcome(out) == "uncertain"
     assert classify_tool_result(out, None) == "connection_broke_mid_send"
     assert box.rows[1]["status"] == "failed" and box.rows[1]["error"].startswith("sent, no answer")
+    # asked again a moment later: the table holds it
+    again = make(house, box=box).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert again.startswith("Not done: this same event was added a few minutes ago with no answer")
+    assert len(house.posts) == 1
+    # later, with the calendar still not showing it, it may go again (the same row)
+    box.rows[1]["recent"] = False
+    later = make(house, box=box).invoke({"action": "add", "title": "Dentist", "start": "2026-12-20 15:00"}, config=HIM)
+    assert later.startswith("Done:") and len(house.posts) == 2 and len(box.rows) == 1
+    assert box.rows[1]["status"] == "succeeded"
 
 
 def test_a_failure_to_connect_is_not_done_and_counts_as_a_failure(house):
@@ -370,8 +536,7 @@ def test_a_failure_to_connect_is_not_done_and_counts_as_a_failure(house):
 
 
 def _dentist(house, **extra):
-    return house.add(CAL, "Dentist", datetime(2026, 12, 20, 15, tzinfo=EASTERN),
-                     datetime(2026, 12, 20, 16, 30, tzinfo=EASTERN), **extra)
+    return house.add(CAL, "Dentist", et(2026, 12, 20, 15), et(2026, 12, 20, 16, 30), **extra)
 
 
 def test_a_change_sends_the_whole_event_carrying_over_what_isnt_changed(house):
@@ -382,29 +547,85 @@ def test_a_change_sends_the_whole_event_carrying_over_what_isnt_changed(house):
                               "event": {"summary": "Dentist", "dtstart": "2026-12-22T10:00:00-05:00",
                                         "dtend": "2026-12-22T11:30:00-05:00",          # its length is kept
                                         "location": "Main St office", "description": "bring the card"}}]
-    assert out.startswith("Done: changed on the personal test calendar: Dentist, Sun Dec 20, 2026, 3:00 PM to 4:30 PM "
-                          "Eastern is now Dentist, Tue Dec 22, 2026, 10:00 AM to 11:30 AM Eastern.")
-    assert house.posts == []                                            # a change is never a second event
+    assert out == ("Done: changed on the personal test calendar: Dentist, Sun Dec 20, 2026, 3:00 PM to 4:30 PM "
+                   "Eastern is now Dentist, Tue Dec 22, 2026, 10:00 AM to 11:30 AM Eastern. Read back from the calendar.")
+    assert house.posts == [] and house.events[CAL][0]["location"] == "Main St office"
 
 
 def test_a_new_title_alone_keeps_the_time(house):
     _dentist(house)
     out = make(house).invoke({"action": "change", "event": "Dentist", "title": "Dentist (cleaning)"}, config=HIM)
-    sent = house.ws_sent[0]["event"]
-    assert sent == {"summary": "Dentist (cleaning)", "dtstart": "2026-12-20T15:00:00-05:00",
-                    "dtend": "2026-12-20T16:30:00-05:00"}
+    assert house.ws_sent[0]["event"] == {"summary": "Dentist (cleaning)", "dtstart": "2026-12-20T15:00:00-05:00",
+                                         "dtend": "2026-12-20T16:30:00-05:00"}
     assert out.startswith("Done:") and "is now Dentist (cleaning)" in out
 
 
-def test_a_calendar_that_cannot_change_events_says_so_and_sends_nothing():
-    house = House(features={CAL: GOOGLE_LIKE})
+def test_a_change_that_only_moves_the_end(house):
     _dentist(house)
-    out = make(house).invoke({"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
-    assert out.startswith("Not done: Home Assistant can't change events on the personal test calendar")
-    assert house.ws_sent == []
+    out = make(house).invoke({"action": "change", "event": "Dentist", "end": "17:00"}, config=HIM)
+    assert house.ws_sent[0]["event"]["dtend"] == "2026-12-20T17:00:00-05:00"
+    assert house.ws_sent[0]["event"]["dtstart"] == "2026-12-20T15:00:00-05:00"
+    assert out.startswith("Done:") and "3:00 PM to 5:00 PM Eastern" in out
 
 
-def test_home_assistants_refusal_of_a_change_comes_back_when_the_features_could_not_be_read():
+def test_a_change_the_calendar_doesnt_show_is_never_done(house):
+    from aerys_v2.service import _one_loop_done_kinds
+
+    _dentist(house)
+    house.apply_updates = False                       # accepted, and the calendar still shows the old event
+    for args, what in (({"action": "change", "event": "Dentist", "end": "17:00"}, "the end"),
+                       ({"action": "change", "event": "Dentist", "title": "Checkup"}, "the title"),
+                       ({"action": "change", "event": "Dentist", "notes": "fasting"}, "the notes")):
+        out = make(house).invoke(args, config=HIM)
+        assert out.startswith("Accepted, not seen yet:") and f"doesn't show {what} yet" in out, out
+        assert _one_loop_done_kinds("calendar_edit", args, out) == frozenset()
+    house.apply_updates = True
+    house.drop_on_update = ("location",)              # applied, but the place didn't survive
+    out = make(house).invoke({"action": "change", "event": "Dentist", "where": "Elm St"}, config=HIM)
+    assert out.startswith("Accepted, not seen yet:") and "doesn't show the place yet" in out
+
+
+def test_a_moved_event_keeps_its_real_length_across_the_spring_change(house):
+    house.add(CAL, "Overnight", et(2026, 3, 7, 1, 30), et(2026, 3, 7, 3, 30))            # two hours
+    out = make(house).invoke({"action": "change", "event": "Overnight", "day": "2026-03-07",
+                              "start": "2026-03-08 01:30"}, config=HIM)
+    sent = house.ws_sent[0]["event"]
+    s, e = datetime.fromisoformat(sent["dtstart"]), datetime.fromisoformat(sent["dtend"])
+    assert e - s == timedelta(hours=2) and s.utcoffset() == e.utcoffset()
+    assert out.startswith("Done:") and "1:30 AM to 4:30 AM Eastern" in out
+
+
+def test_an_event_that_spans_the_autumn_change_keeps_its_real_length_when_moved(house):
+    # 00:30 to 03:00 on 2026-11-01 is three and a half real hours (the 1 o'clock hour happens twice)
+    house.add(CAL, "Night shift", et(2026, 11, 1, 0, 30), et(2026, 11, 1, 3))
+    out = make(house).invoke({"action": "change", "event": "Night shift", "day": "2026-11-01",
+                              "start": "2026-11-08 00:30"}, config=HIM)
+    sent = house.ws_sent[0]["event"]
+    s, e = datetime.fromisoformat(sent["dtstart"]), datetime.fromisoformat(sent["dtend"])
+    assert e - s == timedelta(hours=3, minutes=30)
+    assert out.startswith("Done:") and "12:30 AM to 4:00 AM Eastern" in out
+
+
+def test_a_change_into_the_spring_forward_hour_is_refused(house):
+    house.add(CAL, "Overnight", et(2026, 3, 7, 1, 30), et(2026, 3, 7, 3, 30))
+    out = make(house).invoke({"action": "change", "event": "Overnight", "day": "2026-03-07",
+                              "start": "2026-03-08 02:15"}, config=HIM)
+    assert "doesn't exist that night: the clocks jump from 2 to 3" in out and house.ws_sent == []
+
+
+def test_a_calendar_that_cannot_change_events_says_only_what_its_features_show():
+    for feats, takes in ((GOOGLE_LIKE, True), (0, False)):
+        house = House(features={CAL: feats})
+        _dentist(house)
+        out = make(house, entities=(CAL,)).invoke(
+            {"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
+        assert out.startswith("Not done: Home Assistant can't change events on the personal test calendar")
+        assert ("takes new events" in out) is takes and house.ws_sent == []
+
+
+def test_home_assistants_refusal_of_a_change_comes_back_as_a_failure():
+    from aerys_v2.turns import classify_tool_result
+
     house = House(features={CAL: GOOGLE_LIKE})
     _dentist(house)
 
@@ -412,25 +633,70 @@ def test_home_assistants_refusal_of_a_change_comes_back_when_the_features_could_
         return httpx.Response(500) if request.url.path.startswith("/api/states/") else house.handle(request)
     out = make(house, client=httpx.Client(transport=httpx.MockTransport(handle))).invoke(
         {"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
-    assert out == "Not done: Home Assistant refused the change: Calendar does not support event update. Nothing was changed."
+    assert out == ("Not done: the change failed — Home Assistant said: Calendar does not support event update. "
+                   "Nothing was changed.")
+    assert classify_tool_result(out, None) == "ha_write_failed"
 
 
-def test_a_change_never_guesses_between_two_and_says_what_is_there(house):
+def test_two_of_one_title_are_never_guessed_between(house):
     _dentist(house)
-    house.add(CAL, "Dentist", datetime(2026, 12, 27, 15, tzinfo=EASTERN), datetime(2026, 12, 27, 16, tzinfo=EASTERN))
-    house.add(CAL, "Haircut", datetime(2026, 12, 21, 9, tzinfo=EASTERN), datetime(2026, 12, 21, 10, tzinfo=EASTERN))
+    house.add(CAL, "Dentist", et(2026, 12, 27, 15), et(2026, 12, 27, 16))
+    house.add(CAL, "Haircut", et(2026, 12, 21, 9), et(2026, 12, 21, 10))
     t = make(house)
     two = t.invoke({"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
-    assert two.startswith("Not done: 2 events are called 'Dentist' in the next 31 days") and house.ws_sent == []
-    picked = t.invoke({"action": "change", "event": "Dentist", "day": "2026-12-27", "start": "2026-12-28 10:00"}, config=HIM)
+    assert two.startswith("Not done: 2 events are called 'Dentist' in the next 31 days") and "Say which day" in two
+    picked = t.invoke({"action": "change", "event": "Dentist", "day": "2026-12-27", "start": "2026-12-28 10:00"},
+                      config=HIM)
     assert picked.startswith("Done:") and house.ws_sent[0]["uid"] == "uid-2"
     none = t.invoke({"action": "change", "event": "Dentistry", "start": "2026-12-22 10:00"}, config=HIM)
     assert none.startswith("Not found: nothing called 'Dentistry'") and "Haircut" in none and len(house.ws_sent) == 1
 
 
+def test_two_on_the_named_day_ask_for_the_start_time_not_the_day(house):
+    _dentist(house)
+    house.add(CAL, "Dentist", et(2026, 12, 20, 17), et(2026, 12, 20, 18))
+    t = make(house)
+    out = t.invoke({"action": "change", "event": "Dentist", "day": "2026-12-20", "start": "2026-12-22 10:00"},
+                   config=HIM)
+    assert "Say which by the time it starts now (event_start)" in out and "Say which day" not in out
+    out = t.invoke({"action": "change", "event": "Dentist", "day": "2026-12-20", "event_start": "17:00",
+                    "start": "2026-12-22 10:00"}, config=HIM)
+    assert out.startswith("Done:") and house.ws_sent[0]["uid"] == "uid-2"
+
+
+def test_an_event_from_the_night_before_is_not_on_the_day(house):
+    house.add(CAL, "Party", et(2026, 12, 19, 22), et(2026, 12, 20, 2))
+    out = make(house).invoke({"action": "change", "event": "Party", "day": "2026-12-20", "title": "Big party"},
+                             config=HIM)
+    assert out.startswith("Not found: nothing called 'Party' starts") and house.ws_sent == []
+
+
+def test_a_day_given_with_an_offset_is_its_day_in_eastern(house):
+    house.add(CAL, "Call", et(2026, 12, 21, 9), et(2026, 12, 21, 10))
+    # 23:00 Pacific on the 20th is the 21st in Eastern
+    out = make(house).invoke({"action": "change", "event": "Call", "day": "2026-12-20T23:00:00-08:00",
+                              "title": "Call back"}, config=HIM)
+    assert out.startswith("Done:") and house.ws_sent[0]["uid"] == "uid-1"
+
+
+def test_with_two_writable_calendars_a_change_looks_on_both_and_never_picks(house):
+    _dentist(house)
+    house.add(WORK, "Dentist", et(2026, 12, 22, 15), et(2026, 12, 22, 16))
+    t = make(house)
+    out = t.invoke({"action": "change", "event": "Dentist", "title": "Checkup"}, config=HIM)
+    assert out.startswith("Not done: 'Dentist' is on more than one of his calendars") and "work test" in out
+    assert house.ws_sent == []
+    out = t.invoke({"action": "change", "event": "Dentist", "title": "Checkup", "calendar": "work test"}, config=HIM)
+    assert out.startswith("Done: changed on the work test calendar") and house.ws_sent[0]["entity_id"] == WORK
+    # only on the second calendar: found there with no calendar named
+    house.add(WORK, "Standup", et(2026, 12, 23, 9), et(2026, 12, 23, 9, 15))
+    out = t.invoke({"action": "change", "event": "Standup", "end": "9:30"}, config=HIM)
+    assert out.startswith("Done: changed on the work test calendar")
+
+
 def test_a_weekly_series_is_said_to_repeat_not_asked_which_day(house):
     for week in range(3):
-        d = datetime(2026, 12, 15, 18, tzinfo=EASTERN) + timedelta(weeks=week)
+        d = et(2026, 12, 15, 18) + timedelta(weeks=week)
         house.add(CAL, "Choir", d, d + timedelta(hours=1), uid="series-1", recurrence_id=d.strftime("%Y%m%dT%H%M%S"))
     out = make(house).invoke({"action": "change", "event": "Choir", "start": "2026-12-23 19:00"}, config=HIM)
     assert out.startswith("Not done: 'Choir' repeats") and house.ws_sent == []
@@ -438,8 +704,7 @@ def test_a_weekly_series_is_said_to_repeat_not_asked_which_day(house):
 
 def test_a_repeating_event_is_not_changed_from_here(house):
     _dentist(house, rrule="FREQ=WEEKLY")
-    house.add(CAL, "Yoga", datetime(2026, 12, 21, 7, tzinfo=EASTERN), datetime(2026, 12, 21, 8, tzinfo=EASTERN),
-              recurrence_id="20261221T070000")
+    house.add(CAL, "Yoga", et(2026, 12, 21, 7), et(2026, 12, 21, 8), recurrence_id="20261221T070000")
     t = make(house)
     for name in ("Dentist", "Yoga"):
         out = t.invoke({"action": "change", "event": name, "start": "2026-12-23 10:00"}, config=HIM)
@@ -462,7 +727,8 @@ def test_a_change_that_may_have_gone_and_one_that_never_left(house):
     box = Outbox()
 
     def timed_out(payload):
-        house.ws_sent.append(payload)
+        if payload["type"] == "calendar/event/update":
+            house.ws_sent.append(payload)
         raise TimeoutError("no answer")
 
     def never(payload):
@@ -473,7 +739,7 @@ def test_a_change_that_may_have_gone_and_one_that_never_left(house):
     assert out.startswith("MAY HAVE GONE: the connection") and "may or may not have moved" in out
     assert _one_loop_outcome(out) == "uncertain" and len(house.ws_sent) == 1
     out = make(house, box=box, ws=never).invoke(
-        {"action": "change", "event": "Dentist", "start": "2026-12-22 10:00"}, config=HIM)
+        {"action": "change", "event": "Dentist", "start": "2026-12-23 10:00"}, config=HIM)
     assert out.startswith("Not done: Home Assistant is unreachable right now (NotSent)")
     assert [r["status"] for r in box.rows.values()] == ["failed", "failed"]
 
@@ -485,11 +751,27 @@ def test_an_all_day_event_moved_to_another_day(house):
     assert out.startswith("Done:") and "Sat Jan 2, 2027 through Mon Jan 4, 2027, all day" in out
 
 
+@pytest.mark.parametrize("platform,warned", [("local_calendar", False), ("caldav", True), (None, True)])
+def test_a_change_on_a_calendar_from_an_outside_account_says_what_may_not_survive(house, platform, warned):
+    _dentist(house)
+    house.platform[CAL] = platform
+    out = make(house).invoke({"action": "change", "event": "Dentist", "title": "Checkup"}, config=HIM)
+    assert out.startswith("Done:") and ("like guests or reminders, may not have survived" in out) is warned
+
+
 def test_parse_when_reads_a_day_a_time_and_nothing_else():
+    from aerys_v2.tools.calendar_edit import NoSuchTime
+
     assert parse_when("2026-12-20") == (None, date(2026, 12, 20))
     dt, d = parse_when("2026-12-20 15:00")
-    assert d is None and dt.tzinfo is EASTERN and dt.hour == 15
+    assert d is None and dt.tzinfo is UTC and dt.astimezone(EASTERN).hour == 15
+    assert parse_when("2026-12-20T9:05")[0].astimezone(EASTERN).hour == 9
     assert parse_when("tomorrow") == (None, None) and parse_when("") == (None, None)
+    assert parse_when("20261220") == (None, None) and parse_when("2026-12-20T15") == (None, None)
+    with pytest.raises(NoSuchTime):
+        parse_when("2026-03-08 02:30")
+    # the autumn hour that happens twice is the first of the two
+    assert parse_when("2026-11-01 01:30")[0] == datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
 
 
 # --- the tool as she is handed it -------------------------------------------------------------------------------------
@@ -497,11 +779,12 @@ def test_parse_when_reads_a_day_a_time_and_nothing_else():
 
 def test_her_arguments_are_hers_and_none_is_reserved(house):
     t = make(house)
-    props = set(t.args)
-    assert props == {"action", "title", "start", "end", "calendar", "where", "notes", "event", "day"}
+    assert set(t.args) == {"action", "title", "start", "end", "calendar", "where", "notes", "event", "day",
+                           "event_start"}
     assert "config" not in t.tool_call_schema.model_json_schema().get("properties", {})
-    desc = t.description
-    assert "There is no remove" in desc and "IMMEDIATELY" not in desc and "NEVER" not in desc
+    desc = " ".join(t.description.split())
+    assert "There is no remove" in desc and "like guests or reminders, may not survive" in desc
+    assert "IMMEDIATELY" not in desc and "NEVER" not in desc
 
 
 def test_the_factory_arms_it_only_with_a_write_list_and_only_on_his_side():
@@ -509,11 +792,11 @@ def test_the_factory_arms_it_only_with_a_write_list_and_only_on_his_side():
     from aerys_v2.owner_only import OWNER_ONLY, REFUSAL, refusal_for
     from test_tiering import settings_with
 
-    read_only = settings_with(ha_token="ha-token", ha_calendar_entities="calendar.personal_test,calendar.holidays")
-    names = {t.name for t in _action_tools_armed(read_only)}
+    base = dict(ha_token="ha-token", owner_person_id=OWNER,
+                ha_calendar_entities="calendar.personal_test,calendar.holidays")
+    names = {t.name for t in _action_tools_armed(settings_with(**base))}
     assert "calendar_events" in names and "calendar_edit" not in names
-    armed = settings_with(ha_token="ha-token", ha_calendar_entities="calendar.personal_test,calendar.holidays",
-                          ha_calendar_write_entities="calendar.personal_test,calendar.not_read")
+    armed = settings_with(**base, ha_calendar_write_entities="calendar.personal_test,calendar.not_read")
     tools = {t.name: t for t in _action_tools_armed(armed)}
     assert "calendar_edit" in tools and "calendar_events" in tools
     assert "calendar_edit" not in {t.name for t in _action_tools_armed(armed, guest=True)}
@@ -524,6 +807,18 @@ def test_the_factory_arms_it_only_with_a_write_list_and_only_on_his_side():
     out = tools["calendar_edit"].invoke({"action": "add", "title": "X", "start": "2026-12-20",
                                          "calendar": "calendar.not_read"}, config=HIM)
     assert out.startswith("Not done: I can write only to his personal test calendar.")
+
+
+def test_the_factory_hands_the_tool_the_unsure_voice_rule_when_someone_else_is_configured():
+    from aerys_v2.factory import _action_tools_armed, second_person
+    from test_tiering import settings_with
+
+    base = dict(ha_token="ha-token", owner_person_id=OWNER, ha_calendar_entities=CAL, ha_calendar_write_entities=CAL)
+    alone, shared = settings_with(**base), settings_with(**base, house_control_person_ids=SAM)
+    assert not second_person(alone) and second_person(shared)
+    assumed = cfg({"user_id": OWNER, "voice": True, "voice_owner_assumed": True})
+    tool = {t.name: t for t in _action_tools_armed(shared)}["calendar_edit"]
+    assert tool.invoke(ADD, config=assumed).startswith("Not done: I'm not sure it's him")
 
 
 def test_the_checks_that_read_her_turn_know_what_each_call_did():
