@@ -14,7 +14,8 @@ So the tool reads exactly the entities named in HA_CALENDAR_ENTITIES and
 nothing else; adding a calendar is an env edit, not a code change.
 
 Read-only end to end (calendar GETs can't mutate), rides the HOME half of the
-action stack so the existing action allowlist gates who can ask. Transient
+action stack so the existing action allowlist gates who can ask. Adding and
+changing events is calendar_edit (owner only, 12/14); this tool stays a read. Transient
 blips heal with the same single-retry used by home_control reads.
 
 Failure posture: ToolNode contract — honest strings, never raises.

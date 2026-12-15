@@ -2869,6 +2869,17 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     local_zone_fn=current_travel_zone if settings.presence_timezone_entity.strip() else None,
                 )
             )
+            # ADDING AND CHANGING (fence audit item 4, owner 12/14): his own calendars, named apart in
+            # HA_CALENDAR_WRITE_ENTITIES. Owner only (owner_only.OWNER_ONLY): the household reads his
+            # calendar, but what is written here lands on it. Not in HOUSEHOLD_TOOLS. No remove.
+            from aerys_v2.tools.calendar_edit import build_calendar_edit_tool, write_set
+
+            _writable = write_set(settings.ha_calendar_write_entities, calendar_set(settings.ha_calendar_entities))
+            if _writable:
+                tools.append(build_calendar_edit_tool(
+                    base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+                    entities=_writable, owner_person_id=str(settings.owner_person_id or ""),
+                    conn_factory=conn_factory))
 
         if settings.ha_music_config_entry:
             # MUSIC (07-01 Play Music reborn, owner ask post-n8n-retirement):

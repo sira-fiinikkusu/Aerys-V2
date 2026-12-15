@@ -171,7 +171,8 @@ def _armed():
         _env_file=None, anthropic_api_key="sk-test", owner_person_id=OWNER,
         ha_token="tok", ha_base_url="http://ha.test", ha_canary_entities="light.desk,switch.desk_fan",
         embeddings_api_key="emb-test", tavily_api_key="tav-test", firecrawl_api_key="fc-test",
-        ha_calendar_entities="calendar.family", ha_dinner_calendar="calendar.dinner",
+        ha_calendar_entities="calendar.family", ha_calendar_write_entities="calendar.family",
+        ha_dinner_calendar="calendar.dinner",
         ha_alarm_entity="alarm_control_panel.house", ha_sticky_note_entity="input_text.sticky",
         ha_todo_lists="groceries=todo.groceries", presence_geocoded_entity="sensor.phone_geocoded",
         presence_person_entity="person.chris",
@@ -187,7 +188,7 @@ def test_the_household_tool_list_is_exactly_the_house_the_calendars_and_a_guests
     assert mine == {"home_control", "search_entities", "timer", "get_weather", "calendar_events", "dinners",
                     "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "no_action"}
     # what the main graph has and the household tier must not
-    for his_only in ("control_alarm", "where_is_chris_nearby", "sticky_note", "manage_list"):
+    for his_only in ("control_alarm", "where_is_chris_nearby", "sticky_note", "manage_list", "calendar_edit"):
         assert his_only in full and his_only not in mine, his_only
 
 

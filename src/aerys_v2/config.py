@@ -434,6 +434,11 @@ class Settings(BaseSettings):
     # and reading those into replies would leak schedules the owner never
     # asked her to know. e.g. "calendar.personal,calendar.home".
     ha_calendar_entities: str = ""
+    # csv of the calendars calendar_edit may ADD events to and change (fence audit item 4, owner 12/14:
+    # "give her add and change"; removing an event stays his). Only his own calendars, and only ones also
+    # in ha_calendar_entities (any other is left out). Home Assistant can't tell his own calendar from a
+    # shared one he can write to, so the list is named, like the read list. Empty = the tool doesn't exist.
+    ha_calendar_write_entities: str = ""
     # Optional generic `timer.*` helper entity for the timer tool's NO-DEVICE
     # fallback (text/DM/CLI turns carry no originating satellite, so there is no
     # native LED-wheel timer to start). None = no fallback: the tool honestly says
