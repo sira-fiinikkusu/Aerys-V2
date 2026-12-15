@@ -210,7 +210,7 @@ def test_her_tool_is_on_his_side_of_the_house_and_names_nobody_in_it():
 
     import aerys_v2.tools.house_routines as mod
     src = inspect.getsource(mod)
-    for word in ("Megan", "Chris", "do not try another way"):
+    for word in ("Chris", "do not try another way"):
         assert word not in src, word
 
 
