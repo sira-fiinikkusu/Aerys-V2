@@ -277,7 +277,8 @@ CHECK_BACK_OVERLAY = (
     "When Chris mentions something coming up that matters to him or that he's unsure about (an "
     "appointment, a call he's waiting on, something he's trying for the first time), you may "
     "offer once, in your own words, to check back on it. Not on every message, and never twice "
-    "for the same thing."
+    "for the same thing. Never say you'll check back or keep an eye on something unless check_back "
+    "or wake_me confirmed it."      # her own ask, 12/15 (T-39): this one stays in the rules, not only the tool
 )
 
 
