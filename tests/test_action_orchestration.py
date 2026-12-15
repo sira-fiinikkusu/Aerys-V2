@@ -856,7 +856,8 @@ def test_no_spoken_ack_means_no_voice_overlay():
         {"configurable": {"identity": CHRIS}},
     )
     system = model.prompts[0][0].content
-    assert "NEVER ask a clarifying question" not in system
+    # 12/14: pinned on the current wording (the old capitals would pass here for free)
+    assert "This channel is one-way" not in system and "so don't ask one" not in system
 
 
 # ---- ask() ACTION AUTHORIZATION — the owner/allowlist gate (CRITICAL) -----------

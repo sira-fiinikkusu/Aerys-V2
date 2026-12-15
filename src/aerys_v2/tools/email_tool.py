@@ -265,7 +265,7 @@ def build_email_tools(
 
     @tool
     def search_email(query: str, limit: int = SEARCH_LIMIT_DEFAULT) -> str:
-        """Search YOUR OWN Gmail inbox (yours, Aerys's; not Chris's mail) for messages.
+        """Search your own Gmail inbox (yours, Aerys's; not Chris's mail) for messages.
 
         CALL THIS TOOL whenever someone asks about your email — "did you get an
         email from...", "any mail about the invoice?", "find that message from

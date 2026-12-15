@@ -3100,7 +3100,9 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
         elif held is not None:
             # A graph without her searches (a wake turn): told to look something up with nothing to look
             # with, she would either stall or pretend she had. The whole paragraph goes, not just its middle.
-            parts.append(VOLUNTEERED_RECALL_NO_SEARCH)
+            # Prefixed as the chat node does, so "can't look anything up" reads as being about her memory,
+            # not about the web search this graph does hold.
+            parts.append("About your own memory of earlier talks: " + VOLUNTEERED_RECALL_NO_SEARCH)
     else:
         # A guest's tool side holds no memory search, and "can't look anything up" would be untrue of the
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
