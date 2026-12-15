@@ -70,7 +70,10 @@ _OWN_NOTE_CONTEXTS = ("portable gap report", "note to self from unattended run",
 #: Code-owned outside-source names (outside_guard) in plain words.
 _READ_WHAT = {"read_web_page": "a web page", "web_search": "a web search", "read_email": "an email",
               "search_email": "an email", "room": "a group chat", "relay": "a relayed message",
-              "read_file": "a file", "browse": "a web page"}
+              "read_file": "a file", "browse": "a web page",
+              # Round 2 (12/14): her own home jobs' reports, read back or reported back on a job's return.
+              "home_job_return": "her home job's report", "check_async_task": "her home job's report",
+              "list_async_tasks": "her home jobs' reports"}
 #: What each mark means, said once under the lines (only for the marks shown).
 SOURCE_NOTES = {
     "hers": (f"Lines marked {HER_WORDS_LABEL} are what you (Aerys) said at the time, not verified facts and not "

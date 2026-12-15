@@ -254,18 +254,27 @@ def test_the_card_precheck_asks_only_when_the_code_check_refuses():
     assert refusal_for("likes tea", owner_ask=lambda: calls.append(3) or True) is None and calls == [1]
 
 
-def _card_and_tap(identity, fact, said, messages=()):
+def _card_and_tap(identity, fact, said, messages=(), direct=False):
+    """A real remember card and his tap; DIRECT (#324: after only her own reads no card is raised): the real tool
+    runs as her loop runs it instead."""
+    from langchain_core.messages import ToolMessage
     from test_hands_gate import OWNER as GATE_OWNER, Box
     from test_outside_guard import OWNER_THREAD, request
     from aerys_v2.outside_guard import OUTSIDE_ACTION, action_executor, outside_guard
     records = []
-    b = Box(executors={OUTSIDE_ACTION: action_executor([build_remember_tool(
-        lambda r: records.append(r) or "insert", owner_person_id=GATE_OWNER)])})
+    remember = build_remember_tool(lambda r: records.append(r) or "insert", owner_person_id=GATE_OWNER)
+    b = Box(executors={OUTSIDE_ACTION: action_executor([remember])})
     req = request(list(messages), name="remember", args={"fact": fact})
     req.runtime.config["configurable"].update(identity=identity, thread_id=OWNER_THREAD)
+
+    def run(r):
+        if not direct:
+            pytest.fail("direct")
+        return ToolMessage(content=remember.invoke({"fact": fact}, config=r.runtime.config), name="remember",
+                           tool_call_id=r.tool_call["id"])
     token = CURRENT_TURN_TEXT.set(said)
     try:
-        out = outside_guard(req, lambda r: pytest.fail("direct"), gate=b.gate)
+        out = outside_guard(req, run, gate=b.gate)
     finally:
         CURRENT_TURN_TEXT.reset(token)
     row = next(iter(b.approval_store.rows.values()), None)
@@ -284,12 +293,18 @@ def test_an_unsure_voice_card_carries_his_ask_and_his_tap_keeps_it():
 
 
 def test_a_code_he_only_mentioned_or_she_read_never_reaches_his_card():
+    """A code he only said (an unsure voice: refused before the card) or one she read on a page (#324: no card after
+    her own read; the remember tool's own check refuses it) is never kept."""
     from langchain_core.messages import ToolMessage
     from test_hands_gate import TEXT, UNTAGGED
     page = ToolMessage(content=FACT, name="read_web_page", tool_call_id="r")
     for ident, said, msgs in ((TEXT, "what does that page say?", [page]), (UNTAGGED, FACT, [])):
-        records, row, _ = _card_and_tap(ident, FACT, said, msgs)
-        assert row is None and records == []
+        records, row, out = _card_and_tap(ident, FACT, said, msgs, direct=ident is TEXT)
+        assert row is None and records == [] and out.content == SECRET_REFUSAL
+    # ...and his own ask to keep it, after the same read, is still his to make (12/04), card or no card.
+    records, row, out = _card_and_tap(TEXT, FACT, SAID, [page], direct=True)
+    assert row is None and out.content.startswith(KEPT_PREFIX) and records[0]["owner_asked"] is True
+    assert records[0]["read"] == ["read_web_page"]
 
 
 # --- Chris 12/04 10:47: "she should be allowed to store long passwords" -------------------------------------------
