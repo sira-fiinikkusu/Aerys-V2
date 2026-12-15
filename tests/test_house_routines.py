@@ -318,6 +318,10 @@ class Outbox:
             self.last = len(self.rows) + 1
             self.rows[self.last] = {"payload": json.loads(params[0]), "status": "executing"}
         else:
+            # the real table's CHECK (db/migrations/001): the fake used to take any word, which hid a closing
+            # status the database refuses (12/14: every routine row would have stayed "executing")
+            assert params[0] in ("pending", "awaiting_confirmation", "executing", "succeeded", "failed", "cancelled",
+                                 "expired"), params[0]
             self.rows[params[2]].update(status=params[0], error=params[1])
 
     def fetchone(self):
@@ -334,7 +338,7 @@ def test_every_change_is_written_down_first_and_closed_whatever_happens(house):
     t.invoke({"action": "save", "id": "kael_office_lights", "routine": MORNING})          # refused: nothing to record
     t.invoke({"action": "remove", "id": rid})
     assert [(r["payload"]["op"], r["status"]) for r in box.rows.values()] == [
-        ("routine_save", "done"), ("routine_save", "failed"), ("routine_remove", "done")]
+        ("routine_save", "succeeded"), ("routine_save", "failed"), ("routine_remove", "succeeded")]
     assert box.rows[1]["payload"] == {"op": "routine_save", "kind": "automation", "id": rid, "existed": False}
 
 

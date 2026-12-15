@@ -292,7 +292,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             _outbox_done(row, "failed", f"{r.status_code}")
             return (f"Not done: Home Assistant refused the {kind} ({r.status_code}): {_error(r)} "
                     "Nothing was saved. Fix that and save again.")
-        _outbox_done(row, "done")
+        _outbox_done(row, "succeeded")
         if existed:
             # The one already listed is the one from before the change: nothing to look for that would
             # tell the two apart, so "loaded" is not said.
@@ -326,7 +326,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
             return f"Not done: Home Assistant refused ({r.status_code}): {_error(r)} Nothing was removed."
-        _outbox_done(row, "done")
+        _outbox_done(row, "succeeded")
         return f"{WRITE_OK_PREFIX} your {kind} \"{routine_id}\" is removed."
 
     def _switch(kind: str, routine_id: str, on: bool) -> str:
@@ -359,7 +359,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
             return f"Not done: Home Assistant refused ({r.status_code}): {_error(r)}"
-        _outbox_done(row, "done")
+        _outbox_done(row, "succeeded")
         return f"{WRITE_OK_PREFIX} your automation \"{routine_id}\" is switched {want}."
 
     @tool
