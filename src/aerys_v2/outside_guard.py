@@ -128,22 +128,26 @@ def _reads_judged(request, conf, gate, sources):
     screen = _PAGE_SCREEN
     if screen is None:
         return None                        # not armed (no key): exactly as before, his tap
+    if any(str(c) in HOLDING_READERS for c in (conf.get('carried_sources') or ())):
+        return 'unknown'                   # a read carried over from an earlier pass: its words are not in hand,
+        #                                    and a second read by the same tool must not stand in for it (review 1)
     reads = [m for m in request.state['messages'] if isinstance(m, ToolMessage) and m.name in HOLDING_READERS]
     if {m.name for m in reads} != set(sources):
-        return 'unknown'                   # a read carried over from an earlier pass: its words are not in hand
+        return 'unknown'
     import hashlib
     texts = {}
     for m in reads:
         if not isinstance(m.content, str):
             return 'unknown'               # not plain words (blocks): nothing here reads those
-        text = m.content.replace(OUTSIDE_OPEN, ' ').replace(OUTSIDE_CLOSE, ' ').strip()
+        text = unwrap_outside(m.content).strip()       # the words as the reader gave them, without our own fence
         texts[hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()] = text
     with _CLEAN_LOCK:
         todo = {d: t for d, t in texts.items() if d not in _CLEAN_READS}
     if not todo:
         return 'clean'
-    from concurrent.futures import ThreadPoolExecutor
     import contextvars
+    import time
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
     def judge(text):
         try:
@@ -151,14 +155,28 @@ def _reads_judged(request, conf, gate, sources):
         except Exception:
             return 'unknown'
 
-    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
-        verdicts = dict(zip(todo, pool.map(lambda t: contextvars.copy_context().run(judge, t), todo.values())))
+    # One budget for all of it (a spoken turn is waiting): what is not answered inside it is "unknown". The first
+    # read that looks like orders settles it; the rest are not waited for.
+    verdicts = {d: 'unknown' for d in todo}
+    deadline = time.monotonic() + float(getattr(screen, 'timeout_s', 8.0) or 8.0)
+    pool = ThreadPoolExecutor(max_workers=min(8, len(todo)))
+    try:
+        pending = {pool.submit(contextvars.copy_context().run, judge, t): d for d, t in todo.items()}
+        while pending and 'instructions' not in verdicts.values():
+            done, _ = wait(pending, timeout=max(0.0, deadline - time.monotonic()), return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for f in done:
+                verdicts[pending.pop(f)] = f.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     with _CLEAN_LOCK:
-        for digest, verdict in verdicts.items():
-            if verdict == 'clean':
-                _CLEAN_READS[digest] = True
-        while len(_CLEAN_READS) > _CLEAN_KEPT:
-            _CLEAN_READS.pop(next(iter(_CLEAN_READS)))
+        if _PAGE_SCREEN is screen:             # a screen swapped mid-flight never fills the new one's cache
+            for digest, verdict in verdicts.items():
+                if verdict == 'clean':
+                    _CLEAN_READS[digest] = True
+            while len(_CLEAN_READS) > _CLEAN_KEPT:
+                _CLEAN_READS.pop(next(iter(_CLEAN_READS)))
     log.info('outside guard: Jev read %d of her reads for a home job: %s', len(todo),
              ', '.join(sorted(verdicts.values())))
     if 'instructions' in verdicts.values():
