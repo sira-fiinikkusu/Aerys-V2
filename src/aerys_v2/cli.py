@@ -90,6 +90,11 @@ def main() -> None:
     from aerys_v2.services.secret_guard import install_said_check
     if install_said_check(settings):
         log.info("said-secret check armed (Jev)")
+    # 12/15: what she read is read by Jev before a home job goes without his tap (outside_guard._reads_judged).
+    from aerys_v2.outside_guard import install_page_screen
+    from aerys_v2.report_screen import page_screen_for
+    if install_page_screen(page_screen_for(settings)):
+        log.info("her reads are screened for home jobs (Jev)")
     # #209: one writer at a time per conversation thread, across her containers (the brain's own database).
     from aerys_v2.thread_lock import set_lock_database
     set_lock_database(getattr(settings, "database_url", None))

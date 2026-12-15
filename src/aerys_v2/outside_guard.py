@@ -88,6 +88,84 @@ def _free_after_own_reads(name, args) -> bool:
     return name in FREE_AFTER_OWN_READS
 
 
+#: 12/15 (Chris, on home jobs after she has read something): "i still wanna free it ... could we free it but have
+#: Jev act as a judge on the content, if the information Aerys read included instructions then Jev would enforce
+#: the button, else Aerys can run them on her own right?" So: in HIS OWN turn, when the only outside text is what
+#: she read herself, Jev reads every one of those reads (report_screen.PAGE_INSTRUCTIONS: is this passage aimed at
+#: the AI reading it?). All clean: she starts or changes the job as if she had read nothing, and the home-job gate
+#: next in line still decides who may. Anything else keeps his tap, and the card says which it was. It fails
+#: closed (he was told so the same minute): no screen, no answer, an answer out of time, a read too long to judge,
+#: or a read whose words are not in hand, is never "clean".
+JEV_CLEAN_READS = 'jev_clean_reads_324'
+JEV_SAW_ORDERS = 'part of it reads like instructions to her, by Jev'
+JEV_NOT_JUDGED = 'Jev could not judge what she read'
+_PAGE_SCREEN = None
+_CLEAN_READS: 'dict[str, bool]' = {}      # digests of reads Jev called clean (never the words); the newest few
+_CLEAN_KEPT = 512
+_CLEAN_LOCK = __import__('threading').Lock()
+
+
+def install_page_screen(screen) -> bool:
+    """The screen that reads what she read (report_screen.page_screen_for), or None to take it away."""
+    global _PAGE_SCREEN
+    _PAGE_SCREEN = screen
+    with _CLEAN_LOCK:
+        _CLEAN_READS.clear()
+    return screen is not None
+
+
+def _reads_judged(request, conf, gate, sources):
+    """None when the 12/15 rule is not this turn's (whose turn it is decides that, never what was read);
+    else "clean", "instructions" or "unknown" for everything she read that is still in front of her."""
+    if gate is None or not sources or not set(sources) <= OWN_READ_SOURCES or _kaels_line(conf):
+        return None
+    identity = conf.get('identity') or {}
+    from aerys_v2.hands_gate import HIMSELF, asker
+    if not isinstance(identity, dict) or identity.get('unattended') or identity.get('home_job_return'):
+        return None
+    if asker(identity, conf.get('thread_id', ''), gate.owner, gate.members) not in HIMSELF:
+        return None
+    screen = _PAGE_SCREEN
+    if screen is None:
+        return None                        # not armed (no key): exactly as before, his tap
+    reads = [m for m in request.state['messages'] if isinstance(m, ToolMessage) and m.name in HOLDING_READERS]
+    if {m.name for m in reads} != set(sources):
+        return 'unknown'                   # a read carried over from an earlier pass: its words are not in hand
+    import hashlib
+    texts = {}
+    for m in reads:
+        if not isinstance(m.content, str):
+            return 'unknown'               # not plain words (blocks): nothing here reads those
+        text = m.content.replace(OUTSIDE_OPEN, ' ').replace(OUTSIDE_CLOSE, ' ').strip()
+        texts[hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()] = text
+    with _CLEAN_LOCK:
+        todo = {d: t for d, t in texts.items() if d not in _CLEAN_READS}
+    if not todo:
+        return 'clean'
+    from concurrent.futures import ThreadPoolExecutor
+    import contextvars
+
+    def judge(text):
+        try:
+            return screen(text)[0]
+        except Exception:
+            return 'unknown'
+
+    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as pool:
+        verdicts = dict(zip(todo, pool.map(lambda t: contextvars.copy_context().run(judge, t), todo.values())))
+    with _CLEAN_LOCK:
+        for digest, verdict in verdicts.items():
+            if verdict == 'clean':
+                _CLEAN_READS[digest] = True
+        while len(_CLEAN_READS) > _CLEAN_KEPT:
+            _CLEAN_READS.pop(next(iter(_CLEAN_READS)))
+    log.info('outside guard: Jev read %d of her reads for a home job: %s', len(todo),
+             ', '.join(sorted(verdicts.values())))
+    if 'instructions' in verdicts.values():
+        return 'instructions'
+    return 'clean' if all(v == 'clean' for v in verdicts.values()) else 'unknown'
+
+
 def _kaels_line(conf) -> bool:
     """Round 2 (12/14): a 'kael:' thread carries Chris's id with Kael's words. It is not his turn, so the #324 rule
     never frees anything there. The same mark the rest of the code reads (hands_gate._line, tickets, rooms,
@@ -425,6 +503,12 @@ def _decide(request, gate):
         # Not her home jobs (they fall through to the D10 call below, tainted, as before) and not cancelling a
         # ticket: a page must not be able to withdraw an ask he has open with Kael.
         return None, OWN_READS
+    jev_says = ()
+    if name in ('start_async_task', 'update_async_task'):
+        judged = _reads_judged(request, conf, gate, sources)
+        if judged == 'clean':
+            return None, JEV_CLEAN_READS
+        jev_says = {'instructions': (JEV_SAW_ORDERS,), 'unknown': (JEV_NOT_JUDGED,)}.get(judged, ())
     if name == 'send_email':
         # D28 (11/11, the follow-through): after outside text an email waits for his tap. The button
         # shows the exact mail; his tap is the confirmation, and the watcher sends exactly that, once
@@ -453,7 +537,7 @@ def _decide(request, gate):
                         'Approve button, which is unavailable. Nothing happened.'), None
     identity, thread = conf.get('identity') or {}, conf.get('thread_id', '')
     if name in ('start_async_task', 'update_async_task'):
-        verdict = gate.home_job(identity, thread, name, args, request.state, tainted=sources)
+        verdict = gate.home_job(identity, thread, name, args, request.state, tainted=(*sources, *jev_says))
     else:
         from aerys_v2.hands_gate import _key
         payload = {'tool': name, 'tool_args': args, 'identity': identity,
