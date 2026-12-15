@@ -426,10 +426,15 @@ def owner_keep_ask(text: str, identity: dict, owner_person_id, turn: str) -> boo
     return owner_asked_to_keep_this(identity.get("display_name") or "the owner", turn, text)
 
 
-def is_his_own_turn(identity: dict, owner_person_id: str | None) -> bool:
-    """The owner's own turn: the identity is owner_person_id and not a voice only assumed to be him (the same test
-    owner_asked_to_keep uses)."""
+def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str = "",
+                    said: str | None = None) -> bool:
+    """12/14 (item 23): Chris's own turn, for keeping a place of his. The identity is owner_person_id and not a voice
+    only assumed to be him (the test owner_asked_to_keep uses); not Kael's line (a kael: thread carries his id with
+    Kael's words: rooms.his_private_read says the same); and, when the caller knows the turn's words (said), some of
+    them are his (her wake-ups and job returns run under his id with none of his words)."""
     if not owner_person_id or not isinstance(identity, dict) or identity.get(VOICE_OWNER_ASSUMED_KEY):
+        return False
+    if str(thread or "").startswith("kael:") or (said is not None and not str(said).strip()):
         return False
     return str(identity.get("user_id") or "") == str(owner_person_id)
 
@@ -452,9 +457,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         already know needs no tool.
 
         Places: where Chris himself is or has been may be kept when he is the one
-        talking to you (write it as where he was, with the date). Where anyone
-        else is or has been (a household member, a guest, anyone he mentions) is
-        theirs: never keep it.
+        talking to you (write it as where he was, with the date). Anyone else's
+        current whereabouts, street address or coordinates (a household member,
+        a guest, anyone he mentions) are theirs: never keep them.
 
         ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
@@ -466,7 +471,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): his own places may be kept, in
         # his own turn (the owner, never a voice only assumed to be him). Anyone else's turn keeps the old block,
         # and in his turn so does a place that is visibly someone else's (location_guard.someone_elses_place).
-        his_own = is_his_own_turn(caller, owner_person_id)
+        his_own = is_his_own_turn(caller, owner_person_id,
+                                  thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
+                                  said=CURRENT_TURN_TEXT.get())
         if location_memory_blocked(text, his_own=his_own):
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces

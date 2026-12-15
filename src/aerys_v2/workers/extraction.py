@@ -171,7 +171,7 @@ EXTRACTION_SYSTEM_PROMPT = """You extract memories from conversation transcripts
 
 ## Places (overrides all other extraction rules):
 - Where Chris himself is or has been may be kept, quoted from his own lines: write it about him, by name or with no subject, as where he was with its date (e.g. "Was at a conference in Springfield on Nov 3, 2026"), never with they/their.
-- Never keep where anyone else is or has been (a household member, a guest, anyone he mentions): their whereabouts are theirs.
+- Never keep anyone else's current whereabouts, street address or coordinates (a household member, a guest, anyone he mentions): those are theirs. Ordinary facts about them (the city a relative lives in, a visit) are kept as always.
 - Never keep an address or coordinates from Aerys's lines (what she looked up or answered): those are not places he has been.
 
 ## Test-only observations (SKIP):
@@ -1684,8 +1684,12 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
 
 def his_group(group: dict, owner_person_id: str | None) -> bool:
     """12/14 (item 23): a group of Chris's own lines (groups are one person each; turns of a voice only assumed to
-    be him never reach the extractor: V2_TURNS_SQL). Unset owner: no group is his, the old block stays."""
-    return bool(owner_person_id) and str(group.get("person_id") or "") == str(owner_person_id)
+    be him never reach the extractor: V2_TURNS_SQL). Kael's line carries his person id with Kael's words, so a group
+    holding a kael: turn is not his (the old block; his other facts in it are mined as before). Unset owner: no
+    group is his."""
+    if not owner_person_id or str(group.get("person_id") or "") != str(owner_person_id):
+        return False
+    return not any(str(m.get("source_thread") or "").startswith("kael:") for m in group.get("messages") or ())
 
 
 def run_extraction(

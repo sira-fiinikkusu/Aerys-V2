@@ -115,10 +115,12 @@ def test_registration(token, sensor, guest, expected):
 def test_extraction_location_rule():
     # 12/14 (item 23): his own places may be kept; anyone else's whereabouts and her lookup answers never.
     for phrase in ["Where Chris himself is or has been may be kept", "quoted from his own lines",
-                   "Never keep where anyone else is or has been", "a household member, a guest",
+                   "Never keep anyone else's current whereabouts, street address or coordinates",
+                   "a household member, a guest", "Ordinary facts about them (the city a relative lives in, a visit)",
                    "Never keep an address or coordinates from Aerys's lines"]:
         assert phrase in EXTRACTION_SYSTEM_PROMPT
-    for gone in ["Never save Chris's current location", "Without an end date, do not save the trip"]:
+    for gone in ["Never save Chris's current location", "Without an end date, do not save the trip",
+                 "Never keep where anyone else is or has been"]:
         assert gone not in EXTRACTION_SYSTEM_PROMPT
 
 

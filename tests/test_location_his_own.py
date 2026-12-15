@@ -4,6 +4,7 @@ become her memory, in his own turn. Still kept out: anyone else's turn, and a pl
 the names are made up too. Each test can fail: it runs the real guard, writer and triage, not a stand-in."""
 import json
 from contextlib import contextmanager
+from datetime import datetime
 
 import pytest
 
@@ -41,6 +42,9 @@ def fresh_marker():
     ("Currently in Springfield for work", False),
     ("Today he is currently at 12 Oak Street", False),
     ("Dinner with Sam at 12 Oak Street", False),          # a name in another role: his place (can't see more)
+    ("Met Sam, who is staying at 12 Oak Street", False),  # a MISS: the name isn't the subject of the place
+    ("Sam now lives at 12 Oak Street", True),             # an adverb between the name and the verb
+    ("Sam works at 12 Oak Street", True),
     ("Sam is staying at the Springfield Hilton", True),   # a Name as the subject
     ("Sam's house is at 12 Oak Street", True),
     ("Chris and Sam were at 10.000, 20.000", True),
@@ -107,7 +111,10 @@ def house(monkeypatch):
     writer = factory.remember_writer_for(Settings(_env_file=None, anthropic_api_key="synthetic",
                                                   memories_database_url="postgresql://synthetic/synthetic",
                                                   embeddings_api_key="synthetic", owner_person_id=OWNER))
-    return build_remember_tool(writer, owner_person_id=OWNER), conn
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT
+    token = CURRENT_TURN_TEXT.set("I was out most of the day")      # his words: he is the one talking
+    yield build_remember_tool(writer, owner_person_id=OWNER), conn
+    CURRENT_TURN_TEXT.reset(token)
 
 
 def _inserted(conn):
@@ -138,6 +145,27 @@ def test_a_place_in_anyone_elses_turn_is_still_refused(house, identity):
     tool, conn = house
     out = tool.invoke({"fact": "Chris is currently in Springfield"}, config={"configurable": {"identity": identity}})
     assert out == LOCATION_REFUSAL and conn.calls == []
+
+
+@pytest.mark.parametrize("thread,said", [("kael:line", "Chris is in Springfield this week"),   # Kael's words
+                                         ("person:owner", "")])                               # her wake-up/job turn
+def test_his_id_without_his_words_is_not_his_turn(house, thread, said):
+    """Kael's line and her own background turns run under his person id; neither is him talking."""
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT
+    tool, conn = house
+    token = CURRENT_TURN_TEXT.set(said)
+    try:
+        out = tool.invoke({"fact": "Chris is currently in Springfield"},
+                          config={"configurable": {"identity": HIS_DM, "thread_id": thread}})
+    finally:
+        CURRENT_TURN_TEXT.reset(token)
+    assert out == LOCATION_REFUSAL and conn.calls == []
+    token = CURRENT_TURN_TEXT.set("I'm in Springfield this week")
+    try:                                                    # the same fact, him talking on his own thread
+        assert tool.invoke({"fact": "Chris is currently in Springfield"}, config={"configurable": {
+            "identity": HIS_DM, "thread_id": "person:owner"}}) == "Kept: Chris is currently in Springfield"
+    finally:
+        CURRENT_TURN_TEXT.reset(token)
 
 
 @pytest.mark.parametrize("fact", ["Sam is staying at the Springfield Hilton right now",
@@ -223,6 +251,13 @@ def test_the_extractor_still_refuses_a_place_outside_his_turn(person, owner):
     assert stats["inserted"] == 0 and inserted == [] and stats["rejected"] == {"location": 1}
 
 
+def test_a_group_holding_kaels_line_is_not_his():
+    group = {"person_id": OWNER, "messages": [{"source_thread": "person:owner"}, {"source_thread": "kael:line"}]}
+    assert not ex.his_group(group, OWNER)
+    assert ex.his_group({**group, "messages": group["messages"][:1]}, OWNER)
+    assert not ex.his_group({**group, "messages": group["messages"][:1]}, None)
+
+
 def test_the_extractor_refuses_someone_elses_place_in_his_lines():
     said = "Sam is staying at 12 Oak Street this week"
     stats, inserted = _extract(OWNER, [_obs("event.visit", "Sam is staying at 12 Oak Street", said)], said=said)
@@ -257,6 +292,36 @@ def test_tell_keeps_his_place_and_refuses_anyone_elses():
     assert tell(conn, OWNER, "Sam is currently in Springfield", lambda t: [0.1], "private",
                 owner=True) == LOCATION_REFUSAL and conn.calls == []
     assert correct(SlashConn(), OWNER, "old fact", fact, lambda t: [0.1]) == LOCATION_REFUSAL
+
+
+def test_video_keep_end_to_end_with_his_place(monkeypatch, caplog):
+    """The real _keep worker: his video's note with his place is stored and its memory record carries his_own; a
+    guest's identity on the same note is refused before anything is stored."""
+    from aerys_v2 import video_memory
+    from test_video_library import FakeDB
+    from test_video_memory import CID, Judge, Narrator, Writer
+    note = "Chris is currently at the Springfield Hilton.\nThe clip shows the hotel lobby at night."
+    db = FakeDB()
+    db.entries[(OWNER, CID)] = {"summary": "", "first_seen": datetime(2026, 12, 3), "duration": 20.0}
+    from aerys_v2 import video_library
+    monkeypatch.setattr(video_library, "entry_for", lambda lib, person_id, clip_id: db.entries.get((person_id, clip_id)))
+    monkeypatch.setattr(video_library, "describe", lambda lib, person_id, clip_id, summary:
+                        db.entries[(person_id, clip_id)].update(summary=summary))
+    monkeypatch.setattr(video_library, "mark_memory_kept", lambda lib, person_id, clip_id: None)
+    writer = Writer()
+    try:
+        video_memory.configure(library=db.connect, memory_writer=writer, judge=Judge(), narrator=Narrator(note),
+                               owner=OWNER)
+        look = {"clip_id": CID, "frames": ["f"], "timeline": "t"}
+        video_memory._keep(look, dict(HIS_DM), next(video_memory._seq))
+        assert db.entries[(OWNER, CID)]["summary"] == note
+        (record,) = writer.records
+        assert record["his_own"] is True and record["person_id"] == OWNER
+        video_memory._keep(look, dict(GUEST_DM), next(video_memory._seq))
+        assert len(writer.records) == 1 and "a place" in caplog.text
+    finally:
+        video_memory.configure(library=None, memory_writer=None)
+        video_memory._applied.clear()
 
 
 def test_video_note_with_his_place_is_kept_and_a_guests_is_not(caplog):

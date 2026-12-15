@@ -15,7 +15,7 @@ from collections.abc import Iterable
 LOCATION_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
     "aerys_location_turn", default=None)
 LOCATION_REFUSAL = ("Nothing was kept: I keep a place only when it is Chris's own, in his own turn. "
-                    "Where anyone else is or has been is theirs, not mine to keep.")
+                    "Anyone else's whereabouts, street address or coordinates are theirs, not mine to keep.")
 
 
 def mark_location_turn(values: Iterable[str] = ()) -> None:
@@ -100,8 +100,9 @@ _RELATION = re.compile(
     r"nieces?|grand(?:ma|pa|mother|father|parents?|sons?|daughters?|kids?|children)|in-laws?|friends?|guests?|"
     r"visitors?|neighbou?rs?|roommates?|housemates?|co-?workers?|colleagues?|boss)\b", re.I)
 _NAMED_SUBJECT = re.compile(
-    r"\b([A-Z][\w-]*)(?:['\u2019]s\b|\s+(?:is|was|are|were|will|would|has|had|lives|lived|stays|stayed|staying|"
-    r"went|goes|visited|visits|arrived|arrives|moved|moves|got|gets|left|leaves|flew|drove|checked)\b)")
+    r"\b([A-Z][\w-]*)(?:['\u2019]s\b|\s+(?:(?:now|still|just|also|currently|usually|\w+ly)\s+)?"
+    r"(?:is|was|are|were|will|would|has|had|lives|lived|stays|stayed|staying|works|worked|went|goes|visited|"
+    r"visits|arrived|arrives|moved|moves|got|gets|left|leaves|flew|drove|checked|landed|lands|headed|heads)\b)")
 #: Capitalized words that are never someone else: him, her (Aerys), and the usual sentence starters and dates.
 _NOT_SOMEONE = frozenset(
     ("Chris Aerys I We You He It This That These Those There Here The A An And But So Then Now Today Tonight "
