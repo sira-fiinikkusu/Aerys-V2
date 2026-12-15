@@ -171,8 +171,13 @@ def test_anyone_else_is_never_offered_it():
     assert TOOL_NAME not in log[0]["tools"]
 
 
-def test_her_overlay_teaches_it():
-    assert TOOL_NAME in HOME_JOBS_OVERLAY
+def test_the_tool_teaches_itself():
+    # 12/14 trim: the home-jobs paragraph no longer restates the file sender; its own description says when
+    from aerys_v2.tools.send_file import build_send_file_tool
+    tool = build_send_file_tool(home_url="http://home.test", home_token="t", owner_person_id=OWNER,
+                                deliver=lambda *a, **k: None)
+    assert tool.name == TOOL_NAME and "a file your home job made" in " ".join(tool.description.split())
+    assert TOOL_NAME not in HOME_JOBS_OVERLAY
 
 
 # --- the delivery legs: Discord attachment, Telegram document -----------------------------------
@@ -363,7 +368,13 @@ def test_both_tools_are_offered_to_him_and_neither_to_anyone_else():
 
 def test_her_rules_say_a_question_about_what_she_did_is_not_a_redo():
     assert "never by doing it again" in SPECIALIST_CHARTER
-    assert SENT_TOOL_NAME in HOME_JOBS_OVERLAY and "don't send the file again" in HOME_JOBS_OVERLAY
+    # 12/14: this moved from the home-jobs paragraph to the record's own description (the double-send stays covered)
+    from aerys_v2.tools.send_file import build_files_sent_tool
+    described = " ".join(build_files_sent_tool(ledger=FileSends(), owner_person_id=OWNER).description.split())
+    assert "don't send a file again because he asked about it" in described
+    sender = build_send_file_tool(home_url="http://home.test", home_token="t", owner_person_id=OWNER,
+                                  deliver=lambda *a, **k: None)
+    assert "If he asks what you sent him, that's files_sent_to_chris, not this." in " ".join(sender.description.split())
 
 
 # --- Codex review of 9826512: one file, one send, whatever the path spelling or the timing -------

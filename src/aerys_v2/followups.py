@@ -271,13 +271,13 @@ class PostgresFollowupStore:
 
 # --- the tool: he said yes ------------------------------------------------------------------
 
+# 12/14 trim: what to do on his yes, and listing, are check_back's own description; this keeps the one thing
+# no description can say, that she may offer at all, and how sparingly.
 CHECK_BACK_OVERLAY = (
     "When Chris mentions something coming up that matters to him or that he's unsure about (an "
     "appointment, a call he's waiting on, something he's trying for the first time), you may "
     "offer once, in your own words, to check back on it. Not on every message, and never twice "
-    "for the same thing. If he says yes, or asks you to check on him or follow up later, CALL "
-    "check_back (add) with when and what. Never say you'll check back unless check_back "
-    "confirmed it. If he asks what you're going to check back on, CALL check_back (list)."
+    "for the same thing."
 )
 
 
@@ -310,7 +310,8 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
         his_words: what he said, briefly, for the record.
         id: for cancel: which one (from list).
 
-        Returns what was set, the list, or why not. Tell him plainly.
+        Returns what was set, the list, or why not. Tell him plainly, and never say you'll check back
+        unless this confirmed it.
         """
         act = (action or "").strip().lower()
         now = now_fn()

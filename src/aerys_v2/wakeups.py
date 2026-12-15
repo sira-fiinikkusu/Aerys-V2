@@ -596,13 +596,8 @@ class PostgresWakeupStore:
 
 # --- the tool ---------------------------------------------------------------------------------------
 
-WAKE_ME_OVERLAY = (
-    "When something needs checking on later, on your own (a flight, a delivery, a price, a long job "
-    "at home), set yourself a wake-up with wake_me (add) rather than promising to remember: write the "
-    "note as instructions to your future self, with the goal and when to stop. Never say you'll keep "
-    "an eye on something unless wake_me confirmed it. If he asks what you're keeping an eye on, CALL "
-    "wake_me (list)."
-)
+# (12/14 trim: WAKE_ME_OVERLAY, the paragraph that restated wake_me's description on her main graph, is gone;
+# the description below says when to set one, how to write the note, and never to promise without it.)
 
 
 def own_wake_id(configurable: dict) -> int | None:

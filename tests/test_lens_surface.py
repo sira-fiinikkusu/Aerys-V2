@@ -22,7 +22,7 @@ from aerys_v2.factory import (
 )
 from aerys_v2.state import is_lens_surface
 
-LENS_MARK = "READ, NOT HEARD"
+LENS_MARK = "read, not heard"   # was "READ, NOT HEARD" until the 12/14 trim took the capitals off
 
 
 class RecordingModel:

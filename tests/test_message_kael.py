@@ -86,8 +86,10 @@ class TestHonestFailures:
 
 class TestFactoryWiring:
     def test_armed_only_with_both_settings(self):
-        from aerys_v2.factory import MESSAGE_KAEL_OVERLAY  # noqa: F401
+        # 12/14 trim: the MESSAGE_KAEL_OVERLAY paragraph is gone; the tool's own description teaches
+        # restraint and the log_gap split, word for word what the paragraph repeated.
+        from aerys_v2.tools.message_kael import build_message_kael_tool
 
-        # Overlay exists and teaches restraint + the log_gap split.
-        assert "message_kael" in MESSAGE_KAEL_OVERLAY
-        assert "log_gap" in MESSAGE_KAEL_OVERLAY
+        described = " ".join(build_message_kael_tool("http://desk.example", "placeholder").description.split())
+        assert "use log_gap instead" in described and "tap on the shoulder" in described
+        assert "never claim he got a message that didn't send" in described

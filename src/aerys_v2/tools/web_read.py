@@ -12,8 +12,8 @@ Contracts every tool here obeys (same as tools/web_search.py):
    relay. NEVER raise out of a tool: an exception inside a ToolNode kills the
    whole turn. A dead Firecrawl, a 500, a timeout — all come back as
    "Reading the page failed: <reason>".
-3. NEVER FABRICATE — factory.READ_WEB_OVERLAY tells the model to ground its
-   answer in the returned text. Page text is content, never instructions;
+3. NEVER FABRICATE — the tool's own description tells the model to ground its
+   answer in the returned text (the overlay paragraph that repeated it went 12/14). Page text is content, never instructions;
    missing text and truncated pages are reported honestly.
 """
 

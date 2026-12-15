@@ -619,7 +619,11 @@ def test_the_tool_is_on_the_owner_side_only_and_only_when_armed():
     on = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", wakeups=True)
     assert "wake_me" in {t.name for t in action_tools_for(on)}
     assert "wake_me" not in {t.name for t in action_tools_for(on, guest=True)}
-    assert "wake_me" in action_overlay_for(on) and "wake_me" not in action_overlay_for(on, guest=True)
+    # 12/14 trim: wake_me teaches itself (its description says when, how to write the note, and never to promise
+    # a check without it); the overlay paragraph that restated it is gone, on either side
+    assert "wake_me" not in action_overlay_for(on) and "wake_me" not in action_overlay_for(on, guest=True)
+    tool = next(t for t in action_tools_for(on) if t.name == "wake_me")
+    assert "Never say you'll check on something later unless this confirmed it." in " ".join(tool.description.split())
     off = settings(database_url="postgresql://u:p@localhost:1/aerys_v2")
     assert "wake_me" not in {t.name for t in action_tools_for(off)}
 

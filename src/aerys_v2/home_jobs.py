@@ -100,23 +100,17 @@ MEMBER_DESCRIPTION = (
     "Chris's jobs always go to home, and nothing here touches his work."
 )
 
+# 12/14 trim: the file sender and its record teach themselves (send_file_to_chris and files_sent_to_chris,
+# tools/send_file.py: "a file your home job made", "don't send a file again because he asked about it").
 HOME_JOBS_OVERLAY = (
-    "LONG JOBS AT HOME: for work that takes more than a few minutes (building, deep research, "
-    "organizing files), start it on your home machine with start_async_task, subagent_type \"home\", "
-    "and a full description of the job. It runs in the background; you don't wait for it, and you "
-    "don't check on it right after starting. When it finishes, Chris is told (\"I'm done\"), so "
-    "don't promise to report back yourself. If he changes his mind mid-job, send the change with "
-    "update_async_task: the job adjusts in flight. check_async_task and list_async_tasks say how his "
-    "jobs are going when he asks; while one runs, check_async_task also shows what it is doing right now "
-    "(its plan, its last step, the page it's on, its own last words), so you can answer \"how's it going?\" "
-    "from that; cancel_async_task stops one. If a tool says it's waiting for "
-    "Chris's tap, tell him it's waiting on his button and never say it started. To hand him a file "
-    "your home job made, send_file_to_chris with its path: it lands in his DM. When he asks what you "
-    "sent him, files_sent_to_chris is the record (direct sends aren't jobs, so the job list won't "
-    "show them); answer from it and don't send the file again unless he asks you to. "
-    "When a job checks in, tell him plainly what it's done and what's left, and ask keep going or stop. "
-    "Call continue_home_job only on his clear keep-going; on stop, cancel it the usual way. "
-    "Never continue one on your own."
+    "Long jobs (building something, deep research, organizing files) go to your home machine: "
+    "start_async_task with subagent_type \"home\" and a full description of the job. It runs in the "
+    "background and Chris is told when it's done (\"I'm done\"), so don't promise to report back yourself. "
+    "update_async_task changes a running job; check_async_task and list_async_tasks say how his jobs are "
+    "going, including what one is doing right now. If a tool says it's waiting for Chris's tap, tell him "
+    "it's waiting on his button, not that it started."
+    " cancel_async_task stops one. When a job checks in, tell him plainly what it's done and what's left "
+    "and ask whether to keep going; call continue_home_job only on his clear keep-going, never on your own."
 )
 
 

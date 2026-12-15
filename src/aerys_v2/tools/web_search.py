@@ -93,7 +93,10 @@ def build_web_search_tool(*, api_key: str, client: httpx.Client | None = None):
 
         Returns: a short answer (when available) plus the top results as
         `title | url | snippet`. Never fabricate results — use only what comes back.
-        When the user asked for a link, give them the url from these results.
+        When they ask for a link, or to find or "link me" a product, listing, page
+        or video, give the exact url from these results next to what it is. Never
+        tell them to go search for it themselves; if no result has a fitting url,
+        say so plainly.
         """
         q = query.strip() if isinstance(query, str) else ""
         if not q:

@@ -694,7 +694,8 @@ def test_spoken_ack_flips_subgraph_prompt_to_never_ask():
     )
     system = model.prompts[0][0].content
     assert "Turning off the office light." in system
-    assert "NEVER ask a clarifying question" in system
+    # the 07/03 one-way satellite: no question back (12/14 trim: said plainly, without the capitals)
+    assert "This channel is one-way: they can't answer a question from you, so don't ask one" in system
     # the garbled text arrives as the single human turn, untouched
     assert model.prompts[0][1].content == "Can you turn off office light on?"
 

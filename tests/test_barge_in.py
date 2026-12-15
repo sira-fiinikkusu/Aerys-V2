@@ -172,7 +172,7 @@ def test_what_she_says_after_an_ack_is_plain_speech_and_never_cut():
     assert "Executive Jet Flight 146" in out and "the FAA said it would look into it" in out   # the middle stays
     assert "more if you want" not in out.lower()
     assert spoken("[warmly] Done, Chris.") == "[warmly] Done, Chris."
-    assert "SPOKEN aloud" in VOICE_ACK_OVERLAY and "markdown" in VOICE_ACK_OVERLAY
+    assert "spoken aloud" in VOICE_ACK_OVERLAY.lower() and "markdown" in VOICE_ACK_OVERLAY
     assert "go longer when the answer truly needs it" in VOICE_ACK_OVERLAY        # brevity is taught
     assert "say so in one short line" not in VOICE_ACK_OVERLAY
 

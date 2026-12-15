@@ -437,7 +437,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         or not forget something — "remember that…", "keep in mind…", "make a note
         that…", "for next time…", "don't forget…" — and when you yourself decide a
         fact is worth keeping. Pass the fact in plain words; when the user stated
-        it, pass it as they said it (that is what makes it THEIR word on record).
+        it, pass it as they said it (that is what makes it THEIR word on record):
+        complete an "it" or "my" from the line before, but keep their phrasing,
+        and don't rewrite it into a report about them.
         Say it was kept ONLY if this tool replied "Kept:". Recalling what you
         already know needs no tool.
 

@@ -128,8 +128,14 @@ def test_factory_and_prompt():
     s = settings()
     assert 'add_to_cart_link' in {t.name for t in action_tools_for(s)}
     assert 'add_to_cart_link' not in {t.name for t in action_tools_for(s, guest=True)}
-    assert 'add_to_cart_link' in action_overlay_for(s)
+    # 12/14 trim: the cart paragraph is gone from the overlay; the tool's description carries it (find the exact
+    # product page first, ask if you can't, never make a cart link yourself)
+    assert 'add_to_cart_link' not in action_overlay_for(s)
     assert 'add_to_cart_link' not in action_overlay_for(s, guest=True)
+    cart = next(t for t in action_tools_for(s) if t.name == 'add_to_cart_link')
+    described = ' '.join(cart.description.split())
+    assert "if you can't find the exact product, ask" in described
+    assert "Never make a cart link yourself or present a web page's link as a cart link." in described
 
 
 def test_toolnode_runtime_and_schema():

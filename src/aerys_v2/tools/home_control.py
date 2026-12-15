@@ -1250,6 +1250,9 @@ def build_search_entities_tool(
         a car name ("jolteon"), a sensor ("office temperature"), a person's phone,
         his watch or phone health readings ("heart rate", "steps", "sleep"),
         a nickname. NEVER guess an entity id — guesses 404; searching works.
+        Nothing found? Try one other word or the device's brand before giving up
+        (solar: "envoy" or "production"; the car: its name; a room's climate:
+        "temperature").
 
         query: one or more words to match, e.g. "jolteon battery" or
         "office lamp". Matches entity ids and friendly names, case-insensitive,

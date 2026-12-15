@@ -991,7 +991,10 @@ def build_music_tool(
         next: skip to the next track.
         previous: return to the previous track.
         volume: query is a level from 0 to 100.
-        now_playing: read the current track and volume.
+        now_playing: read the current track and volume. When they ask what they're listening to
+            without naming a speaker, also read their phone's media session sensor (search_entities
+            'media session' for its id, then home_control get_state): the title, who it's by and which
+            app. If nothing is playing anywhere, say that.
         His phone: target="phone" with pause, resume, stop, next or previous controls
             whatever app is playing there (owner only); play with target="phone" starts a song,
             artist or album there through Spotify. Nothing else works on the phone.

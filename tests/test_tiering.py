@@ -144,12 +144,21 @@ def test_media_overlay_names_the_real_tools_and_url_sanctity():
     # name-mismatch bug: prompt says "media", engine registers garbage, model
     # hallucinates having called it)
     assert "analyze_image" in lowered
-    assert "read_document" in lowered
-    assert "youtube_summary" in lowered
-    assert "query parameter" in lowered  # a link she can read is passed whole
-    # #311: a sent photo is never a link she can see: the overlay names the markers she does see and the empty url
+    # 12/14 trim: when to call read_document and youtube_summary, and the whole-link rule, are their own
+    # descriptions now (the overlay no longer names them, so it can't name them wrong)
+    assert "read_document" not in lowered and "youtube_summary" not in lowered
+    from aerys_v2.tools.media import build_analyze_image_tool, build_read_document_tool, build_youtube_summary_tool
+    analyze = " ".join(build_analyze_image_tool(api_key="or-key").description.split()).lower()
+    document = " ".join(build_read_document_tool().description.split()).lower()
+    youtube = " ".join(build_youtube_summary_tool(api_key="or-key").description.split()).lower()
+    assert ".pdf" in document and "query parameter" in document       # a link she can read is passed whole
+    assert "youtu.be" in youtube
+    assert "every query parameter kept" in analyze
+    # #311: a sent photo is never a link she can see: the overlay names the markers she does see, and the
+    # tool's description says to leave the url empty for one
     from aerys_v2.images import ATTACHED, EARLIER
-    assert ATTACHED.lower() in lowered and EARLIER.lower() in lowered and "url empty" in lowered
+    assert ATTACHED.lower() in lowered and EARLIER.lower() in lowered
+    assert ATTACHED.lower() in analyze and "leave url empty" in analyze
     # his 12/09 12:37 "its worth updating the prompt to be honest about what she has": photos in the current message
     # are attached to her turn (since 9/28), so the overlay never claims she can't see; the honesty core stays
     assert "zero ability" not in lowered and "you see them yourself" in lowered
@@ -371,10 +380,13 @@ def test_overlay_only_mentions_armed_tools():
     # the prompt must never tell the model to use a tool that doesn't exist
     media_only = action_overlay_for(settings_with(embeddings_api_key="or-key"))
     assert "analyze_image" in media_only and "home_control" not in media_only
-    assert "timer tool" not in media_only  # timer rides the HA half, not media
+    assert "timer" not in media_only  # timer rides the HA half, not media
     home_only = action_overlay_for(settings_with(ha_token="ha-token"))
     assert "home_control" in home_only and "analyze_image" not in home_only
-    assert "timer tool" in home_only  # armed with ha_token alongside home_control
+    # 12/14 trim: the timer teaches itself (its own description, which keeps "NEVER ask which device" for the
+    # one-way satellite); the overlay no longer names it, and the timer is still armed with ha_token
+    assert "timer" not in home_only
+    assert "timer" in {t.name for t in action_tools_for(settings_with(ha_token="ha-token"))}
     both = action_overlay_for(
         settings_with(ha_token="ha-token", embeddings_api_key="or-key")
     )
@@ -427,16 +439,19 @@ def test_search_overlay_names_search_web_and_only_when_armed():
     # concrete triggers (specificity beats generality)
     lowered = SEARCH_OVERLAY.lower()
     assert "search_web" in lowered
-    assert "current events" in lowered
-    assert "search for" in lowered
-    assert "never fabricate" in lowered
+    assert "not memory" in lowered and "if it finds nothing, say so" in lowered
     # gap #11 (2026-07-22): a sourced ballpark beats refusing an estimate ask
     assert "clearly-labeled estimate" in lowered
-    assert "do not refuse" in lowered
+    assert "rather than a refusal" in lowered
+    # 12/14 trim: the triggers, "never fabricate" and the link rule live in search_web's own description
+    from aerys_v2.tools.web_search import build_web_search_tool
+    described = " ".join(build_web_search_tool(api_key="tvly-test").description.split()).lower()
+    assert "current events" in described and "search for" in described
+    assert "never fabricate" in described
     # board #51 (2026-10-06): asked for a Newegg link in the guild, she named the
     # card and said "just search Newegg" -- the URL was in her results
-    assert "give the exact url from the results" in lowered
-    assert "never tell them to go search for it themselves" in lowered
+    assert "give the exact url from these results" in described
+    assert "never tell them to go search for it themselves" in described
 
     # armed -> the search clause appears; unarmed -> it must not
     search_only = action_overlay_for(settings_with(tavily_api_key="tvly-key"))
