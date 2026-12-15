@@ -108,8 +108,8 @@ _CLEAN_LOCK = __import__('threading').Lock()
 def install_page_screen(screen) -> bool:
     """The screen that reads what she read (report_screen.page_screen_for), or None to take it away."""
     global _PAGE_SCREEN
-    _PAGE_SCREEN = screen
-    with _CLEAN_LOCK:
+    with _CLEAN_LOCK:                      # the screen and what it called clean change together (review 2)
+        _PAGE_SCREEN = screen
         _CLEAN_READS.clear()
     return screen is not None
 
@@ -142,6 +142,8 @@ def _reads_judged(request, conf, gate, sources):
         text = unwrap_outside(m.content).strip()       # the words as the reader gave them, without our own fence
         texts[hashlib.sha256(text.encode('utf-8', 'replace')).hexdigest()] = text
     with _CLEAN_LOCK:
+        if _PAGE_SCREEN is not screen:
+            return 'unknown'               # swapped while we gathered: this turn keeps his tap
         todo = {d: t for d, t in texts.items() if d not in _CLEAN_READS}
     if not todo:
         return 'clean'
