@@ -74,6 +74,7 @@ NOT_FROM_WAKE = "Not done: not from a wake-up; tell him instead."
 COULD_NOT_CHECK = ("I couldn't run this check properly just now: I'm on my backup model and couldn't read "
                    "anything, so I have nothing new.")       # no promise of a next run: a one-off has none
 COULD_NOT_CHECK_OUTCOME = "told (could not check: the backup model read nothing)"
+STILL_COULD_NOT_CHECK = "quiet (still could not check)"
 #: What a wake turn's graph never carries, two tools only. save_contact_email decides who she may email
 #: later, which is not a check's to settle (his fence answers on her email reach are their own items), and
 #: keep_listening opens a room's microphone with nobody there to have asked for it.
@@ -1721,11 +1722,17 @@ class WakeUps:
         # earlier runs (a plain reminder never does, and is left alone), its TELL becomes one honest line, said once.
         # Never for a safety tell (that goes as she wrote it) nor for a run that changed the house. Nothing else is
         # compared or held back: whether to repeat herself is hers to judge (her contract says so).
+        # The log keeps only its last few runs, so a long outage must not make it forget: an earlier "could not
+        # check" (told or still quiet) carries both facts forward, that this check reads things and that he was told.
+        prior = (COULD_NOT_CHECK_OUTCOME, STILL_COULD_NOT_CHECK)
+        log_ = [e for e in (w.run_log or []) if isinstance(e, dict)]
         if (answer.kind == "tell" and answer.urgency != "safety" and not did and result is not None
-                and result.fallback and not result.tools and any(e.get("tools") for e in (w.run_log or []))):
-            last = next((e for e in reversed(w.run_log or []) if str(e.get("outcome") or "").startswith("told")), None)
-            if last is not None and str(last.get("outcome")) == COULD_NOT_CHECK_OUTCOME:
-                answer, outcome = Answer("quiet", COULD_NOT_CHECK), "quiet (still could not check)"
+                and result.fallback and not result.tools
+                and any(e.get("tools") or e.get("outcome") in prior for e in log_)):
+            last = next((e for e in reversed(log_) if str(e.get("outcome") or "").startswith("told")
+                         or e.get("outcome") == STILL_COULD_NOT_CHECK), None)
+            if last is not None and last.get("outcome") in prior:
+                answer, outcome = Answer("quiet", COULD_NOT_CHECK), STILL_COULD_NOT_CHECK
             else:
                 answer, outcome = replace(answer, text=COULD_NOT_CHECK), COULD_NOT_CHECK_OUTCOME
         if answer.kind == "fail" and did:

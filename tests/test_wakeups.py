@@ -1462,3 +1462,25 @@ def test_328_a_safety_tell_and_a_run_that_changed_the_house_go_as_she_wrote_them
 def test_328_her_contract_leaves_repeating_to_her():
     from aerys_v2.wakeups import CONTRACT
     assert "unless repeating it is the job" in CONTRACT and "is not sent" not in CONTRACT
+
+
+def test_328_a_ticket_answer_she_passes_on_is_told_whose_you_it_is():
+    from aerys_v2.kael_line import TICKET_RELAY_PROMPT
+    assert 'where it says "you" or "your", that is you, Aerys' in TICKET_RELAY_PROMPT
+    assert TICKET_RELAY_PROMPT.rstrip().endswith("Reply with ONLY the message to send.")
+
+
+def test_328_a_long_outage_never_forgets_that_this_check_reads_or_that_he_was_told():
+    """The run log keeps its last ten runs. Twenty-five runs on the backup model: one "couldn't check", then quiet,
+    the whole way; and her words go again the moment a run reads something."""
+    from aerys_v2.wakeups import COULD_NOT_CHECK, LOG_KEEP
+    stale = "TELL: Rainy, winds around 19 mph. No new storm warnings."
+    seq = [TurnResult(stale, ["get_weather"])] + [TurnResult(stale, [], fallback=True) for _ in range(25)]
+    seq.append(TurnResult("TELL: The warning has been lifted.", ["get_weather"]))
+    life = _life_with(seq)
+    for i in range(1, 28):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    assert LOG_KEEP < 25
+    assert _tells(life) == ["Rainy, winds around 19 mph. No new storm warnings.", COULD_NOT_CHECK,
+                            "The warning has been lifted."]
+
