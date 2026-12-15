@@ -238,7 +238,11 @@ def _same_time(a: datetime | date | None, b: datetime | date | None) -> bool:
 def _at(when: object) -> str:
     """A database time as she says it: '3:42 PM Eastern'."""
     try:
-        return _fmt_t(when.astimezone(EASTERN)) + " Eastern"
+        # rounded UP to the minute: "after 9:10" must be true at 9:10:00 (a time of 9:10:45 is said as 9:11)
+        local = when.astimezone(EASTERN)
+        if local.second or local.microsecond:
+            local = local.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        return _fmt_t(local) + " Eastern"
     except Exception:
         return f"{MAYBE_HOLD_MIN} minutes"
 

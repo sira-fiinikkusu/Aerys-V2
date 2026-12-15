@@ -919,3 +919,10 @@ def test_the_checks_that_read_her_turn_know_what_each_call_did():
     assert _one_loop_done_kinds("calendar_edit", {"action": "add"}, "Done: on the personal calendar now: X") == {"record"}
     for refused in ("Not done: only Chris can use this one.", "Already on the personal calendar: X. Nothing was added."):
         assert _one_loop_done_kinds("calendar_edit", {"action": "add"}, refused) == frozenset()
+
+
+def test_the_try_again_time_is_rounded_up_so_it_is_true_when_it_arrives():
+    from datetime import datetime, timezone
+    from aerys_v2.tools.calendar_edit import _at
+    assert _at(datetime(2026, 12, 14, 14, 10, 45, tzinfo=timezone.utc)) == "9:11 AM Eastern"
+    assert _at(datetime(2026, 12, 14, 14, 10, 0, tzinfo=timezone.utc)) == "9:10 AM Eastern"
