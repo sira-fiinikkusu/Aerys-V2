@@ -179,9 +179,20 @@ def test_a_second_continue_never_queues_another_run(home, monkeypatch):
     assert [c[1].rsplit("/", 1)[-1] for c in home.calls].count("runs") == 1
 
 
-def test_continue_refuses_after_outside_text(home, monkeypatch):
+def test_continue_after_reading_a_page_goes_through(home, monkeypatch):
+    # 12/14 (his #324 answer 11): the 24-hour check-in is his; "and not if she read anything" was Kael's and is gone.
     b, tid, _ = setup_job(home, monkeypatch)
     out, _ = b.turn([call("read_web_page", {"url": "https://example.test/page"}),
-                     call("continue_home_job", {"task_id": tid}), AIMessage(content="Refused")], IDENTITY)
-    assert any("fresh 'keep going'" in text for text in tool_texts(out))
+                     call("continue_home_job", {"task_id": tid}), AIMessage(content="Done")], IDENTITY)
+    assert not any("NOT DONE" in text for text in tool_texts(out))
+    assert any(c[1].endswith("/extend") for c in home.calls)
+
+
+def test_continue_still_refuses_a_turn_that_is_not_his_own(home, monkeypatch):
+    # A relay or a shared room: whose word is "keep going" there? That part stays.
+    import aerys_v2.outside_guard as og
+    b, tid, _ = setup_job(home, monkeypatch)
+    monkeypatch.setattr(og, "sources_for", lambda request: ("read_web_page", "relay"))
+    out, _ = b.turn([call("continue_home_job", {"task_id": tid}), AIMessage(content="Refused")], IDENTITY)
+    assert any("isn't his own turn" in text for text in tool_texts(out))
     assert not any(c[1].endswith("/extend") for c in home.calls)

@@ -34,15 +34,23 @@ log = logging.getLogger(__name__)
 from aerys_v2.tools.remember import FACT_LIMIT  # noqa: E402  -- the store's own limit, not ours
 from aerys_v2 import video_judge  # noqa: E402  -- TooLong: Jev's own limit
 
-_state: dict = {"library": None, "writer": None, "judge": None, "narrator": None}
+_state: dict = {"library": None, "writer": None, "judge": None, "narrator": None, "owner": None}
 _seq = itertools.count(1)
 _locks: dict = {}
 _applied: dict = {}
 _guard = threading.Lock()
 
-def configure(*, library, memory_writer, judge=None, narrator=None) -> None:
-    """The factory arms this when the library tools are built (owner-side, with her database and memory)."""
-    _state.update(library=library, writer=memory_writer, judge=judge, narrator=narrator)
+def configure(*, library, memory_writer, judge=None, narrator=None, owner=None) -> None:
+    """The factory arms this when the library tools are built (owner-side, with her database and memory). owner:
+    owner_person_id (12/14, item 23: a place in a video Chris sent is his to keep; anyone else's stays out)."""
+    _state.update(library=library, writer=memory_writer, judge=judge, narrator=narrator, owner=owner)
+
+
+def _his_own(identity: dict, thread: str, said: str | None) -> bool:
+    """The remember tool's test (tools.remember.is_his_own_turn), decided in the turn that watched the video."""
+    from aerys_v2.tools.remember import is_his_own_turn
+
+    return is_his_own_turn(identity, _state.get("owner"), thread=thread, said=said)
 
 
 def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
@@ -61,8 +69,9 @@ def memory_fact(*, name: str, when, duration: float, note: str) -> str | None:
     return fact if len(fact) <= FACT_LIMIT else None
 
 
-def refusal(note: str) -> str | None:
-    """Why her note can't be stored at all (checked on the WHOLE note, before either write), or None."""
+def refusal(note: str, *, his_own: bool = False) -> str | None:
+    """Why her note can't be stored at all (checked on the WHOLE note, before either write), or None. his_own: the
+    video is Chris's own (he sent it, verified), so a place in it may be kept unless it is visibly someone else's."""
     from aerys_v2.services.location_guard import location_memory_blocked
     from aerys_v2.services.secret_guard import memory_secret_kind
     from aerys_v2.workers.extraction import _HER_CANT
@@ -70,21 +79,24 @@ def refusal(note: str) -> str | None:
     kind = memory_secret_kind(note)
     if kind:
         return f"secret-shaped ({kind})"
-    if location_memory_blocked(note):
+    if location_memory_blocked(note, his_own=his_own):
         return "a place"
     if _HER_CANT.search(note):
         return "a claim that she can't do something (D97 I3)"
     return None
 
 
-def after_watch(*, clip_id: str, frames: list[str], timeline: str, identity: dict,
-                wait: bool = False) -> threading.Thread | None:
+def after_watch(*, clip_id: str, frames: list[str], timeline: str, identity: dict, thread: str = "",
+                said: str = "", wait: bool = False) -> threading.Thread | None:
     """watch_video calls this right after a whole look was kept in her library. Runs off the turn, in a COPY of the
-    turn's context (the location guard reads it). wait=True joins (tests)."""
+    turn's context (the location guard reads it). thread and said: the turn's thread id and his words in it, for
+    is_his_own_turn (12/14); a caller that leaves them out gets the old place block. wait=True joins (tests)."""
     if _state["library"] is None:
         return None
     seq = next(_seq)
-    look = {"clip_id": clip_id, "frames": list(frames), "timeline": str(timeline or "")}
+    look = {"clip_id": clip_id, "frames": list(frames), "timeline": str(timeline or ""),
+            # 12/14 (item 23): whose turn watched it, decided now, in the turn (retries carry the answer)
+            "his_own": _his_own(dict(identity or {}), thread, said)}
     ctx = contextvars.copy_context()
     t = threading.Thread(target=ctx.run, args=(_keep, look, dict(identity or {}), seq), name="video-memory",
                          daemon=True)
@@ -145,7 +157,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
         if note is None:
             _unavailable("her note-writing model", look, identity, seq, attempt, None, tries)   # the count carries (vmem57 #1)
             return
-    why = refusal(note)
+    why = refusal(note, his_own=look.get("his_own") is True)
     if why:
         log.warning("video memory: NOT KEPT: %s her note was not stored (%s)", cid, why)
         return
@@ -185,7 +197,7 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
                 log.warning("video memory: NOT KEPT: %s note %d was turned down and her model gave no fresh note",
                             cid, tries - 1)
                 return
-            why = refusal(fresh)
+            why = refusal(fresh, his_own=look.get("his_own") is True)
             if why:
                 log.warning("video memory: NOT KEPT: %s the fresh note was not stored (%s)", cid, why)
                 return
@@ -219,10 +231,10 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
         if writer is None:
             log.warning("video memory: NOT KEPT: %s no memory writer armed (memories or embeddings off)", cid)
             return
-        _remember(library, writer, who, cid, entry, note, identity)
+        _remember(library, writer, who, cid, entry, note, identity, his_own=look.get("his_own") is True)
 
 
-def _remember(library, writer, who, cid, entry, note, identity) -> None:
+def _remember(library, writer, who, cid, entry, note, identity, *, his_own: bool = False) -> None:
     from aerys_v2 import video_library
     from aerys_v2.services.location_guard import LOCATION_REFUSAL
     from aerys_v2.state import is_desk_surface
@@ -235,8 +247,11 @@ def _remember(library, writer, who, cid, entry, note, identity) -> None:
         return
     record = {
         "person_id": who, "fact": fact, "key_label": f"aerys.watched.video_{cid}",
-        "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
+        # A sealed room is private by membership (as remember and the extractor's seal_rows say).
+        "privacy_level": "private" if (identity.get("privacy_context") == "private"
+                                       or identity.get("sealed_room")) else "public",
         "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False, "supersede_key": True,
+        "his_own": his_own,
         "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
         "channel": identity.get("channel_id"),
     }

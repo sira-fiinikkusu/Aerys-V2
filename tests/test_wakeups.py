@@ -1,7 +1,8 @@
 """Her own wake-ups (D40/D41, 2026-11-12): she sets herself one-off or recurring checks for any task,
 and when one fires she runs ONE unattended action turn and tells him (an owed answer through the
-desk), stays quiet, or ends it. Security (Gemini + Kael, binding): a wake turn is outside text, can't
-write to the house or her memory, and can't set new wake-ups. Placeholder ids and text only."""
+desk), stays quiet, or ends it. Security (Gemini + Kael, binding): a wake turn is outside text. Since then
+D54 let it act in the house (never the alarm, locks or garage), 12/14 let it set another wake-up, and 12/14
+(#324 item 14) gave it her memory back (tests/test_wake_memory.py). Placeholder ids and text only."""
 
 from __future__ import annotations
 
@@ -162,7 +163,7 @@ def test_in_a_wake_turn_send_message_waits_for_his_tap_even_to_a_confirmed_conta
 # --- 2. the house, her memory, and the fork guard ----------------------------------------------------------
 
 
-def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_memory_stays_refused():
+def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_keeps_her_note_but_no_new_contact():
     ran = []
 
     @tool("home_control")
@@ -197,7 +198,8 @@ def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_memory_stay
 
     everything = [home_control, search_entities, remember, control_alarm, save_contact_email]
     tools = wake_tools(everything)
-    assert {t.name for t in tools} == {"home_control", "search_entities", "control_alarm"}
+    # 12/14 (#324 item 14): her memory is back on a wake-up; a new contact address stays out
+    assert {t.name for t in tools} == {"home_control", "search_entities", "control_alarm", "remember"}
     box = gate_box()
     box.gate.executors[OUTSIDE_ACTION] = action_executor(everything)
     script = [call("home_control", {"operation": "turn_on", "entity_id": "light.porch"}, "w"),
@@ -213,16 +215,16 @@ def test_d54_a_wake_turn_runs_house_writes_but_not_the_blocklist_and_memory_stay
                                outside_gate=WakeGate(box.gate), guard_owner=OWNER)
     result = graph.invoke({"messages": [HumanMessage(content="seed")]}, wake_config(1, OWNER))
     said = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
-    for refused in ("m", "c"):
-        assert said[refused] == NOT_FROM_WAKE
+    assert said["c"] == NOT_FROM_WAKE                      # a new contact address: never from a wake-up
+    assert said["m"] == "Kept: it"                          # her own note, with no card (#324 item 14)
     for blocked in ("k", "a"):                              # D54: locks and the alarm stay his
         assert said[blocked] == NOT_ON_ITS_OWN
     assert said["w"] == "light.porch is on"                 # D54: a light she may change on her own
     assert said["g"] == "light.porch is on" and said["q"] == "light.porch"
     assert said["st"] == "Alarm armed"                      # 12/14: reading the alarm is a look, no tap
     assert ran == [("home_control", "turn_on"), ("home_control", "get_state"), ("search_entities", "porch"),
-                   ("control_alarm", "status")]
-    assert len(box.approvals.rows) == 0                     # no button: not for a refused write, not for a look
+                   ("remember", "a page said so"), ("control_alarm", "status")]
+    assert len(box.approvals.rows) == 0                     # no button: not for a refused write, a look or her note
 
 
 def test_a_wake_turn_may_set_a_wake_up_and_otherwise_changes_only_itself():
@@ -666,17 +668,18 @@ def test_the_action_stack_builds_the_wake_graph_with_the_same_gate(monkeypatch):
     _, graph = factory.action_stack_for(settings(database_url=url, wakeups=True), "test")
     wake = graph.wake_graph
     assert wake is not None and wake is not graph
-    assert set(wake.nodes["tools"].bound.tools_by_name) == {"home_control"}
+    # 12/14 (#324 item 14): the wake graph holds her memory too, the same gate, and her note needs no card
+    assert set(wake.nodes["tools"].bound.tools_by_name) == {"remember", "home_control"}
     assert set(graph.nodes["tools"].bound.tools_by_name) == {"remember", "home_control"}
     result = wake.invoke({"messages": [HumanMessage(content="seed")]}, wake_config(1, OWNER))
     said = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
-    assert said == {"m": NOT_FROM_WAKE, "h": "done", "g": NOT_ON_ITS_OWN} and not box.approvals.rows
+    assert said == {"m": "Kept: it", "h": "done", "g": NOT_ON_ITS_OWN} and not box.approvals.rows
 
 
-def test_a_wake_turn_is_not_told_to_look_up_what_it_cannot(monkeypatch):
-    """Review of the 'what you bring up yourself' lines (11/30): a wake turn has her memory taken out, so it must
-    carry the no-search line, never the one that says a detail may 'come back from a lookup'. Her main graph,
-    which holds the search, keeps the with-search line."""
+def test_a_wake_turn_carries_the_lookup_line_exactly_when_it_holds_a_search(monkeypatch):
+    """Review of the 'what you bring up yourself' lines (11/30), rewritten 12/14 (#324 item 14): a wake turn holds
+    her searches whenever her main graph does, so it carries the same with-search line; a wake graph built without
+    any search carries the no-search one, never a line that says a detail may 'come back from a lookup'."""
     import aerys_v2.factory as factory
     import aerys_v2.hands_gate as hands
 
@@ -690,27 +693,32 @@ def test_a_wake_turn_is_not_told_to_look_up_what_it_cannot(monkeypatch):
         """House."""
         return "done"
 
-    built = []
+    for armed in ([search_memory, home_control], [home_control]):
+        built = []
 
-    def recording_build(models, soul, tools, **kw):
-        built.append(({t.name for t in tools}, kw.get("overlay") or ""))
-        return factory.build_action_graph(models, soul, tools, **kw)
+        def recording_build(models, soul, tools, **kw):
+            built.append(({t.name for t in tools}, kw.get("overlay") or ""))
+            return factory.build_action_graph(models, soul, tools, **kw)
 
-    monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
-    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory, home_control])
-    monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
-        GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording_build))
-    factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2", wakeups=True), "test")
-    main = [o for names, o in built if "search_memory" in names]
-    wake = [o for names, o in built if names == {"home_control"}]
-    assert main and wake
-    assert all(factory.VOLUNTEERED_RECALL_WITH_SEARCH in o and factory.VOLUNTEERED_RECALL_NO_SEARCH not in o for o in main)
-    assert all(factory.VOLUNTEERED_RECALL_NO_SEARCH in o and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in o for o in wake)
-    assert all("come back from a lookup" not in o for o in wake)
-    # 12/14: the whole recall paragraph goes, not just its middle sentence (it named both searches)
-    assert all("search_memory" not in o and "search_history" not in o for o in wake)
-    # her gap 209: the ask-don't-fill line rides along on both (a wake turn hears unclear names too)
-    assert all(o.count(factory.ASK_DONT_FILL) == 1 for o in main + wake)
+        monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
+        monkeypatch.setattr(factory, "action_tools_for", lambda s, armed=armed: list(armed))
+        monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
+            GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording_build))
+        _, graph = factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2",
+                                                     wakeups=True), "test")
+        assert graph.wake_graph is not None
+        names = {t.name for t in armed}
+        assert len(built) == 2                                    # the main graph, then the wake graph
+        main, wake = built[0][1], built[1][1]
+        assert built[-1][0] == names, "the wake graph holds every tool the main one does here"
+        if "search_memory" in names:
+            for o in (main, wake):
+                assert factory.VOLUNTEERED_RECALL_WITH_SEARCH in o and factory.VOLUNTEERED_RECALL_NO_SEARCH not in o
+        else:
+            assert factory.VOLUNTEERED_RECALL_NO_SEARCH in wake and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in wake
+            assert "come back from a lookup" not in wake
+        # her gap 209: the ask-don't-fill line rides along on both (a wake turn hears unclear names too)
+        assert main.count(factory.ASK_DONT_FILL) == 1 and wake.count(factory.ASK_DONT_FILL) == 1
 
 
 def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
@@ -752,8 +760,12 @@ def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
     assert mentioned(main), "the check can fail: her main overlay names some of these"
     assert HOME_JOBS_WAKE_OVERLAY in wake and HOME_JOBS_OVERLAY not in wake
     assert HOME_JOBS_OVERLAY.startswith(HOME_JOBS_WAKE_OVERLAY)
-    assert factory.VOLUNTEERED_RECALL_NO_SEARCH in wake
-    assert factory.VOLUNTEERED_RECALL_WITH_SEARCH not in wake
+    # 12/15 (#324 item 14): a wake turn holds her searches now, so it carries the look-it-up line like her main graph;
+    # a wake graph without them still gets the no-search line.
+    assert {"search_memory", "search_history"} & held
+    assert factory.VOLUNTEERED_RECALL_WITH_SEARCH in wake and factory.VOLUNTEERED_RECALL_NO_SEARCH not in wake
+    bare = factory.wake_overlay_for(armed, held - {"search_memory", "search_history"}, home_jobs=True)
+    assert factory.VOLUNTEERED_RECALL_NO_SEARCH in bare and factory.VOLUNTEERED_RECALL_WITH_SEARCH not in bare
 
 
 def test_next_fire_is_strictly_after():
@@ -761,7 +773,7 @@ def test_next_fire_is_strictly_after():
     assert next_fire("*/15 * * * *", t) == datetime(2026, 11, 12, 18, 30, tzinfo=NY)
 
 
-def test_wake_turns_drop_sound_mic_and_side_channels_but_keep_timers_and_lists():
+def test_wake_turns_drop_the_mic_and_a_new_contact_but_keep_timers_lists_files_and_her_memory():
     from langchain_core.tools import tool as _tool
     from aerys_v2.wakeups import wake_tools
 
@@ -772,10 +784,13 @@ def test_wake_turns_drop_sound_mic_and_side_channels_but_keep_timers_and_lists()
             return "ok"
         return f
 
-    names = ["music", "keep_listening", "send_file_to_chris", "timer", "manage_list", "search_web"]
+    names = ["music", "keep_listening", "send_file_to_chris", "timer", "manage_list", "search_web", "remember",
+             "search_memory", "search_history", "recap_recent", "save_contact_email"]
     kept = {t.name for t in wake_tools([named(n) for n in names])}
-    # music stays, fenced to quieting only (11/15: "stop it in two hours" must be able to happen)
-    assert kept == {"timer", "manage_list", "search_web", "music"}
+    # music stays (11/15: "stop it in two hours" must be able to happen); 12/14 (#324 item 14): her memory and
+    # handing him a file came back; the room's mic and a new contact address stay out
+    assert kept == {"timer", "manage_list", "search_web", "music", "send_file_to_chris", "remember",
+                    "search_memory", "search_history", "recap_recent"}
 
 
 # --- D54 (11/15): a wake-up may act in the house, except the autonomy blocklist -------------------------------
@@ -1012,7 +1027,13 @@ def test_cart_link_never_dms_from_a_wake_turn():
     ("dinners", {}, False),
     ("reach_prefs", {"action": "awake"}, True),
     ("reach_prefs", {"action": "show"}, False),
-    ("send_file_to_chris", {"path": "report.txt"}, True),
+    ("send_file_to_chris", {"path": "report.txt"}, False),      # #324 item 14: a file for him, from a wake-up
+    ("remember", {"fact": "x"}, False),                         # her own note (#324 item 14)
+    ("search_memory", {"query": "x"}, False),
+    ("search_history", {"query": "x"}, False),
+    ("recap_recent", {"minutes": 5}, False),
+    ("save_contact_email", {"name": "x", "email": "x@example.test"}, True),
+    ("keep_listening", {}, True),
     ("cancel_async_task", {"task_id": "t"}, True),
     ("check_async_task", {"task_id": "t"}, False),
     ("home_control", {"operation": "turn_on", "entity_id": "light.x"}, False),   # D54: the house is decided
@@ -1030,22 +1051,33 @@ def test_the_fence_refuses_a_middleware_offered_tool_before_it_runs():
 
     ran = []
     fence = wake_fence_middleware()
-    req = SimpleNamespace(tool_call={"name": "send_file_to_chris", "args": {"path": "r.txt"}, "id": "c1"})
+    req = SimpleNamespace(tool_call={"name": "keep_listening", "args": {"minutes": 5}, "id": "c1"})
     out = fence.wrap_tool_call(req, lambda r: ran.append(r) or "sent")
     assert ran == [] and out.content == NOT_FROM_WAKE and out.tool_call_id == "c1"
     ok = SimpleNamespace(tool_call={"name": "search_web", "args": {"query": "q"}, "id": "c2"})
     assert fence.wrap_tool_call(ok, lambda r: "ran") == "ran"
 
-    files = SimpleNamespace(tools=[SimpleNamespace(name="send_file_to_chris")])
+    mic = SimpleNamespace(tools=[SimpleNamespace(name="keep_listening")])
+    files = SimpleNamespace(tools=[SimpleNamespace(name="send_file_to_chris")])   # #324 item 14: kept now
     jobs = SimpleNamespace(tools=[SimpleNamespace(name="check_async_task")])
-    mw = wake_middleware([jobs, files])
-    assert files not in mw and jobs in mw and type(mw[0]).__name__ == "WakeFence"
+    mw = wake_middleware([jobs, files, mic])
+    assert mic not in mw and files in mw and jobs in mw and type(mw[0]).__name__ == "WakeFence"
 
 
-def test_send_file_refuses_an_unattended_turn():
-    import inspect
-    from aerys_v2.tools import send_file
-    assert 'identity.get("unattended")' in inspect.getsource(send_file)
+def test_send_file_no_longer_refuses_a_wake_up_and_her_contract_says_it_goes_day_or_night():
+    """12/14 (#324 item 14): the old refusal ("from a wake-up, say where the file is") is gone; the file goes to
+    his messages at once, and the CONTRACT tells her so (the run itself: tests/test_wake_memory.py)."""
+    from aerys_v2.tools.send_file import build_send_file_tool
+    from aerys_v2.wakeups import CONTRACT
+
+    sent = []
+    got = SimpleNamespace(status_code=200, content=b"x", headers={"X-File-Name": "r.md"})
+    file_tool = build_send_file_tool(home_url="http://home.test", home_token="placeholder", owner_person_id=OWNER,
+                                     deliver=lambda *a: sent.append(a), get=lambda url, headers: got)
+    out = file_tool.invoke({"path": "r.md"}, config={"configurable": {"identity": wake_identity(OWNER),
+                                                                      "thread_id": "wake:7"}})
+    assert out.startswith("SENT:") and len(sent) == 1
+    assert "day or night" in CONTRACT and "send_file_to_chris" in CONTRACT
 
 
 def test_next_fire_with_fractional_seconds_doesnt_skip_a_slot():

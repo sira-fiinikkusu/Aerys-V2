@@ -11,8 +11,8 @@ from aerys_v2.state import identity_from_config
 from aerys_v2.services.presence import location_fields
 
 _GUIDANCE = (
-    "For this request only: never store this location, never repeat coordinates "
-    "back unless Chris asks, and never tell anyone else."
+    "Never tell anyone else where he is, and never repeat coordinates back unless Chris asks. "
+    "If it matters to him later, you may keep it as where he was, with the date."
 )
 
 
@@ -30,8 +30,8 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
     @tool
     def where_is_chris_nearby(config: RunnableConfig) -> str:
         """Call ONLY when Chris asks for something near him right now (food,
-        a store, directions). The answer is for this request only: never store it,
-        never repeat coordinates back unless he asks, never tell anyone else.
+        a store, directions). Never tell anyone else where he is, and never repeat
+        coordinates back unless he asks. A place of his may be kept as where he was.
         """
         identity = identity_from_config(config)
         from aerys_v2.rooms import NOT_HIM, SHARED, his_private_read

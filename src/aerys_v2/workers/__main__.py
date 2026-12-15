@@ -123,6 +123,7 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
                         sealed_rooms=sealed_rooms,
                         test_bodies=test_body_patterns(settings),
                         stated=stated_check(settings),
+                        owner_person_id=settings.owner_person_id,
                     )
             else:
                 summary = run_extraction(
@@ -135,6 +136,7 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
                     sealed_rooms=sealed_rooms,
                     test_bodies=test_body_patterns(settings),
                     stated=stated_check(settings),
+                    owner_person_id=settings.owner_person_id,
                 )
     log.info("extraction pass (%s): %s", "live" if live else "shadow", json.dumps(summary))
     _check_stalled(summary)
@@ -299,6 +301,10 @@ def _extraction_main(settings: Settings, args: argparse.Namespace) -> int:
     except BootConfigError as e:
         print(f"extraction worker refusing to start: {e}", file=sys.stderr)
         return 2
+    if not getattr(settings, "owner_person_id", None):
+        # 12/14 (item 23): no behaviour change, just said out loud once.
+        log.warning("extraction worker: no owner configured (OWNER_PERSON_ID): nobody's turn counts as his, "
+                    "so places stay blocked")
 
     if args.once:
         summary = _run_once(settings, live=args.live)

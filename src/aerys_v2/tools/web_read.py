@@ -53,7 +53,7 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
     http = client or httpx.Client(timeout=READ_TIMEOUT_S)
 
     @tool
-    def read_web_page(url: str, fresh: bool = False) -> str:
+    def read_web_page(url: str, fresh: bool = False, start: int = 0) -> str:
         """Read the main text of a public web page.
 
         CALL THIS TOOL when someone pastes or mentions a link and wants it read,
@@ -67,6 +67,8 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
         Use read_document for PDF/DOCX/TXT links and youtube_summary for YouTube.
 
         url: the full http/https link to read (public pages only).
+        start: where to read from, in characters. A long page comes a part at a time; when it says the
+        page continues, call again with the start it gives to read on.
         fresh: True for anything that changes minute to minute (a flight's status, a live score, a
         price, a page you're checking again to see if it changed): it reads the page live. Pages are
         otherwise at most a few minutes old. If a page you keep re-checking never changes when it
@@ -150,10 +152,18 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
             f"Title: {metadata.get('title') or 'untitled'}",
             f"Source: {metadata.get('sourceURL') or link}",
             "",
-            markdown[:PAGE_MAX_CHARS],
         ]
-        if len(markdown) > PAGE_MAX_CHARS:
-            lines.append(f"[page continues: {len(markdown) - PAGE_MAX_CHARS} more characters not shown]")
+        # 12/14 (#324 answer 1): she can read on. The cap was "the first 8,000 and no way to the rest".
+        at = max(0, start)          # the tool's schema has already made it a whole number
+        if at >= len(markdown) > 0:
+            return f"That page is {len(markdown)} characters long; there is nothing at start={at}."
+        if at:
+            lines.insert(3, f"Reading on from character {at} of {len(markdown)}.")
+        lines.append(markdown[at:at + PAGE_MAX_CHARS])
+        left = len(markdown) - (at + PAGE_MAX_CHARS)
+        if left > 0:
+            lines.append(f"[page continues: {left} more characters. To read on, call again with "
+                         f"start={at + PAGE_MAX_CHARS}]")
         return "\n".join(lines)
 
     return read_web_page

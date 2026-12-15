@@ -57,7 +57,8 @@ def test_she_checks_what_she_wants_before_she_speaks_through_the_real_graph():
     turn = her_turn_for(settings(), her_graph(script, ran))
     compose = composer_for(settings(), turn=lambda thread, seed: seen.append((thread, seed)) or turn(thread, seed))
     assert compose(Facts(weather="sunny", held=[NOTE])) == "Morning. The music ran past its two hours last night; it's off now."
-    assert ran == [("get_state", "media_player.example_speaker")]       # her check ran; her memory stayed out
+    # her check ran, and (12/14, #324 item 14) her own note is kept from her own turn too, with no card
+    assert ran == [("get_state", "media_player.example_speaker"), ("remember", "the speaker was paused")]
     thread, seed = seen[0]
     assert thread.startswith("brief:")
     assert "(12:25 AM) I couldn't stop the music from here" in seed     # the note says when it was true

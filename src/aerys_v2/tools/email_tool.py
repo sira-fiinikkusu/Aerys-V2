@@ -9,10 +9,10 @@ order to get wrong: these are four flat LangChain tools the action graph binds,
 and the send capability is gated by an explicit `confirmed` parameter instead of
 a workflow branch.
 
-DATABASE: NONE. This module receives no conn — neither the prod `aerys` DB nor
-the brain's `aerys_v2` DB. The mailbox itself is the durable store (Gmail keeps
-the Sent copy), so there is no outbox row in v1; if send auditing is wanted
-later, it belongs in a conn_factory seam like home_control's, not here yet.
+DATABASE: none of its own. This module receives no conn. The mailbox itself is
+the durable store (Gmail keeps the Sent copy). send_email asks email_sent.py
+(fence item 18) whether every recipient was already emailed with his yes; the
+outside guard writes that ledger after a real send.
 
 The injection seam (same philosophy as build_home_control_tool): the integrator
 wires credentials by passing two zero-arg factories —
@@ -58,7 +58,10 @@ from email.header import decode_header, make_header
 from email.message import EmailMessage
 from typing import Any, Callable
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
+
+from aerys_v2 import email_sent
 
 log = logging.getLogger(__name__)
 
@@ -101,13 +104,10 @@ _PLACEHOLDER_LOCALPARTS = frozenset(
 )
 
 
-def _addr_problem(addr: str) -> str | None:
-    """None if `addr` looks like a real single address; an honest reason if not.
-
-    Deliberately shallow (contains exactly one @, a dotted domain, no spaces) —
-    this is a placeholder trap, not RFC 5322 validation. Gmail rejects genuinely
-    bad addresses and that failure comes back honestly from send anyway.
-    """
+def shape_problem(addr: str) -> str | None:
+    """None if `addr` has the shape of one address (exactly one @, a dotted domain, no whitespace at all); an honest
+    reason if not. The outside-text card checks this too before it shows a `To:` line (review r1: a line break in
+    `to` could spoof the card)."""
     a = addr.strip()
     if not a:
         return "no recipient address was given"
@@ -119,6 +119,21 @@ def _addr_problem(addr: str) -> str | None:
     local, _, domain = a.partition("@")
     if not local or "." not in domain:
         return f"'{a}' is not a valid email address"
+    return None
+
+
+def _addr_problem(addr: str) -> str | None:
+    """None if `addr` looks like a real single address; an honest reason if not.
+
+    Deliberately shallow (shape_problem, then the placeholder trap) — not RFC 5322
+    validation. Gmail rejects genuinely bad addresses and that failure comes back
+    honestly from send anyway.
+    """
+    problem = shape_problem(addr)
+    if problem:
+        return problem
+    a = addr.strip()
+    local, _, domain = a.partition("@")
     if domain.lower() in _PLACEHOLDER_DOMAINS or local.lower() in _PLACEHOLDER_LOCALPARTS:
         return (
             f"'{a}' looks like a placeholder, not a real address — the owner "
@@ -383,6 +398,8 @@ def build_email_tools(
         message, or send anything by mail. Then you MUST show the returned draft
         to the owner VERBATIM and ask whether to send it — do not call send_email
         until the owner has read this exact draft and explicitly said yes.
+        Someone you have already emailed with his yes, you can write to with
+        send_email directly; a new person always sees the draft first.
 
         to: the recipient's email address, EXACTLY as the owner gave it. NEVER
         invent, guess, or fill in a placeholder address — if the owner has not
@@ -414,7 +431,7 @@ def build_email_tools(
         )
 
     @tool
-    def send_email(to: str, subject: str, body: str, confirmed: bool = False) -> str:
+    def send_email(to: str, subject: str, body: str, config: RunnableConfig, confirmed: bool = False) -> str:
         """SEND an email from your own address (yours, not Chris's). IRREVERSIBLE — real mail goes out.
 
         HARD RULE — confirmed: only set confirmed=true after the owner has SEEN
@@ -423,6 +440,8 @@ def build_email_tools(
         An earlier general request to "email Bob" is NOT confirmation of a draft
         the owner has not read. If in any doubt, call with confirmed=false (or
         show the draft again) — the tool will refuse and nothing is sent.
+        The one exception: someone you have already emailed with his yes, you
+        can write to without confirmed. A new person sees the draft first.
 
         Only recipients already in the people records can receive mail. After
         reading outside text, the owner's Approve button (showing this exact email)
@@ -433,7 +452,8 @@ def build_email_tools(
         email address, do not call this tool; ask them for the address.
         subject: the subject line, matching the confirmed draft.
         body: the plain-text body, matching the confirmed draft.
-        confirmed: true ONLY under the hard rule above; anything else refuses.
+        confirmed: true ONLY under the hard rule above; without it, only people
+        you have already emailed with his yes get the mail.
 
         On success returns "Sent: ..." — relay it. On refusal or failure returns
         an honest message; relay that too and never claim the email was sent.
@@ -443,7 +463,13 @@ def build_email_tools(
         is_confirmed = confirmed is True or (
             isinstance(confirmed, str) and confirmed.strip().lower() == "true"
         )
-        if not is_confirmed:
+        # Fence item 18 (Chris 12/14): someone she has already emailed with his yes (email_sent.py) needs no
+        # confirmed. Every recipient must be known; anything else is a new-recipient send and refuses exactly as
+        # before, ahead of any other check. The outside-text tap and the draft gate sit in front of this tool.
+        # Only in a turn that is his own (email_sent.his_own_turn, decided once per turn by the outside guard's
+        # prepare_origin): Kael's line, the lens, the panel, a shared room, a wake-up keep today's rule.
+        if not is_confirmed and not (email_sent.turn_is_his((config or {}).get("configurable"))
+                                     and email_sent.all_known(to)):
             return UNCONFIRMED_REFUSAL
 
         addrs, problem = _validate_recipients(to)

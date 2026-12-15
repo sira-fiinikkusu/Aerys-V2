@@ -690,17 +690,20 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
         if (str(thread or "").startswith("kael:") or
                 asker(identity, thread, owner_person_id, members) not in (OWNER_TEXT, OWNER_VOICE, OWNER_ASK)):
             return "NOT DONE: only the verified owner can continue a home job."
-        # His word, fresh: not a turn that read a page, an email, a relay, a shared surface or an unsure
-        # voice. The outside guard doesn't see this tool, so it asks the same question itself (Codex, 11/12).
+        # His word, in his own turn: not a relay, a shared room or surface (whose word is it there?). The outside
+        # guard doesn't see this tool, so it asks the same question itself (Codex, 11/12).
+        # 12/14 (#324 answer 11): a page, an email or a document she read in the turn no longer blocks it. The
+        # 24-hour check-in is his; "and not if she read anything" was Kael's.
         try:
             from types import SimpleNamespace
-            from aerys_v2.outside_guard import sources_for
-            tainted = sources_for(SimpleNamespace(runtime=runtime, state=runtime.state))
+            from aerys_v2.outside_guard import HOLDING_READERS, sources_for
+            tainted = [s for s in sources_for(SimpleNamespace(runtime=runtime, state=runtime.state))
+                       if s not in HOLDING_READERS]
         except Exception:
-            return "NOT DONE: I couldn't check this turn for outside text, so nothing changed."
+            return "NOT DONE: I couldn't check whose turn this is, so nothing changed."
         if tainted:
-            return ("NOT DONE: this turn read outside text, so a home job only continues on a fresh "
-                    "'keep going' from him.")
+            return ("NOT DONE: this isn't his own turn (a relay or a shared room), so a home job only continues "
+                    "on a 'keep going' from him directly.")
         try:
             with ledger.locked(owner_person_id) as session:
                 tasks = session.load(owner_person_id)

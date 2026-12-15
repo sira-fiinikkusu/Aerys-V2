@@ -153,7 +153,9 @@ def test_after_she_reads_outside_text_in_the_turn_a_house_change_still_runs():
                                  ("look", "home_control", {"operation": "get_state", "entity_id": "light.office"}),
                                  ("remember", "remember", {"value": "x"})])
     assert out["read"] == "ran" and out["light"] == "ran" and out["look"] == "ran"
-    assert out["remember"] == "waits for his tap"            # a web read is not her own job's result
+    # #324 item 14, round 2: her note goes with no card on a return too (nobody is there to tap it), kept as hers
+    # and marked with what she read (tests/test_wake_memory.py checks the record)
+    assert out["remember"] == "ran"
 
 
 def test_a_web_read_in_a_job_return_turn_reaches_her_as_outside_text():

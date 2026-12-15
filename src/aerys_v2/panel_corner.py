@@ -211,6 +211,7 @@ TOOL_PHRASES = {
     "search_entities": "checking the house",
     "control_alarm": "on the alarm",
     "calendar_events": "checking your calendar",
+    "calendar_edit": "on your calendar",
     "search_email": "going through mail",
     "read_email": "reading your mail",
     "draft_email": "drafting an email",

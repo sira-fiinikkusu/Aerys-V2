@@ -265,7 +265,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         """Send Chris a file from your home machine: it lands in his DM, as a file he can open.
 
         CALL THIS when he wants a file your home job made (a write-up, a page, an export, an
-        image): "send it to me", "can I have the file", "put it in my DM". The file must be in
+        image): "send it to me", "can I have the file", "put it in my DM"; or from a wake-up or a
+        job's return of yours, when a file is worth landing in his Discord DM right away. The file must be in
         your home workspace; use the path your home job reported (absolute or relative to the
         workspace). It goes to him alone, on the surface he asked from (Telegram if he asked on
         Telegram, else his Discord DM), up to 8 MB. If he asks what you sent him, that's
@@ -281,9 +282,9 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         identity = identity_from_config(config)
         if str(identity.get("user_id") or "") != str(owner_person_id):
             return "NOT SENT: files from her home machine go only to Chris, when he asks."
-        if identity.get("unattended"):
-            # A wake-up (D40) reaches him only through the desk, which keeps his quiet hours.
-            return "NOT SENT: from a wake-up, say where the file is in what you tell him; he can ask for it."
+        # #324 item 14 (Chris 12/14, "yes give her back all of it"): a run he isn't in (her own wake-up, a job's
+        # return) may hand him a file too. It goes to his Discord DM at once, day or night: the reach desk carries
+        # no files, so quiet hours don't hold it, and her wake-up's CONTRACT tells her so, so the choice is hers.
         rel = _relative(path)
         if not rel:
             return "NOT SENT: say which file: its path in your home workspace."

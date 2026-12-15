@@ -269,11 +269,17 @@ def test_read_txt_decodes_plain_text():
     assert "line two — with unicode" in out
 
 
-def test_read_document_truncates_long_text():
-    cdn = FakeCDN(b"x" * (DOC_MAX_CHARS + 500))
-    out = make_reader(cdn).invoke({"url": "https://example.com/big.txt"})
-    assert f"[truncated at {DOC_MAX_CHARS} characters" in out
-    assert "x" * (DOC_MAX_CHARS + 1) not in out
+def test_a_long_document_comes_a_part_at_a_time_and_she_can_read_on():
+    # 12/14 (his #324 answer 1): it used to stop at the first part with no way to the rest.
+    text = ("q" * DOC_MAX_CHARS + "z" * 500).encode()
+    out = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt"})
+    assert f"[the document continues: 500 more characters. To read on, call again with start={DOC_MAX_CHARS}]" in out
+    assert "q" * DOC_MAX_CHARS in out and "z" not in out
+    rest = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt", "start": DOC_MAX_CHARS})
+    assert "z" * 500 in rest and "q" not in rest and "continues" not in rest
+    assert f"from character {DOC_MAX_CHARS} of {DOC_MAX_CHARS + 500}" in rest
+    past = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt", "start": 999999})
+    assert "nothing at start=999999" in past
 
 
 def test_extension_beats_image_catchall():

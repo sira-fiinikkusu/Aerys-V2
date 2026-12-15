@@ -37,6 +37,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Callable
@@ -45,11 +46,13 @@ log = logging.getLogger(__name__)
 
 SITTINGS = ("morning", "midday", "evening")
 NOTES = "notes"            # her time with his notes: its own event, its own row
-LOOK_ROUNDS = 8            # turns in one sitting with his notes before it is closed (plumbing, not a rule for her)
-#: Her own notes time gets far more room (Chris 12/13 15:41: "i would encourage her to spend a little more time than
-#: she did with that sitting"). One long note is four parts; at 8 looks two days read through did not fit. Still
-#: plumbing against a runaway loop, never the thing that stops her.
-NOTES_ROUNDS = 24
+#: 12/14 (his #324 answer 12: "your I'd do"): a sitting is bounded by TIME she can see, not by a hidden count of
+#: looks. She is told what she has when it opens and what she has used after every look. (Chris 12/13 15:41: "i
+#: would encourage her to spend a little more time than she did with that sitting"; at 8 looks two days of his
+#: notes did not fit.)
+SITTING_MINUTES = 10
+NOTES_MINUTES = 30
+RUNAWAY_LOOKS = 80         # plumbing against a loop that never writes; never the thing that ends a real sitting
 HEADLINES_PER_FEED = 6
 FEED_MAX_BYTES = 2_000_000
 DARK = ("unknown", "unavailable", "none", "null", "")
@@ -87,7 +90,7 @@ knows when i want something, when something bothers me". Reading how he writes a
 To look, answer with ONLY lines like these, and you'll be shown the result:
   search: a few plain words
   read: the/path/shown/in/brackets.md        (a long note comes in parts: "read: the/path.md part 2")
-Take your time here. There is no hurry and plenty of room: you can look about two dozen times in one sitting.
+Take your time here. There is no hurry and plenty of room: you have about half an hour, and I'll tell you how much is used as you go.
 Chris, about your first time (December 13): "i would encourage her to spend a little more time than she did with
 that sitting. a partial snippet is never gonna give her good context of the day let alone keep up with time." So
 when you open a note, read it through to its last part before you decide what it says, and read the days in order
@@ -101,7 +104,9 @@ LOOK_RE = re.compile(r"^[ \t]*(search|read)[ \t]*:[ \t]*(.+?)[ \t]*$", re.I | re
 PART_RE = re.compile(r"[,\s]*\(?\bpart\s+([1-9]\d?)\)?\s*$", re.I)
 FOR_CHRIS_RE = re.compile(r"^[ \t]*For Chris:[ \t]*(.*)$", re.I | re.M)       # one line; the LAST one counts
 NOTHING = ("", "nothing", "none", "n/a", "nothing today", "nothing.", "none.")
-CLOSING = "(That was your last look for this sitting. Write now.)"
+CLOSING = "(Your time for this sitting is up. Write now.)"
+TIME_OPEN = "(You have about {minutes} minutes for this, looks included. I'll tell you how much is used as you go.)"
+TIME_USED = "(Time used in this sitting: {used} of {minutes} minutes.)"
 
 
 # ---- gather -----------------------------------------------------------------------------------------------------
@@ -322,8 +327,10 @@ def _for_chris(text: str) -> tuple[str, str]:
     return "\n".join(lines[:-1]).rstrip(), ("" if tell.lower() in NOTHING else tell)
 
 
-def _look_loop(messages: list, *, model, search, read, rounds: int = LOOK_ROUNDS) -> tuple[str, list[dict], list[str]]:
-    """Her turns until she writes instead of looking. Returns (her last words, looks made, everything she said)."""
+def _look_loop(messages: list, *, model, search, read, minutes: int = SITTING_MINUTES,
+               clock: Callable[[], float] = time.monotonic) -> tuple[str, list[dict], list[str]]:
+    """Her turns until she writes instead of looking, or her time is up. Returns (her last words, looks made,
+    everything she said)."""
     from langchain_core.messages import AIMessage, HumanMessage
 
     from aerys_v2.outside_guard import wrap_outside
@@ -331,10 +338,11 @@ def _look_loop(messages: list, *, model, search, read, rounds: int = LOOK_ROUNDS
     reads: list[dict] = []
     steps: list[str] = []
     text = ""
-    for round_no in range(rounds + 1):
+    started, closed = clock(), False
+    for round_no in range(RUNAWAY_LOOKS + 1):
         text = _text(model.invoke(messages)).strip()
         steps.append(text)
-        asks = _looks(text) if round_no < rounds else []
+        asks = _looks(text) if not closed and round_no < RUNAWAY_LOOKS else []
         if not asks:
             break
         shown = []
@@ -350,24 +358,26 @@ def _look_loop(messages: list, *, model, search, read, rounds: int = LOOK_ROUNDS
             reads.append({"kind": "search excerpt" if is_search else "full note", "asked": arg[:200],
                           **({} if is_search or part == 1 else {"part": part})})
             shown.append(f"{kind.lower()}: {arg}\n{wrap_outside(got)}")
-        messages += [AIMessage(content=text), HumanMessage(content="\n\n".join(shown) + (
-            "\n\n" + CLOSING if round_no == rounds - 1 else ""))]
+        used = (clock() - started) / 60.0
+        closed = used >= minutes or round_no == RUNAWAY_LOOKS - 1
+        messages += [AIMessage(content=text), HumanMessage(content="\n\n".join(shown) + "\n\n" + (
+            CLOSING if closed else TIME_USED.format(used=int(used), minutes=minutes)))]
     if _looks(text):
         text = ""                      # she never wrote her lines: a look is not her writing (her steps still say so)
     return text, reads, steps
 
 
 def sit(snap: dict, sitting: str, *, model, soul: str, search: Callable[[str], str] | None = None,
-        read: Callable[[str, int], str] | None = None) -> dict:
+        read: Callable[[str, int], str] | None = None, clock: Callable[[], float] = time.monotonic) -> dict:
     """Her world sitting: she reads the snapshot, may look in his notes about what she sees, and writes her
     paragraph. search/read None = his notes are not open to this sitting (the switch is off or not configured)."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
     vault = search is not None and read is not None
     messages = [SystemMessage(content=soul + SITTING_PROMPT.format(sitting=sitting, vault=VAULT_IN_SITTING if vault else "")),
-                HumanMessage(content=render(snap))]
+                HumanMessage(content=render(snap) + ("\n\n" + TIME_OPEN.format(minutes=SITTING_MINUTES) if vault else ""))]
     if vault:
-        text, reads, steps = _look_loop(messages, model=model, search=search, read=read)
+        text, reads, steps = _look_loop(messages, model=model, search=search, read=read, clock=clock)
     else:
         text, reads, steps = _text(model.invoke(messages)).strip(), [], []
     text, would_tell = _for_chris(text)
@@ -375,7 +385,7 @@ def sit(snap: dict, sitting: str, *, model, soul: str, search: Callable[[str], s
 
 
 def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], read: Callable[[str, int], str],
-               recent: Callable[[], str] | None = None) -> dict:
+               recent: Callable[[], str] | None = None, ticks: Callable[[], float] = time.monotonic) -> dict:
     """Her own free time with his notes (#306), its own event: no snapshot, no outside text, just his notes.
     recent: the newest notes by date, as text, so she can follow the days in order instead of guessing a search
     (12/13: she searched for the date and landed two days back). None, or an empty answer = no list, as before.
@@ -393,8 +403,9 @@ def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], re
         opening += ("\n\nHis newest notes (to open one: read: its path). A \"day\" line is the note for that day; "
                     "an \"edited\" line is another note, by when he last changed it:\n"
                     + wrap_outside(listing.strip()))
+    opening += "\n\n" + TIME_OPEN.format(minutes=NOTES_MINUTES)
     text, reads, steps = _look_loop([SystemMessage(content=soul + NOTES_PROMPT), HumanMessage(content=opening)],
-                                    model=model, search=search, read=read, rounds=NOTES_ROUNDS)
+                                    model=model, search=search, read=read, minutes=NOTES_MINUTES, clock=ticks)
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps}
 

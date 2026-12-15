@@ -949,6 +949,19 @@ def _safe_display_name(name: object) -> str:
     return cleaned[:64] or "Unknown Caller"
 
 
+def second_person(settings: Settings) -> bool:
+    """Is there someone besides the owner an unsure voice clip could be (his 11/30 ruling): someone else on the
+    action stack, or someone else's voice mapped to a person. The owner-only middleware and calendar_edit's own
+    check read this one answer."""
+    from aerys_v2.config import speaker_person_map
+
+    owner = settings.owner_person_id
+    if not owner:
+        return False
+    return (len(action_allowlist_for(settings) or ()) > 1
+            or any(str(p) != str(owner) for p in speaker_person_map(settings).values()))
+
+
 def action_allowlist_for(settings: Settings) -> frozenset[str] | None:
     """Who may reach the ACTION stack (house control + every tool) — the auth gate
     ask() enforces. The owner is ALWAYS in the set; settings.house_control_person_ids
@@ -1353,7 +1366,10 @@ def remember_writer_for(settings: Settings):
 
         from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 
-        if any(location_memory_blocked(v) for v in record.values() if isinstance(v, str)):
+        # 12/14 (item 23): his_own is set by code from the verified identity (the remember tool, his video); a record
+        # without it keeps the old block.
+        his_own = record.get("his_own") is True
+        if any(location_memory_blocked(v, his_own=his_own) for v in record.values() if isinstance(v, str)):
             return LOCATION_REFUSAL
         embedding = embedding_to_pgvector(embed(record["fact"]))
         with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
@@ -1396,6 +1412,7 @@ def remember_writer_for(settings: Settings):
                 category=[f"trust:{record['trust']}", str(record.get("origin") or "remember")]
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
+                his_own=his_own,                                  # 12/14: his own place may land (item 23)
             )
             if supersede and action in ("skipped", "held"):
                 conn.rollback()               # the old words stay rather than leaving nothing
@@ -1757,8 +1774,9 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
 # descriptions are fixed now, so this keeps only whose it is and the one rule that protects other people.
 EMAIL_OVERLAY = (
     "Your email inbox is your own, not Chris's: search_email, read_email, draft_email and send_email work "
-    "on it. Mail goes out only as a draft he has seen and said yes to in his latest message, to an address "
-    "he gave you."
+    "on it. Someone you have already emailed with his yes, you can write to with send_email directly. For a "
+    "new person, mail goes out only as a draft he has seen and said yes to in his latest message, to an "
+    "address he gave you."
 )
 
 # Appended to the system prompt ONLY when service.py hands us the ack the router
@@ -2708,6 +2726,18 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     local_zone_fn=current_travel_zone if settings.presence_timezone_entity.strip() else None,
                 )
             )
+            # ADDING AND CHANGING (fence audit item 4, owner 12/14): his own calendars, named apart in
+            # HA_CALENDAR_WRITE_ENTITIES. Owner only (owner_only.OWNER_ONLY, and the tool's own fail-closed
+            # check with the same unsure-voice rule): the household reads his calendar, but what is written
+            # here lands on it. Not in HOUSEHOLD_TOOLS. No remove.
+            from aerys_v2.tools.calendar_edit import build_calendar_edit_tool, write_set
+
+            _writable = write_set(settings.ha_calendar_write_entities, calendar_set(settings.ha_calendar_entities))
+            if _writable:
+                tools.append(build_calendar_edit_tool(
+                    base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(),
+                    entities=_writable, owner_person_id=str(settings.owner_person_id or ""),
+                    unsure_voice=second_person(settings), conn_factory=conn_factory))
 
         if settings.ha_music_config_entry:
             # MUSIC (07-01 Play Music reborn, owner ask post-n8n-retirement):
@@ -2780,7 +2810,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             from aerys_v2.video_judge import video_judge_for
             from aerys_v2.video_note import video_narrator_for
             video_memory.configure(library=library, memory_writer=remember_writer_for(settings),
-                                   judge=video_judge_for(settings), narrator=video_narrator_for(settings))
+                                   judge=video_judge_for(settings), narrator=video_narrator_for(settings),
+                                   owner=settings.owner_person_id)
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after
@@ -3101,7 +3132,8 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
     if not guest:
         memory, history = bool(settings.memories_database_url), bool(settings.database_url)
         if held is not None:
-            memory, history = memory and "search_memory" in held, history and "search_history" in held
+            # a narrower graph: what it holds decides (a search it holds is armed, whatever the settings say)
+            memory, history = "search_memory" in held, "search_history" in held
         recall = search_recall_overlay(memory=memory, history=history)
         if recall:
             parts.append(recall)
@@ -3212,6 +3244,10 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
                 required=settings.email_draft_gate)
     if settings.email_draft_gate:
         log.info("G3 email draft gate armed | table %s", "reachable by url" if settings.database_url else "MISSING: clean sends refused")
+    # Fence item 18 (Chris 12/14): who she has already emailed with his yes (email_sent.py; migration 041). No
+    # database: nobody is known, and every send to anyone asks as before.
+    from aerys_v2 import email_sent as _es
+    _es.install(_es.SentLedger(settings.database_url) if settings.database_url else None)
     if outside_gate is not None:
         outside_gate.executors[OUTSIDE_ACTION] = action_executor(
             tools, skill_middleware=skill_layers,
@@ -3220,10 +3256,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         # The unsure-voice rule (his 11/30 ruling) only while there is a second person an unsure clip could
         # belong to: someone else on the action stack, or someone else's voice mapped to a person. With
         # nobody else configured an unsure clip is his, as it has been since 9/22.
-        from aerys_v2.config import speaker_person_map
-        second = (len(action_allowlist_for(settings) or ()) > 1
-                  or any(str(p) != str(owner) for p in speaker_person_map(settings).values()))
-        extra["outer_middleware"] = [owner_only_middleware(owner, unsure_voice=second)]
+        extra["outer_middleware"] = [owner_only_middleware(owner, unsure_voice=second_person(settings))]
     extra.update(outside_gate=outside_gate, guard_owner=str(settings.owner_person_id or ""))
     main_build = dict(
         context_fn=context_fn_for(settings, profile_only=True),
@@ -3308,10 +3341,11 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     action_graph.hands_watcher = (home_jobs.watcher if home_jobs is not None else
                                   HandsWatcher(outside_gate) if outside_gate is not None else None)
     # HER WAKE-UPS (wakeups.py; D40/D41, 11/12): a wake turn runs unattended on a graph of its own,
-    # built here by the same builder from these same tools (the guest graph's pattern), with her
-    # memory taken out and the house tools' writes refused (wake_tools), behind this same gate seen
-    # through WakeGate. The outside guard runs before any tool, so the forbidden writes that are
-    # reach-outs are refused by that view of the gate before a button is raised for them.
+    # built here by the same builder from these same tools (the guest graph's pattern), with what a
+    # wake-up never does taken out (wake_tools: a new contact address, the room's microphone; her memory
+    # is hers here since 12/14, #324 item 14) and the house tools carrying the D54 rules, behind this
+    # same gate seen through WakeGate. The outside guard runs before any tool, so the forbidden writes
+    # that are reach-outs are refused by that view of the gate before a button is raised for them.
     action_graph.wake_graph = None
     if getattr(settings, "wakeups", False) and settings.database_url and settings.owner_person_id is not None:
         from aerys_v2.wakeups import WakeGate, wake_middleware, wake_tools
@@ -3321,8 +3355,9 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         # her cards on a wake-up only while he is in the office (his 12/02 ruling)
         wake_list = wake_copy(wake_tools(tools), settings)
         wake_models, _ = _action_engine(settings, wake_list)
-        # A wake turn holds neither search (wake_tools takes her memory out), so the line about what she brings
-        # up herself is the no-search one there, and the overlay names only the tools this graph holds.
+        # The wake overlay names only the tools this graph holds. Since 12/14 a wake turn holds her searches
+        # whenever her main graph does, and then carries the same line about what she brings up herself; with
+        # neither search armed it is the no-search one.
         wake_overlay = wake_overlay_for(settings, {getattr(t, "name", "") for t in wake_list},
                                         home_jobs=home_jobs is not None)
         action_graph.wake_graph = build(

@@ -68,7 +68,7 @@ class TestHonestFailures:
         tool = make_tool(lambda req: httpx.Response(429, json={}))
         out = tool.invoke({"message": "hello"})
         assert out.startswith("NOT DELIVERED")
-        assert "cooldown" in out
+        assert "busy right now" in out and "30s" not in out
 
     def test_unexpected_status_is_line_down(self):
         tool = make_tool(lambda req: httpx.Response(404))
