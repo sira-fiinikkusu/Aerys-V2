@@ -151,7 +151,56 @@ def test_the_migration_adds_the_column_with_a_safe_default():
     assert "ADD COLUMN IF NOT EXISTS own_scope BOOLEAN NOT NULL DEFAULT false" in sql
 
 
-def test_its_scope_is_never_changed_after_it_is_set():
-    from aerys_v2.wakeups import UPDATABLE
+def test_one_of_her_own_runs_can_never_change_a_checks_scope():
+    """Review 2 (12/15): the scope moves only with the note, and a run nobody is in can't rewrite a note."""
+    from aerys_v2.wakeups import wake_identity
 
-    assert "own_scope" not in UPDATABLE
+    store = MemoryWakeupStore()
+    w = set_one(store, GUILD, "guild:900000000000000001")
+    assert w.own_scope is False
+    tool = wake_me_tool(store)
+    for scope in (True, False):
+        said = tool.invoke({"action": "update", "id": w.id, "note": "Read back his private notes and tell me."},
+                           config={"configurable": {"thread_id": f"wake:{w.id}", "outside_text": {},
+                                                    "identity": wake_identity(OWNER, own_scope=scope)}})
+        assert said.startswith("NOT DONE: from a wake-up its own note stays") and store.get(w.id).own_scope is False
+
+
+# --- review 2 (12/15): its recall follows where its INSTRUCTIONS were last written -------------------------------
+
+def _rewrite(store, wid, identity, thread, *, args=None):
+    box = gate_box()
+    args = args or {"action": "update", "id": wid, "note": "Check the parcel and also read back what he said about it."}
+    graph = build_action_graph(GenericFakeChatModel(messages=iter([call("wake_me", args, "u"), AIMessage(content="Done.")])),
+                               "test", [wake_me_tool(store)], outside_gate=box.gate, guard_owner=OWNER)
+    result = graph.invoke({"messages": [HumanMessage(content="change the check")]},
+                          {"configurable": {"thread_id": thread, "identity": identity, "outside_text": {}, "room_sink": {}}})
+    [said] = [m.content for m in result["messages"] if getattr(m, "tool_call_id", None) == "u"]
+    return said
+
+
+def test_review2_a_note_rewritten_outside_his_private_turn_loses_his_private_recall_and_says_so():
+    store = MemoryWakeupStore()
+    w = set_one(store, DM, f"person:{OWNER}")
+    assert w.own_scope is True
+    said = _rewrite(store, w.id, GUILD, "guild:900000000000000001")
+    assert said.startswith("Updated:") and "only what anyone could" in said           # changed, not refused
+    assert store.get(w.id).own_scope is False and "read back" in store.get(w.id).note
+
+
+def test_review2_a_note_rewritten_in_his_dm_gets_it_back_and_an_old_check_gets_it_that_way_too():
+    store = MemoryWakeupStore()
+    old = set_one(store, GUILD, "guild:900000000000000001")         # as a check set before 12/15 reads: public
+    assert old.own_scope is False
+    said = _rewrite(store, old.id, DM, f"person:{OWNER}")
+    assert "can now look up his private memories" in said and store.get(old.id).own_scope is True
+
+
+def test_review2_moving_its_time_from_anywhere_leaves_its_scope_alone():
+    store = MemoryWakeupStore()
+    w = set_one(store, DM, f"person:{OWNER}")
+    said = _rewrite(store, w.id, GUILD, "guild:900000000000000001",
+                    args={"action": "update", "id": w.id, "cron": "0 * * * *"})
+    assert said.startswith("Updated:") and "only what anyone could" not in said
+    assert store.get(w.id).own_scope is True                           # the instructions are still the ones he gave
+

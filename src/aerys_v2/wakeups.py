@@ -365,8 +365,11 @@ def _when(text: str, tz, *, end_of_day: bool = False) -> datetime | None:
 
 #: What may change after a wake-up is set. The note too, since 12/14 (#324 answer 2), but only from a turn
 #: she is having with him (the tool refuses it from a wake-up). Never its thread or when it was made.
+#: own_scope moves only together with the note (review 2, 12/15): a wake-up reads his private things when its
+#: INSTRUCTIONS were last written in his own private turn, so a note rewritten anywhere else reads the public view
+#: from then on, and one rewritten in his DM reads his own (which is also how a check set before 12/15 gets it).
 UPDATABLE = frozenset({"note", "kind", "at", "cron", "until", "next_run_at", "status", "paused_reason", "runs",
-                       "consecutive_failures", "last_run_at", "claimed_until", "run_log"})
+                       "consecutive_failures", "last_run_at", "claimed_until", "run_log", "own_scope"})
 
 
 def _updatable(fields: dict) -> None:
@@ -768,7 +771,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
                  "send those words, unchanged, with send_message)." if pinned else "")
         return f"Set: wake-up {_describe(w, now)}. It ends {_local(w.until, now=now)} unless you end it sooner.{sends}"
 
-    def update(w, at, cron, until, now, unattended, note=""):
+    def update(w, at, cron, until, now, unattended, note="", private=False):
         if w.status not in ("active", "paused"):
             return f"NOT DONE: wake-up #{w.id} has {w.status}; set a new one instead."
         if str(at or "").strip() and str(cron or "").strip():
@@ -783,6 +786,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
         fields: dict = {}
         if text:
             fields["note"] = text          # 12/14 (#324 answer 2): she fixes a check's instructions in place
+            fields["own_scope"] = private is True      # its recall follows where its instructions were last written
         if str(at or "").strip():
             when, why = at_for(at, now, unattended)
             if why:
@@ -814,7 +818,12 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             fields["next_run_at"] = first
         store.update(w.id, **fields)
         log.info("wake-up %s updated (%s)", w.id, ", ".join(sorted(k for k in fields if k in ("note", "at", "cron", "until"))))
-        return f"Updated: wake-up {_describe(store.get(w.id), now)}."
+        scope = ""
+        if "own_scope" in fields and fields["own_scope"] != w.own_scope:
+            scope = (" It can now look up his private memories and conversations when it runs." if fields["own_scope"]
+                     else " Its note was changed outside his own private conversation, so when it runs it now sees "
+                          "only what anyone could; rewrite the note in his DM to give that back.")
+        return f"Updated: wake-up {_describe(store.get(w.id), now)}.{scope}"
 
     @tool
     def wake_me(action: str, note: str = "", at: str = "", cron: str = "", until: str = "", id: int = 0,
@@ -887,7 +896,8 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
             if w is None:
                 return "NOT DONE: no wake-up with that id (use list)."
             if act == "update":
-                return update(w, at, cron, until, now, unattended, note)
+                return update(w, at, cron, until, now, unattended, note,
+                              private=set_privately(identity, conf, owner))
             if act == "cancel":
                 if w.status not in ("active", "paused"):
                     return f"NOT DONE: wake-up #{w.id} has already {w.status}."

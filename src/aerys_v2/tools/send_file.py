@@ -265,7 +265,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         """Send Chris a file from your home machine: it lands in his DM, as a file he can open.
 
         CALL THIS when he wants a file your home job made (a write-up, a page, an export, an
-        image): "send it to me", "can I have the file", "put it in my DM". The file must be in
+        image): "send it to me", "can I have the file", "put it in my DM"; or from a wake-up or a
+        job's return of yours, when a file is worth landing in his Discord DM right away. The file must be in
         your home workspace; use the path your home job reported (absolute or relative to the
         workspace). It goes to him alone, on the surface he asked from (Telegram if he asked on
         Telegram, else his Discord DM), up to 8 MB. If he asks what you sent him, that's
