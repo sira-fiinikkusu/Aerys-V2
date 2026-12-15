@@ -241,7 +241,7 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
     http = client or httpx.Client(timeout=30.0, follow_redirects=True)
 
     @tool
-    def read_document(url: str) -> str:
+    def read_document(url: str, start: int = 0) -> str:
         """Read the text out of a document file (.pdf, .docx, or .txt).
 
         CALL THIS TOOL IMMEDIATELY when a URL ending in .pdf, .docx, or .txt
@@ -252,7 +252,10 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
         url: the document URL EXACTLY as it appeared — keep every query
         parameter (Discord CDN URLs are signed; trimming them breaks the link).
 
-        Returns: the document's extracted text (long documents are truncated).
+        start: where to read from, in characters. A long document comes a part at a time; when it
+        says the document continues, call again with the start it gives to read on.
+
+        Returns: the document's extracted text, a part at a time when it is long.
         """
         target = url.strip() if isinstance(url, str) else ""
         if not target:
@@ -310,12 +313,21 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
                 f"Fetched {filename} fine, but it contained no extractable text "
                 "(it may be a scanned/image-only file)."
             )
-        if len(text) > DOC_MAX_CHARS:
-            text = (
-                text[:DOC_MAX_CHARS]
-                + f"\n\n[truncated at {DOC_MAX_CHARS} characters — the document continues]"
-            )
-        return f"Contents of {filename}:\n\n{text}"
+        # 12/14 (#324 answer 1): she can read on past the first part.
+        try:
+            at = max(0, int(start or 0))
+        except (TypeError, ValueError):
+            at = 0
+        whole = len(text)
+        if at >= whole:
+            return f"{filename} is {whole} characters long; there is nothing at start={at}."
+        part = text[at:at + DOC_MAX_CHARS]
+        left = whole - (at + DOC_MAX_CHARS)
+        if left > 0:
+            part += (f"\n\n[the document continues: {left} more characters. To read on, call again with "
+                     f"start={at + DOC_MAX_CHARS}]")
+        head = f"Contents of {filename}" + (f" (from character {at} of {whole})" if at else "")
+        return f"{head}:\n\n{part}"
 
     return read_document
 
