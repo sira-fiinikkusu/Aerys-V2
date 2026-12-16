@@ -2509,7 +2509,33 @@ def action_tools_for(settings: Settings, *, guest: bool = False, reach_desk=None
         # only when something real is armed, so an empty box stays chat-only.
         from aerys_v2.tools.no_action import build_no_action_tool
         tools.append(build_no_action_tool())
+    for tool in tools:
+        if isinstance(getattr(tool, "description", None), str):
+            tool.description = tidy_description(tool.description)
     return tools
+
+
+def tidy_description(text: str) -> str:
+    """A tool description as sent, without the whitespace a docstring carries (fence audit item 24, 12/16).
+
+    Every description is a docstring: each line after the first is indented to the code, and the item tables
+    line their notes up in columns of spaces. All of it went to the model on every pass, about 16k characters
+    across her tools. This keeps every word and every line break (the order and the structure stay) and drops
+    only the indentation and runs of spaces; tests/test_tool_descriptions.py checks no word is lost."""
+    import re
+    import textwrap
+
+    lines = text.splitlines()
+    if not lines:
+        return text
+    rest = textwrap.dedent("\n".join(lines[1:])).splitlines()
+    out = []
+    for line in [lines[0].strip(), *rest]:
+        lead = len(line) - len(line.lstrip(" "))
+        body = re.sub(r"[ \t]{2,}", " ", line.strip())
+        out.append(" " * min(lead, 2) + body if body else "")
+    tidy = re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+    return tidy.strip()
 
 
 def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=None) -> list:
