@@ -83,7 +83,8 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
           warnings, answers he asked for and check-backs he said yes to are never muted.
         his_words: what he said, briefly, for the record.
 
-        Returns what changed, or what's set now. Tell him plainly what you changed.
+        Returns what changed, or what's set now. Tell him plainly what you changed, and never claim a
+        change this didn't confirm.
         """
         act = (action or "").strip().lower()
         words = " ".join((his_words or "").split())[:300]

@@ -167,7 +167,7 @@ def test_armed_only_with_memories_and_embeddings_and_never_for_guests():
     tool = next(t for t in _action_tools_armed(armed) if t.name == "remember")
     described = " ".join(tool.description.split())
     assert 'complete an "it" or "my" from the line before, but keep their phrasing' in described
-    assert 'Say it was kept ONLY if this tool replied "Kept:".' in described
+    assert 'Say it was kept ONLY if this tool replied "Kept:"; if it did not, say so plainly.' in described
 
 
 def test_previous_human_turn_completes_the_owner_quote():

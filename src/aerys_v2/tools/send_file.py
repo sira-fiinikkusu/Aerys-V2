@@ -356,7 +356,8 @@ def build_files_sent_tool(*, ledger: FileSends, owner_person_id: str,
         """The files you've sent Chris, newest first: when, what, and where it went.
 
         CALL THIS when he asks what you sent him, whether a file reached him, or when. Files
-        send_file_to_chris delivered are recorded here (the record began Nov 10, 2026). Answer
+        send_file_to_chris delivered are recorded here (the record began Nov 10, 2026); direct
+        sends aren't jobs, so the job list won't show them. Answer
         from it; don't send a file again because he asked about it. A file missing from the
         record is NOT proof it didn't go: never tell him it wasn't sent, and never send it again,
         because of a missing line.

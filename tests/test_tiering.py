@@ -442,7 +442,9 @@ def test_search_overlay_names_search_web_and_only_when_armed():
     # concrete triggers (specificity beats generality)
     lowered = SEARCH_OVERLAY.lower()
     assert "search_web" in lowered
-    assert "not memory" in lowered and "if it finds nothing, say so" in lowered
+    assert "not memory" in lowered and "if it fails or finds nothing, say so plainly" in lowered
+    # review 12/15: the two halves the 12/14 trim dropped are back
+    assert "rather than inventing an answer" in lowered and "only the provider's own app has the live number" in lowered
     # gap #11 (2026-07-22): a sourced ballpark beats refusing an estimate ask
     assert "clearly-labeled estimate" in lowered
     assert "rather than a refusal" in lowered

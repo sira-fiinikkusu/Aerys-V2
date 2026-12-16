@@ -120,7 +120,8 @@ def build_cart_link_tool(settings, *, send=None):
         seller, or you can't tell, use kind='product_page' (his tap opens the item
         and he presses Add to Cart). Walmart's cart link works as is. Verified owner
         voice and glasses turns send to his Discord automatically; on text set
-        send_to_his_discord only when asked. Nothing is bought.
+        send_to_his_discord only when asked. Nothing is bought. On text, give him the
+        returned link exactly as it came back, and relay any sending failure honestly.
         """
         raw = [item.model_dump() if isinstance(item, CartItem) else item for item in items]
         link = build_cart_link(store, raw, kind)

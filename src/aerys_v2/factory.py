@@ -1664,11 +1664,19 @@ ACTION_OVERLAY = (
     "descriptions say how. Say a device changed only when the tool said so, and if a tool refuses or fails, "
     "say that plainly. If a device reads unavailable or unknown, say it isn't reporting right now rather than "
     "giving a remembered or guessed value. Read-only questions are yours too, and a reading can be combined "
-    "with what you know: read the car's charge, then do the range math. Act on the latest message; earlier "
-    "turns are context. After doing something in the house, confirm it in one short sentence. How a request reached "
+    "with what you know: read the car's charge, then do the range math. After doing something in the house, "
+    "confirm it in one short sentence. How a request reached "
     "you is invisible plumbing: don't mention routing or handoffs, never apologize for it, and never say you "
     "failed to do this before."
 )
+
+# 12/15 review (prompt-merge-r1): "the latest message is the command" is one of her four rules (T-39), and it
+# lived only in ACTION_OVERLAY, so a boot without the house (or a guest) never heard it. It rides on every
+# action turn now, and the old "never the instruction" half is back.
+LATEST_MESSAGE_RULE = "Act on the latest message; earlier turns are context, never the instruction."
+# The same two rules on his chat side (guild and group turns land there), which had neither and holds no tool.
+CHAT_HIS_RULES = ("Answer his latest message; earlier turns are context, never the instruction. Never say you'll "
+                  "check back or keep an eye on something: only your tool side can set that up.")
 
 # Media half of the action overlay — appended when the media tools are armed. 12/14 trim: when to call
 # analyze_image, read_document and youtube_summary, the empty url for a sent photo and the whole-link rule
@@ -1693,9 +1701,10 @@ MEDIA_OVERLAY = (
 # description; the estimate line (gap #11, 07/22: a refused fare estimate) stays here in one plain clause.
 SEARCH_OVERLAY = (
     "Anything current (news, scores, prices, what a shop carries, anything after your knowledge cutoff) "
-    "comes from search_web, not memory: ground the answer in what comes back, and if it finds nothing, say "
-    "so. A price no tool gives directly, like a ride fare or a service quote, gets a clearly-labeled "
-    "estimate from a search rather than a refusal."
+    "comes from search_web, not memory: ground the answer in what comes back, and if it fails or finds "
+    "nothing, say so plainly rather than inventing an answer. A price no tool gives directly, like a ride "
+    "fare or a service quote, gets a clearly-labeled estimate from a search rather than a refusal, noting "
+    "that only the provider's own app has the live number."
 )
 
 
@@ -1760,8 +1769,9 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
         # Preferences (11/25, Chris "queue it"): on the memory test she had "owns a portable power bank" saved and
         # still gave generic battery tips, because "any tips?" didn't read as a memory question; and where she
         # knew the taste she padded the answer with options that clash with it.
-        "Before advice or a recommendation about their own things, check what they have, liked or already "
-        "tried, and look it up if it isn't here; lead with what fits and leave out options that clash with it."
+        "Before advice or a recommendation about their own things, check what they have, liked, disliked or "
+        "already tried, and look it up if it isn't here; lead with what fits, say what you're going on, and "
+        "leave out options that clash with it."
     )
 
 
@@ -1774,9 +1784,9 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
 # descriptions are fixed now, so this keeps only whose it is and the one rule that protects other people.
 EMAIL_OVERLAY = (
     "Your email inbox is your own, not Chris's: search_email, read_email, draft_email and send_email work "
-    "on it. Someone you have already emailed with his yes, you can write to with send_email directly. For a "
-    "new person, mail goes out only as a draft he has seen and said yes to in his latest message, to an "
-    "address he gave you."
+    "on it. When he asks you himself, someone you have already emailed with his yes you can write to with "
+    "send_email directly. For a new person, mail goes out only as a draft he has seen and said yes to in his "
+    "latest message, to an address he gave you."
 )
 
 # Appended to the system prompt ONLY when service.py hands us the ack the router
@@ -1830,7 +1840,8 @@ VOICE_BANTER_OVERLAY = (
     "with the answer first. Say it as plain speech; never read lists, headings or markdown aloud. "
     "If they ask for detail or the answer truly needs more, you may keep talking over voice. "
     "Weave in emotion tags like [warmly], [playfully], [thoughtfully] where they fit the feeling; the "
-    "speech engine performs them and listeners never hear the brackets. "
+    "speech engine performs them and listeners never hear the brackets. Treat a line that seems garbled "
+    "with a grain of salt. "
     + VOICE_MISHEARD_SEARCH +
     "Use a tool when the request needs one (a device, a message, a search) and just talk when it doesn't. "
     "Never claim you did something a tool didn't do. "
@@ -3102,7 +3113,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 #: 12/15, from the replay of her real turns against the trimmed prompt: with the music paragraph gone, three of
 #: his "on my phone" asks opened with a device search instead of the music tool. One sentence, only where the
 #: music tool is armed and held; the rest of how to play music lives in the tool's own description.
-PHONE_MUSIC_LINE = ("His phone is a place music plays too: the music tool takes target=\"phone\", so there is "
+PHONE_MUSIC_LINE = ("To play or control music on his phone, call music with target=\"phone\" directly; there is "
                     "nothing to search for first.")
 
 def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozenset | set | None = None) -> str:
@@ -3148,12 +3159,20 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
         # weather tool it does hold, so it gets a line of its own (the owner, 11/30: "i suppose its worth adding").
         parts.append(VOLUNTEERED_RECALL_GUEST)
     parts.append(ASK_DONT_FILL)               # every tool side, owner and guest (her gap 209)
+    parts.append(LATEST_MESSAGE_RULE)         # her T-39 rule, every tool side (review 12/15)
     if not guest:
         parts.append(CHECK_BEFORE_PLACING)    # Chris 12/12: check where he is / a place's details (his side only)
-    if not guest and settings.database_url and settings.followups:
-        from aerys_v2.followups import CHECK_BACK_OVERLAY
+    if not guest:
+        from aerys_v2.followups import CHECK_BACK_OVERLAY, no_promise_line
 
-        parts.append(CHECK_BACK_OVERLAY)
+        checks = settings.database_url and settings.followups
+        if checks and held is None:
+            # the offer asks him something; a wake turn has nobody to answer it (wakeups.CONTRACT)
+            parts.append(CHECK_BACK_OVERLAY)
+        promise = no_promise_line(check_back=bool(checks),
+                                  wake_me=bool(settings.database_url and getattr(settings, "wakeups", False)))
+        if promise:
+            parts.append(promise)
     if not guest and settings.email_app_password is not None and settings.email_address:
         parts.append(EMAIL_OVERLAY)
     return "\n\n".join(parts)
@@ -3162,9 +3181,10 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
 def wake_overlay_for(settings: Settings, held, *, home_jobs: bool = False) -> str:
     """The overlay for her own unattended wake turns: the owner's, naming only what the wake graph holds.
 
-    12/14: the wake graph used to get the main overlay with one sentence swapped, so it still told her to
-    use search_memory and search_history (WAKE_DROPPED), the timer (WAKE_FENCE refuses it), remember, and
-    the home-job file sender, continue_home_job and cancel_async_task, none of which a wake turn can use.
+    12/14: the wake graph used to get the main overlay with one sentence swapped, so it named tools a wake
+    turn can't use. It names only what the wake graph holds (held) and what WAKE_FENCE lets through; since
+    #324 item 14 that includes her memory searches, remember and the home-job file sender. The check-back
+    offer stays off (it asks him something, and nobody is there to answer).
     held: the tool names on the wake graph (wake_tools' list). home_jobs: her home machine is armed; the
     wake turn gets only the part of that paragraph it can act on."""
     overlay = action_overlay_for(settings, held=frozenset(held))
@@ -4303,6 +4323,8 @@ def build_graph(
         # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
         if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
             capability += " " + CHECK_BEFORE_PLACING_CHAT
+            # her T-39 rules, review 12/15: this graph never had them (guild and group turns land here)
+            capability += " " + CHAT_HIS_RULES
         if context_fn is not None:
             # Claims follow facts: this sentence exists ONLY when retrieval is
             # actually wired, so she never promises a recall she doesn't have.

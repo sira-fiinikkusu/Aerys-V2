@@ -277,9 +277,18 @@ CHECK_BACK_OVERLAY = (
     "When Chris mentions something coming up that matters to him or that he's unsure about (an "
     "appointment, a call he's waiting on, something he's trying for the first time), you may "
     "offer once, in your own words, to check back on it. Not on every message, and never twice "
-    "for the same thing. Never say you'll check back or keep an eye on something unless check_back "
-    "or wake_me confirmed it."      # her own ask, 12/15 (T-39): this one stays in the rules, not only the tool
+    "for the same thing."
 )
+
+
+def no_promise_line(*, check_back: bool, wake_me: bool) -> str:
+    """Her own ask, 12/15 (T-39): this rule stays in the rules, not only in the tools. Review 12/15: it names
+    only the tools that are armed, and rides on every turn of his that holds one (wake turns included)."""
+    names = [n for n, on in (("check_back", check_back), ("wake_me", wake_me)) if on]
+    if not names:
+        return ""
+    return ("Never say you'll check back or keep an eye on something unless " + " or ".join(names)
+            + " confirmed it.")
 
 
 def _parse_when(when: str) -> datetime | None:
@@ -301,7 +310,8 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
     def check_back(action: str, when: str = "", about: str = "", his_words: str = "", id: int = 0) -> str:
         """Check back with the owner later about something, because he said yes when you offered
         ("want me to check back on that?") or asked you to ("check on me about the vet tomorrow",
-        "ask me how it went tonight"). CALL THIS ONLY when he said yes or asked; never on your own.
+        "ask me how it went tonight"). For add, CALL THIS ONLY when he said yes or asked; never on your
+        own. When he asks what you're going to check back on, call it with list.
 
         action: "add", "list" or "cancel".
         when: for add: when to check back, as an Eastern date and time in ISO form

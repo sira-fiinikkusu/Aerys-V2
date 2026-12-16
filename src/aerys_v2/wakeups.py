@@ -847,6 +847,7 @@ def build_wake_me_tool(store, *, rails: WakeRails = WakeRails(), owner_person_id
         Inside a wake-up you can list, set another wake-up (it reports where this one does), or update
         the timing of, or cancel, that same wake-up.
 
+        When he asks what you're keeping an eye on, call it with list.
         Returns what was set, the list, or why not. Never say you'll check on something later unless
         this confirmed it.
         """

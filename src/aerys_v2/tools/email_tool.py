@@ -394,12 +394,13 @@ def build_email_tools(
     def draft_email(to: str, subject: str, body: str) -> str:
         """Compose an email DRAFT from your own address. This tool NEVER sends anything — zero side effects.
 
-        CALL THIS TOOL whenever the user asks to email someone, reply to a
+        CALL THIS TOOL whenever the user asks to email someone new, reply to a
         message, or send anything by mail. Then you MUST show the returned draft
         to the owner VERBATIM and ask whether to send it — do not call send_email
         until the owner has read this exact draft and explicitly said yes.
-        Someone you have already emailed with his yes, you can write to with
-        send_email directly; a new person always sees the draft first.
+        When he asks you himself, someone you have already emailed with his yes
+        you can write to with send_email directly; a new person always sees the
+        draft first.
 
         to: the recipient's email address, EXACTLY as the owner gave it. NEVER
         invent, guess, or fill in a placeholder address — if the owner has not
@@ -440,8 +441,9 @@ def build_email_tools(
         An earlier general request to "email Bob" is NOT confirmation of a draft
         the owner has not read. If in any doubt, call with confirmed=false (or
         show the draft again) — the tool will refuse and nothing is sent.
-        The one exception: someone you have already emailed with his yes, you
-        can write to without confirmed. A new person sees the draft first.
+        The one exception, when he asks you himself: someone you have already
+        emailed with his yes you can write to without confirmed. A new person
+        sees the draft first.
 
         Only recipients already in the people records can receive mail. After
         reading outside text, the owner's Approve button (showing this exact email)
@@ -450,8 +452,8 @@ def build_email_tools(
         to: the recipient's address EXACTLY as the owner gave it. NEVER invent
         or guess an address — if the owner never stated the recipient's actual
         email address, do not call this tool; ask them for the address.
-        subject: the subject line, matching the confirmed draft.
-        body: the plain-text body, matching the confirmed draft.
+        subject: the subject line, matching the confirmed draft when one was shown.
+        body: the plain-text body, matching the confirmed draft when one was shown.
         confirmed: true ONLY under the hard rule above; without it, only people
         you have already emailed with his yes get the mail.
 

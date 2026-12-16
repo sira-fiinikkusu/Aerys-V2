@@ -489,7 +489,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         it, pass it as they said it (that is what makes it THEIR word on record):
         complete an "it" or "my" from the line before, but keep their phrasing,
         and don't rewrite it into a report about them.
-        Say it was kept ONLY if this tool replied "Kept:". Recalling what you
+        Say it was kept ONLY if this tool replied "Kept:"; if it did not, say so
+        plainly. Recalling what you
         already know needs no tool.
 
         Places: when Chris himself is the one talking to you, a place he tells

@@ -68,6 +68,15 @@ def test_his_chat_side_carries_the_chat_wording_once_and_a_guests_does_not():
     assert CHECK_BEFORE_PLACING_CHAT not in guest and ASK_DONT_FILL in guest
 
 
+def test_her_two_rules_reach_his_chat_side_and_not_a_guests():
+    """Review 12/15: the latest-message and no-promised-check-back rules (her T-39 ask) never reached the chat
+    graph, where his guild and group turns land."""
+    from aerys_v2.factory import CHAT_HIS_RULES
+
+    assert _chat_system({"user_id": OWNER, "privacy_context": "private"}).count(CHAT_HIS_RULES) == 1
+    assert CHAT_HIS_RULES not in _chat_system({"user_id": "someone-else", "privacy_context": "private"})
+
+
 def test_her_reflection_lets_a_gracious_rename_stand():
     from aerys_v2.sleep import REFLECT_PROMPT
     flat = " ".join(REFLECT_PROMPT.split())

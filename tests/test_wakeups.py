@@ -622,8 +622,16 @@ def test_the_tool_is_on_the_owner_side_only_and_only_when_armed():
     assert "wake_me" in {t.name for t in action_tools_for(on)}
     assert "wake_me" not in {t.name for t in action_tools_for(on, guest=True)}
     # 12/14 trim: wake_me teaches itself (its description says when, how to write the note, and never to promise
-    # a check without it); the overlay paragraph that restated it is gone, on either side
-    assert "wake_me" not in action_overlay_for(on) and "wake_me" not in action_overlay_for(on, guest=True)
+    # a check without it); the overlay paragraph that restated it is gone. Review 12/15: her T-39 rule names it
+    # on his side whenever it is armed, even with check-backs off, and never on a guest's
+    from aerys_v2.followups import no_promise_line
+
+    assert no_promise_line(check_back=False, wake_me=True) in action_overlay_for(on)
+    assert "wake_me" not in action_overlay_for(on, guest=True)
+    only_checks = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", followups=True)
+    assert "check_back confirmed it" in action_overlay_for(only_checks)
+    assert "wake_me" not in action_overlay_for(only_checks), "an unarmed tool is never named"
+    assert no_promise_line(check_back=False, wake_me=False) == ""
     tool = next(t for t in action_tools_for(on) if t.name == "wake_me")
     assert "Never say you'll check on something later unless this confirmed it." in " ".join(tool.description.split())
     off = settings(database_url="postgresql://u:p@localhost:1/aerys_v2")
@@ -750,7 +758,8 @@ def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
     held = {t.name for t in wake_tools(every)}
     wake = factory.wake_overlay_for(armed, held, home_jobs=True)
     main = "\n\n".join((factory.action_overlay_for(armed), HOME_JOBS_OVERLAY))
-    off_limits = {name for name, rule in WAKE_FENCE.items() if rule is None} | {"files_sent_to_chris"}
+    # review 12/15: the file sender is held on wake turns since #324 item 14, so it is not off limits
+    off_limits = {name for name, rule in WAKE_FENCE.items() if rule is None}
     assert WAKE_DROPPED <= off_limits
 
     def mentioned(text):
@@ -1451,3 +1460,21 @@ def test_a_long_tell_with_many_house_changes_still_speaks_in_one_breath_and_keep
     assert len(row.headline) <= 600 and "From the wake-up, in the house:" in row.headline
     assert "!." not in row.headline and "?." not in row.headline and not row.headline.startswith(".")
     assert row.headline.endswith("; the details are on Discord.") and row.detail.count("word") == 300
+
+
+def test_her_four_rules_reach_every_turn_of_his():
+    """Review 12/15 (prompt-merge-r1): the latest-message rule lived only with the house tools and the
+    no-promise rule only with check-backs, and the chat graph (guild and group turns) had neither. A wake turn
+    keeps the no-promise rule but not the check-back offer, which asks him something nobody is there to answer."""
+    import aerys_v2.factory as factory
+    from aerys_v2.followups import CHECK_BACK_OVERLAY
+
+    bare = settings()
+    assert factory.LATEST_MESSAGE_RULE in factory.action_overlay_for(bare)
+    assert factory.LATEST_MESSAGE_RULE in factory.action_overlay_for(bare, guest=True)
+    both = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", wakeups=True, followups=True)
+    main = factory.action_overlay_for(both)
+    assert CHECK_BACK_OVERLAY in main and "unless check_back or wake_me confirmed it" in main
+    wake = factory.wake_overlay_for(both, {"wake_me", "check_back"})
+    assert CHECK_BACK_OVERLAY not in wake and "unless check_back or wake_me confirmed it" in wake
+    assert factory.LATEST_MESSAGE_RULE in wake
