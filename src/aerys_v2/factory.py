@@ -1782,12 +1782,15 @@ def search_recall_overlay(*, memory: bool, history: bool) -> str:
 # Her own mailbox. 12/14: the four email tool descriptions used to call it the owner's inbox and his
 # address; the code (tools/email_tool.py, config email_address) and this line always said it is hers. The
 # descriptions are fixed now, so this keeps only whose it is and the one rule that protects other people.
-EMAIL_OVERLAY = (
-    "Your email inbox is your own, not Chris's: search_email, read_email, draft_email and send_email work "
-    "on it. When he asks you himself, someone you have already emailed with his yes you can write to with "
-    "send_email directly. For a new person, mail goes out only as a draft he has seen and said yes to in his "
-    "latest message, to an address he gave you."
-)
+_EMAIL_WHOSE = ("Your email inbox is your own, not Chris's: search_email, read_email, draft_email and send_email "
+                "work on it. ")
+_EMAIL_NEW = ("For a new person, mail goes out only as a draft he has seen and said yes to in his latest message, to "
+              "an address he gave you.")
+EMAIL_OVERLAY = (_EMAIL_WHOSE + "In his own direct conversation with you, someone you have already emailed with his "
+                 "yes you can write to with send_email directly. " + _EMAIL_NEW)
+# Review 12/15 (r2): a wake turn is never his own conversation (email_sent.turn_is_his refuses it), so it is not
+# told about the direct send at all.
+EMAIL_OVERLAY_WAKE = _EMAIL_WHOSE + _EMAIL_NEW
 
 # Appended to the system prompt ONLY when service.py hands us the ack the router
 # already spoke (voice ack-then-act path). Root cause it guards (2026-07-03 live
@@ -3125,7 +3128,9 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
     action_tools_for: drops only the HOME overlay, so a non-owner's model is told
     about media + search (which it has) but never house tools (which it doesn't).
     held: the tool names a narrower graph of hers actually holds (the wake graph); None means everything
-    armed. Only the memory searches depend on it: with neither held, she gets the no-search recall line.
+    armed. The memory searches, the phone music line and the two check-back tools depend on it (with neither
+    search held she gets the no-search recall line), and a held graph gets no check-back offer and no direct
+    email send: nobody is there to answer, and it is never his own conversation.
 
     12/14 trim: most tools are taught by their own descriptions now (the timer, music, page reading, the
     cart, log_gap, remember, message_kael, reach_prefs, wake_me); this keeps how the pieces fit, honesty
@@ -3169,12 +3174,11 @@ def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozens
         if checks and held is None:
             # the offer asks him something; a wake turn has nobody to answer it (wakeups.CONTRACT)
             parts.append(CHECK_BACK_OVERLAY)
-        promise = no_promise_line(check_back=bool(checks),
-                                  wake_me=bool(settings.database_url and getattr(settings, "wakeups", False)))
-        if promise:
-            parts.append(promise)
+        wakes = settings.database_url and getattr(settings, "wakeups", False)
+        parts.append(no_promise_line(check_back=bool(checks) and (held is None or "check_back" in held),
+                                     wake_me=bool(wakes) and (held is None or "wake_me" in held)))
     if not guest and settings.email_app_password is not None and settings.email_address:
-        parts.append(EMAIL_OVERLAY)
+        parts.append(EMAIL_OVERLAY if held is None else EMAIL_OVERLAY_WAKE)
     return "\n\n".join(parts)
 
 

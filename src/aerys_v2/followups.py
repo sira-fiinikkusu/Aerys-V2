@@ -286,7 +286,8 @@ def no_promise_line(*, check_back: bool, wake_me: bool) -> str:
     only the tools that are armed, and rides on every turn of his that holds one (wake turns included)."""
     names = [n for n, on in (("check_back", check_back), ("wake_me", wake_me)) if on]
     if not names:
-        return ""
+        # nothing can set one up, so the promise is never true (review 12/15, r2)
+        return "Never say you'll check back or keep an eye on something."
     return ("Never say you'll check back or keep an eye on something unless " + " or ".join(names)
             + " confirmed it.")
 

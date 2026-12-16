@@ -631,7 +631,7 @@ def test_the_tool_is_on_the_owner_side_only_and_only_when_armed():
     only_checks = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", followups=True)
     assert "check_back confirmed it" in action_overlay_for(only_checks)
     assert "wake_me" not in action_overlay_for(only_checks), "an unarmed tool is never named"
-    assert no_promise_line(check_back=False, wake_me=False) == ""
+    assert no_promise_line(check_back=False, wake_me=False) == "Never say you'll check back or keep an eye on something."
     tool = next(t for t in action_tools_for(on) if t.name == "wake_me")
     assert "Never say you'll check on something later unless this confirmed it." in " ".join(tool.description.split())
     off = settings(database_url="postgresql://u:p@localhost:1/aerys_v2")
@@ -730,10 +730,10 @@ def test_a_wake_turn_carries_the_lookup_line_exactly_when_it_holds_a_search(monk
 
 
 def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
-    """12/14 (prompt review): the wake graph used to get her main overlay with one sentence swapped, so it still
-    told her to use her memory searches, remember, the timer, the home-job file sender, continue_home_job and
-    cancel_async_task: tools a wake turn doesn't hold (WAKE_DROPPED; the file sender's middleware is left out)
-    or that WAKE_FENCE refuses outright. Its overlay now names only what it can use."""
+    """12/14 (prompt review): the wake graph used to get her main overlay with one sentence swapped, so it named
+    tools a wake turn can't use. Since #324 item 14 it holds her memory searches, remember and the file sender;
+    what it still can't use is WAKE_DROPPED and what WAKE_FENCE refuses outright (the timer, continue_home_job,
+    cancel_async_task). Its overlay names none of those."""
     import re
 
     import aerys_v2.factory as factory
@@ -1478,6 +1478,15 @@ def test_her_four_rules_reach_every_turn_of_his():
     wake = factory.wake_overlay_for(both, {"wake_me", "check_back"})
     assert CHECK_BACK_OVERLAY not in wake and "unless check_back or wake_me confirmed it" in wake
     assert factory.LATEST_MESSAGE_RULE in wake
+    # r2: a held graph without a tool is never told it can use it; with neither armed the rule still stands
+    assert "unless wake_me confirmed it" in factory.wake_overlay_for(both, {"wake_me"})
+    assert "Never say you'll check back or keep an eye on something." in factory.action_overlay_for(bare)
+    # r2: a wake turn is never his own conversation, so it is not told about the direct email send
+    mail = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", email_app_password="pw",
+                    email_address="her@example.com")
+    assert factory.EMAIL_OVERLAY in factory.action_overlay_for(mail)
+    held_wake = factory.wake_overlay_for(mail, {"send_email"})
+    assert factory.EMAIL_OVERLAY_WAKE in held_wake and "already emailed" not in held_wake
 
 
 # --- #328 (12/15): a check on the backup model repeated old news six times in one night -----------------------------

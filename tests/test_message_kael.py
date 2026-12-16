@@ -90,6 +90,18 @@ class TestFactoryWiring:
         # restraint and the log_gap split, word for word what the paragraph repeated.
         from aerys_v2.tools.message_kael import build_message_kael_tool
 
+        from aerys_v2.config import Settings
+        from aerys_v2.factory import action_tools_for
+
+        def armed(guest=False, **kw):     # review 12/15 (r2): the arming itself, not only the description
+            s = Settings(_env_file=None, anthropic_api_key="sk-test", **kw)
+            return "message_kael" in {t.name for t in action_tools_for(s, guest=guest)}
+
+        assert not armed()
+        assert not armed(kael_desk_url="http://desk.example")
+        assert not armed(kael_desk_token="placeholder")
+        assert armed(kael_desk_url="http://desk.example", kael_desk_token="placeholder")
+        assert not armed(guest=True, kael_desk_url="http://desk.example", kael_desk_token="placeholder")
         described = " ".join(build_message_kael_tool("http://desk.example", "placeholder").description.split())
         assert "use log_gap instead" in described and "tap on the shoulder" in described
         assert "never claim he got a message that didn't send" in described
