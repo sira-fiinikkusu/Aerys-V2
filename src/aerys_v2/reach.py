@@ -791,6 +791,9 @@ class Deliverer:
 
         self._house_said: deque = deque(maxlen=200)      # messages already said house-wide (never twice)
         self._house_lock = _threading.Lock()
+        # One house-wide warning at a time (review 2): two warnings in one poll must not talk over each other on a
+        # speaker, nor the second be skipped because the speaker is "busy" saying the first.
+        self._house_speak_lock = _threading.Lock()
         self._house_threads: deque = deque(maxlen=20)    # the newest house-wide threads (tests wait on them)
 
     def _house_wide(self, row: Reach, his_device: str | None) -> None:
@@ -829,18 +832,19 @@ class Deliverer:
         except Exception as e:
             log.warning("reach: couldn't list the house's speakers (%s)", type(e).__name__)
             return said
-        for device in devices:
-            try:
-                if not self.safety_voice(row):
-                    break                    # quiet hours (or his night-voice choice): no voice anywhere
-                if self.busy(device):
-                    continue
-                self.speak(row.headline, device)
-                said.append(device)
-            except AmbiguousDelivery:
-                said.append(device)          # it went and didn't answer in time: counted as said, never repeated
-            except Exception as e:
-                log.warning("reach: a speaker elsewhere in the house didn't take the warning (%s)", type(e).__name__)
+        with self._house_speak_lock:
+            for device in devices:
+                try:
+                    if not self.safety_voice(row):
+                        break                    # quiet hours (or his night-voice choice): no voice anywhere
+                    if self.busy(device):
+                        continue
+                    self.speak(row.headline, device)
+                    said.append(device)
+                except AmbiguousDelivery:
+                    said.append(device)          # it went and didn't answer in time: counted as said, never repeated
+                except Exception as e:
+                    log.warning("reach: a speaker elsewhere in the house didn't take the warning (%s)", type(e).__name__)
         if said:
             log.info("reach: safety warning also said on %d other speaker(s)", len(said))
         return said

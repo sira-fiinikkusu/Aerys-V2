@@ -821,3 +821,33 @@ def test_325_review1_a_safety_text_to_him_still_reaches_the_house_and_an_off_net
     off = lambda url, headers, timeout: NS(status_code=200, json=lambda: {"state": "unavailable", "attributes": {"volume_level": 0.0}})
     assert speaker_is_silent(settings, "dev-a", get=off) is False
 
+
+def test_325_review2_two_warnings_at_once_take_turns_on_the_other_speakers_and_neither_is_dropped():
+    import threading
+    import time
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.reach import Decision, Deliverer, Where
+    speaking, overlap, said = set(), [], []
+    guard = threading.Lock()
+
+    def speak(text, device):
+        with guard:
+            if device in speaking:
+                overlap.append(device)
+            speaking.add(device)
+        time.sleep(0.05)                           # the speech itself
+        with guard:
+            speaking.discard(device); said.append((text, device))
+
+    d = Deliverer(locate=lambda: Where("discord"), speak=speak, text=lambda *a: None,
+                  busy=lambda device: device in speaking)         # "busy" is true while she herself is speaking there
+    d.house = lambda: ["bedroom", "kitchen"]
+    one = NS(id=1, headline="Severe thunderstorm warning.", detail="", text_only=False, text_to=None, room=None)
+    two = NS(id=2, headline="Tornado warning.", detail="", text_only=False, text_to=None, room=None)
+    d.deliver(one, Decision("send", breaks_through=True)); d.deliver(two, Decision("send", breaks_through=True))
+    for t in list(d._house_threads):
+        t.join(5)
+    assert overlap == []
+    assert sorted(said) == sorted([(m.headline, r) for m in (one, two) for r in ("bedroom", "kitchen")])
+
