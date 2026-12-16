@@ -1132,7 +1132,10 @@ def speaker_is_silent(settings, device_id, *, get=None) -> bool:
                 headers={"Authorization": f"Bearer {settings.ha_token.get_secret_value()}"}, timeout=3.0)
         if r.status_code != 200:
             return False
-        attrs = r.json().get("attributes") or {}
+        data = r.json()
+        if data.get("state") in ("unavailable", "unknown"):
+            return False                         # a speaker that is off the network is not "turned down"
+        attrs = data.get("attributes") or {}
         level = attrs.get("volume_level")
         return attrs.get("is_volume_muted") is True or (isinstance(level, (int, float)) and not isinstance(level, bool)
                                                          and float(level) <= 0.0)
@@ -1285,11 +1288,13 @@ def reach_desk_for(settings, graph, *, face_push=None):
 
     deliverer = Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
                           notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None)
-    if bool(getattr(settings, "reach_safety_house_wide", True)) and rooms:
-        # #325: a safety warning goes to every speaker she can speak through, and a silent one buzzes him.
-        deliverer.house = lambda: list(rooms.values())
+    if bool(getattr(settings, "reach_safety_house_wide", True)):
+        # #325: a safety warning goes to every speaker she can speak through, and a silent one buzzes him. The
+        # muted check stands on its own (it needs only his players list); the house list needs the rooms.
         deliverer.muted = lambda device_id: speaker_is_silent(settings, device_id)
-        log.info("reach desk: safety warnings are said house-wide (%d speakers)", len(rooms))
+        if rooms:
+            deliverer.house = lambda: list(rooms.values())
+            log.info("reach desk: safety warnings are said house-wide (%d speakers)", len(rooms))
     return ReachDesk(
         PostgresReachStore(settings.database_url),
         deliverer,

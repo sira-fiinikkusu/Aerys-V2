@@ -786,11 +786,43 @@ class Deliverer:
         # -> that speaker is turned all the way down or muted, so a warning there would be silent.
         self.house: Callable[[], list] = lambda: []
         self.muted: Callable[[str | None], bool] = lambda device_id: False
+        from collections import deque
+        import threading as _threading
+
+        self._house_said: deque = deque(maxlen=200)      # messages already said house-wide (never twice)
+        self._house_lock = _threading.Lock()
+        self._house_threads: deque = deque(maxlen=20)    # the newest house-wide threads (tests wait on them)
+
+    def _house_wide(self, row: Reach, his_device: str | None) -> None:
+        """Once per message, off his path: the muted-speaker buzz for his own room, then every other speaker."""
+        key = getattr(row, "id", None)
+        key = id(row) if key is None else key
+        with self._house_lock:
+            if key in self._house_said:
+                return                       # a retry of his text or notification never re-speaks the house
+            self._house_said.append(key)
+
+        def run():
+            body = text_copy(row.headline, row.detail)
+            if his_device:
+                self._buzz_if_silent(row, body, his_device)
+            self._everywhere(row, skip=his_device)
+
+        try:
+            import contextvars
+            import threading
+
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
+                                      name="reach-house-wide")
+            self._house_threads.append(thread)
+            thread.start()
+        except Exception as e:
+            log.warning("reach: couldn't start the house-wide warning (%s)", type(e).__name__)
 
     def _everywhere(self, row: Reach, skip: str | None = None) -> list:
         """Say a safety warning on every other working speaker. Never over a conversation in progress there, never
-        twice on one, and one speaker failing stops nothing: his own delivery is already decided. Returns where it
-        was said (for the log)."""
+        when voice is not allowed at that moment (the night can begin between two speakers), and one speaker
+        failing stops nothing. Returns where it was said (for the log)."""
         said = []
         try:
             devices = [d for d in dict.fromkeys(self.house() or []) if d and d != skip]
@@ -799,6 +831,8 @@ class Deliverer:
             return said
         for device in devices:
             try:
+                if not self.safety_voice(row):
+                    break                    # quiet hours (or his night-voice choice): no voice anywhere
                 if self.busy(device):
                     continue
                 self.speak(row.headline, device)
@@ -820,6 +854,18 @@ class Deliverer:
             log.warning("reach: the muted-speaker buzz didn't confirm (%s)", type(e).__name__)
 
     def deliver(self, row: Reach, decision: Decision) -> Delivery:
+        """His own delivery first, whole (review 1: a speaker call lasts as long as the speech, and three of them
+        must never stand between a tornado warning and his own text). Then, for a SAFETY warning that may be
+        voiced right now, the rest of the house hears it on a thread of its own; nothing there can change or
+        delay what he got."""
+        told: dict = {}
+        out = self._deliver_him(row, decision, told)
+        if (decision.breaks_through and not row.text_only and decision.voice != "reroute"
+                and out.status not in ("away", "expired", "wait", "recheck")):
+            self._house_wide(row, told.get("device"))
+        return out
+
+    def _deliver_him(self, row: Reach, decision: Decision, told: dict) -> Delivery:
         try:
             # A text_only message goes to its own surface when it names one (D20: a ticket asked on
             # Telegram is answered on Telegram), else the desk's default text surface.
@@ -836,8 +882,6 @@ class Deliverer:
         # not instead of, she can discord me too"): in company (never aloud) and when he's away ("if im
         # not home she can use that channel too"). Not for a quiet one: a notification buzzes.
         if (decision.voice == "notify" or where.kind == "notify") and not row.text_only:   # email stays a text
-            if decision.breaks_through and where.kind == "notify" and self.safety_voice(row):
-                self._everywhere(row)        # #325: he is away; whoever is home still hears a safety warning
             notified = False
             if self.notify is not None and not decision.silent:
                 try:
@@ -862,16 +906,13 @@ class Deliverer:
             if spoken:
                 if self.busy(where.device_id):
                     if decision.breaks_through:      # safety never waits on a room mid-conversation
-                        if self.safety_voice(row):
-                            self._everywhere(row, skip=where.device_id)     # #325: the other rooms still hear it
                         return self._text_now(body, decision)
                     return Delivery("busy")
                 if decision.breaks_through and not self.safety_voice(row):   # the night began just now
                     return self._text_now(body, decision)
-                if decision.breaks_through:
-                    self._buzz_if_silent(row, body, where.device_id)       # #325: a muted speaker also buzzes him
                 if not decision.breaks_through and not self.may_speak(row):   # the night or a meeting began just now
                     return Delivery("recheck")
+                told["device"] = where.device_id            # #325: the speaker his own delivery used
                 try:
                     self.speak(row.headline, where.device_id)
                 except AmbiguousDelivery as e:
@@ -881,8 +922,6 @@ class Deliverer:
                     # (not instead of), in case the speaker took it and never played it.
                     log.warning("reach: the speaker didn't answer in time (%s); counted as said, never repeated", e)
                     ambiguous = True
-                if decision.breaks_through:
-                    self._everywhere(row, skip=where.device_id)            # #325: and on every other speaker
             else:
                 self.text(where.kind, body, decision.silent)
                 return Delivery("sent", where.kind, texted=True)
