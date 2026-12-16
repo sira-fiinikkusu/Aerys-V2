@@ -781,6 +781,43 @@ class Deliverer:
         # just before anything is sent (Codex 11/19: an expiry checked against an older reading lets
         # a note out after its items were freed).
         self.expired: Callable[[Reach], bool] = lambda row: False
+        # #325 (Chris 12/15 19:51, on her own ask): a SAFETY warning is said on every working speaker in the
+        # house, not only in the room he is in. house() -> the device ids of all of them (empty: off); muted(id)
+        # -> that speaker is turned all the way down or muted, so a warning there would be silent.
+        self.house: Callable[[], list] = lambda: []
+        self.muted: Callable[[str | None], bool] = lambda device_id: False
+
+    def _everywhere(self, row: Reach, skip: str | None = None) -> list:
+        """Say a safety warning on every other working speaker. Never over a conversation in progress there, never
+        twice on one, and one speaker failing stops nothing: his own delivery is already decided. Returns where it
+        was said (for the log)."""
+        said = []
+        try:
+            devices = [d for d in dict.fromkeys(self.house() or []) if d and d != skip]
+        except Exception as e:
+            log.warning("reach: couldn't list the house's speakers (%s)", type(e).__name__)
+            return said
+        for device in devices:
+            try:
+                if self.busy(device):
+                    continue
+                self.speak(row.headline, device)
+                said.append(device)
+            except AmbiguousDelivery:
+                said.append(device)          # it went and didn't answer in time: counted as said, never repeated
+            except Exception as e:
+                log.warning("reach: a speaker elsewhere in the house didn't take the warning (%s)", type(e).__name__)
+        if said:
+            log.info("reach: safety warning also said on %d other speaker(s)", len(said))
+        return said
+
+    def _buzz_if_silent(self, row: Reach, body: str, device_id: str | None) -> None:
+        """A safety warning on a speaker that is turned all the way down also buzzes his phone at once."""
+        try:
+            if self.notify is not None and self.muted(device_id):
+                self.notify(row.headline, body)
+        except Exception as e:
+            log.warning("reach: the muted-speaker buzz didn't confirm (%s)", type(e).__name__)
 
     def deliver(self, row: Reach, decision: Decision) -> Delivery:
         try:
@@ -799,6 +836,8 @@ class Deliverer:
         # not instead of, she can discord me too"): in company (never aloud) and when he's away ("if im
         # not home she can use that channel too"). Not for a quiet one: a notification buzzes.
         if (decision.voice == "notify" or where.kind == "notify") and not row.text_only:   # email stays a text
+            if decision.breaks_through and where.kind == "notify" and self.safety_voice(row):
+                self._everywhere(row)        # #325: he is away; whoever is home still hears a safety warning
             notified = False
             if self.notify is not None and not decision.silent:
                 try:
@@ -823,10 +862,14 @@ class Deliverer:
             if spoken:
                 if self.busy(where.device_id):
                     if decision.breaks_through:      # safety never waits on a room mid-conversation
+                        if self.safety_voice(row):
+                            self._everywhere(row, skip=where.device_id)     # #325: the other rooms still hear it
                         return self._text_now(body, decision)
                     return Delivery("busy")
                 if decision.breaks_through and not self.safety_voice(row):   # the night began just now
                     return self._text_now(body, decision)
+                if decision.breaks_through:
+                    self._buzz_if_silent(row, body, where.device_id)       # #325: a muted speaker also buzzes him
                 if not decision.breaks_through and not self.may_speak(row):   # the night or a meeting began just now
                     return Delivery("recheck")
                 try:
@@ -838,6 +881,8 @@ class Deliverer:
                     # (not instead of), in case the speaker took it and never played it.
                     log.warning("reach: the speaker didn't answer in time (%s); counted as said, never repeated", e)
                     ambiguous = True
+                if decision.breaks_through:
+                    self._everywhere(row, skip=where.device_id)            # #325: and on every other speaker
             else:
                 self.text(where.kind, body, decision.silent)
                 return Delivery("sent", where.kind, texted=True)

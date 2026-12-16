@@ -639,3 +639,117 @@ def test_in_a_meeting_an_item_pinned_to_another_room_is_texted_now():
     desk, _ = desk_for(world, now=DAY, meeting=DAY + timedelta(minutes=30))
     assert desk.reach_out(ev(room="bedroom", owed=True)) == "sent"
     assert world.spoken == [] and len(world.texts) == 1 and world.texts[0][2] is True
+
+
+# --- #325 (Chris 12/15 19:51): a safety warning is said on every working speaker, and a muted one buzzes his phone ---
+
+def _house_rig(*, where=None, busy=(), fail=(), muted=(), house=("office", "bedroom", "kitchen"), night=False):
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.reach import AmbiguousDelivery, Deliverer, Where
+    log = NS(spoken=[], texts=[], notified=[])
+
+    def speak(text, device):
+        if device in fail:
+            raise (AmbiguousDelivery("slow") if fail[device] == "slow" else RuntimeError("unavailable"))
+        log.spoken.append(device)
+
+    d = Deliverer(locate=lambda: where or Where("room", "office", "office"), speak=speak,
+                  text=lambda surface, body, silent: log.texts.append((surface, body)),
+                  busy=lambda device: device in busy, notify=lambda headline, body: log.notified.append(headline))
+    d.house = lambda: list(house)
+    d.muted = lambda device: device in muted
+    d.safety_voice = lambda row: not night
+    row = NS(headline="Tornado warning for the county. Take cover now.", detail="", text_only=False, text_to=None, room=None)
+    return d, row, log
+
+
+def _safety():
+    from aerys_v2.reach import Decision
+    return Decision("send", breaks_through=True)
+
+
+def test_325_a_safety_warning_is_said_in_his_room_and_on_every_other_speaker_once():
+    d, row, log = _house_rig()
+    out = d.deliver(row, _safety())
+    assert out.status == "sent" and log.spoken == ["office", "bedroom", "kitchen"] and log.notified == []
+
+
+def test_325_anything_that_is_not_safety_stays_in_the_one_room():
+    from aerys_v2.reach import Decision
+    d, row, log = _house_rig()
+    assert d.deliver(row, Decision("send")).status == "sent" and log.spoken == ["office"]
+
+
+def test_325_a_busy_or_broken_speaker_elsewhere_stops_nothing_and_a_slow_one_is_never_repeated():
+    d, row, log = _house_rig(busy={"bedroom"}, fail={"kitchen": "down"})
+    assert d.deliver(row, _safety()).status == "sent" and log.spoken == ["office"]
+    d, row, log = _house_rig(fail={"kitchen": "slow"})
+    assert d.deliver(row, _safety()).status == "sent" and log.spoken == ["office", "bedroom"]
+
+
+def test_325_his_own_room_mid_conversation_gets_the_text_and_the_other_rooms_still_hear_it():
+    d, row, log = _house_rig(busy={"office"})
+    out = d.deliver(row, _safety())
+    assert out.status == "sent" and log.spoken == ["bedroom", "kitchen"] and len(log.texts) == 1
+
+
+def test_325_the_night_rule_is_untouched_no_voice_anywhere():
+    d, row, log = _house_rig(night=True)
+    out = d.deliver(row, _safety())
+    assert out.status == "sent" and log.spoken == [] and len(log.texts) == 1
+
+
+def test_325_when_he_is_away_the_house_still_hears_it_and_he_is_notified():
+    from aerys_v2.reach import Where
+    d, row, log = _house_rig(where=Where("notify"))
+    out = d.deliver(row, _safety())
+    assert out.status == "sent" and log.spoken == ["office", "bedroom", "kitchen"] and log.notified == [row.headline]
+    d, row, log = _house_rig(where=Where("notify"), night=True)
+    d.deliver(row, _safety())
+    assert log.spoken == []                                    # at night nothing is said, away or home
+
+
+def test_325_a_muted_speaker_in_his_room_also_buzzes_his_phone_at_once():
+    d, row, log = _house_rig(muted={"office"})
+    assert d.deliver(row, _safety()).status == "sent"
+    assert log.spoken == ["office", "bedroom", "kitchen"] and log.notified == [row.headline]
+    d, row, log = _house_rig(muted={"bedroom"})                # another room's speaker being down is not his
+    d.deliver(row, _safety())
+    assert log.notified == []
+
+
+def test_325_with_no_house_list_it_is_exactly_as_before():
+    d, row, log = _house_rig(house=())
+    assert d.deliver(row, _safety()).status == "sent" and log.spoken == ["office"]
+
+
+def test_325_a_speaker_is_silent_only_when_its_player_says_muted_or_zero():
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.kael_line import speaker_is_silent
+
+    class Secret:
+        def get_secret_value(self): return "t"
+    settings = NS(ha_music_players="dev-a=media_player.room_a,dev-b=media_player.room_b", ha_token=Secret(),
+                  ha_base_url="http://ha.test")
+
+    def answering(attrs, code=200):
+        return lambda url, headers, timeout: NS(status_code=code, json=lambda: {"attributes": attrs})
+
+    assert speaker_is_silent(settings, "dev-a", get=answering({"volume_level": 0.0})) is True
+    assert speaker_is_silent(settings, "dev-a", get=answering({"volume_level": 0.4, "is_volume_muted": True})) is True
+    assert speaker_is_silent(settings, "dev-a", get=answering({"volume_level": 0.4})) is False
+    assert speaker_is_silent(settings, "dev-a", get=answering({})) is False                   # not known: no guess
+    assert speaker_is_silent(settings, "dev-a", get=answering({"volume_level": 0.0}, code=503)) is False
+    assert speaker_is_silent(settings, "dev-unlisted", get=answering({"volume_level": 0.0})) is False
+
+    def down(url, headers, timeout):
+        raise RuntimeError("ha down")
+    assert speaker_is_silent(settings, "dev-a", get=down) is False
+
+
+def test_325_the_setting_is_on_by_his_word_and_the_night_rule_is_unchanged():
+    from aerys_v2.config import Settings
+    assert Settings.model_fields["reach_safety_house_wide"].default is True
+    assert Settings.model_fields["reach_safety_voice_at_night"].default is False

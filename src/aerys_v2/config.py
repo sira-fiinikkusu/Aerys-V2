@@ -551,6 +551,11 @@ class Settings(BaseSettings):
     # buzzes, not out loud in the bedroom; true speaks it where he is, as by day. The
     # owner's call (board #176); off until he makes it.
     reach_safety_voice_at_night: bool = False
+    # #325 (the owner, 12/15 19:51, on her own ask): a SAFETY warning is said on every working speaker in
+    # reach_room_devices, not only in the room he is in; and one said on a speaker that is turned all the way
+    # down (its player in ha_music_players reads muted or volume 0) also buzzes his phone at once. On by his
+    # word; false puts it back to the one room. The night rule above is untouched: no voice in quiet hours.
+    reach_safety_house_wide: bool = True
     # HER MORNING BRIEF (brief.py; the owner, 2026-11-08: "her voice morning brief hits in the
     # office when she first detects me in there after waking"). Spoken once a day in brief_room
     # (it needs a speaker in reach_room_devices), between brief_start_hour and
