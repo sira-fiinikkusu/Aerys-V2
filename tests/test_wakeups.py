@@ -1478,3 +1478,87 @@ def test_her_four_rules_reach_every_turn_of_his():
     wake = factory.wake_overlay_for(both, {"wake_me", "check_back"})
     assert CHECK_BACK_OVERLAY not in wake and "unless check_back or wake_me confirmed it" in wake
     assert factory.LATEST_MESSAGE_RULE in wake
+
+
+# --- #328 (12/15): a check on the backup model repeated old news six times in one night -----------------------------
+
+def _tells(life):
+    return [r.headline for r in life.desk.store.rows.values()]
+
+
+def _life_with(seq, note="Storm check."):
+    life = Life()
+    life.runner.run_turn = lambda w, seed: seq.pop(0)
+    assert life.add(note=note, cron="*/30 * * * *").startswith("Set:")
+    return life
+
+
+def test_328_on_the_backup_model_with_nothing_read_she_says_so_once_and_never_passes_on_old_news():
+    from aerys_v2.wakeups import COULD_NOT_CHECK, COULD_NOT_CHECK_OUTCOME
+    stale = "TELL: Rainy, winds around 19 mph. No new storm warnings."
+    life = _life_with([TurnResult(stale, ["get_weather"]), TurnResult(stale, [], fallback=True),
+                       TurnResult(stale, [], fallback=True), TurnResult(stale, [], fallback=True),
+                       TurnResult("TELL: Winds are up to 40 mph now.", ["get_weather"], fallback=True),   # it DID read
+                       TurnResult(stale, [], fallback=True), TurnResult("QUIET", [], fallback=True)])
+    counted = [life.tick_at(NOW + timedelta(minutes=30 * i))["told"] for i in range(1, 8)]
+    assert counted == [1, 1, 0, 0, 1, 1, 0] and "next run" not in COULD_NOT_CHECK     # counted as told; no false promise
+    assert _tells(life) == ["Rainy, winds around 19 mph. No new storm warnings.", COULD_NOT_CHECK,
+                            "Winds are up to 40 mph now.", COULD_NOT_CHECK]
+    log = [e["outcome"] for e in life.store.rows[1].run_log]
+    assert log == ["told", COULD_NOT_CHECK_OUTCOME, "quiet (still could not check)", "quiet (still could not check)",
+                   "told", COULD_NOT_CHECK_OUTCOME, "quiet"]
+    assert life.store.rows[1].status == "active" and life.store.rows[1].consecutive_failures == 0
+
+
+def test_328_a_plain_reminder_is_left_alone_on_any_model_and_may_repeat_itself():
+    same = "TELL: Time to drink some water."
+    life = _life_with([TurnResult(same, []), TurnResult(same, [], fallback=True), TurnResult(same, [], fallback=True)],
+                      note="Remind him to drink water.")
+    for i in range(1, 4):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    assert _tells(life) == ["Time to drink some water."] * 3
+
+
+def test_328_on_her_own_model_the_same_words_twice_are_hers_to_judge():
+    same = "TELL: Rainy, winds around 19 mph. No new storm warnings."
+    life = _life_with([TurnResult(same, ["get_weather"]), TurnResult(same, ["get_weather"])])
+    life.tick_at(NOW + timedelta(minutes=30)); life.tick_at(NOW + timedelta(minutes=60))
+    assert len(_tells(life)) == 2
+
+
+def test_328_a_safety_tell_and_a_run_that_changed_the_house_go_as_she_wrote_them_even_on_the_backup_model():
+    from aerys_v2.wakeups import COULD_NOT_CHECK
+    life = _life_with([TurnResult("TELL: All calm.", ["get_weather"]),
+                       TurnResult("TELL safety: Tornado warning for the county. Take cover now.", [], fallback=True),
+                       TurnResult("TELL: Turned the porch light off.", [], ["Done: porch light off"], fallback=True)])
+    for i in range(1, 4):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    said = _tells(life)
+    assert COULD_NOT_CHECK not in said and said[1].startswith("Tornado warning") and "porch light" in said[2]
+
+
+def test_328_her_contract_leaves_repeating_to_her():
+    from aerys_v2.wakeups import CONTRACT
+    assert "unless repeating it is the job" in CONTRACT and "is not sent" not in CONTRACT
+
+
+def test_328_a_ticket_answer_she_passes_on_is_told_whose_you_it_is():
+    from aerys_v2.kael_line import TICKET_RELAY_PROMPT
+    assert 'where it says "you" or "your", that is you, Aerys' in TICKET_RELAY_PROMPT
+    assert TICKET_RELAY_PROMPT.rstrip().endswith("Reply with ONLY the message to send.")
+
+
+def test_328_a_long_outage_never_forgets_that_this_check_reads_or_that_he_was_told():
+    """The run log keeps its last ten runs. Twenty-five runs on the backup model: one "couldn't check", then quiet,
+    the whole way; and her words go again the moment a run reads something."""
+    from aerys_v2.wakeups import COULD_NOT_CHECK, LOG_KEEP
+    stale = "TELL: Rainy, winds around 19 mph. No new storm warnings."
+    seq = [TurnResult(stale, ["get_weather"])] + [TurnResult(stale, [], fallback=True) for _ in range(25)]
+    seq.append(TurnResult("TELL: The warning has been lifted.", ["get_weather"]))
+    life = _life_with(seq)
+    for i in range(1, 28):
+        life.tick_at(NOW + timedelta(minutes=30 * i))
+    assert LOG_KEEP < 25
+    assert _tells(life) == ["Rainy, winds around 19 mph. No new storm warnings.", COULD_NOT_CHECK,
+                            "The warning has been lifted."]
+

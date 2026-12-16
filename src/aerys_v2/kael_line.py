@@ -768,6 +768,10 @@ TICKET_RELAY_PROMPT = (
     "holding it. Short, warm, first person, your own voice. Pass on what Kael said "
     "accurately; never add facts he didn't give, and never say something was done unless "
     "he said it was done. If Kael is asking something back, put that question to Chris. "
+    # #328 (12/15): Kael answered her in second person ("your four lines", "you slipped") and she passed it on as
+    # "Kael wants four lines kept", "Kael slipped": his "you" had become his own name.
+    "Kael's answer is written to you: where it says \"you\" or \"your\", that is you, Aerys, so say \"I\" and "
+    "\"my\" for those when you pass it on, and keep \"Kael\" only for what Kael himself did or will do. "
     "Reply with ONLY the message to send."
 )
 
