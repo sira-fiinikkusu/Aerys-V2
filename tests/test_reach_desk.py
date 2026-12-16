@@ -851,3 +851,27 @@ def test_325_review2_two_warnings_at_once_take_turns_on_the_other_speakers_and_n
     assert overlap == []
     assert sorted(said) == sorted([(m.headline, r) for m in (one, two) for r in ("bedroom", "kitchen")])
 
+
+def test_325_review2_the_muted_buzz_goes_beside_his_speech_not_after_it_and_a_house_nobody_heard_may_be_retried():
+    import threading
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.reach import Decision, Deliverer, Where
+    buzzed = threading.Event()
+
+    def speak(text, device):
+        if device == "office":
+            assert buzzed.wait(5), "the buzz did not come while she was still speaking"
+        else:
+            raise RuntimeError("down")
+
+    d = Deliverer(locate=lambda: Where("room", "office", "office"), speak=speak, text=lambda *a: None,
+                  notify=lambda h, b: buzzed.set())
+    d.house = lambda: ["office", "bedroom"]
+    d.muted = lambda device: device == "office"
+    row = NS(id=3, headline="Tornado warning.", detail="", text_only=False, text_to=None, room=None)
+    assert d.deliver(row, Decision("send", breaks_through=True)).status == "sent" and buzzed.is_set()
+    for t in list(d._house_threads):
+        t.join(5)
+    assert 3 not in d._house_said                  # the bedroom never heard it: a retry may try the house again
+

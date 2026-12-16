@@ -806,21 +806,29 @@ class Deliverer:
             self._house_said.append(key)
 
         def run():
-            body = text_copy(row.headline, row.detail)
-            if his_device:
-                self._buzz_if_silent(row, body, his_device)
-            self._everywhere(row, skip=his_device)
+            if not self._everywhere(row, skip=his_device):
+                # Nobody else heard it (every speaker down, or the house list empty): if the desk tries his own
+                # delivery again, the house gets another chance (review 2: at least once matters here).
+                with self._house_lock:
+                    try:
+                        self._house_said.remove(key)
+                    except ValueError:
+                        pass
 
+        self._beside(run)
+
+    def _beside(self, work) -> None:
+        """Run `work` on a thread of its own, off his delivery's path. Its failure is logged, never raised."""
         try:
             import contextvars
             import threading
 
-            thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True,
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True,
                                       name="reach-house-wide")
             self._house_threads.append(thread)
             thread.start()
         except Exception as e:
-            log.warning("reach: couldn't start the house-wide warning (%s)", type(e).__name__)
+            log.warning("reach: couldn't start the house-wide work (%s)", type(e).__name__)
 
     def _everywhere(self, row: Reach, skip: str | None = None) -> list:
         """Say a safety warning on every other working speaker. Never over a conversation in progress there, never
@@ -917,6 +925,10 @@ class Deliverer:
                 if not decision.breaks_through and not self.may_speak(row):   # the night or a meeting began just now
                     return Delivery("recheck")
                 told["device"] = where.device_id            # #325: the speaker his own delivery used
+                if decision.breaks_through:
+                    # #325: a safety warning on a speaker turned all the way down also buzzes his phone AT ONCE,
+                    # so the check runs beside the speech, never after it (review 2).
+                    self._beside(lambda: self._buzz_if_silent(row, body, where.device_id))
                 try:
                     self.speak(row.headline, where.device_id)
                 except AmbiguousDelivery as e:
