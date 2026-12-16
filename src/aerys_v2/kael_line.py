@@ -1114,6 +1114,35 @@ def owner_saw_otherwise(settings, row, *, owner_discord=None) -> bool:
             _OWNER_TAPPED_SQL, (str(tapper), run_start, row.created_at)).fetchone() is not None
 
 
+def speaker_is_silent(settings, device_id, *, get=None) -> bool:
+    """#325: is the speaker she would speak through turned all the way down or muted? Read from its player in
+    ha_music_players (the satellites are her music players too: one speaker, one volume). Not known, not
+    reachable or not listed: False, so nothing extra is sent on a guess."""
+    try:
+        from aerys_v2.factory import satellite_map_from
+
+        entity = satellite_map_from(getattr(settings, "ha_music_players", "")).get(device_id)
+        if not entity or getattr(settings, "ha_token", None) is None:
+            return False
+        if get is None:
+            import httpx
+
+            get = httpx.get
+        r = get(f"{str(settings.ha_base_url).rstrip('/')}/api/states/{entity}",
+                headers={"Authorization": f"Bearer {settings.ha_token.get_secret_value()}"}, timeout=3.0)
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        if data.get("state") in ("unavailable", "unknown"):
+            return False                         # a speaker that is off the network is not "turned down"
+        attrs = data.get("attributes") or {}
+        level = attrs.get("volume_level")
+        return attrs.get("is_volume_muted") is True or (isinstance(level, (int, float)) and not isinstance(level, bool)
+                                                         and float(level) <= 0.0)
+    except Exception:
+        return False
+
+
 def parse_room_devices(csv: str) -> dict:
     """'office=<device_id>,bedroom=<device_id>' -> {'office': '<device_id>', ...} (rooms lowercased)."""
     out = {}
@@ -1257,10 +1286,18 @@ def reach_desk_for(settings, graph, *, face_push=None):
     if watch is not None:
         log.info("reach desk: his mornings follow his phone (quiet ends when he's up; %02d:00 fallback)", end_h)
 
+    deliverer = Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
+                          notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None)
+    if bool(getattr(settings, "reach_safety_house_wide", True)):
+        # #325: a safety warning goes to every speaker she can speak through, and a silent one buzzes him. The
+        # muted check stands on its own (it needs only his players list); the house list needs the rooms.
+        deliverer.muted = lambda device_id: speaker_is_silent(settings, device_id)
+        if rooms:
+            deliverer.house = lambda: list(rooms.values())
+            log.info("reach desk: safety warnings are said house-wide (%d speakers)", len(rooms))
     return ReachDesk(
         PostgresReachStore(settings.database_url),
-        Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
-                  notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None),
+        deliverer,
         budget_default=int(getattr(settings, "reach_daily_budget", 5)),
         quiet=watch.quiet(start_h, end_h) if watch is not None else (lambda now: in_quiet_hours(now, start_h, end_h)),
         morning_hour=morning_h,
