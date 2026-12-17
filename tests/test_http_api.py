@@ -374,3 +374,40 @@ def test_315_speaker_verdict_line(caplog):
 def test_315_speaker_verdict_line_never_raises():
     from aerys_v2.transports.http_api import _log_speaker_verdict
     _log_speaker_verdict("x", object(), {"speaker": "garbage"}, None, False, None)
+
+
+# --- a live-voice test session (Chris 12/16 22:20, "A works") ------------------------------
+
+
+def _capturing_client():
+    seen = {}
+
+    def ask(text, identity, thread_id):
+        seen.update(identity=dict(identity), thread_id=thread_id)
+        return "ok"
+    return TestClient(build_app(ask, "sekrit")), seen
+
+
+def test_a_test_session_turn_is_filed_under_the_duplex_test_body_on_its_own_thread():
+    from aerys_v2.test_bodies import DEFAULT_PATTERNS
+    c, seen = _capturing_client()
+    r = c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+               json={"text": "hi", "thread_id": "duplex-test:20261217", "test_session": True})
+    assert r.status_code == 200
+    assert seen["thread_id"] == "duplex-test:duplex-test20261217"
+    ch = seen["identity"]["channel_id"]
+    assert ch.startswith("portable:duplex-test:")
+    assert any(ch.startswith(p.rstrip("%").replace("\\\\", "")) for p in DEFAULT_PATTERNS)
+
+
+def test_a_test_session_never_lands_on_his_person_thread():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+           json={"text": "hi", "thread_id": "person:00000000-0000-4000-8000-000000000001", "test_session": True})
+    assert seen["thread_id"].startswith("duplex-test:") and not seen["thread_id"].startswith("person:")
+
+
+def test_an_ordinary_ask_is_unchanged():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"}, json={"text": "hi", "thread_id": "http:x"})
+    assert seen["thread_id"] == "http:x" and "channel_id" not in seen["identity"]

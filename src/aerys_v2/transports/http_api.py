@@ -141,6 +141,11 @@ class SpeakerTag(BaseModel):
 
 class AskRequest(BaseModel):
     text: str = Field(min_length=1)
+    # A live-voice TEST session (Chris 12/16 22:17: "I dont want to fill her memory of me with testing"; 22:20 "A
+    # works"): the turn runs and is kept, but on its own duplex-test thread and filed under the duplex-test test body,
+    # so her memory writer, her other-body lines and her history readers skip it, as they skip Kael's test machine.
+    # Ignored on a voice turn.
+    test_session: bool = False
     # Callers name their conversation; curl defaults to a shared scratch thread.
     # (Checkpointer keys, not sessions.) IGNORED when voice=True — a voice turn folds
     # into the owner's person thread regardless of what thread_id was sent.
@@ -769,6 +774,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                                  else person_thread_key(who[0]))
         else:
             thread_id = body.thread_id
+            if body.test_session:
+                tag = re.sub(r"[^A-Za-z0-9_-]", "", str(body.thread_id or ""))[-48:] or "session"
+                thread_id = f"duplex-test:{tag}"
+                identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))
         # Consume even when OFF, so re-enabling cannot resurrect an answered mic.
         dismissed = is_voice and consume_dismissal(body.device_id, body.text)

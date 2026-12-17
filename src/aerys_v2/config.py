@@ -283,7 +283,7 @@ class Settings(BaseSettings):
     # never his words (Kael's gate body, the home body's test jobs). Comma list; their
     # turns stay in v2_turns but never reach her portable block, her memory, the plan
     # miner, the gap miner or "his last surface / did he reply".
-    portable_test_bodies: str = "ember,home"
+    portable_test_bodies: str = "ember,home,duplex-test"
 
     # The owner's persons.id (UUID string). HTTP callers can't prove who they
     # are beyond the Bearer token, so when this is set, voice + /ask identities

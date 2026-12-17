@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 OWNER = "00000000-0000-4000-8000-000000000001"
-DEFAULT = ["portable:ember:%", "portable:home:%"]
+DEFAULT = ["portable:ember:%", "portable:home:%", "portable:duplex-test:%"]
 
 
 class Result:
@@ -59,9 +59,10 @@ def _connect_to(conn, monkeypatch):
 # --- the helper ------------------------------------------------------------------------
 
 
-def test_the_default_is_ember_and_home():
+def test_the_default_is_ember_home_and_duplex_test():
+    # duplex-test added 12/16 on Chris's ruling ("A works": live-voice test sessions never become memories).
     from aerys_v2.test_bodies import names, patterns
-    assert names(None) == ["ember", "home"] and patterns(None) == DEFAULT
+    assert names(None) == ["ember", "home", "duplex-test"] and patterns(None) == DEFAULT
 
 
 def test_a_list_is_cleaned_and_odd_names_are_never_interpolated():
@@ -73,7 +74,7 @@ def test_a_list_is_cleaned_and_odd_names_are_never_interpolated():
 
 def test_settings_carry_the_default():
     from aerys_v2.config import Settings
-    assert Settings.model_fields["portable_test_bodies"].default == "ember,home"
+    assert Settings.model_fields["portable_test_bodies"].default == "ember,home,duplex-test"
 
 
 # --- her portable block -----------------------------------------------------------------
