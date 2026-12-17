@@ -394,7 +394,7 @@ def test_a_test_session_turn_is_filed_under_the_duplex_test_body_on_its_own_thre
     r = c.post("/ask", headers={"Authorization": "Bearer sekrit"},
                json={"text": "hi", "thread_id": "duplex-test:20261217", "test_session": True})
     assert r.status_code == 200
-    assert seen["thread_id"] == "duplex-test:duplex-test20261217"
+    assert seen["thread_id"] == "duplex-test:20261217"
     ch = seen["identity"]["channel_id"]
     assert ch.startswith("portable:duplex-test:")
     assert any(ch.startswith(p.rstrip("%").replace("\\\\", "")) for p in DEFAULT_PATTERNS)
@@ -411,3 +411,19 @@ def test_an_ordinary_ask_is_unchanged():
     c, seen = _capturing_client()
     c.post("/ask", headers={"Authorization": "Bearer sekrit"}, json={"text": "hi", "thread_id": "http:x"})
     assert seen["thread_id"] == "http:x" and "channel_id" not in seen["identity"]
+
+
+def test_a_test_session_with_a_voice_turn_is_refused():
+    c, seen = _capturing_client()
+    for body in ({"text": "hi", "voice": True, "test_session": True},
+                 {"text": "hi", "thread_id": "voice:beta", "test_session": True}):
+        r = c.post("/ask", headers={"Authorization": "Bearer sekrit"}, json=body)
+        assert r.status_code == 422 and not seen
+
+
+def test_a_prefixed_tag_is_not_doubled():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+           json={"text": "hi", "thread_id": "duplex-test:20261217", "test_session": True})
+    assert seen["thread_id"] == "duplex-test:20261217"
+    assert seen["identity"]["channel_id"] == "portable:duplex-test:20261217"

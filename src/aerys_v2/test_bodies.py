@@ -27,8 +27,13 @@ CLAUSE_NAMED = "NOT (COALESCE({col}::text, '') LIKE ANY(%(test_bodies)s::text[])
 CLAUSE_POSITIONAL = "NOT (COALESCE({col}::text, '') LIKE ANY(%s::text[]))"
 
 
+#: Always a test body, whatever the setting says: the door marks these turns itself (test_session), so a
+#: PORTABLE_TEST_BODIES override can never let them through (Gemini review 12/16).
+ALWAYS = ("duplex-test",)
+
+
 def names(raw: str | None = None) -> list[str]:
-    """The test bodies' names from a comma list (DEFAULT when None)."""
+    """The test bodies' names from a comma list (DEFAULT when None), plus ALWAYS."""
     out: list[str] = []
     for part in str(DEFAULT if raw is None else raw).split(","):
         name = part.strip().lower()
@@ -37,6 +42,9 @@ def names(raw: str | None = None) -> list[str]:
         if not _NAME.match(name):
             log.warning("PORTABLE_TEST_BODIES: %r isn't a body name; ignored", name[:40])
             continue
+        if name not in out:
+            out.append(name)
+    for name in ALWAYS:
         if name not in out:
             out.append(name)
     return out

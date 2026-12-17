@@ -144,7 +144,7 @@ class AskRequest(BaseModel):
     # A live-voice TEST session (Chris 12/16 22:17: "I dont want to fill her memory of me with testing"; 22:20 "A
     # works"): the turn runs and is kept, but on its own duplex-test thread and filed under the duplex-test test body,
     # so her memory writer, her other-body lines and her history readers skip it, as they skip Kael's test machine.
-    # Ignored on a voice turn.
+    # Refused (422) together with a voice turn, which would fold onto his person thread.
     test_session: bool = False
     # Callers name their conversation; curl defaults to a shared scratch thread.
     # (Checkpointer keys, not sessions.) IGNORED when voice=True — a voice turn folds
@@ -654,6 +654,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
+        if body.test_session and (body.voice or str(body.thread_id or "").startswith("voice")):
+            # A voice turn folds onto his person thread, so a test mark could not hold there (Gemini review 12/16).
+            raise HTTPException(status_code=422, detail="test_session is for non-voice asks only")
         identity: Identity = {
             "user_id": http_user_id,
             "display_name": body.display_name,
@@ -775,7 +778,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         else:
             thread_id = body.thread_id
             if body.test_session:
-                tag = re.sub(r"[^A-Za-z0-9_-]", "", str(body.thread_id or ""))[-48:] or "session"
+                raw = str(body.thread_id or "")
+                raw = raw[len("duplex-test:"):] if raw.startswith("duplex-test:") else raw
+                tag = re.sub(r"[^A-Za-z0-9_-]", "", raw)[-48:] or "session"
                 thread_id = f"duplex-test:{tag}"
                 identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))

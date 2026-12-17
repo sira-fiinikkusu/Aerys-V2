@@ -67,9 +67,10 @@ def test_the_default_is_ember_home_and_duplex_test():
 
 def test_a_list_is_cleaned_and_odd_names_are_never_interpolated():
     from aerys_v2.test_bodies import names, patterns
-    assert names(" Ember , home,ember,,x'; drop table v2_turns;--") == ["ember", "home"]
-    assert patterns("lab_body") == ["portable:lab\\_body:%"]      # '_' is a LIKE wildcard, escaped
-    assert patterns("") == []                                         # an empty setting excludes nothing
+    # duplex-test is always added (the door marks those turns itself; Gemini review 12/16)
+    assert names(" Ember , home,ember,,x'; drop table v2_turns;--") == ["ember", "home", "duplex-test"]
+    assert patterns("lab_body") == ["portable:lab\\_body:%", "portable:duplex-test:%"]   # '_' escaped
+    assert patterns("") == ["portable:duplex-test:%"]     # an empty setting excludes only the door-marked tests
 
 
 def test_settings_carry_the_default():
@@ -97,7 +98,7 @@ def test_a_custom_list_reaches_the_block(monkeypatch):
     _connect_to(conn, monkeypatch)
     portable_context_fn_for(SimpleNamespace(database_url="postgresql://x", portable_context_limit=100,
                                             portable_test_bodies="ember"))(OWNER)
-    assert conn.calls[-1][1]["test_bodies"] == ["portable:ember:%"]
+    assert conn.calls[-1][1]["test_bodies"] == ["portable:ember:%", "portable:duplex-test:%"]   # duplex-test always (12/16)
 
 
 # --- her memory -------------------------------------------------------------------------
