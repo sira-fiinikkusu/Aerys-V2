@@ -115,8 +115,10 @@ class AmbientGate:
     sentence). Thread-safe; one lock around the tiny per-device table."""
 
     def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 30.0, answer_at: float = 0.6,
-                 answer_named_at: float = 0.35, follow_up_at: float = 0.3):
+                 answer_named_at: float = 0.35, follow_up_at: float = 0.3, shadow=None):
         self.check, self.clock = check, clock
+        # #330 item 4 (12/18): her local gate on Leviathan, asked BESIDE Jev and only logged (shadow), never acted on.
+        self.shadow = shadow
         self.follow_up_s, self.answer_at, self.answer_named_at = follow_up_s, answer_at, answer_named_at
         self.follow_up_at = follow_up_at
         self._last: dict[str, tuple[float, str]] = {}
@@ -146,12 +148,21 @@ class AmbientGate:
         # The lenient bar only when she asked him something (her last words end in a question): otherwise the window
         # would renew itself with every reply and let a phone call through line by line (review 12/18).
         follow_up = recent and she_said.rstrip().rstrip('"\'').endswith("?")
+        box = (self._shadow_look(device_id, heard, she_said if recent else "", recent, follow_up)
+               if self.shadow is not None else None)
         p = None
         if self.check is not None:
             try:
                 p = self.check(heard, she_said, "")
             except Exception:  # noqa: BLE001 -- a broken judge is "no answer", never a crash
                 p = None
+        verdict = self._verdict(p, heard, recent, follow_up)
+        if box is not None:
+            box["jev"] = (p, verdict.answer)
+            self._shadow_log(device_id, box)
+        return verdict
+
+    def _verdict(self, p, heard: str, recent: bool, follow_up: bool) -> Verdict:
         if recent and not follow_up and p is not None:
             # Chris 12/18 20:22 ("im having to say aerys each time"): right after she answered him, his next sentence
             # is likely still to her even when she asked nothing; a middle bar, not the cold one.
@@ -159,6 +170,57 @@ class AmbientGate:
             return Verdict(ok, "continuing with her" if ok else "not said to her", p)
         return decide(p, follow_up=follow_up, named=names_her(heard), answer_at=self.answer_at,
                       answer_named_at=self.answer_named_at)
+
+    # ---- #330 item 4: the local gate in shadow --------------------------------------------------------------------
+    # Asked on its own thread so it never delays her; when both answers are in, ONE line: both scores, both decisions,
+    # agree or differ. Numbers only, never the words. Lost answers (a busy card, a timeout) are simply not logged.
+    def _shadow_look(self, device_id, heard: str, she_said: str, recent: bool, follow_up: bool) -> dict:
+        box = {"done": threading.Event()}
+
+        def run():
+            try:
+                lp = self.shadow(heard, she_said)
+                box["local"] = (lp, self._verdict(lp, heard, recent, follow_up).answer) if lp is not None else None
+            except Exception:  # noqa: BLE001 -- the shadow never touches a turn
+                box["local"] = None
+            box["done"].set()
+            self._shadow_log(device_id, box)
+        threading.Thread(target=run, daemon=True, name="ambient-shadow").start()
+        return box
+
+    def _shadow_log(self, device_id, box: dict) -> None:
+        with self._lock:
+            if box.get("logged") or "jev" not in box or not box["done"].is_set():
+                return
+            box["logged"] = True
+        local, (jp, ja) = box.get("local"), box["jev"]
+        if local is None:
+            return
+        lp, la = local
+        logging.getLogger(__name__).info(
+            "voice: ambient shadow on %s: jev=%s (%s) local=%.2f (%s) -> %s", device_id,
+            "none" if jp is None else f"{jp:.2f}", "answer" if ja else "skip", lp, "answer" if la else "skip",
+            "agree" if ja == la else "DIFFER")
+
+
+class LocalGate:
+    """Her local gate on Leviathan (aerys-gate, POST /gate). Returns P(said to her) or None; never raises."""
+
+    def __init__(self, url: str, token: str, *, timeout: float = 1.5, client=None):
+        import httpx
+
+        self.url, self._token = url.rstrip("/"), token
+        self._client = client or httpx.Client(timeout=timeout)
+
+    def __call__(self, heard: str, she_said: str) -> float | None:
+        try:
+            r = self._client.post(f"{self.url}/gate", json={"heard": heard, "she_said": she_said},
+                                  headers={"Authorization": f"Bearer {self._token}"})
+            r.raise_for_status()
+            v = r.json().get("p")
+            return float(v) if isinstance(v, (int, float)) and 0.0 <= v <= 1.0 else None
+        except Exception:  # noqa: BLE001 -- Leviathan stepped aside, or the card is busy
+            return None
 
 
 def gate_for(settings) -> AmbientGate:
@@ -181,4 +243,8 @@ def gate_for(settings) -> AmbientGate:
         kw = {"follow_up_s": settings.voice_ambient_follow_up_s, "answer_at": settings.voice_ambient_answer_at,
               "answer_named_at": settings.voice_ambient_answer_named_at,
               "follow_up_at": settings.voice_ambient_follow_up_at}
+    url = str(getattr(settings, "voice_ambient_local_gate_url", "") or "") if settings is not None else ""
+    tok = getattr(settings, "voice_ambient_local_gate_token", None) if settings is not None else None
+    if url and tok is not None:
+        kw["shadow"] = LocalGate(url, tok.get_secret_value())
     return AmbientGate(check, **kw)

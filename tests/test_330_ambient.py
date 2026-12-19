@@ -402,3 +402,86 @@ def test_speaking_time_is_bounded():
     assert speaking_s("") == 0.0
     assert 2.0 < speaking_s("It will be sunny.") < 4.0
     assert speaking_s("word " * 5000) == 90.0
+
+
+# ── #330 item 4: her local gate in shadow (asked beside Jev, logged, never acted on) ──────────────────────────────
+def _shadow_gate(jev_p, local, clock=None):
+    from aerys_v2.ambient import AmbientGate
+    t = {"now": 1000.0}
+    seen = []
+
+    def shadow(heard, she_said):
+        seen.append((heard, she_said))
+        if isinstance(local, Exception):
+            raise local
+        return local
+    g = AmbientGate(lambda h, s, b: jev_p, clock=lambda: t["now"], shadow=shadow)
+    return g, seen, t
+
+
+def _wait_shadow():
+    import threading, time
+    for _ in range(100):
+        if not [th for th in threading.enumerate() if th.name == "ambient-shadow"]:
+            return
+        time.sleep(0.01)
+
+
+def test_the_shadow_never_changes_a_verdict(caplog):
+    import logging
+    caplog.set_level(logging.INFO, logger="aerys_v2.ambient")
+    g, seen, _ = _shadow_gate(0.2, 0.99)
+    v = g.judge("office", "turn the lights off")
+    _wait_shadow()
+    assert v.answer is False and v.p == 0.2                         # Jev decides; the local yes is only logged
+    lines = [r.getMessage() for r in caplog.records if "shadow" in r.getMessage()]
+    assert lines == ["voice: ambient shadow on office: jev=0.20 (skip) local=0.99 (answer) -> DIFFER"]
+    assert "lights" not in lines[0]                                 # numbers only, never his words
+
+
+def test_the_shadow_gets_her_last_words_only_inside_the_window():
+    g, seen, t = _shadow_gate(0.9, 0.9)
+    g.replied("office", "It's 72 in here. Want it cooler?")
+    t["now"] += 5
+    g.judge("office", "yeah a bit")
+    t["now"] += 500
+    g.judge("office", "what's for dinner")
+    _wait_shadow()
+    assert seen[0][1] == "It's 72 in here. Want it cooler?" and seen[1][1] == ""
+
+
+@pytest.mark.parametrize("local", [None, RuntimeError("card busy")])
+def test_a_lost_shadow_answer_is_silent_and_harmless(caplog, local):
+    import logging
+    caplog.set_level(logging.INFO, logger="aerys_v2.ambient")
+    g, _, _ = _shadow_gate(0.9, local)
+    assert g.judge("office", "turn the lights off").answer is True
+    _wait_shadow()
+    assert not [r for r in caplog.records if "shadow" in r.getMessage()]
+
+
+def test_the_local_gate_client_never_raises_and_rejects_odd_answers():
+    import httpx
+    from aerys_v2.ambient import LocalGate
+
+    def handler(req):
+        assert req.headers["Authorization"] == "Bearer t0k"
+        body = __import__("json").loads(req.content)
+        return httpx.Response(200, json={"p": {"a": 0.7, "b": 1.7}[body["heard"]]})
+    ok = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert ok("a", "") == 0.7 and ok("b", "") is None
+    down = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: (_ for _ in ()).throw(httpx.ConnectError("refused")))))
+    assert down("a", "") is None
+
+
+def test_gate_for_asks_the_local_gate_only_with_both_settings():
+    from types import SimpleNamespace
+    from pydantic import SecretStr
+    from aerys_v2.ambient import LocalGate, gate_for
+    base = dict(typesafe_api_key=None, voice_ambient_follow_up_s=30.0, voice_ambient_answer_at=0.6,
+                voice_ambient_answer_named_at=0.35, voice_ambient_follow_up_at=0.3)
+    assert gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="", voice_ambient_local_gate_token=None)).shadow is None
+    assert gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=None)).shadow is None
+    g = gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=SecretStr("t")))
+    assert isinstance(g.shadow, LocalGate)
