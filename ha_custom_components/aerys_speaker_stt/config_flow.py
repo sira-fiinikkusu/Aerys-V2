@@ -39,8 +39,15 @@ class AerysSpeakerSttOptionsFlow(OptionsFlow):
     """#330: voice first. Name one enrolled voice to transcribe only that voice's clips (empty = off)."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data={CONF_VOICE_FIRST: str(user_input.get(CONF_VOICE_FIRST) or "").strip()})
+            name = str(user_input.get(CONF_VOICE_FIRST) or "").strip()
+            # "unknown" is what the recognizer says for a voice it can't place: listing it would pass the TV.
+            if name.lower() == "unknown":
+                errors[CONF_VOICE_FIRST] = "not_a_voice"
+            else:
+                return self.async_create_entry(data={CONF_VOICE_FIRST: name})
         current = str(self.config_entry.options.get(CONF_VOICE_FIRST) or "")
-        schema = vol.Schema({vol.Optional(CONF_VOICE_FIRST, default=current): str})
-        return self.async_show_form(step_id="init", data_schema=schema)
+        # A suggested value, not a default: clearing the field must turn voice first OFF (a default would refill it).
+        schema = vol.Schema({vol.Optional(CONF_VOICE_FIRST, description={"suggested_value": current}): str})
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

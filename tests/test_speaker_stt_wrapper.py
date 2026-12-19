@@ -537,3 +537,29 @@ def test_without_the_option_the_wrapper_streams_as_before(monkeypatch):
     ent._recognize = _says("someone_else")
     result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 100])))
     assert heard == [b"a" * 100] and result.text == "turn the office lights off"
+
+
+def _run_record(ent, meta, chunks):
+    """Run the wrapper in its own task, as HA does, and hand back that run's #298 record."""
+    async def go():
+        result = await ent.async_process_audio_stream(meta, _stream(chunks))
+        return result, ent._turn_var().get()
+    return asyncio.run(go())
+
+
+def test_voice_first_keeps_the_run_record_on_both_paths(monkeypatch):
+    ent, hass, heard, meta, State = _vf(monkeypatch, _says("owner"))
+    result, run = _run_record(ent, meta, [b"a" * 3200])
+    assert run["text"] == "turn the office lights off" and run["verdict"]["user_id"] == "owner" and run["done_at"]
+    ent2, hass2, heard2, meta2, _ = _vf(monkeypatch, _says("someone_else"))
+    result2, run2 = _run_record(ent2, meta2, [b"a" * 3200])
+    assert run2["text"] == "" and run2["verdict"]["user_id"] == "someone_else" and run2["done_at"] and heard2 == []
+
+
+def test_voice_first_with_its_source_missing_is_no_text_not_an_error_light(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    hass = _hass(None)
+    hass.sources = {}                                    # the whisper door is unavailable
+    ent = _vf_entity(stt, hass)
+    result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a"])))
+    assert result.text == "" and result.result == State.SUCCESS

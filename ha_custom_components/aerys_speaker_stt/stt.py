@@ -109,6 +109,10 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         source = self._source()
         if source is None:
             _LOGGER.error("source STT entity %s is missing", self._source_id)
+            if self._voice_first:
+                # With no wake word every sentence in the room lands here: "no text", not an error light each time.
+                run["text"], run["done_at"] = "", time.monotonic()
+                return SpeechResult("", SpeechResultState.SUCCESS)
             return SpeechResult(None, SpeechResultState.ERROR)
         if self._voice_first:
             return await self._voice_first_turn(metadata, stream, source, run)

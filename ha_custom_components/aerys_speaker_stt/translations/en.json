@@ -24,6 +24,9 @@
           "voice_first_speaker": "Only transcribe this enrolled voice"
         }
       }
+    },
+    "error": {
+      "not_a_voice": "\"unknown\" is not an enrolled voice; name one, or leave it empty."
     }
   }
 }
