@@ -24,7 +24,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
 from .const import (
-    TURN_VAR_KEY, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, DEFAULT_TIMEOUT, DOMAIN,
+    TURN_VAR_KEY, CONF_RECOGNIZER_URL, CONF_SOURCE_STT, CONF_TIMEOUT, CONF_VOICE_FIRST, DEFAULT_TIMEOUT, DOMAIN,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,6 +44,8 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._source_id: str = entry.data[CONF_SOURCE_STT]
         self._url: str = entry.data[CONF_RECOGNIZER_URL].rstrip("/")
         self._timeout: float = float(entry.data.get(CONF_TIMEOUT, DEFAULT_TIMEOUT))
+        options = getattr(entry, "options", None) or {}
+        self._voice_first: str = str(options.get(CONF_VOICE_FIRST) or "").strip().lower()
         self._attr_unique_id = entry.entry_id
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
 
@@ -108,6 +110,8 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         if source is None:
             _LOGGER.error("source STT entity %s is missing", self._source_id)
             return SpeechResult(None, SpeechResultState.ERROR)
+        if self._voice_first:
+            return await self._voice_first_turn(metadata, stream, source, run)
 
         buffer = bytearray()
         recognize: asyncio.Task | None = None
@@ -165,6 +169,42 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                     await recognize          # its cleanup has finished, and a failure is retrieved (Codex r3)
                 except BaseException:        # noqa: BLE001 - cancelled, or failed: either way it has ended
                     pass
+
+    async def _voice_first_turn(self, metadata: SpeechMetadata, stream: AsyncIterable[bytes], source, run: dict) -> SpeechResult:
+        """#330 (12/18, the peer's order, Chris "i like your planned direction"): with no wake word, the room's every
+        sentence reaches this wrapper. Score the whole clip FIRST; only the named voice is passed on to be transcribed,
+        and anyone else's words are never turned into text. Fails closed: no audio, a recognizer that fails or runs
+        out of time, or any other voice means no transcript (Home Assistant then reports no text recognized)."""
+        buffer = bytearray()
+        async for chunk in stream:
+            buffer.extend(chunk)
+        verdict = None
+        if buffer:
+            try:
+                verdict = await asyncio.wait_for(self._recognize(bytes(buffer), metadata), timeout=self._timeout)
+            except asyncio.TimeoutError:
+                _LOGGER.warning("speaker: voice first: the recognizer timed out (%.1fs); not transcribed", self._timeout)
+            except Exception:  # noqa: BLE001 -- voice first fails closed
+                _LOGGER.warning("speaker: voice first: the recognizer failed; not transcribed", exc_info=True)
+        if verdict:
+            run["verdict"] = verdict
+            self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
+        if not verdict or str(verdict.get("user_id") or "").strip().lower() != self._voice_first:
+            _LOGGER.info("speaker: voice first: %s; not transcribed (%d bytes)",
+                         "another voice" if verdict else "no verdict", len(buffer))
+            run["text"], run["done_at"] = "", time.monotonic()
+            return SpeechResult("", SpeechResultState.SUCCESS)
+        _LOGGER.info("speaker: voice first: the listed voice (%.2f); transcribing", verdict["confidence"])
+
+        async def replay() -> AsyncIterable[bytes]:
+            step = 3200                                       # 100 ms of 16 kHz PCM16 per chunk, as a satellite sends
+            for i in range(0, len(buffer), step):
+                yield bytes(buffer[i:i + step])
+
+        result = await source.async_process_audio_stream(metadata, replay())
+        run["text"] = getattr(result, "text", None)
+        run["done_at"] = time.monotonic()
+        return result
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.

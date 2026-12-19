@@ -462,3 +462,78 @@ def _load_conversation(monkeypatch):
     monkeypatch.setitem(sys.modules, "aerys_conversation.conversation", c)
     spec.loader.exec_module(c)
     return c
+
+
+# ---- #330 voice first: on the no-wake-word wrapper, only the listed voice is ever transcribed ---------------------
+def _vf_entity(stt, hass, voice="owner"):
+    entry = types.SimpleNamespace(entry_id="vf", data={"source_stt_entity": "stt.cloud", "recognizer_url": "http://rec:8099",
+                                                       "recognizer_timeout": 0.3},
+                                  options={"voice_first_speaker": voice})
+    ent = stt.AerysSpeakerSttEntity(hass, entry)
+    ent.entity_id = "stt.aerys_speaker_vf"
+    return ent
+
+
+def _counting_source(result_cls, state, heard):
+    class Source:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for chunk in stream:
+                heard.append(chunk)
+            return result_cls("turn the office lights off", state.SUCCESS)
+    return Source()
+
+
+def _vf(monkeypatch, recognize):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    heard = []
+    hass = _hass(_counting_source(SpeechResult, State, heard))
+    ent = _vf_entity(stt, hass)
+    ent._recognize = recognize
+    return ent, hass, heard, _meta(Codec, Channels), State
+
+
+def test_voice_first_passes_the_listed_voice_whole_to_the_transcriber(monkeypatch):
+    ent, hass, heard, meta, State = _vf(monkeypatch, _says("Owner"))
+    chunks = [b"a" * 4000, b"b" * 4000, b"c" * 10]
+    result = asyncio.run(ent.async_process_audio_stream(meta, _stream(chunks)))
+    assert result.text == "turn the office lights off"
+    assert b"".join(heard) == b"".join(chunks)                     # every byte, in order, after the verdict
+    assert [n for n, _ in hass.bus.fired] == ["aerys_speaker_detected"]
+
+
+@pytest.mark.parametrize("recognize", ["another", "none", "timeout", "error"])
+def test_voice_first_never_transcribes_anyone_else_and_fails_closed(monkeypatch, recognize):
+    async def slow(audio, metadata):
+        await asyncio.sleep(5)
+
+    async def boom(audio, metadata):
+        raise RuntimeError("recognizer down")
+
+    async def nothing(audio, metadata):
+        return None
+    fn = {"another": _says("someone_else"), "none": nothing, "timeout": slow, "error": boom}[recognize]
+    ent, hass, heard, meta, State = _vf(monkeypatch, fn)
+    result = asyncio.run(ent.async_process_audio_stream(meta, _stream([b"x" * 3200, b"y" * 3200])))
+    assert heard == []                                             # the transcriber never heard a byte
+    assert result.text == "" and result.result == State.SUCCESS    # HA: "no text recognized", not a failure
+
+
+def test_voice_first_with_no_audio_transcribes_nothing(monkeypatch):
+    called = []
+
+    async def rec(audio, metadata):
+        called.append(audio)
+        return {"user_id": "owner", "confidence": 0.9, "all_scores": {}}
+    ent, hass, heard, meta, State = _vf(monkeypatch, rec)
+    result = asyncio.run(ent.async_process_audio_stream(meta, _stream([])))
+    assert called == [] and heard == [] and result.text == ""
+
+
+def test_without_the_option_the_wrapper_streams_as_before(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    heard = []
+    hass = _hass(_counting_source(SpeechResult, State, heard))
+    ent = _entity(stt, hass)
+    ent._recognize = _says("someone_else")
+    result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 100])))
+    assert heard == [b"a" * 100] and result.text == "turn the office lights off"
