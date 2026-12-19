@@ -46,7 +46,9 @@ QUESTIONS = {
 }
 
 #: The names speech-to-text writes for hers (the stop list in http_api uses the same set).
-_NAME = re.compile(r"\b(aerys|aeris|aries|arys|iris|eris|ares|harris)\b", re.I)
+# 12/18 trial: the local whisper also writes her as "Aerith" (a Final Fantasy name it knows better); only his
+# voice ever passes on the name, so a near spelling costs little.
+_NAME = re.compile(r"\b(aerys|aeris|aerith|aereth|erith|aries|arys|aris|arris|airis|ayris|ayres|iris|eris|ares|harris)\b", re.I)
 
 
 def names_her(text: str) -> bool:
@@ -99,6 +101,13 @@ def decide(p: float | None, *, follow_up: bool, named: bool, answer_at: float, a
     return Verdict(p >= bar, "said to her" if p >= bar else "not said to her", p)
 
 
+def speaking_s(reply: str) -> float:
+    """About how long she takes to say this reply aloud: ~2.5 words a second plus a moment for the voice to
+    start, capped so a very long answer can't hold the lenient window open for minutes."""
+    words = len(str(reply or "").split())
+    return min(90.0, 1.5 + words / 2.5) if words else 0.0
+
+
 class AmbientGate:
     """Per-speaker memory of her last reply (RAM only, her words, never his) plus the bounded Jev look.
 
@@ -114,10 +123,14 @@ class AmbientGate:
         self._lock = threading.Lock()
 
     def replied(self, device_id: str | None, reply: str) -> None:
-        """She answered on this speaker (a reply with words): opens its follow-up window."""
+        """She answered on this speaker (a reply with words): opens its follow-up window.
+
+        The window counts from when she has FINISHED speaking, not from when the words were ready: the reply is
+        marked here, before the speaker plays it, so the time she is still talking is added (12/18 trial: a
+        20-second answer used most of the 30 s and his follow-up arrived just after the window closed)."""
         if device_id and str(reply or "").strip():
             with self._lock:
-                self._last[str(device_id)] = (self.clock(), str(reply)[-4000:])
+                self._last[str(device_id)] = (self.clock() + speaking_s(reply), str(reply)[-4000:])
 
     def last_reply(self, device_id: str | None) -> tuple[bool, str]:
         """(she spoke on this speaker within the window, her last words there, '' when none)."""

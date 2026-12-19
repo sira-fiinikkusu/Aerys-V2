@@ -97,12 +97,14 @@ def test_in_doubt_a_follow_up_also_needs_her_name():
     assert decide(None, named=True, **kw).answer
 
 
-@pytest.mark.parametrize("text", ["Aerys, lights off", "hey aries what time is it", "Iris?", "okay harris"])
+@pytest.mark.parametrize("text", ["Aerys, lights off", "hey aries what time is it", "Iris?", "okay harris",
+                                  "Aerith, did you hear the news?", "Ayres what time is it"])
 def test_her_name_as_speech_to_text_writes_it(text):
     assert names_her(text)
 
 
-@pytest.mark.parametrize("text", ["the series finale", "I said various things", "arrest him", ""])
+@pytest.mark.parametrize("text", ["the series finale", "I said various things", "arrest him", "",
+                                  "arithmetic homework", "Aristotle said"])
 def test_words_that_only_contain_her_name_do_not_count(text):
     assert not names_her(text)
 
@@ -383,3 +385,20 @@ def test_saying_stop_over_her_is_not_taken_for_her_echo():
     d.check.p = 0.9
     r = d.say("sunny and seventy two degrees tomorrow afternoon with a light stop", after=2)
     assert len(d.asked) == 2                              # not dropped as her own voice
+
+
+def test_the_follow_up_window_counts_from_when_she_stops_talking():
+    # 12/18 trial: a long spoken answer ate the window; the 30 s start once she has finished saying it
+    long = " ".join(["word"] * 50) + ". Anything else?"          # ~22 s aloud
+    d = Door(p=0.9, reply=long)
+    d.say("what's the weather tomorrow")
+    d.check.p = 0.4                                     # cold this is skipped (bar 0.6); a follow-up passes (0.3)
+    r = d.say("yeah turn the other one on too", after=45)  # 45 s after the words were ready, ~22 s after she stopped
+    assert r.json()["reply"] and len(d.asked) == 2
+
+
+def test_speaking_time_is_bounded():
+    from aerys_v2.ambient import speaking_s
+    assert speaking_s("") == 0.0
+    assert 2.0 < speaking_s("It will be sunny.") < 4.0
+    assert speaking_s("word " * 5000) == 90.0
