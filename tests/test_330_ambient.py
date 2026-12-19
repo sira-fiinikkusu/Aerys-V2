@@ -350,12 +350,16 @@ def test_another_device_without_the_mark_is_unchanged():
     assert d.say("did you feed the cats", ambient=None).json()["reply"] == "Sure." and d.check.seen == []
 
 
-def test_the_lenient_bar_only_after_she_asked_him_something():
+def test_right_after_her_answer_his_next_sentence_needs_only_the_middle_bar():
+    # Chris 12/18 20:22: "im having to say aerys each time" (0.34 and 0.52 were skipped at the cold 0.6)
     d = Door(p=0.9, reply="It'll be sunny tomorrow.")
     d.say("what's the weather tomorrow")
-    d.check.p = 0.3
-    r = d.say("yeah okay", after=5)                     # she asked nothing: the cold bar (0.6) applies
-    assert r.json()["reply"] == "" and len(d.asked) == 1
+    d.check.p = 0.34
+    assert d.say("what about saturday", after=5).json()["reply"] and len(d.asked) == 2
+    d.check.p = 0.2                                     # below the middle bar: skipped (she asked nothing)
+    assert d.say("uh huh", after=5).json()["reply"] == "" and len(d.asked) == 2
+    d.check.p = 0.34                                    # the window has passed: the cold bar again
+    assert d.say("what about sunday", after=120).json()["reply"] == "" and len(d.asked) == 2
 
 
 def test_her_name_in_his_voice_is_an_ordinary_turn_with_no_outside_judge():

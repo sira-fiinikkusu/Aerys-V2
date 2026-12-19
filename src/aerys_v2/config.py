@@ -826,7 +826,9 @@ class Settings(BaseSettings):
     # on that speaker, the lenient D90 bar applies instead. Tuned from the decision log during the office trial.
     voice_ambient_answer_at: float = Field(default=0.6, ge=0, le=1)
     voice_ambient_answer_named_at: float = Field(default=0.35, ge=0, le=1)
-    voice_ambient_follow_up_s: float = Field(default=60.0, ge=0)
+    voice_ambient_follow_up_s: float = Field(default=30.0, ge=0)   # Chris 12/18 20:23: "30s instead of 60s"
+    # Within follow_up_s of her answer, when she asked him nothing: his next sentence needs only this (Chris 12/18).
+    voice_ambient_follow_up_at: float = Field(default=0.3, ge=0, le=1)
     # The voice devices (HA device ids, csv) that can listen without a wake word. A turn from one of them that comes
     # without the ambient mark at all (an older HA component, or a switch it couldn't read) counts as ambient, so a
     # missing flag never means "answer everything". An explicit ambient=false (the switch is off) is honoured.

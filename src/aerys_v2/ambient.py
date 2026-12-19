@@ -105,10 +105,11 @@ class AmbientGate:
     check(heard, she_said) -> p or None; a None check means Jev isn't set up (then only her name answers a cold
     sentence). Thread-safe; one lock around the tiny per-device table."""
 
-    def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 60.0, answer_at: float = 0.6,
-                 answer_named_at: float = 0.35):
+    def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 30.0, answer_at: float = 0.6,
+                 answer_named_at: float = 0.35, follow_up_at: float = 0.3):
         self.check, self.clock = check, clock
         self.follow_up_s, self.answer_at, self.answer_named_at = follow_up_s, answer_at, answer_named_at
+        self.follow_up_at = follow_up_at
         self._last: dict[str, tuple[float, str]] = {}
         self._lock = threading.Lock()
 
@@ -138,6 +139,11 @@ class AmbientGate:
                 p = self.check(heard, she_said, "")
             except Exception:  # noqa: BLE001 -- a broken judge is "no answer", never a crash
                 p = None
+        if recent and not follow_up and p is not None:
+            # Chris 12/18 20:22 ("im having to say aerys each time"): right after she answered him, his next sentence
+            # is likely still to her even when she asked nothing; a middle bar, not the cold one.
+            ok = p >= self.follow_up_at
+            return Verdict(ok, "continuing with her" if ok else "not said to her", p)
         return decide(p, follow_up=follow_up, named=names_her(heard), answer_at=self.answer_at,
                       answer_named_at=self.answer_named_at)
 
@@ -160,5 +166,6 @@ def gate_for(settings) -> AmbientGate:
     kw = {}
     if settings is not None:
         kw = {"follow_up_s": settings.voice_ambient_follow_up_s, "answer_at": settings.voice_ambient_answer_at,
-              "answer_named_at": settings.voice_ambient_answer_named_at}
+              "answer_named_at": settings.voice_ambient_answer_named_at,
+              "follow_up_at": settings.voice_ambient_follow_up_at}
     return AmbientGate(check, **kw)
