@@ -1,0 +1,164 @@
+"""#330 (Chris 12/18 18:00, "the no-wake-word satellite project"): a satellite that listens without a wake word.
+
+When his office satellite's "Listen without wake word" switch is on, every sentence the room says reaches the door.
+Most of it isn't for her. His terms (18:00-18:22): mute wins (the firmware's job), "office for now", and nothing kept
+that isn't for her. So this gate runs at the door, BEFORE the turn exists anywhere: no model call, no thread, no turn
+record, no memory. What it keeps is the decision and a score (one log line), never the words.
+
+How it decides (Jev judges, code decides; the TypeSafe rule):
+  - A voice the door did not place as his (another enrolled voice, a guest, the household tier) is skipped here,
+    with no outside call: only he has agreed to this (household consent waits on the rest of the household, his 12/16 note).
+  - Her own reply coming back through the mic is skipped (an echo of what she just said on this speaker).
+  - Inside a follow-up window (she answered on this speaker moments ago) the turn is a reply to her unless Jev is
+    very sure it isn't (the lenient D90 threshold).
+  - Otherwise (a cold sentence) she answers only when Jev is fairly sure it was said to her, a bar that is lower
+    when her name is in it. If Jev can't answer in time, a cold sentence is answered only when it has her name in
+    it: in doubt, she stays quiet.
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+
+from aerys_v2.addressed_check import AddressedCheck, MODEL, SKIP_BELOW, TIMEOUT_S
+
+QUESTION_ID = "said_to_her_in_the_room"
+QUESTIONS = {
+    QUESTION_ID: {
+        "type": "noul",
+        "instructions": (
+            "A microphone in a room picked up `heard`. Nobody said a wake word first: the people in the room talk "
+            "to each other, take phone and video calls, and play videos, and every sentence reaches this check. "
+            "The assistant is named Aerys (speech-to-text may spell it Aries, Iris, Eris, Ares or Harris). "
+            "`she_said` is the assistant's last reply on this speaker, if any, and may be old or empty. "
+            "Were the words in `heard` said to the assistant?"
+        ),
+        "criteria": {
+            "true": "The speaker is addressing the assistant: a request or question for it (with or without its "
+                    "name), or a direct reply to what it just said.",
+            "false": "The speaker is talking to another person, on a call, to themselves, reading aloud, or the "
+                     "words come from a video or TV, and they are not a request to the assistant.",
+        },
+    }
+}
+
+#: The names speech-to-text writes for hers (the stop list in http_api uses the same set).
+_NAME = re.compile(r"\b(aerys|aeris|aries|arys|iris|eris|ares|harris)\b", re.I)
+
+
+def names_her(text: str) -> bool:
+    return bool(_NAME.search(str(text or "")))
+
+
+_WORD = re.compile(r"[a-z0-9']+")
+
+
+def echoes_her(heard: str, said: str) -> bool:
+    """Her own words coming back through the mic, even a short reply or a question (Neon 12/18): at least three words
+    heard, and an IN-ORDER run of at least three of her words makes up at least 80% of them. Order matters (Neon r2):
+    "yes do that" is his, even if a long reply of hers happened to contain those three words somewhere. The caller
+    checks only right after she spoke (the follow-up window), never against an old reply."""
+    words = _WORD.findall(str(heard or "").lower())[-60:]
+    hers = _WORD.findall(str(said or "").lower())[-800:]
+    if len(words) < 3 or not hers:
+        return False
+    best, prev = 0, [0] * (len(hers) + 1)
+    for w in words:
+        cur = [0] * (len(hers) + 1)
+        for j, h in enumerate(hers, 1):
+            if h == w:
+                cur[j] = prev[j - 1] + 1
+                best = max(best, cur[j])
+        prev = cur
+    return best >= 3 and best >= 0.8 * len(words)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    answer: bool
+    why: str
+    p: float | None = None
+
+
+def decide(p: float | None, *, follow_up: bool, named: bool, answer_at: float, answer_named_at: float) -> Verdict:
+    """The decision, in code, from Jev's chance that the words were said to her (None = no answer in time)."""
+    if follow_up:
+        if p is None:
+            # Neon 12/18: answering every sentence while Jev is down would renew the window with each reply. In doubt,
+            # only her name answers, as for a cold sentence.
+            return Verdict(named, "her name, no judge" if named else "no judge, no name", None)
+        if p < SKIP_BELOW:
+            return Verdict(False, "not a reply to her", p)
+        return Verdict(True, "a reply to her", p)
+    if p is None:
+        return Verdict(named, "her name, no judge" if named else "no judge, no name", None)
+    bar = answer_named_at if named else answer_at
+    return Verdict(p >= bar, "said to her" if p >= bar else "not said to her", p)
+
+
+class AmbientGate:
+    """Per-speaker memory of her last reply (RAM only, her words, never his) plus the bounded Jev look.
+
+    check(heard, she_said) -> p or None; a None check means Jev isn't set up (then only her name answers a cold
+    sentence). Thread-safe; one lock around the tiny per-device table."""
+
+    def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 60.0, answer_at: float = 0.6,
+                 answer_named_at: float = 0.35):
+        self.check, self.clock = check, clock
+        self.follow_up_s, self.answer_at, self.answer_named_at = follow_up_s, answer_at, answer_named_at
+        self._last: dict[str, tuple[float, str]] = {}
+        self._lock = threading.Lock()
+
+    def replied(self, device_id: str | None, reply: str) -> None:
+        """She answered on this speaker (a reply with words): opens its follow-up window."""
+        if device_id and str(reply or "").strip():
+            with self._lock:
+                self._last[str(device_id)] = (self.clock(), str(reply)[-4000:])
+
+    def last_reply(self, device_id: str | None) -> tuple[bool, str]:
+        """(she spoke on this speaker within the window, her last words there, '' when none)."""
+        with self._lock:
+            got = self._last.get(str(device_id or ""))
+        if got is None:
+            return False, ""
+        at, said = got
+        return (self.clock() - at) <= self.follow_up_s, said
+
+    def judge(self, device_id: str | None, heard: str) -> Verdict:
+        recent, she_said = self.last_reply(device_id)
+        # The lenient bar only when she asked him something (her last words end in a question): otherwise the window
+        # would renew itself with every reply and let a phone call through line by line (review 12/18).
+        follow_up = recent and she_said.rstrip().rstrip('"\'').endswith("?")
+        p = None
+        if self.check is not None:
+            try:
+                p = self.check(heard, she_said, "")
+            except Exception:  # noqa: BLE001 -- a broken judge is "no answer", never a crash
+                p = None
+        return decide(p, follow_up=follow_up, named=names_her(heard), answer_at=self.answer_at,
+                      answer_named_at=self.answer_named_at)
+
+
+def gate_for(settings) -> AmbientGate:
+    """Always a gate (the door must never treat an ambient turn as an ordinary one); Jev only with its key."""
+    check = None
+    key = getattr(settings, "typesafe_api_key", None) if settings is not None else None
+    if key:
+        try:
+            from typesafe_sdk import RetryPolicy, TypeSafeClient
+
+            client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
+                                    retry=RetryPolicy(max_retries=0))
+            check = AddressedCheck(client, questions=QUESTIONS, question_id=QUESTION_ID)
+        except Exception:  # noqa: BLE001 -- the brain still serves; only her name answers a cold sentence
+            logging.getLogger(__name__).warning("ambient: couldn't build the Jev check; only her name answers",
+                                                exc_info=True)
+            check = None
+    kw = {}
+    if settings is not None:
+        kw = {"follow_up_s": settings.voice_ambient_follow_up_s, "answer_at": settings.voice_ambient_answer_at,
+              "answer_named_at": settings.voice_ambient_answer_named_at}
+    return AmbientGate(check, **kw)

@@ -820,6 +820,17 @@ class Settings(BaseSettings):
     # gate stands down — only COLD captures (the actual false-wake case) get
     # judged. Seconds.
     voice_drop_conversation_window_s: float = 180.0
+    # #330 (Chris 12/18): a satellite listening WITHOUT a wake word (its "Listen without wake word" switch on; HA's
+    # aerys_conversation sends ambient=true). ambient.py decides at the door, before the turn exists. A cold sentence
+    # is answered at or above answer_at (answer_named_at when her name is in it); within follow_up_s of her last reply
+    # on that speaker, the lenient D90 bar applies instead. Tuned from the decision log during the office trial.
+    voice_ambient_answer_at: float = Field(default=0.6, ge=0, le=1)
+    voice_ambient_answer_named_at: float = Field(default=0.35, ge=0, le=1)
+    voice_ambient_follow_up_s: float = Field(default=60.0, ge=0)
+    # The voice devices (HA device ids, csv) that can listen without a wake word. A turn from one of them that comes
+    # without the ambient mark at all (an older HA component, or a switch it couldn't read) counts as ambient, so a
+    # missing flag never means "answer everything". An explicit ambient=false (the switch is off) is honoured.
+    voice_ambient_devices: str = "185bd720dd074d798a6094ad4f22e525"
     # The assist satellite entity that speaks follow-ups (e.g.
     # "assist_satellite.home_assistant_voice_..._assist_satellite").
     # None = no spoken follow-ups (history-only) — same arming pattern as every

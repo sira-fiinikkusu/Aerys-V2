@@ -391,6 +391,8 @@ def main() -> None:
                 .conversation_cue_for(settings, action_graph),
                 conversation_summary_fn=__import__("aerys_v2.conversation", fromlist=["conversation_summary_for"])
                 .conversation_summary_for(settings, action_graph),
+                # #330: a satellite listening without a wake word; decided at the door (Jev with its key, else her name).
+                ambient_gate=__import__("aerys_v2.ambient", fromlist=["gate_for"]).gate_for(settings),
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),

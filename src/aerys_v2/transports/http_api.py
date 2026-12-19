@@ -170,6 +170,9 @@ class AskRequest(BaseModel):
     # aerys_speaker_stt wrapper's verdict — {"id": "chris"|"<another enrolled voice>"|"unknown",
     # "confidence": 0.71}. Absent = untagged = the owner (pre-speaker-ID behavior).
     speaker: SpeakerTag | None = None
+    # #330: the satellite heard this WITHOUT a wake word (its "Listen without wake word" switch was on). Set by HA's
+    # aerys_conversation from the switch at turn time. The door's ambient gate decides before the turn exists.
+    ambient: bool | None = None
 
 
 class DeskRequest(BaseModel):
@@ -290,7 +293,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
               guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None,
-              conversation_summary_fn=None) -> FastAPI:
+              conversation_summary_fn=None, ambient_gate=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -324,6 +327,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     from aerys_v2.keep_listening import ToggleReader, consume_dismissal, mark_opened
 
     toggle = ToggleReader(settings)
+    ambient_devices = {d.strip() for d in str(getattr(settings, "voice_ambient_devices", "") or "").split(",")
+                       if d.strip()}
+    if ambient_gate is None:
+        # #330: never None. An ambient turn must not be answered as an ordinary one just because the gate wasn't wired;
+        # without Jev, only her name answers a cold sentence.
+        from aerys_v2.ambient import AmbientGate
+
+        ambient_gate = AmbientGate()
 
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
 
@@ -654,6 +665,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
+        arrived = time.time()                   # #330: an ambient turn let in later still dates from here
+        # #330: heard without a wake word. A turn from a device that can listen that way, sent without the mark at all,
+        # counts as ambient (review 12/18); only voice turns are ever ambient (checked below).
+        ambient_mark = bool(body.ambient) if body.ambient is not None else str(body.device_id or "") in ambient_devices
         if body.test_session and (body.voice or str(body.thread_id or "").startswith("voice")):
             # A voice turn folds onto his person thread, so a test mark could not hold there (Gemini review 12/16).
             raise HTTPException(status_code=422, detail="test_session is for non-voice asks only")
@@ -685,7 +700,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if body.voice or str(body.thread_id or "").startswith("voice"):
             from aerys_v2.speaker_redirect import turn_started
 
-            turn_started(body.device_id)        # what this turn says later is from a turn begun now
+            if not ambient_mark:
+                # what this turn says later is from a turn begun now. #330: an ambient sentence starts a turn only
+                # once the gate below passes it; a skipped one must not end a hush guard as "his new ask".
+                turn_started(body.device_id)
             identity["voice"] = True
             thread_id = voice_thread()
             if body.speaker is None:
@@ -758,7 +776,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 if carried is not None:
                     identity["speaker"]["carried"] = True
                 elif who is None and owner_person_id:
-                    heard_owner(body.device_id)              # his own turn (named or the unsure band)
+                    if not ambient_mark:
+                        # #330 (Neon 12/18): an ambient sentence renews his D43 window only once it is let in.
+                        heard_owner(body.device_id)          # his own turn (named or the unsure band)
                     owner_turn = True
                 if who is not None and who[0] in members and body.speaker.confidence < settings.voice_speaker_min_confidence:
                     identity["speaker"]["unsure"] = True
@@ -784,6 +804,59 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 thread_id = f"duplex-test:{tag}"
                 identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))
+        ambient = ambient_mark and (is_voice or body.ambient is True)
+        if ambient and not is_voice:
+            raise HTTPException(status_code=422, detail="ambient is for voice turns only")
+        from aerys_v2.ambient import echoes_her, names_her
+
+        # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
+        # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
+        _spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+        named = (ambient and names_her(body.text) and identity.get("user_id") == http_user_id
+                 and body.speaker is not None and not _spk.get("carried"))
+        if ambient:
+            # #330 (Chris 12/18, "nothing kept that isn't for her"): decided here, before the turn exists anywhere.
+            # A skip returns before any model call, thread write or turn record; the log keeps the decision and a
+            # score, never the words.
+            just_spoke, she_said = ambient_gate.last_reply(body.device_id)
+            if (just_spoke and she_said and not _ends_with_stop(body.text, she_said)
+                    and (_is_echo(body.text, she_said) or echoes_her(body.text, she_said))):
+                log.info("voice: ambient on %s skipped (her own voice)", body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+        if ambient and named:
+            # Her name in his voice is a wake word said in a sentence: an ordinary turn with no outside judge, as
+            # "hey Aerys" was before (review 12/18; his voice only, Chris 12/18). Anyone else's falls to the gate below.
+            log.info("voice: ambient on %s answered (her name)", body.device_id)
+        elif ambient:
+            spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            if (identity.get("user_id") != http_user_id or body.speaker is None or spk.get("carried")
+                    or identity.get(VOICE_OWNER_ASSUMED_KEY)):
+                # Only a clip the recognizer itself scored as his goes on: anyone else's words stop here, before any
+                # outside call (household consent waits on the rest of the household, his 12/16 note). Not a clip that is his only by
+                # D43's carry or with no score at all: while he talks in the room, that is anyone's (Neon 12/18).
+                # Nor an unsure clip that only leans him: a man on a call or in a video can lean him too (Neon r2).
+                log.info("voice: ambient on %s skipped (not surely his voice; only he has agreed to this)",
+                         body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            verdict = ambient_gate.judge(body.device_id, body.text)
+            log.info("voice: ambient on %s %s (%s, p=%s, %d words)", body.device_id,
+                     "answered" if verdict.answer else "skipped", verdict.why,
+                     "n/a" if verdict.p is None else f"{verdict.p:.2f}", len(body.text.split()))
+            if not verdict.answer:
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            from aerys_v2.speaker_redirect import turn_started
+
+            # For her: from here it is a turn like any other, dated from when it ARRIVED, so a hush he pressed while
+            # the gate judged still holds against it (Neon 12/18).
+            turn_started(body.device_id, at=arrived)
+            if owner_turn:
+                heard_owner(body.device_id)
+        if ambient and named:
+            from aerys_v2.speaker_redirect import turn_started
+
+            turn_started(body.device_id, at=arrived)
+            if owner_turn:
+                heard_owner(body.device_id)
         # Consume even when OFF, so re-enabling cannot resurrect an answered mic.
         dismissed = is_voice and consume_dismissal(body.device_id, body.text)
         # D34 barge-in, 11/13: while her voice plays on the desk speakers (or more is queued), anything
@@ -811,6 +884,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if dismissed and toggle.enabled():
             return AskReply(reply="", thread_id=thread_id)
         reply = ask_fn(body.text, identity, thread_id)
+        if is_voice:
+            from aerys_v2.service import strip_emotion_tags as _plain
+
+            ambient_gate.replied(body.device_id, _plain(reply))     # #330: her follow-up window on this speaker
         if owner_turn:
             heard_owner(body.device_id)                  # D43: the window runs from when she finished answering him
         keep_listening = False

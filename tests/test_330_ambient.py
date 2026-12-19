@@ -1,0 +1,381 @@
+"""#330 (Chris 12/18): a satellite listening WITHOUT a wake word. His terms: mute wins (the firmware), "office for now",
+and nothing kept that isn't for her. The door decides before the turn exists: a skipped sentence reaches no model, no
+thread, no turn record, and the log keeps the decision and a score, never the words. Placeholder ids and text only."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from aerys_v2.addressed_check import SKIP_BELOW, AddressedCheck
+from aerys_v2.ambient import QUESTION_ID, QUESTIONS, AmbientGate, decide, names_her
+from aerys_v2.transports.http_api import build_app
+
+OWNER = "11111111-1111-1111-1111-111111111111"
+ROBIN = "22222222-2222-2222-2222-222222222222"
+OFFICE = "office-device"
+HIM = {"id": "chris", "confidence": 0.8, "scores": {"chris": 0.8, "robin": 0.1}}
+HER_VOICE = {"id": "robin", "confidence": 0.8, "scores": {"chris": 0.1, "robin": 0.8}}
+
+
+def settings(**kw):
+    from aerys_v2.config import Settings
+    return Settings(_env_file=None, anthropic_api_key="x", owner_person_id=OWNER,
+                    voice_speaker_persons=f"chris={OWNER},robin={ROBIN}", **kw)
+
+
+class Check:
+    """A stand-in for the Jev look: answers p (or raises), and records what it was shown."""
+
+    def __init__(self, p):
+        self.p, self.seen = p, []
+
+    def __call__(self, heard, she_said, he_said_before):
+        self.seen.append((heard, she_said, he_said_before))
+        if isinstance(self.p, BaseException):
+            raise self.p
+        return self.p
+
+
+class Door:
+    def __init__(self, p=0.9, reply="Sure.", gate=True, **kw):
+        self.now = {"t": 1000.0}
+        self.asked = []
+        self.check = Check(p)
+        self.reply = reply
+
+        def ask(text, identity, thread_id):
+            self.asked.append((text, dict(identity), thread_id))
+            return self.reply
+
+        self.gate = AmbientGate(self.check, clock=lambda: self.now["t"]) if gate else None
+        self.c = TestClient(build_app(ask, "sekrit", owner_person_id=OWNER, settings=settings(**kw),
+                                      guest_clock=lambda: self.now["t"], ambient_gate=self.gate))
+
+    def say(self, text="what's the weather tomorrow", ambient=True, speaker=HIM, device=OFFICE, voice=True,
+            after=0):
+        self.now["t"] += after
+        body = {"text": text, "thread_id": "voice:beta", "voice": voice, "display_name": "Chris (Voice)",
+                "device_id": device}
+        if ambient is not None:
+            body["ambient"] = ambient
+        if speaker is not None:
+            body["speaker"] = speaker
+        return self.c.post("/ask", json=body, headers={"Authorization": "Bearer sekrit"})
+
+
+# ── the decision, in code ─────────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_cold_sentence_needs_a_fairly_sure_judge_and_less_with_her_name():
+    kw = dict(follow_up=False, answer_at=0.6, answer_named_at=0.35)
+    assert decide(0.7, named=False, **kw).answer
+    assert not decide(0.5, named=False, **kw).answer
+    assert decide(0.5, named=True, **kw).answer
+    assert not decide(0.2, named=True, **kw).answer
+
+
+def test_in_doubt_a_cold_sentence_is_answered_only_with_her_name():
+    kw = dict(follow_up=False, answer_at=0.6, answer_named_at=0.35)
+    assert not decide(None, named=False, **kw).answer
+    assert decide(None, named=True, **kw).answer
+
+
+def test_a_follow_up_is_lenient_like_d90():
+    kw = dict(follow_up=True, named=False, answer_at=0.6, answer_named_at=0.35)
+    assert decide(SKIP_BELOW, **kw).answer
+    assert decide(0.3, **kw).answer
+    assert not decide(SKIP_BELOW - 0.01, **kw).answer
+
+
+def test_in_doubt_a_follow_up_also_needs_her_name():
+    # Neon 12/18: with Jev down, answering every sentence in the window would renew it with each reply.
+    kw = dict(follow_up=True, answer_at=0.6, answer_named_at=0.35)
+    assert not decide(None, named=False, **kw).answer
+    assert decide(None, named=True, **kw).answer
+
+
+@pytest.mark.parametrize("text", ["Aerys, lights off", "hey aries what time is it", "Iris?", "okay harris"])
+def test_her_name_as_speech_to_text_writes_it(text):
+    assert names_her(text)
+
+
+@pytest.mark.parametrize("text", ["the series finale", "I said various things", "arrest him", ""])
+def test_words_that_only_contain_her_name_do_not_count(text):
+    assert not names_her(text)
+
+
+# ── the door ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_sentence_not_for_her_never_becomes_a_turn():
+    d = Door(p=0.1)
+    r = d.say("did you feed the cats")
+    assert r.status_code == 200 and r.json()["reply"] == "" and r.json()["keep_listening"] is False
+    assert d.asked == []                                # no model, no thread, no turn record
+    assert d.check.seen == [("did you feed the cats", "", "")]
+
+
+def test_a_sentence_for_her_is_an_ordinary_turn():
+    d = Door(p=0.9)
+    r = d.say("what's the weather tomorrow")
+    assert r.json()["reply"] == "Sure."
+    assert len(d.asked) == 1 and d.asked[0][0] == "what's the weather tomorrow"
+
+
+def test_only_his_voice_is_judged_at_all():
+    d = Door(p=0.99)
+    r = d.say("what's on my calendar", speaker=HER_VOICE)
+    assert r.json()["reply"] == "" and d.asked == []
+    assert d.check.seen == []                           # her words never left the house: no outside judge
+
+
+def test_a_voice_placed_nowhere_is_not_judged_either():
+    d = Door(p=0.99)
+    r = d.say("turn it up", speaker={"id": "unknown", "confidence": 0.05, "scores": {"chris": 0.05, "robin": 0.04}})
+    assert r.json()["reply"] == "" and d.asked == [] and d.check.seen == []
+
+
+def test_after_she_answers_a_reply_to_her_gets_the_lenient_bar():
+    d = Door(p=0.9, reply="It'll be sunny. Want the hourly?")
+    d.say("what's the weather tomorrow")
+    d.check.p = 0.3                                     # cold this would be skipped (bar 0.6)
+    r = d.say("yeah go on", after=10)
+    assert r.json()["reply"] and len(d.asked) == 2
+    assert d.check.seen[-1][1] == "It'll be sunny. Want the hourly?"
+
+
+def test_the_follow_up_window_closes():
+    d = Door(p=0.9)
+    d.say("what's the weather tomorrow")
+    d.check.p = 0.3
+    r = d.say("yeah go on", after=61)
+    assert r.json()["reply"] == "" and len(d.asked) == 1
+
+
+def test_her_own_reply_coming_back_through_the_mic_is_dropped_without_a_judge():
+    d = Door(p=0.9, reply="It will be sunny and seventy two degrees tomorrow afternoon.")
+    d.say("what's the weather tomorrow")
+    seen = len(d.check.seen)
+    r = d.say("it will be sunny and seventy two degrees tomorrow afternoon", after=3)
+    assert r.json()["reply"] == "" and len(d.asked) == 1 and len(d.check.seen) == seen
+
+
+def test_a_broken_judge_is_no_answer_never_a_crash():
+    d = Door(p=RuntimeError("down"))
+    assert d.say("what's the weather tomorrow").json()["reply"] == ""
+    assert d.say("Aerys, what's the weather tomorrow").json()["reply"] == "Sure."
+
+
+def test_a_turn_with_its_wake_word_is_not_gated():
+    d = Door(p=0.0)
+    r = d.say("what's the weather tomorrow", ambient=False)
+    assert r.json()["reply"] == "Sure." and d.check.seen == []
+
+
+def test_ambient_is_for_voice_only():
+    d = Door()
+    r = d.c.post("/ask", json={"text": "hi", "thread_id": "http:default", "ambient": True},
+                 headers={"Authorization": "Bearer sekrit"})
+    assert r.status_code == 422 and d.asked == []
+
+
+def test_the_log_keeps_the_decision_never_the_words(caplog):
+    d = Door(p=0.1)
+    with caplog.at_level(logging.DEBUG):
+        d.say("the secret word is pineapple")
+        d.say("pineapple again", speaker=HER_VOICE)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "pineapple" not in text
+    assert "ambient on office-device skipped (not said to her, p=0.10, 5 words)" in text
+    assert "ambient on office-device skipped (not surely his voice" in text
+
+
+def test_a_skipped_sentence_does_not_start_a_turn(monkeypatch):
+    from aerys_v2 import speaker_redirect
+
+    started = []
+    monkeypatch.setattr(speaker_redirect, "turn_started", lambda device=None, at=None: started.append((device, at)))
+    d = Door(p=0.1)
+    d.say("talking to someone else")
+    assert started == []                                # a hush guard keeps holding
+    d.check.p = 0.9
+    d.now["t"]  # (the door's own wall clock dates the turn)
+    import time as _t
+    before = _t.time()
+    d.say("what's the weather tomorrow")
+    assert len(started) == 1 and started[0][0] == OFFICE
+    assert started[0][1] is not None and started[0][1] <= _t.time() and started[0][1] >= before - 1
+
+
+def test_without_a_wired_gate_the_door_still_gates_by_her_name():
+    d = Door(gate=False)
+    assert d.say("what's the weather tomorrow").json()["reply"] == ""
+    assert d.say("Aerys, what's the weather tomorrow").json()["reply"] == "Sure."
+
+
+def test_the_stream_door_gates_too():
+    d = Door(p=0.1)
+    r = d.c.post("/ask/stream", json={"text": "not for her", "voice": True, "thread_id": "voice:beta",
+                                      "device_id": OFFICE, "ambient": True, "speaker": HIM},
+                 headers={"Authorization": "Bearer sekrit"})
+    assert r.status_code == 200 and '"reply": ""' in r.text and d.asked == []
+
+
+# ── the Jev question and the HA side ──────────────────────────────────────────────────────────────────────────────
+
+def test_the_ambient_question_rides_the_same_bounded_call():
+    class Client:
+        def __init__(self):
+            self.questions = None
+
+        def system_one(self, *, state, questions, model):
+            self.questions = questions
+
+            class A:
+                noul = 0.42
+            return type("R", (), {"answers": {QUESTION_ID: A}})()
+
+    client = Client()
+    check = AddressedCheck(client, questions=QUESTIONS, question_id=QUESTION_ID, timeout_s=2.0)
+    assert check("heard", "she said", "") == 0.42
+    assert client.questions is QUESTIONS
+
+
+def test_ha_sends_the_switch_with_every_voice_turn():
+    src = (Path(__file__).resolve().parents[1] / "ha_custom_components" / "aerys_conversation"
+           / "conversation.py").read_text()
+    assert src.count('"ambient": self._ambient(user_input.device_id)') == 2
+    assert 'AMBIENT_SWITCH_SUFFIX = "_listen_without_wake_word"' in src
+
+
+def test_a_clip_that_is_his_only_by_the_d43_carry_is_not_judged():
+    d = Door(p=0.99)
+    d.say("what's the weather tomorrow")                     # his, named: answered (and the window is his)
+    seen = len(d.check.seen)
+    r = d.say("sure", speaker={"id": "unknown", "confidence": 0.3, "scores": {"chris": 0.2, "robin": 0.22}},
+              after=2)
+    assert r.json()["reply"] == "" and len(d.asked) == 1 and len(d.check.seen) == seen
+
+
+def test_an_unscored_clip_is_not_judged():
+    d = Door(p=0.99)
+    r = d.say("what's the weather tomorrow", speaker=None)
+    assert r.json()["reply"] == "" and d.asked == [] and d.check.seen == []
+
+
+def test_a_skipped_sentence_does_not_renew_his_carry_window():
+    d = Door(p=0.0)
+    d.say("talking to someone else")                          # his voice, skipped: no D43 renewal
+    d.check.p = 0.99
+    r = d.say("what's that", ambient=False, speaker={"id": "unknown", "confidence": 0.1,
+                                                      "scores": {"chris": 0.1, "robin": 0.1}}, after=2)
+    assert d.asked and d.asked[-1][1]["user_id"] != OWNER   # not carried onto him by a sentence she never took
+
+
+@pytest.mark.parametrize("heard", ["want me to check the hourly", "want me to check the hourly forecast",
+                                   "it'll be sunny want me to check"])
+def test_her_own_short_reply_or_question_coming_back_is_dropped(heard):
+    d = Door(p=0.9, reply="It'll be sunny. Want me to check the hourly forecast?")
+    d.say("what's the weather tomorrow")
+    seen = len(d.check.seen)
+    r = d.say(heard, after=2)
+    assert r.json()["reply"] == "" and len(d.asked) == 1 and len(d.check.seen) == seen
+
+
+def test_a_real_answer_to_her_is_not_taken_for_her_echo():
+    d = Door(p=0.9, reply="It'll be sunny. Want me to check the hourly forecast?")
+    d.say("what's the weather tomorrow")
+    r = d.say("yes please do that for the afternoon", after=2)
+    assert r.json()["reply"] and len(d.asked) == 2
+
+
+def test_ha_matches_the_switch_by_its_firmware_name_and_keeps_a_grace_after_off():
+    src = (Path(__file__).resolve().parents[1] / "ha_custom_components" / "aerys_conversation"
+           / "conversation.py").read_text()
+    assert 'AMBIENT_SWITCH_NAME = "Listen without wake word"' in src
+    assert '"/switch/" + AMBIENT_SWITCH_NAME' in src and "AMBIENT_OFF_GRACE_S" in src
+
+
+# ── round 2 (Neon 12/18) ──────────────────────────────────────────────────────────────────────────────────────────
+
+def test_an_unsure_clip_that_only_leans_him_is_not_judged():
+    # a man on a call or in a video can lean him too: only a named match of his own voice goes on
+    d = Door(p=0.99)
+    r = d.say("what's the weather tomorrow", speaker={"id": "unknown", "confidence": 0.35,
+                                                       "scores": {"chris": 0.35, "robin": 0.10}})
+    assert r.json()["reply"] == "" and d.asked == [] and d.check.seen == []
+
+
+def test_his_short_answer_is_not_taken_for_her_echo_just_because_she_used_those_words():
+    long_reply = ("Yes, I can check the lights. I'd do that one first, then the kitchen. It is not too late, and "
+                  "what time is it for you? The office light is off.")
+    d = Door(p=0.9, reply=long_reply)
+    d.say("what's the weather tomorrow")
+    for heard in ("yes do that", "no not that one", "turn the office light on"):
+        r = d.say(heard, after=2)
+        assert r.json()["reply"], heard
+    assert len(d.asked) == 4
+
+
+def test_her_old_reply_is_not_an_echo_once_the_window_has_passed():
+    d = Door(p=0.9, reply="It'll be sunny. Want me to check the hourly forecast?")
+    d.say("what's the weather tomorrow")
+    seen = len(d.check.seen)
+    r = d.say("want me to check the hourly forecast", after=120)     # him quoting her, much later
+    assert len(d.check.seen) == seen + 1                               # judged, not dropped as her voice
+
+
+def test_a_late_let_in_turn_never_moves_the_turn_time_backwards():
+    from aerys_v2 import speaker_redirect as sr
+
+    sr.turn_started("dev-x")
+    newer = sr.last_turn("dev-x")
+    sr.turn_started("dev-x", at=newer - 5)
+    assert sr.last_turn("dev-x") == newer
+
+
+
+# ── independent review (Claude sub-agent, 12/18) ─────────────────────────────────────────────────────────────────
+
+def test_a_listening_device_without_the_mark_counts_as_ambient():
+    d = Door(p=0.05, voice_ambient_devices=OFFICE)
+    assert d.say("did you feed the cats", ambient=None).json()["reply"] == "" and d.asked == []
+    assert d.say("did you feed the cats", ambient=False).json()["reply"] == "Sure."   # switch off: honoured
+
+
+def test_another_device_without_the_mark_is_unchanged():
+    d = Door(p=0.0, voice_ambient_devices="some-other-device")
+    assert d.say("did you feed the cats", ambient=None).json()["reply"] == "Sure." and d.check.seen == []
+
+
+def test_the_lenient_bar_only_after_she_asked_him_something():
+    d = Door(p=0.9, reply="It'll be sunny tomorrow.")
+    d.say("what's the weather tomorrow")
+    d.check.p = 0.3
+    r = d.say("yeah okay", after=5)                     # she asked nothing: the cold bar (0.6) applies
+    assert r.json()["reply"] == "" and len(d.asked) == 1
+
+
+def test_her_name_in_his_voice_is_an_ordinary_turn_with_no_outside_judge():
+    d = Door(p=0.0)
+    r = d.say("Aerys, lights off")
+    assert r.json()["reply"] == "Sure." and d.check.seen == []
+
+
+def test_her_name_in_anyone_elses_voice_is_skipped_unjudged():
+    # Chris 12/18 19:54, option 2: "your voice only" until the household agrees; a TV "Iris" is dropped too
+    d = Door(p=0.99)
+    for spk in (HER_VOICE, {"id": "unknown", "confidence": 0.05, "scores": {"chris": 0.05, "robin": 0.04}}, None):
+        r = d.say("Iris, lights off", speaker=spk)
+        assert r.json()["reply"] == ""
+    assert d.asked == [] and d.check.seen == []
+
+
+def test_saying_stop_over_her_is_not_taken_for_her_echo():
+    d = Door(p=0.9, reply="It will be sunny and seventy two degrees tomorrow afternoon with a light breeze.")
+    d.say("what's the weather tomorrow")
+    d.check.p = 0.9
+    r = d.say("sunny and seventy two degrees tomorrow afternoon with a light stop", after=2)
+    assert len(d.asked) == 2                              # not dropped as her own voice

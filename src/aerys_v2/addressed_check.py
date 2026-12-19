@@ -64,8 +64,11 @@ class AddressedCheck:
     """check(heard, she_said, he_said_before) -> the chance the words were said to her, or None (unavailable:
     timeout, error, bad score). One request, bounded; a late answer is never used."""
 
-    def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S):
+    def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S,
+                 questions: dict | None = None, question_id: str = QUESTION_ID):
         self.client, self.model, self.timeout_s = client, model, timeout_s
+        # #330: the no-wake-word satellite asks its own question through the same bounded call.
+        self.questions, self.question_id = (questions or QUESTIONS), question_id
         self._inflight = threading.BoundedSemaphore(8)
 
     def __call__(self, heard: str, she_said: str, he_said_before: str) -> float | None:
@@ -76,8 +79,8 @@ class AddressedCheck:
 
         def run():
             try:
-                response = self.client.system_one(state=state, questions=QUESTIONS, model=self.model)
-                v = response.answers[QUESTION_ID].noul
+                response = self.client.system_one(state=state, questions=self.questions, model=self.model)
+                v = response.answers[self.question_id].noul
                 if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and 0.0 <= v <= 1.0:
                     box["p"] = float(v)
             except Exception:  # noqa: BLE001 -- the check never blocks a reply

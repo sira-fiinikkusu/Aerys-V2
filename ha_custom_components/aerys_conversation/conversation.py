@@ -65,6 +65,13 @@ REQUEST_TIMEOUT_S = 15
 # after that a gap this long between lines means the stream is dead.
 STREAM_CONNECT_S = 5
 STREAM_GAP_S = 20       # also the wait for her first line: the Brain answers only once it has one
+# #330 (Chris 12/18): a satellite's "Listen without wake word" switch (its firmware's ambient_listen). When it is on,
+# the turn rides to the Brain as ambient, and the Brain decides at its door whether the words were for her.
+AMBIENT_SWITCH_SUFFIX = "_listen_without_wake_word"
+AMBIENT_SWITCH_NAME = "Listen without wake word"
+# A capture can still be transcribing when the switch goes off: for this long after it goes off, a turn still counts
+# as ambient (Neon 12/18).
+AMBIENT_OFF_GRACE_S = 30
 
 
 async def async_setup_entry(
@@ -97,6 +104,32 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
     @property
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
+
+    def _ambient(self, device_id: str | None) -> bool:
+        """#330: True when the satellite that heard this is listening without a wake word, read from its switch now
+        (never cached). Fails closed: if the device's entities can't be read, the turn counts as ambient, so the
+        Brain's gate judges it rather than answering a sentence that may not have been for her."""
+        if not device_id:
+            return False
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            from homeassistant.util import dt as dt_util
+
+            for entry in er.async_entries_for_device(er.async_get(self.hass), device_id):
+                # Matched by what the firmware names it, not by an entity id a rename could change (Neon 12/18).
+                if entry.domain == "switch" and (
+                        str(entry.unique_id or "").endswith("/switch/" + AMBIENT_SWITCH_NAME)
+                        or (entry.original_name or "") == AMBIENT_SWITCH_NAME
+                        or entry.entity_id.endswith(AMBIENT_SWITCH_SUFFIX)):
+                    state = self.hass.states.get(entry.entity_id)
+                    if state is None or state.state != "off":
+                        return True
+                    return (dt_util.utcnow() - state.last_changed).total_seconds() < AMBIENT_OFF_GRACE_S
+            return False
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("ambient: couldn't read %s's wake-word switch; the turn counts as ambient", device_id)
+            return True
 
     @staticmethod
     def _words(text: str | None) -> str:
@@ -168,6 +201,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
                     "speaker": self._turn_speaker(user_input.text, user_input.device_id),
+                    "ambient": self._ambient(user_input.device_id),
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),
@@ -220,6 +254,7 @@ class AerysStreamingAgent(AerysConversationAgent):
             "device_id": user_input.device_id,
             # taken once: the same verdict rides the old-way retry below
             "speaker": self._turn_speaker(user_input.text, user_input.device_id),
+            "ambient": self._ambient(user_input.device_id),
         }
         got = StreamedReply()
         problem: str | None = None
