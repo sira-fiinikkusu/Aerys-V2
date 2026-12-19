@@ -458,7 +458,8 @@ class Settings(BaseSettings):
     # ---- MUSIC (Music Assistant + Spotify, the 07-01 Play Music rebirth) -----
     # Natural track-change commentary; spoken volume defaults to the player setting.
     dj_breaks: bool = True
-    # D53 (11/14): Music Assistant's own MCP server (http://<MA host>:8095/mcp/v1) and its per-client
+    # D53 (11/14): Music Assistant's own MCP server and its per-client token. Since #334 (12/18) that is MA's
+    # BUILT-IN server, http://<MA host>:8095/mcp (not the community add-on at /mcp/v1). The token is the same
     # token, minted in MA and revocable there. Empty = no likes/library/playlists/queue reads; the
     # music tool's Home Assistant half works either way.
     ma_mcp_url: str = ""

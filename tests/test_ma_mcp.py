@@ -15,35 +15,62 @@ warnings.simplefilter("ignore")      # LangChainBetaWarning from langchain.mcp
 
 
 def fake_server(calls):
+    """Music Assistant's BUILT-IN MCP server (#334), with the shapes it answered live on 12/18."""
     from fastmcp import FastMCP
 
     server = FastMCP("ma-fake")
 
     @server.tool
-    def media_add_to_favorites(uri: str) -> str:
+    def add_favorite(uri: str) -> str:
         calls.append(("favorite", uri))
         return "ok"
 
     @server.tool
-    def library_search_tracks(query: str, limit: int = 5) -> list[dict]:
-        calls.append(("search", query))
-        return [{"uri": "library://track/1", "name": "Example Song", "artists": ["Example Band"]}]
+    def search_music(query: str, media_type: str = "any", limit: int = 10) -> dict:
+        calls.append(("search", query, media_type, limit))
+        return {"items": [{"uri": "library://track/1", "name": "Example Song", "media_type": "track",
+                           "artists": ["Example Band"]}]}
 
     @server.tool
-    def players_set_volume(player_id: str, volume: int) -> str:        # offered by the server, never loaded
-        calls.append(("volume", player_id))
+    def get_players() -> dict:
+        return {"players": [{"player_id": "ma-office", "name": "Example Room", "state": "idle"}]}
+
+    @server.tool
+    def get_queue(player: str, limit: int = 20) -> dict:
+        calls.append(("queue", player, limit))
+        if player == "ma-idle":
+            return {"player": "Idle Room", "queue": "Idle Room", "current_item": None, "next_items": []}
+        return {"player": "Example Room", "queue": "Example Room", "shuffle": False, "repeat": "off",
+                "current_item": {"uri": "library://track/1", "name": "Example Song", "artists": ["Example Band"]},
+                "next_items": [{"uri": "library://track/2", "name": "Next Example", "artists": ["Example Band"]}]}
+
+    @server.tool
+    def get_recently_played(limit: int = 10) -> dict:
+        return {"items": [{"uri": "library://track/3", "name": "Old Example", "artists": []}]}
+
+    @server.tool
+    def add_to_playlist(playlist: str, uris: list[str]) -> str:
+        calls.append(("playlist", playlist, tuple(uris)))
+        return "ok"
+
+    @server.tool
+    def set_playback_options(player: str, shuffle: bool | None = None, repeat: str | None = None) -> str:
+        if player == "ma-broken":
+            raise ValueError("queue not found")
+        calls.append(("options", player, shuffle, repeat))
+        return "ok"
+
+    @server.tool
+    def set_volume(player: str, level: int) -> str:                    # offered by the server, never loaded
+        calls.append(("volume", player))
         return "changed"
-
-    @server.tool
-    def queue_set_shuffle(queue_id: str, enabled: bool) -> str:
-        raise ValueError("queue not found")
     return server
 
 
 def bridge(calls):
     from fastmcp import Client
     server = fake_server(calls)
-    return MusicAssistantMCP("http://ma.invalid/mcp/v1", "example-token", client_factory=lambda: Client(server))
+    return MusicAssistantMCP("http://ma.invalid/mcp", "example-token", client_factory=lambda: Client(server))
 
 
 def test_the_real_langchain_bridge_calls_an_allowed_tool_from_a_sync_caller():
@@ -51,23 +78,51 @@ def test_the_real_langchain_bridge_calls_an_allowed_tool_from_a_sync_caller():
     ma = bridge(calls)
     assert json.loads(ma.call("library_search_tracks", query="example", limit=2))[0]["uri"] == "library://track/1"
     assert ma.call("media_add_to_favorites", uri="library://track/1") == "ok"
-    assert calls == [("search", "example"), ("favorite", "library://track/1")]
+    assert calls == [("search", "example", "track", 2), ("favorite", "library://track/1")]
+
+
+def test_her_jobs_reach_the_built_in_tools_and_come_back_in_the_shape_her_music_tool_reads():
+    calls = []
+    ma = bridge(calls)
+    assert json.loads(ma.call("players_list_players")) == [{"player_id": "ma-office", "name": "Example Room",
+                                                            "state": "idle"}]
+    brief = json.loads(ma.call("queue_get_active_queue", player_id="ma-office", include_items=10,
+                               items_from_current=True))
+    assert brief["queue_id"] == "ma-office" and [i["name"] for i in brief["items"]] == ["Example Song", "Next Example"]
+    assert json.loads(ma.call("queue_get_active_queue", player_id="ma-office", include_items=0))["items"] == []
+    assert ma.call("queue_get_active_queue", player_id="ma-idle", include_items=0) == ""   # nothing queued via MA
+    assert json.loads(ma.call("metadata_recently_played", limit=10))[0]["name"] == "Old Example"
+    ma.call("playlists_add_track", playlist_id="library://playlist/9", track_uri="library://track/1")
+    ma.call("queue_set_shuffle", queue_id="ma-office", enabled=True)
+    ma.call("queue_set_repeat", queue_id="ma-office", repeat_mode="all")
+    assert ("playlist", "library://playlist/9", ("library://track/1",)) in calls
+    assert ("options", "ma-office", True, None) in calls and ("options", "ma-office", None, "all") in calls
+
+
+@pytest.mark.parametrize("job", ["media_add_to_library", "playlists_create_playlist"])
+def test_a_job_the_built_in_server_has_no_tool_for_says_so_plainly(job):
+    calls = []
+    ma = bridge(calls)
+    with pytest.raises(MusicAssistantError, match="isn't something Music Assistant's built-in connection offers"):
+        ma.call(job, uri="u", name="x")
+    assert calls == [] and ma._tools is None                    # never even opened the connection
 
 
 def test_tools_outside_the_allowlist_are_never_loaded_or_called():
     calls = []
     ma = bridge(calls)
-    assert "players_set_volume" not in ALLOWED
+    assert "set_volume" not in ALLOWED and "play" not in ALLOWED and "control_player" not in ALLOWED
     with pytest.raises(MusicAssistantError):
-        ma.call("players_set_volume", player_id="x", volume=99)
+        ma.call("set_volume", player="x", level=99)
     ma.call("media_add_to_favorites", uri="u")          # loads the tool list
-    assert "players_set_volume" not in ma._tools and ("volume", "x") not in calls
+    assert "set_volume" not in ma._tools and ("volume", "x") not in calls
+    assert set(ma._tools) == ALLOWED
 
 
 def test_a_server_side_failure_is_an_honest_error_never_text_that_reads_like_success():
     ma = bridge([])
     with pytest.raises(MusicAssistantError, match="queue not found"):
-        ma.call("queue_set_shuffle", queue_id="q", enabled=True)
+        ma.call("queue_set_shuffle", queue_id="ma-broken", enabled=True)
 
 
 def test_calls_from_many_threads_share_one_loop():
@@ -258,17 +313,12 @@ def test_music_assistant_down_is_a_plain_line_and_nothing_else_breaks():
     assert music(ha, None).invoke({"operation": "play", "query": "Example Mix"}).startswith("Done:")    # HA half unchanged
 
 
-def test_a_tool_argument_called_name_reaches_the_server():
-    from fastmcp import FastMCP, Client
-    got = []
-    server = FastMCP("ma-fake")
-
-    @server.tool
-    def playlists_create_playlist(name: str) -> str:
-        got.append(name)
-        return "made"
-    ma = MusicAssistantMCP("http://ma.invalid", "t", client_factory=lambda: Client(server))
-    assert ma.call("playlists_create_playlist", name="Example List") == "made" and got == ["Example List"]
+def test_a_tool_argument_called_name_never_collides_with_the_job_name():
+    # `name` stays positional-only, so a job asked with a `name` detail is answered, never a TypeError
+    # (playlists_create_playlist has no built-in tool since #334: the answer is the plain sentence).
+    ma = MusicAssistantMCP("http://ma.invalid", "t")
+    with pytest.raises(MusicAssistantError, match="making a new playlist"):
+        ma.call("playlists_create_playlist", name="Example List")
 
 
 def test_a_known_artist_must_match_never_another_artists_same_title():
