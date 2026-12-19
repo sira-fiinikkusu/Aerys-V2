@@ -148,8 +148,12 @@ class AmbientGate:
         # The lenient bar only when she asked him something (her last words end in a question): otherwise the window
         # would renew itself with every reply and let a phone call through line by line (review 12/18).
         follow_up = recent and she_said.rstrip().rstrip('"\'').endswith("?")
-        box = (self._shadow_look(device_id, heard, she_said if recent else "", recent, follow_up)
-               if self.shadow is not None else None)
+        box = None
+        if self.shadow is not None:
+            try:                                    # the shadow can never cost a turn (review 12/18)
+                box = self._shadow_look(device_id, heard, she_said if recent else "", recent, follow_up)
+            except Exception:  # noqa: BLE001
+                box = None
         p = None
         if self.check is not None:
             try:
@@ -158,8 +162,11 @@ class AmbientGate:
                 p = None
         verdict = self._verdict(p, heard, recent, follow_up)
         if box is not None:
-            box["jev"] = (p, verdict.answer)
-            self._shadow_log(device_id, box)
+            try:
+                box["jev"] = (p, verdict.answer)
+                self._shadow_log(device_id, box)
+            except Exception:  # noqa: BLE001
+                pass
         return verdict
 
     def _verdict(self, p, heard: str, recent: bool, follow_up: bool) -> Verdict:
@@ -181,8 +188,10 @@ class AmbientGate:
             try:
                 lp = self.shadow(heard, she_said)
                 box["local"] = (lp, self._verdict(lp, heard, recent, follow_up).answer) if lp is not None else None
-            except Exception:  # noqa: BLE001 -- the shadow never touches a turn
-                box["local"] = None
+                if lp is None:
+                    box["lost"] = getattr(self.shadow, "last_error", "") or "no answer"
+            except Exception as e:  # noqa: BLE001 -- the shadow never touches a turn
+                box["local"], box["lost"] = None, type(e).__name__
             box["done"].set()
             self._shadow_log(device_id, box)
         threading.Thread(target=run, daemon=True, name="ambient-shadow").start()
@@ -195,6 +204,9 @@ class AmbientGate:
             box["logged"] = True
         local, (jp, ja) = box.get("local"), box["jev"]
         if local is None:
+            # A lost answer is counted by its cause, numbers only, so a cold card or a bad token can't hide.
+            logging.getLogger(__name__).info("voice: ambient shadow on %s: jev=%s local lost (%s)", device_id,
+                                             "none" if jp is None else f"{jp:.2f}", box.get("lost") or "no answer")
             return
         lp, la = local
         logging.getLogger(__name__).info(
@@ -206,20 +218,29 @@ class AmbientGate:
 class LocalGate:
     """Her local gate on Leviathan (aerys-gate, POST /gate). Returns P(said to her) or None; never raises."""
 
-    def __init__(self, url: str, token: str, *, timeout: float = 1.5, client=None):
+    def __init__(self, url: str, token: str, *, timeout: float = 12.0, client=None):
         import httpx
 
+        # It runs on its own thread, so a long timeout costs nothing: a cold load after 3 quiet minutes takes seconds.
         self.url, self._token = url.rstrip("/"), token
         self._client = client or httpx.Client(timeout=timeout)
+        self.last_error = ""
 
     def __call__(self, heard: str, she_said: str) -> float | None:
         try:
-            r = self._client.post(f"{self.url}/gate", json={"heard": heard, "she_said": she_said},
+            r = self._client.post(f"{self.url}/gate", json={"heard": heard[-1000:], "she_said": she_said[-600:]},
                                   headers={"Authorization": f"Bearer {self._token}"})
-            r.raise_for_status()
+            if r.status_code != 200:
+                self.last_error = f"http {r.status_code}"
+                return None
             v = r.json().get("p")
-            return float(v) if isinstance(v, (int, float)) and 0.0 <= v <= 1.0 else None
-        except Exception:  # noqa: BLE001 -- Leviathan stepped aside, or the card is busy
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not -1e-4 <= v <= 1.0 + 1e-4:
+                self.last_error = "odd answer"
+                return None
+            self.last_error = ""
+            return min(1.0, max(0.0, float(v)))     # a float sum can land a hair past 1.0 (review 12/18)
+        except Exception as e:  # noqa: BLE001 -- Leviathan stepped aside, or the card is busy
+            self.last_error = type(e).__name__
             return None
 
 
@@ -246,5 +267,8 @@ def gate_for(settings) -> AmbientGate:
     url = str(getattr(settings, "voice_ambient_local_gate_url", "") or "") if settings is not None else ""
     tok = getattr(settings, "voice_ambient_local_gate_token", None) if settings is not None else None
     if url and tok is not None:
-        kw["shadow"] = LocalGate(url, tok.get_secret_value())
+        try:
+            kw["shadow"] = LocalGate(url, tok.get_secret_value())
+        except Exception:  # noqa: BLE001 -- no shadow, never a brain that won't start
+            logging.getLogger(__name__).warning("ambient: couldn't build the local gate's shadow", exc_info=True)
     return AmbientGate(check, **kw)

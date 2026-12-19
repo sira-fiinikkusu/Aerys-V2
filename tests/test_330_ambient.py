@@ -450,14 +450,22 @@ def test_the_shadow_gets_her_last_words_only_inside_the_window():
     assert seen[0][1] == "It's 72 in here. Want it cooler?" and seen[1][1] == ""
 
 
-@pytest.mark.parametrize("local", [None, RuntimeError("card busy")])
-def test_a_lost_shadow_answer_is_silent_and_harmless(caplog, local):
+@pytest.mark.parametrize("local,cause", [(None, "no answer"), (RuntimeError("card busy"), "RuntimeError")])
+def test_a_lost_shadow_answer_is_harmless_and_counted_by_cause(caplog, local, cause):
     import logging
     caplog.set_level(logging.INFO, logger="aerys_v2.ambient")
     g, _, _ = _shadow_gate(0.9, local)
     assert g.judge("office", "turn the lights off").answer is True
     _wait_shadow()
-    assert not [r for r in caplog.records if "shadow" in r.getMessage()]
+    lines = [r.getMessage() for r in caplog.records if "shadow" in r.getMessage()]
+    assert lines == [f"voice: ambient shadow on office: jev=0.90 local lost ({cause})"]
+
+
+def test_a_shadow_that_cannot_even_start_costs_nothing(monkeypatch):
+    import threading
+    g, _, _ = _shadow_gate(0.9, 0.9)
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+    assert g.judge("office", "turn the lights off").answer is True
 
 
 def test_the_local_gate_client_never_raises_and_rejects_odd_answers():
@@ -469,7 +477,13 @@ def test_the_local_gate_client_never_raises_and_rejects_odd_answers():
         body = __import__("json").loads(req.content)
         return httpx.Response(200, json={"p": {"a": 0.7, "b": 1.7}[body["heard"]]})
     ok = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(handler)))
-    assert ok("a", "") == 0.7 and ok("b", "") is None
+    assert ok("a", "") == 0.7 and ok("b", "") is None and ok.last_error == "odd answer"
+    hair = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"p": 1.0000000298}))))
+    assert hair("a", "") == 1.0                                     # a float sum just past 1.0 still counts
+    busy = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(503))))
+    assert busy("a", "") is None and busy.last_error == "http 503"
     down = LocalGate("http://lev:8094", "t0k", client=httpx.Client(transport=httpx.MockTransport(
         lambda r: (_ for _ in ()).throw(httpx.ConnectError("refused")))))
     assert down("a", "") is None
