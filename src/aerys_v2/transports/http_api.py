@@ -337,6 +337,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         ambient_gate = AmbientGate()
 
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
+    # #330: whose named voice may use the no-wake-word room: the owner always, plus voice_ambient_people (Chris 12/19).
+    ambient_people = {http_user_id} | {speaker_persons[n.strip().lower()] for n in
+                                        str(getattr(settings, "voice_ambient_people", "") or "").split(",")
+                                        if n.strip().lower() in speaker_persons}
 
     members = home_job_member_map(settings) if settings is not None else {}
 
@@ -812,8 +816,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
         # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
         _spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
-        named = (ambient and names_her(body.text) and identity.get("user_id") == http_user_id
-                 and body.speaker is not None and not _spk.get("carried"))
+        # 12/19: the same for the household voices he approved for this room (voice_ambient_people), their own named voice.
+        named = (ambient and names_her(body.text) and identity.get("user_id") in ambient_people
+                 and body.speaker is not None and not _spk.get("carried")
+                 and (identity.get("user_id") == http_user_id or not _spk.get("unsure")))
         if ambient:
             # #330 (Chris 12/18, "nothing kept that isn't for her"): decided here, before the turn exists anywhere.
             # A skip returns before any model call, thread write or turn record; the log keeps the decision and a
@@ -829,13 +835,15 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             log.info("voice: ambient on %s answered (her name)", body.device_id)
         elif ambient:
             spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
-            if (identity.get("user_id") != http_user_id or body.speaker is None or spk.get("carried")
-                    or identity.get(VOICE_OWNER_ASSUMED_KEY)):
+            if (identity.get("user_id") not in ambient_people or body.speaker is None or spk.get("carried")
+                    or identity.get(VOICE_OWNER_ASSUMED_KEY)
+                    or (identity.get("user_id") != http_user_id and (spk.get("unsure") or spk.get("demoted")
+                                                                   or spk.get("household")))):
                 # Only a clip the recognizer itself scored as his goes on: anyone else's words stop here, before any
                 # outside call (household consent waits on the rest of the household, his 12/16 note). Not a clip that is his only by
                 # D43's carry or with no score at all: while he talks in the room, that is anyone's (Neon 12/18).
                 # Nor an unsure clip that only leans him: a man on a call or in a video can lean him too (Neon r2).
-                log.info("voice: ambient on %s skipped (not surely his voice; only he has agreed to this)",
+                log.info("voice: ambient on %s skipped (not surely an approved voice; only those he approved)",
                          body.device_id)
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             verdict = ambient_gate.judge(body.device_id, body.text)

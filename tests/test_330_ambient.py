@@ -191,7 +191,7 @@ def test_the_log_keeps_the_decision_never_the_words(caplog):
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "pineapple" not in text
     assert "ambient on office-device skipped (not said to her, p=0.10, 5 words)" in text
-    assert "ambient on office-device skipped (not surely his voice" in text
+    assert "ambient on office-device skipped (not surely an approved voice" in text
 
 
 def test_a_skipped_sentence_does_not_start_a_turn(monkeypatch):
@@ -499,3 +499,33 @@ def test_gate_for_asks_the_local_gate_only_with_both_settings():
     assert gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=None)).shadow is None
     g = gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=SecretStr("t")))
     assert isinstance(g.shadow, LocalGate)
+
+
+# ── 12/19: a household voice he approved for the room (voice_ambient_people), under exactly his rules ─────────────
+def test_an_approved_household_voice_is_judged_like_his():
+    d = Door(p=0.9, voice_ambient_people="robin")
+    r = d.say("what's the weather tomorrow", speaker=HER_VOICE)
+    assert r.json()["reply"] == "Sure." and d.asked[-1][1].get("user_id") == ROBIN       # her own turn, as herself
+    d.check.p = 0.2
+    assert d.say("did you see my keys", speaker=HER_VOICE, after=120).json()["reply"] == ""   # the same Jev bar
+
+
+def test_an_approved_voice_saying_her_name_needs_no_judge():
+    d = Door(p=0.0, voice_ambient_people="robin")
+    assert d.say("Aerys, turn the lights off", speaker=HER_VOICE).json()["reply"] == "Sure."
+    assert d.check.seen == []
+
+
+def test_a_voice_he_has_not_approved_still_stops_before_any_outside_call():
+    d = Door(p=0.9)                                                    # no voice_ambient_people: only him
+    assert d.say(speaker=HER_VOICE).json()["reply"] == "" and d.check.seen == [] and d.asked == []
+    d2 = Door(p=0.9, voice_ambient_people="someone-not-enrolled")
+    assert d2.say(speaker=HER_VOICE).json()["reply"] == "" and d2.check.seen == []
+
+
+def test_an_approved_voice_that_is_only_unsure_does_not_pass():
+    d = Door(p=0.9, voice_ambient_people="robin")
+    # the recognizer named no one; the scores only lean her (the door marks it unsure): not her named voice
+    unsure = {"id": "unknown", "confidence": 0.3, "scores": {"chris": 0.05, "robin": 0.3}}
+    r = d.say(speaker=unsure)
+    assert r.json()["reply"] == "" and d.check.seen == [] and d.asked == []

@@ -838,6 +838,10 @@ class Settings(BaseSettings):
     # without the ambient mark at all (an older HA component, or a switch it couldn't read) counts as ambient, so a
     # missing flag never means "answer everything". An explicit ambient=false (the switch is off) is honoured.
     voice_ambient_devices: str = "185bd720dd074d798a6094ad4f22e525"
+    # #330 (Chris 12/19 19:13, another household voice approved; 19:17 "keep the config the same so i can tune it
+    # once"): enrolled voices (names from voice_speaker_persons) that may also use the no-wake-word office, under exactly
+    # his rules. Empty = only the owner. Their scored named voice passes; their unsure, carried or guessed clips do not.
+    voice_ambient_people: str = ""
     # The assist satellite entity that speaks follow-ups (e.g.
     # "assist_satellite.home_assistant_voice_..._assist_satellite").
     # None = no spoken follow-ups (history-only) — same arming pattern as every
