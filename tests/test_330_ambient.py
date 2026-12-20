@@ -548,6 +548,11 @@ def test_a_stranger_talking_about_her_is_judged_and_not_answered():
     assert r.json()["reply"] == "" and len(d.check.seen) == 1 and d.asked == []
 
 
+def test_the_spelling_whisper_actually_writes_counts_for_a_guest():
+    d = Door(p=0.9)                                    # 12/20 office test: "Hey, Aeris, what's the weather tomorrow?"
+    assert d.say("Hey, Aeris, what's the weather tomorrow?", speaker=STRANGER).json()["reply"] == "Sure."
+
+
 @pytest.mark.parametrize("said", ["Harris, lights off", "Aerith, lights off", "Iris lights off", "what's the weather"])
 def test_a_stranger_without_her_real_name_never_reaches_the_judge(said):
     d = Door(p=0.99)

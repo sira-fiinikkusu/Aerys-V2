@@ -60,7 +60,9 @@ def names_her(text: str) -> bool:
 
 #: Chris 12/20 (option B): a voice he did not approve reaches her only by her REAL name, as a whole word. Not the
 #: loose catcher above, which is loose on purpose for his own voice ("Arris" would catch a guest named Harris).
-_REAL_NAME = re.compile(r"(?<![A-Za-z])aerys(?![A-Za-z])", re.I)
+# 12/20 office test: the local whisper wrote her name "Aeris" in 3 of 3 of his sentences (even with the "Aerys." hint), so
+# that spelling counts too. Still not the loose list (no "Aris"/"Arris"/"Harris"/"Iris"/"Aerith").
+_REAL_NAME = re.compile(r"(?<![A-Za-z])ae(?:rys|ris)(?![A-Za-z])", re.I)
 
 
 def says_her_real_name(text: str) -> bool:
