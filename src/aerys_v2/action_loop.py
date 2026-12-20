@@ -304,11 +304,14 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
             boat = getattr(surface, "lifeboat", None)
             if boat is None:
                 raise ModelRefusal("the primary model refused a reply-only pass")
-            from aerys_v2.factory import REFUSED_LIFEBOAT_SYSTEM, lifeboat_fired, lifeboat_prompt
+            from aerys_v2.factory import REFUSED_LIFEBOAT_SYSTEM, lifeboat_fired, lifeboat_prompt, one_loop_note
 
             lifeboat_fired(ModelRefusal("reply_only"))
+            # r3 review: the correction and what already ran this turn ride the system prompt (one_loop_note), so the
+            # lifeboat's header carries them too, never a bare "can't help" after a send went through.
+            header = REFUSED_LIFEBOAT_SYSTEM + one_loop_note((config or {}).get("configurable") or {})
             try:
-                out = boat.invoke(lifeboat_prompt(prompt, system=REFUSED_LIFEBOAT_SYSTEM))
+                out = boat.invoke(lifeboat_prompt(prompt, system=header))
             except Exception as e:
                 raise ModelRefusal("the model refused and the local lifeboat failed") from e
         content = out.content

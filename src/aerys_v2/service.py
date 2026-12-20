@@ -1478,8 +1478,6 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
             "I ran out of steps before finishing that one. "
             "Ask me again, or narrow it down a little."
         )
-    from aerys_v2.factory import ModelRefusal
-
     from aerys_v2.factory import refusal_in_chain
 
     if refusal_in_chain(exc):
@@ -3896,9 +3894,12 @@ def _voice_parallel_start(
         def _spoke_then_tool() -> None:
             # She spoke, then reached for a tool: the stream ends there and the rest follows as her follow-up.
             # (Marked here, handed off by the caller's loop below, under the same lock: one place hands a turn off.)
+            from aerys_v2.factory import reply_refused
+
             with lock:
                 box["self_handoff"] = True
                 box["spoken"] = spoken.spoken()
+                box["spoken_refused"] = reply_refused()     # r3 review: only words said AFTER a refusal are dropped
             # The caller now puts his words on the thread and her first words on the panel. The tool and the rest
             # of her answer wait for that, so the answer can never land before the question (review 12/13).
             box["landed"].wait(timeout=10.0)
@@ -4033,7 +4034,7 @@ def _voice_parallel_start(
         from aerys_v2.factory import reply_refused
 
         # #340 r3: after a refusal her thread keeps only the honest answer, not what the refused pass said first.
-        heard = f"{box['spoken']} {final}" if box.get("spoken") and not reply_refused() else final
+        heard = f"{box['spoken']} {final}" if box.get("spoken") and not box.get("spoken_refused") else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread
             graph,
             {"configurable": real_configurable},
@@ -4116,7 +4117,9 @@ def _voice_parallel_start(
         if already and honest is not None:
             sink(honest if spoken.said[-1][-1:].isspace() else " " + honest)
             said_all = f"{already} {honest}"
-            if not refusal_in_chain(e):     # #340 r3: refused words are never kept in her thread as hers
+            from aerys_v2.factory import reply_refused
+
+            if not (refusal_in_chain(e) or reply_refused()):     # #340 r3: refused words never kept as hers
                 honest = said_all
         _record_turn_failure(
             record_turn, config, text, started, e,
@@ -4126,7 +4129,9 @@ def _voice_parallel_start(
             emitted_reply=said_all if said_all is not None else (already or None),
         )
         if honest is None:
-            if already:
+            from aerys_v2.factory import reply_refused
+
+            if already and not reply_refused():     # #340 r3 review: a refused prefix is never written as hers
                 graph.update_state(
                     {"configurable": real_configurable},
                     {"messages": [_human_turn(text, human_privacy, human_id,
