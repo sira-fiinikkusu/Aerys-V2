@@ -529,3 +529,39 @@ def test_an_approved_voice_that_is_only_unsure_does_not_pass():
     unsure = {"id": "unknown", "confidence": 0.3, "scores": {"chris": 0.05, "robin": 0.3}}
     r = d.say(speaker=unsure)
     assert r.json()["reply"] == "" and d.check.seen == [] and d.asked == []
+
+
+# ── 12/20 (Chris, option B): anyone else reaches her by calling her by her REAL name, and is still judged ──────────
+STRANGER = {"id": "unknown", "confidence": 0.05, "scores": {"chris": 0.05, "robin": 0.04}}
+
+
+def test_a_stranger_who_says_her_real_name_is_judged_and_answered_as_a_guest():
+    d = Door(p=0.9)
+    r = d.say("Aerys, what's the weather tomorrow", speaker=STRANGER)
+    assert r.json()["reply"] == "Sure." and len(d.check.seen) == 1
+    assert d.asked[-1][1].get("user_id") != OWNER                     # never as him
+
+
+def test_a_stranger_talking_about_her_is_judged_and_not_answered():
+    d = Door(p=0.1)
+    r = d.say("did you ask Aerys about the party", speaker=STRANGER)
+    assert r.json()["reply"] == "" and len(d.check.seen) == 1 and d.asked == []
+
+
+@pytest.mark.parametrize("said", ["Harris, lights off", "Aerith, lights off", "Iris lights off", "what's the weather"])
+def test_a_stranger_without_her_real_name_never_reaches_the_judge(said):
+    d = Door(p=0.99)
+    assert d.say(said, speaker=STRANGER).json()["reply"] == "" and d.check.seen == [] and d.asked == []
+
+
+def test_an_unscored_clip_with_her_name_is_not_let_in_as_his():
+    # No score means it would count as his by default (D43): it stays out, name or not.
+    d = Door(p=0.99)
+    assert d.say("Aerys, unlock the door", speaker=None).json()["reply"] == "" and d.asked == []
+
+
+def test_a_stranger_named_turn_never_renews_his_carry_window():
+    d = Door(p=0.9)
+    d.say("Aerys, what's the weather tomorrow", speaker=STRANGER)
+    # the next unscored sentence is not his by carry from a stranger's turn
+    assert d.say("and tomorrow?", speaker=None, after=5).json()["reply"] == ""

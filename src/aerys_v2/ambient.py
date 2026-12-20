@@ -55,6 +55,15 @@ def names_her(text: str) -> bool:
     return bool(_NAME.search(str(text or "")))
 
 
+#: Chris 12/20 (option B): a voice he did not approve reaches her only by her REAL name, as a whole word. Not the
+#: loose catcher above, which is loose on purpose for his own voice ("Arris" would catch a guest named Harris).
+_REAL_NAME = re.compile(r"(?<![A-Za-z])aerys(?![A-Za-z])", re.I)
+
+
+def says_her_real_name(text: str) -> bool:
+    return bool(_REAL_NAME.search(str(text or "")))
+
+
 _WORD = re.compile(r"[a-z0-9']+")
 
 

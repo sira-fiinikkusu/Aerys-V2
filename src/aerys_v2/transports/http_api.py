@@ -811,7 +811,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
-        from aerys_v2.ambient import echoes_her, names_her
+        from aerys_v2.ambient import echoes_her, names_her, says_her_real_name
 
         # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
         # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
@@ -835,7 +835,17 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             log.info("voice: ambient on %s answered (her name)", body.device_id)
         elif ambient:
             spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
-            if (identity.get("user_id") not in ambient_people or body.speaker is None or spk.get("carried")
+            # Chris 12/20 (option B): anyone else may reach her by calling her by her REAL name. Only a clip the
+            # recognizer scored (never an unscored or carried clip that would count as his by default), and never
+            # as him: such a turn stays the guest's or household's own. It is still JUDGED below, because talking
+            # ABOUT her ("did you ask Aerys?") is not talking TO her.
+            guest_named = (says_her_real_name(body.text) and body.speaker is not None and not spk.get("carried")
+                           and not identity.get(VOICE_OWNER_ASSUMED_KEY)
+                           and identity.get("user_id") != http_user_id)
+            if guest_named and identity.get("user_id") not in ambient_people:
+                log.info("voice: ambient on %s: another voice said her name; judged", body.device_id)
+            if not guest_named and (
+                    identity.get("user_id") not in ambient_people or body.speaker is None or spk.get("carried")
                     or identity.get(VOICE_OWNER_ASSUMED_KEY)
                     or (identity.get("user_id") != http_user_id and (spk.get("unsure") or spk.get("demoted")
                                                                    or spk.get("household")))):
