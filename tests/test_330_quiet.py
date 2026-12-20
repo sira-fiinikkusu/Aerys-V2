@@ -202,3 +202,10 @@ def test_when_she_stays_quiet_no_mic_and_no_follow_up_window():
     r = d.say("what's the weather tomorrow")
     assert r.json() == {**r.json(), "reply": "", "keep_listening": False}
     assert d.gate.last_reply("office-device")[0] is False
+
+
+def test_she_is_told_a_bare_name_may_be_the_speech_to_text_guessing():
+    # Chris 12/20 17:49: her choice, not a filter: the note says it, she decides.
+    assert "your own name and nothing else" in AMBIENT_QUIET_OVERLAY
+    system = action_system({"user_id": "owner-1", "display_name": "Chris", "voice": True, "ambient": True})
+    assert "guessed your name from a noise" in system
