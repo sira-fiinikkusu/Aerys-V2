@@ -39,7 +39,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 #: Chris 12/20: a voice he did not list reaches her only by calling her by name. Her REAL name only, as a whole word
 #: (the brain's name catcher is looser on purpose, for his own voice: "Aris"/"Arris" would catch a guest named Harris).
-GUEST_NAME = re.compile(r"(?<![A-Za-z])aerys(?![A-Za-z])", re.IGNORECASE)
+#: 12/20 office test: the local whisper writes her "Aeris" (3 of 3 of his sentences), so that spelling counts too.
+GUEST_NAME = re.compile(r"(?<![A-Za-z])ae(?:rys|ris)(?![A-Za-z])", re.IGNORECASE)
 
 class AerysSpeakerSttEntity(SpeechToTextEntity):
     _attr_should_poll = False

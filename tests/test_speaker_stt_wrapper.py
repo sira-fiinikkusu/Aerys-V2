@@ -515,6 +515,7 @@ def _named_source(result_cls, state, heard, text):
     ("turn the office lights off", False),                 # no name: dropped
     ("Aerys, what's the weather like?", True),             # her real name: passed on for the gate to judge
     ("hey aerys turn on the fan", True),
+    ("Hey, Aeris, what's the weather tomorrow?", True),  # 12/20: how the local whisper actually writes her name
     ("I talked to Harris about it", False),                # the loose catcher's 'Arris' must not count for guests
     ("did Aerith say that?", False),                       # nor 'Aerith'
 ])
