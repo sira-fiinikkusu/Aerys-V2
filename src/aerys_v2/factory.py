@@ -671,7 +671,17 @@ LIFEBOAT_SYSTEM = (
 )
 
 
-def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS):
+#: #340 (review): the header the local model answers a REFUSED turn under. The outage header would have it say she
+#: is offline, which is not what happened.
+REFUSED_LIFEBOAT_SYSTEM = (
+    "You are Aerys, Chris's home AI. Your main model declined to answer this turn, so you are answering on a small "
+    "local backup model. Answer warmly and honestly in one or two short sentences. Help with the request if you "
+    "can; if you can't, say plainly that you can't help with that one. Never claim a device changed unless a tool "
+    "result in this conversation shows that change. Do not invent readings, actions, or remembered facts."
+)
+
+
+def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, system=None):
     """Fit the local context without splitting human-led exchanges (gap #118)."""
     from aerys_v2.images import without_images
 
@@ -724,7 +734,7 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS):
         kept = exchange + kept
         remaining -= cost
         end = start
-    return [SystemMessage(content=LIFEBOAT_SYSTEM + (hardening or "")), *kept]
+    return [SystemMessage(content=(system or LIFEBOAT_SYSTEM) + (hardening or "")), *kept]
 
 
 class ModelRefusal(RuntimeError):
@@ -733,9 +743,11 @@ class ModelRefusal(RuntimeError):
     reply was the refused half-answer. Raised by the failover wrappers so a refusal is answered like an outage."""
 
 
-#: #340: set on the message the lifeboat answered with when the primary REFUSED (not when it was down), so the
-#: turn record can say so (service._fire_turn_record adds the model_refusal marker).
-PRIMARY_REFUSED_KEY = "primary_refused"
+#: #340 (review of 7c0099d): what happened in THIS turn, carried on the turn's own context. service.ask sets a
+#: fresh set per turn; the set object is shared by every context copied from it (the banter worker, a background
+#: action), so a flag raised there reaches the turn's record, and never a later turn's (the v1 message scan stuck).
+TURN_FLAGS: ContextVar[set | None] = ContextVar("turn_flags", default=None)
+REFUSAL_FLAG = "model_refusal"
 
 
 def refused(message: object) -> bool:
@@ -743,12 +755,12 @@ def refused(message: object) -> bool:
     return (getattr(message, "response_metadata", None) or {}).get("stop_reason") == "refusal"
 
 
-def _mark_refused(message: object) -> object:
-    try:
-        meta = {**(getattr(message, "response_metadata", None) or {}), PRIMARY_REFUSED_KEY: True}
-        return message.model_copy(update={"response_metadata": meta})
-    except Exception:  # noqa: BLE001 - a marker must never cost the answer
-        return message
+def note_refusal(where: str) -> None:
+    """The primary refused this turn: one WARNING, and the turn's record will carry model_refusal."""
+    log.warning("model_refusal: the primary model refused (%s); answering on the local model", where)
+    flags = TURN_FLAGS.get()
+    if flags is not None:
+        flags.add(REFUSAL_FLAG)
 
 
 class LocalFailoverModel(BaseChatModel):
@@ -775,17 +787,20 @@ class LocalFailoverModel(BaseChatModel):
             if refused(msg):
                 raise ModelRefusal("the primary model refused this turn")   # #340: answered like an outage
         except Exception as e:  # noqa: BLE001 — ANY primary death means the lifeboat rows
-            log.warning(
-                "local_model_fallback: metered call failed (%s) — answering on the local model",
-                type(e).__name__,
-            )
+            refusal = isinstance(e, ModelRefusal)
+            if refusal:
+                note_refusal("chat")
+            else:
+                log.warning(
+                    "local_model_fallback: metered call failed (%s) — answering on the local model",
+                    type(e).__name__,
+                )
             LOCAL_FALLBACK_FIRED.set(True)
             receipt = _LOCAL_TOOL_FALLBACK.get()
             if receipt is not None:
                 receipt.append(True)
-            msg = self.lifeboat.invoke(lifeboat_prompt(messages), stop=stop)
-            if isinstance(e, ModelRefusal):
-                msg = _mark_refused(msg)
+            msg = self.lifeboat.invoke(
+                lifeboat_prompt(messages, system=REFUSED_LIFEBOAT_SYSTEM if refusal else None), stop=stop)
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
@@ -2060,10 +2075,13 @@ class LocalToolFailoverModel:
         except Exception as e:
             if not is_lifeboat_failure(e):
                 raise
+            refusal = isinstance(e, ModelRefusal)
+            if refusal:
+                note_refusal("tool")
             lifeboat_fired(e)
-            prompt = lifeboat_prompt(messages, hardening=LOCAL_ACTION_HARDENING)
-            msg = self.lifeboat.invoke(prompt, **kwargs)
-            return _mark_refused(msg) if isinstance(e, ModelRefusal) else msg
+            prompt = lifeboat_prompt(messages, hardening=LOCAL_ACTION_HARDENING,
+                                     system=REFUSED_LIFEBOAT_SYSTEM if refusal else None)
+            return self.lifeboat.invoke(prompt, **kwargs)
 
 
 class ToolModelPair:

@@ -285,11 +285,10 @@ def _fire_turn_record(
         cap["outcome"] = "the turn failed" if fields.get("error") else "answered normally"
     if record_turn is None:
         return
-    from aerys_v2.factory import PRIMARY_REFUSED_KEY
+    from aerys_v2.factory import REFUSAL_FLAG, TURN_FLAGS
 
-    if any((getattr(m, "response_metadata", None) or {}).get(PRIMARY_REFUSED_KEY)
-           for m in (fields.get("messages") or [])):
-        # #340: the primary refused and the lifeboat answered: the row says so, beside local_model_fallback.
+    if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
+        # #340: the primary refused THIS turn (the turn's own flags, never a message from an earlier turn).
         fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), MODEL_REFUSAL_MARKER]))
     if reflex is None:
         # Live mode: the decider left its record on the turn's context (see
@@ -1479,6 +1478,11 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
             "I ran out of steps before finishing that one. "
             "Ask me again, or narrow it down a little."
         )
+    from aerys_v2.factory import ModelRefusal
+
+    if isinstance(exc, ModelRefusal) or isinstance(exc.__context__, ModelRefusal):
+        # #340: the model declined and no backup could answer: say so plainly instead of going silent.
+        return "I can't help with that one, sorry."
     return rate_limit_reply(str(exc) or type(exc).__name__)
 
 
@@ -1500,9 +1504,13 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
         # keeps its own too).
         newest, every = turn_photos(thread_id, text)                     # one step (Codex r2 of 4c06bb0)
         token, token_all = TURN_SENT_PHOTO.set(newest), TURN_SENT_PHOTOS.set(every)
+        from aerys_v2.factory import TURN_FLAGS
+
+        flags_token = TURN_FLAGS.set(set())      # #340: this turn's own flags (a background action shares the set)
         try:
             return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
         finally:
+            TURN_FLAGS.reset(flags_token)
             TURN_SENT_PHOTOS.reset(token_all)
             TURN_SENT_PHOTO.reset(token)
 
@@ -3945,6 +3953,14 @@ def _voice_parallel_start(
             reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
         if spoken is not None:
             reply = spoken.finish(reply)    # #147: what was said is the reply; nothing said = the reply, whole
+        from aerys_v2.factory import REFUSAL_FLAG, TURN_FLAGS
+
+        if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
+            # #340 B (Chris 12/20 "#340 is good for B"): the model refused mid-reply and the local model answered.
+            # What she already said stands as said (the record keeps it), but her thread keeps only the honest
+            # answer, never the refused words.
+            box["refused_said"] = reply
+            reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
         return result_messages, reply, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
 
     def _quiet_verdict(result_messages: list, reply: str) -> str | None:
@@ -4171,7 +4187,7 @@ def _voice_parallel_start(
         classifier_intent="chat",
         tier=DEFAULT_TIER,
         raw_reply=reply,
-        emitted_reply=reply,
+        emitted_reply=box.get("refused_said") or reply,      # #340 B: what was actually said, refused words too
         messages=result_messages,
         extra_degraded=(gate_degraded + (["wall_clock_exceeded"] if timed_out else [])) or None,
         error=timeout_msg,

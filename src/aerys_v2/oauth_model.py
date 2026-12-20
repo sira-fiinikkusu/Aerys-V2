@@ -483,7 +483,9 @@ class _WarmClient:
                     meta["usage"] = getattr(message, "usage", None)
                     meta["total_cost_usd"] = getattr(message, "total_cost_usd", None)
                     meta["session_id"] = getattr(message, "session_id", None)  # the CLI's, not ours
-                    if getattr(message, "is_error", False):
+                    # #340 (review): a refusal is a stop reason, not a backend error: never retried, never raised as
+                    # one; it reaches the caller in response_metadata, where the failover wrappers answer it.
+                    if getattr(message, "is_error", False) and meta["stop_reason"] != "refusal":
                         refusal = str(getattr(message, "result", "") or "")
                         if "API Error: 400" in refusal and "cache_control" in refusal:
                             raise CacheMarkRefused(f"the API refused a cache breakpoint: {refusal[:300]}")

@@ -143,12 +143,18 @@ def _act_middleware(build_prompt, models):
     from langchain.agents.middleware import AgentMiddleware, ModelResponse
     from langgraph.config import get_config
 
+    from langchain_core.messages import AIMessage
+
     from aerys_v2.factory import (
         LOCAL_ACTION_HARDENING,
+        REFUSED_LIFEBOAT_SYSTEM,
+        ModelRefusal,
         ToolModelPair,
         is_lifeboat_failure,
         lifeboat_fired,
         lifeboat_prompt,
+        note_refusal,
+        refused,
     )
 
     from aerys_v2.turns import invalid_call_ids, is_repair_receipt
@@ -159,17 +165,31 @@ def _act_middleware(build_prompt, models):
         surface = models.current() if isinstance(models, SurfaceSplitAgentModels) else models
         model, tool_choice = surface.choose(prompt, specialist=specialist, fast=fast)
         system, rest = (prompt[0], prompt[1:]) if isinstance(prompt[0], SystemMessage) else (None, prompt)
-        try:
-            return handler(request.override(model=model, system_message=system, messages=list(rest),
-                                             tool_choice=tool_choice))
-        except Exception as e:
-            if surface.lifeboat is None or not is_lifeboat_failure(e):
-                raise
+        def on_lifeboat(e: BaseException, header=None):
             lifeboat_fired(e)
             return handler(request.override(
                 model=surface.lifeboat, tools=list(surface.lifeboat_tools), tool_choice=None,
-                system_message=None, messages=list(lifeboat_prompt(prompt, hardening=LOCAL_ACTION_HARDENING)),
+                system_message=None,
+                messages=list(lifeboat_prompt(prompt, hardening=LOCAL_ACTION_HARDENING, system=header)),
             ))
+
+        try:
+            response = handler(request.override(model=model, system_message=system, messages=list(rest),
+                                                tool_choice=tool_choice))
+        except Exception as e:
+            if surface.lifeboat is None or not is_lifeboat_failure(e):
+                raise
+            return on_lifeboat(e)
+        # #340 (review of 7c0099d): the rack's own engine. A refusal comes back as an ordinary message, so it is
+        # checked here, after the call: answered on the lifeboat like an outage, never kept as her words.
+        last = next((m for m in reversed(response.result) if isinstance(m, AIMessage)), None)
+        if last is not None and refused(last):
+            note_refusal("action")
+            refusal = ModelRefusal("the primary model refused this turn")
+            if surface.lifeboat is None:
+                raise refusal
+            return on_lifeboat(refusal, REFUSED_LIFEBOAT_SYSTEM)
+        return response
 
     def _direct(prompt: list, specialist: bool, fast: bool):
         if isinstance(models, ToolModelPair):
@@ -271,6 +291,12 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
             raise RuntimeError("no conversational model for a reply-only pass")
         prompt, _specialist, _fast = build_prompt(list(messages), config)
         out = model.invoke(prompt)
+        from aerys_v2.factory import ModelRefusal, note_refusal, refused
+
+        if refused(out):
+            # #340: a correction pass has no lifeboat of its own; the turn's honest failure line answers instead.
+            note_refusal("reply_only")
+            raise ModelRefusal("the primary model refused a reply-only pass")
         content = out.content
         if not isinstance(content, str):
             content = "".join(p.get("text", "") for p in content
