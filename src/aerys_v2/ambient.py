@@ -58,6 +58,16 @@ def names_her(text: str) -> bool:
     return bool(_NAME.search(str(text or "")))
 
 
+#: 12/20 (Chris, after two living-room wakes): the speech-to-text's name hint can turn a noise into a transcript that is
+#: ONLY her name. Such a transcript, with no other word, is treated as noise at the door unless she spoke moments ago.
+_ONLY_NAME = re.compile(r"^\W*(?:hey\W+)?" + _NAME.pattern.replace("\\b", "") + r"\W*$", re.I)
+
+
+def only_her_name(text: str) -> bool:
+    """TEXT is her name and nothing else ("Aerys.", "Aeris?", "hey Aerys")."""
+    return bool(_ONLY_NAME.match(str(text or "").strip()))
+
+
 #: Chris 12/20 (option B): a voice he did not approve reaches her only by her REAL name, as a whole word. Not the
 #: loose catcher above, which is loose on purpose for his own voice ("Arris" would catch a guest named Harris).
 # 12/20 office test: the local whisper wrote her name "Aeris" in 3 of 3 of his sentences (even with the "Aerys." hint), so

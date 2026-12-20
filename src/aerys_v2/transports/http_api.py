@@ -811,7 +811,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
-        from aerys_v2.ambient import echoes_her, names_her, says_her_real_name
+        from aerys_v2.ambient import echoes_her, names_her, only_her_name, says_her_real_name
 
         # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
         # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
@@ -826,6 +826,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             # A skip returns before any model call, thread write or turn record; the log keeps the decision and a
             # score, never the words.
             just_spoke, she_said = ambient_gate.last_reply(body.device_id)
+            if only_her_name(body.text) and not just_spoke:
+                # 12/20 (Chris chose B): a transcript that is only her name, with no other word and no conversation
+                # going, is the speech-to-text's name hint answering a noise (twice in the living room). Noise, like
+                # her own echo: dropped before it is a turn, and the log keeps no words.
+                log.info("voice: ambient on %s skipped (only her name, no other words)", body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             if (just_spoke and she_said and not _ends_with_stop(body.text, she_said)
                     and (_is_echo(body.text, she_said) or echoes_her(body.text, she_said))):
                 log.info("voice: ambient on %s skipped (her own voice)", body.device_id)

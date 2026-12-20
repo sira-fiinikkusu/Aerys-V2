@@ -631,3 +631,28 @@ def test_his_cold_sentence_at_0_45_is_now_answered():
 def test_a_guest_at_0_45_is_still_not_answered():
     assert _gate_from_settings(0.45).judge(OFFICE, "Aerys, what's the weather", strict=True).answer is False
     assert _gate_from_settings(0.65).judge(OFFICE, "Aerys, what's the weather", strict=True).answer is True
+
+
+# ── 12/20: a transcript that is only her name is the speech-to-text's hint answering a noise ─────────────────────
+@pytest.mark.parametrize("heard", ["Aerys.", "Aeris?", "hey Aerys", " aerys "])
+def test_only_her_name_with_nothing_else_is_noise_at_the_door(heard):
+    d = Door(p=0.99)
+    r = d.say(heard)
+    assert r.json()["reply"] == "" and d.asked == [] and d.check.seen == []
+
+
+def test_her_name_with_more_words_still_reaches_her():
+    d = Door(p=0.0)
+    assert d.say("Aerys, what's the weather tomorrow").json()["reply"] == "Sure."
+
+
+def test_only_her_name_right_after_she_spoke_still_reaches_her():
+    d = Door(p=0.9, reply="Do you want the long version?")
+    d.say("what's the weather tomorrow")
+    r = d.say("Aerys.", after=3)
+    assert r.json()["reply"] == "Do you want the long version?" and len(d.asked) == 2
+
+
+def test_a_wake_word_turn_that_is_only_her_name_is_unchanged():
+    d = Door(p=0.0)
+    assert d.say("Aerys.", ambient=False).json()["reply"] == "Sure."
