@@ -185,6 +185,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
         # input_boolean.aerys_keep_listening is on and her reply asks him something). An
         # empty reply (a bare "never mind" right after she opened the mic) stays silent.
         keep_listening = False
+        ambient = self._ambient(user_input.device_id)
         try:
             resp = await session.post(
                 f"{self._base_url}/ask",
@@ -201,7 +202,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
                     "speaker": self._turn_speaker(user_input.text, user_input.device_id),
-                    "ambient": self._ambient(user_input.device_id),
+                    "ambient": ambient,
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),
@@ -213,10 +214,16 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                 intent_response.async_set_speech(reply)
             keep_listening = data.get("keep_listening") is True
         except Exception as err:  # never crash the pipeline — speak the failure
-            intent_response.async_set_error(
-                intent.IntentResponseErrorCode.UNKNOWN,
-                f"Aerys is unreachable: {err}",
-            )
+            if ambient:
+                # #330 (Chris 12/20: "the speaker pass HA disconnect errors when her brain is rebooting"): with no
+                # wake word, a sentence the room said while her Brain is down was never asked of her: silence.
+                _LOGGER.warning("Aerys: an ambient sentence found the Brain unreachable (%s); stayed silent",
+                                type(err).__name__)
+            else:
+                intent_response.async_set_error(
+                    intent.IntentResponseErrorCode.UNKNOWN,
+                    f"Aerys is unreachable: {err}",
+                )
         return ConversationResult(
             response=intent_response,
             conversation_id=user_input.conversation_id,
@@ -262,7 +269,14 @@ class AerysStreamingAgent(AerysConversationAgent):
         resp = None
 
         def failed(why: str) -> ConversationResult:
-            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, f"Aerys is unreachable: {why}")
+            if body["ambient"]:
+                # #330 (Chris 12/20): nothing was said yet, and no one asked her with a wake word: silence, not an
+                # "unreachable" line, while her Brain restarts.
+                _LOGGER.warning("Aerys (streaming): an ambient sentence found the Brain unreachable (%s); "
+                                "stayed silent", why[:120])
+            else:
+                intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN,
+                                                f"Aerys is unreachable: {why}")
             return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
                                       continue_conversation=False)
 

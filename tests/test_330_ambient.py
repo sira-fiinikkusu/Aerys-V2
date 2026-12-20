@@ -248,8 +248,24 @@ def test_the_ambient_question_rides_the_same_bounded_call():
 def test_ha_sends_the_switch_with_every_voice_turn():
     src = (Path(__file__).resolve().parents[1] / "ha_custom_components" / "aerys_conversation"
            / "conversation.py").read_text()
-    assert src.count('"ambient": self._ambient(user_input.device_id)') == 2
+    assert src.count('"ambient": self._ambient(user_input.device_id)') == 1          # the streaming agent's body
+    assert src.count('ambient = self._ambient(user_input.device_id)') == 1           # the usual agent, read once
     assert 'AMBIENT_SWITCH_SUFFIX = "_listen_without_wake_word"' in src
+
+
+def test_an_ambient_sentence_never_speaks_unreachable_while_her_brain_restarts():
+    # Chris 12/20: "the speaker pass HA disconnect errors when her brain is rebooting". Source-level: the HA
+    # component can't be imported outside HA. Both agents stay silent for an ambient turn; a wake-word turn still
+    # hears the failure.
+    src = (Path(__file__).resolve().parents[1] / "ha_custom_components" / "aerys_conversation"
+           / "conversation.py").read_text()
+    assert src.count("stayed silent") == 2
+    plain = src[src.index("except Exception as err:  # never crash the pipeline — speak the failure"):]
+    plain = plain[:plain.index("return ConversationResult(")]
+    assert plain.index("if ambient:") < plain.index("async_set_error")
+    stream = src[src.index("def failed(why: str)"):]
+    stream = stream[:stream.index("return ConversationResult(")]
+    assert stream.index('if body["ambient"]:') < stream.index("async_set_error")
 
 
 def test_a_clip_that_is_his_only_by_the_d43_carry_is_not_judged():
