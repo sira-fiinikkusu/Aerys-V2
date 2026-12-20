@@ -494,7 +494,7 @@ def test_gate_for_asks_the_local_gate_only_with_both_settings():
     from pydantic import SecretStr
     from aerys_v2.ambient import LocalGate, gate_for
     base = dict(typesafe_api_key=None, voice_ambient_follow_up_s=30.0, voice_ambient_answer_at=0.6,
-                voice_ambient_answer_named_at=0.35, voice_ambient_follow_up_at=0.3)
+                voice_ambient_answer_named_at=0.35, voice_ambient_follow_up_at=0.3, voice_ambient_guest_answer_at=0.6)
     assert gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="", voice_ambient_local_gate_token=None)).shadow is None
     assert gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=None)).shadow is None
     g = gate_for(SimpleNamespace(**base, voice_ambient_local_gate_url="http://x", voice_ambient_local_gate_token=SecretStr("t")))
@@ -602,3 +602,32 @@ def test_a_guest_answer_never_opens_the_mic():
     r = d.say("Aerys, turn the lights on", speaker=STRANGER)
     assert r.json()["reply"] == "Which room?" and r.json()["keep_listening"] is False
 
+
+
+# ── 12/20: the layered design relaxes Jev for the approved voices, never for a guest ───────────────────────────────
+def test_the_cold_bar_is_relaxed_to_0_4_and_the_guest_bar_stays_0_6():
+    from aerys_v2.config import Settings
+    s = Settings(_env_file=None, anthropic_api_key="x")
+    assert s.voice_ambient_answer_at == 0.4 and s.voice_ambient_guest_answer_at == 0.6
+
+
+def _gate_from_settings(p):
+    from types import SimpleNamespace
+    from aerys_v2.ambient import gate_for
+    g = gate_for(SimpleNamespace(typesafe_api_key=None, voice_ambient_follow_up_s=30.0, voice_ambient_answer_at=0.4,
+                                 voice_ambient_answer_named_at=0.35, voice_ambient_follow_up_at=0.3,
+                                 voice_ambient_guest_answer_at=0.6, voice_ambient_local_gate_url="",
+                                 voice_ambient_local_gate_token=None))
+    g.check = Check(p)
+    return g
+
+
+def test_his_cold_sentence_at_0_45_is_now_answered():
+    # The 12/20 office miss: "could you turn the fan on" scored 0.43 and was skipped at 0.6.
+    assert _gate_from_settings(0.45).judge(OFFICE, "could you turn the fan on").answer is True
+    assert _gate_from_settings(0.35).judge(OFFICE, "did you feed the cats").answer is False
+
+
+def test_a_guest_at_0_45_is_still_not_answered():
+    assert _gate_from_settings(0.45).judge(OFFICE, "Aerys, what's the weather", strict=True).answer is False
+    assert _gate_from_settings(0.65).judge(OFFICE, "Aerys, what's the weather", strict=True).answer is True

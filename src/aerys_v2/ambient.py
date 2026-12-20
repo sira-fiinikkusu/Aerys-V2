@@ -165,12 +165,13 @@ class AmbientGate:
     sentence). Thread-safe; one lock around the tiny per-device table."""
 
     def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 30.0, answer_at: float = 0.6,
-                 answer_named_at: float = 0.35, follow_up_at: float = 0.3, shadow=None):
+                 answer_named_at: float = 0.35, follow_up_at: float = 0.3, guest_answer_at: float = 0.6,
+                 shadow=None):
         self.check, self.clock = check, clock
         # #330 item 4 (12/18): her local gate on Leviathan, asked BESIDE Jev and only logged (shadow), never acted on.
         self.shadow = shadow
         self.follow_up_s, self.answer_at, self.answer_named_at = follow_up_s, answer_at, answer_named_at
-        self.follow_up_at = follow_up_at
+        self.follow_up_at, self.guest_answer_at = follow_up_at, guest_answer_at
         self._last: dict[str, tuple[float, str]] = {}
         self._lock = threading.Lock()
 
@@ -216,7 +217,7 @@ class AmbientGate:
                 p = None
         if strict:
             verdict = (Verdict(False, "a guest, no judge", None) if p is None else
-                       Verdict(p >= self.answer_at, "said to her (a guest)" if p >= self.answer_at
+                       Verdict(p >= self.guest_answer_at, "said to her (a guest)" if p >= self.guest_answer_at
                                else "not said to her (a guest)", p))
         else:
             verdict = self._verdict(p, heard, recent, follow_up)
@@ -322,7 +323,8 @@ def gate_for(settings) -> AmbientGate:
     if settings is not None:
         kw = {"follow_up_s": settings.voice_ambient_follow_up_s, "answer_at": settings.voice_ambient_answer_at,
               "answer_named_at": settings.voice_ambient_answer_named_at,
-              "follow_up_at": settings.voice_ambient_follow_up_at}
+              "follow_up_at": settings.voice_ambient_follow_up_at,
+              "guest_answer_at": settings.voice_ambient_guest_answer_at}
     url = str(getattr(settings, "voice_ambient_local_gate_url", "") or "") if settings is not None else ""
     tok = getattr(settings, "voice_ambient_local_gate_token", None) if settings is not None else None
     if url and tok is not None:

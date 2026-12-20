@@ -825,7 +825,11 @@ class Settings(BaseSettings):
     # aerys_conversation sends ambient=true). ambient.py decides at the door, before the turn exists. A cold sentence
     # is answered at or above answer_at (answer_named_at when her name is in it); within follow_up_s of her last reply
     # on that speaker, the lenient D90 bar applies instead. Tuned from the decision log during the office trial.
-    voice_ambient_answer_at: float = Field(default=0.6, ge=0, le=1)
+    # Chris 12/20 (the layered design): with voice ID, her name, loudness and her own choice to stay quiet behind it,
+    # Jev need not be ultra strict: 0.4 (was 0.6; the 12/20 office test caught 6/6 at 0.4 with 1/41 false).
+    voice_ambient_answer_at: float = Field(default=0.4, ge=0, le=1)
+    # A guest who got in by saying her real name keeps the strict cold bar (12/20 option B): it is not relaxed with his.
+    voice_ambient_guest_answer_at: float = Field(default=0.6, ge=0, le=1)
     voice_ambient_answer_named_at: float = Field(default=0.35, ge=0, le=1)
     voice_ambient_follow_up_s: float = Field(default=30.0, ge=0)   # Chris 12/18 20:23: "30s instead of 60s"
     # Within follow_up_s of her answer, when she asked him nothing: his next sentence needs only this (Chris 12/18).
