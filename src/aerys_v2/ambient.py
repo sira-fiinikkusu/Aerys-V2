@@ -7,7 +7,10 @@ record, no memory. What it keeps is the decision and a score (one log line), nev
 
 How it decides (Jev judges, code decides; the TypeSafe rule):
   - A voice the door did not place as his (another enrolled voice, a guest, the household tier) is skipped here,
-    with no outside call: only he has agreed to this (household consent waits on the rest of the household, his 12/16 note).
+    with no outside call, UNLESS it says her real name (Chris 12/20, option B): then it is judged strictly (the
+    cold bar, no follow-up leniency, and no answer when Jev can't judge), because talking ABOUT her is not talking
+    TO her, and the name it needed to get in is no evidence on its own. The voices he approved for the room
+    (voice_ambient_people) are judged like his.
   - Her own reply coming back through the mic is skipped (an echo of what she just said on this speaker).
   - Inside a follow-up window (she answered on this speaker moments ago) the turn is a reply to her unless Jev is
     very sure it isn't (the lenient D90 threshold).
@@ -152,11 +155,15 @@ class AmbientGate:
         at, said = got
         return (self.clock() - at) <= self.follow_up_s, said
 
-    def judge(self, device_id: str | None, heard: str) -> Verdict:
+    def judge(self, device_id: str | None, heard: str, *, strict: bool = False) -> Verdict:
+        """strict (12/20, a guest who said her name to get in): the cold bar only, no follow-up leniency, her name
+        counts for nothing (it was the entry ticket), and no answer at all when Jev can't judge."""
         recent, she_said = self.last_reply(device_id)
         # The lenient bar only when she asked him something (her last words end in a question): otherwise the window
         # would renew itself with every reply and let a phone call through line by line (review 12/18).
         follow_up = recent and she_said.rstrip().rstrip('"\'').endswith("?")
+        if strict:
+            recent = follow_up = False
         box = None
         if self.shadow is not None:
             try:                                    # the shadow can never cost a turn (review 12/18)
@@ -169,7 +176,12 @@ class AmbientGate:
                 p = self.check(heard, she_said, "")
             except Exception:  # noqa: BLE001 -- a broken judge is "no answer", never a crash
                 p = None
-        verdict = self._verdict(p, heard, recent, follow_up)
+        if strict:
+            verdict = (Verdict(False, "a guest, no judge", None) if p is None else
+                       Verdict(p >= self.answer_at, "said to her (a guest)" if p >= self.answer_at
+                               else "not said to her (a guest)", p))
+        else:
+            verdict = self._verdict(p, heard, recent, follow_up)
         if box is not None:
             try:
                 box["jev"] = (p, verdict.answer)

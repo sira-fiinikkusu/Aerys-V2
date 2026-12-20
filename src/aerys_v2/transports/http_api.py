@@ -817,6 +817,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
         _spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
         # 12/19: the same for the household voices he approved for this room (voice_ambient_people), their own named voice.
+        guest_strict = False                     # 12/20: set below for a guest who got in by saying her name
         named = (ambient and names_her(body.text) and identity.get("user_id") in ambient_people
                  and body.speaker is not None and not _spk.get("carried")
                  and (identity.get("user_id") == http_user_id or not _spk.get("unsure")))
@@ -842,8 +843,16 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             guest_named = (says_her_real_name(body.text) and body.speaker is not None and not spk.get("carried")
                            and not identity.get(VOICE_OWNER_ASSUMED_KEY)
                            and identity.get("user_id") != http_user_id)
-            if guest_named and identity.get("user_id") not in ambient_people:
-                log.info("voice: ambient on %s: another voice said her name; judged", body.device_id)
+            # Review 12/20: an unsure, demoted or household-tier clip that only leans someone is not that person:
+            # it is answered as a guest (its own guest thread), never with another member's identity or thread.
+            guest_strict = guest_named and (identity.get("user_id") not in ambient_people or spk.get("unsure")
+                                            or spk.get("demoted") or spk.get("household"))
+            if guest_strict:
+                if identity.get("user_id") != GUEST_VOICE_ID and (spk.get("unsure") or spk.get("demoted")
+                                                                  or spk.get("household")):
+                    identity["user_id"], identity["display_name"] = GUEST_VOICE_ID, "Guest (Voice)"
+                    thread_id = guest_thread(body.device_id, GUEST_VOICE_ID)
+                log.info("voice: ambient on %s: another voice said her name; judged strictly", body.device_id)
             if not guest_named and (
                     identity.get("user_id") not in ambient_people or body.speaker is None or spk.get("carried")
                     or identity.get(VOICE_OWNER_ASSUMED_KEY)
@@ -856,7 +865,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 log.info("voice: ambient on %s skipped (not surely an approved voice; only those he approved)",
                          body.device_id)
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
-            verdict = ambient_gate.judge(body.device_id, body.text)
+            verdict = (ambient_gate.judge(body.device_id, body.text, strict=True) if guest_strict
+                       else ambient_gate.judge(body.device_id, body.text))
             log.info("voice: ambient on %s %s (%s, p=%s, %d words)", body.device_id,
                      "answered" if verdict.answer else "skipped", verdict.why,
                      "n/a" if verdict.p is None else f"{verdict.p:.2f}", len(body.text.split()))
@@ -912,7 +922,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if is_voice:
             from aerys_v2.service import strip_emotion_tags
 
-            keep_listening = strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
+            # Review 12/20: a guest's unnamed answer would be dropped at the wrapper anyway, so no open mic for it.
+            keep_listening = (strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
+                              and not guest_strict)
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).

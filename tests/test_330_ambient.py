@@ -563,5 +563,37 @@ def test_an_unscored_clip_with_her_name_is_not_let_in_as_his():
 def test_a_stranger_named_turn_never_renews_his_carry_window():
     d = Door(p=0.9)
     d.say("Aerys, what's the weather tomorrow", speaker=STRANGER)
-    # the next unscored sentence is not his by carry from a stranger's turn
-    assert d.say("and tomorrow?", speaker=None, after=5).json()["reply"] == ""
+    # Review 12/20: tested on a wake-word turn (not gated), where the D43 carry would make an unknown clip his.
+    d.say("and tomorrow?", speaker=STRANGER, ambient=False, after=5)
+    assert d.asked[-1][1].get("user_id") != OWNER
+
+
+def test_a_guest_talking_about_her_is_not_answered_when_jev_is_down():
+    d = Door(p=None)
+    assert d.say("did you ask Aerys about the party", speaker=STRANGER).json()["reply"] == "" and d.asked == []
+
+
+def test_a_guest_gets_the_cold_bar_not_the_name_discount():
+    d = Door(p=0.45)                                  # above the 0.35 name bar, below the 0.6 cold bar
+    assert d.say("Aerys, what's the weather", speaker=STRANGER).json()["reply"] == "" and d.asked == []
+
+
+def test_a_guest_gets_no_follow_up_leniency_even_after_she_asked_him_something():
+    d = Door(p=0.9, reply="How long should the timer be?")
+    d.say("set a timer")                                                   # his turn; she asks back
+    d.check.p = 0.2                                                        # would pass his 0.15 follow-up bar
+    assert d.say("Aerys is so funny", speaker=STRANGER, after=3).json()["reply"] == ""
+
+
+def test_an_unsure_clip_leaning_a_household_member_is_answered_as_a_guest_not_as_them():
+    d = Door(p=0.9)
+    leaning = {"id": "unknown", "confidence": 0.3, "scores": {"chris": 0.05, "robin": 0.3}}
+    r = d.say("Aerys, what's the weather", speaker=leaning)
+    assert r.json()["reply"] == "Sure." and d.asked[-1][1].get("user_id") not in (ROBIN, OWNER)
+
+
+def test_a_guest_answer_never_opens_the_mic():
+    d = Door(p=0.9, reply="Which room?")
+    r = d.say("Aerys, turn the lights on", speaker=STRANGER)
+    assert r.json()["reply"] == "Which room?" and r.json()["keep_listening"] is False
+
