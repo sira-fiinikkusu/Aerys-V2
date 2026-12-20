@@ -535,6 +535,7 @@ def test_voice_first_keeps_another_voice_only_when_it_says_her_name(monkeypatch,
     ent = _vf_entity(stt, hass)
     ent._recognize = fn
     result, run = _run_record(ent, _meta(Codec, Channels), [b"x" * 3200, b"y" * 3200])
+    kept = kept and recognize == "another"                  # review 12/20: no verdict = dropped, name or not
     assert heard, "another voice is transcribed (option B)"
     assert result.result == State.SUCCESS
     assert (result.text == said) is kept and (result.text == "") is (not kept)

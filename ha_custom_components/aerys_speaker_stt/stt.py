@@ -229,7 +229,9 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
         text = getattr(result, "text", None) or ""
-        if not GUEST_NAME.search(text):
+        # Review 12/20: with no verdict the brain can't place the voice and skips it anyway, so a named sentence with no
+        # verdict would only leave its text in Home Assistant's debug history for nothing: dropped here too.
+        if not verdict or not GUEST_NAME.search(text):
             _LOGGER.info("speaker: voice first: %s, no name; transcribed and dropped (%d chars)",
                          "another voice" if verdict else "no verdict", len(text))
             run["text"], run["done_at"] = "", time.monotonic()
