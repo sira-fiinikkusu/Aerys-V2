@@ -45,6 +45,7 @@ from langgraph.errors import GraphRecursionError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from aerys_v2.factory import LOCAL_FALLBACK_FIRED, track_local_tool_fallback
+from aerys_v2.ambient import AMBIENT_QUIET_MARKER, QUIET_MARKER, chose_quiet, without_quiet
 from aerys_v2.history import window_messages
 from aerys_v2.services.location_guard import LOCATION_TURN
 from aerys_v2.services.presence import TRAVEL_ZONE
@@ -3642,6 +3643,8 @@ def _voice_parallel_start(
     sake; nothing races anymore.
     """
     real_configurable = config["configurable"]
+    # #330: the room's no-wake-word path let this turn in; only here may she stay quiet (ambient.QUIET_MARKER).
+    ambient_turn = (real_configurable.get("identity") or {}).get("ambient") is True
 
     def _launch_background_action(ack: str, *, escalated: bool) -> str:
         """The ack-then-act tail: `ack` goes to the speaker NOW, a background
@@ -3880,7 +3883,10 @@ def _voice_parallel_start(
             box["landed"].wait(timeout=10.0)
 
         spoken = SpokenStream(
-            _say, claims=claims_effect_done, clean=lambda s: s.replace(HANDOFF_MARKER, ""),
+            _say,
+            # #330: on an ambient turn a reply that opens with the quiet marker is held like a claim, then dropped.
+            claims=(lambda t: claims_effect_done(t) or chose_quiet(t)) if ambient_turn else claims_effect_done,
+            clean=lambda s: without_quiet(s.replace(HANDOFF_MARKER, "")),
             quiet=_music_writes_only, spoke_then_tool=_spoke_then_tool,
         )
 
@@ -3898,6 +3904,11 @@ def _voice_parallel_start(
         result = _run(_action_history_seed(graph, real_configurable, text))
         result_messages = result["messages"]
         reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
+        if ambient_turn and chose_quiet(reply) and not extract_tool_calls(result_messages):
+            # #330: she judged the words were not for her. Nothing she held is spoken; the caller keeps nothing.
+            if spoken is not None:
+                spoken.drop_held()
+            return result_messages, QUIET_MARKER, [], bool(LOCAL_FALLBACK_FIRED.get())
         # Effectful-claim postcondition (the 2026-07-25 22:08 fabrication class,
         # narrowed per cross-review): a ZERO-tool reply claiming an externally
         # effectful act gets one bounce with the same correction the action gate
@@ -3943,6 +3954,22 @@ def _voice_parallel_start(
             result_messages, work_degraded = [], ["action_failed"]
         else:
             result_messages, final, work_degraded, _ = out
+            if ambient_turn and chose_quiet(final):
+                # #330: past the short line, she chose quiet. No follow-up is said. His words already landed with
+                # her short line as the answer they got; the audit row keeps no words.
+                log.info("voice banter turn (ambient): she chose to stay quiet after the short line")
+                _face(face_push, "idle")
+                _note_outcome(str(real_configurable.get("thread_id", "")), "dropped as background speech")
+                _locked_update_state(
+                    graph, {"configurable": real_configurable},
+                    {"messages": [_action_reply(interim, config)]}, as_node="chat",
+                )
+                _fire_turn_record(
+                    record_turn, config, "", int((time.monotonic() - started) * 1000),
+                    reflex=reflex, classifier_intent="unaddressed", raw_reply="", emitted_reply=interim,
+                    extra_degraded=[AMBIENT_QUIET_MARKER, VOICE_HANDOFF_MARKER],
+                )
+                return
             final = _quiet_music_reply(final, result_messages)
         _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
         followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
@@ -4060,6 +4087,21 @@ def _voice_parallel_start(
         _face(face_push, "speaking", honest)
         return honest
 
+    if ambient_turn and chose_quiet(reply):
+        # #330, the last layer (Chris 12/20): she judged the room's words were not for her. Nothing is spoken and
+        # nothing lands in her thread (the action graph has no checkpointer, so not writing is all it takes). The
+        # receipt row still lands, without the words: nothing kept that isn't for her (ambient.py).
+        log.info("voice route decision | thread=%s she chose to stay quiet (ambient)", real_configurable.get("thread_id"))
+        _note_outcome(thread_key, "dropped as background speech")
+        _face(face_push, "idle")
+        _fire_turn_record(
+            record_turn, config, "", int((time.monotonic() - started) * 1000),
+            reflex=reflex, classifier_intent="unaddressed", raw_reply="", emitted_reply="",
+            extra_degraded=[AMBIENT_QUIET_MARKER, *gate_degraded],
+        )
+        return ""
+    if ambient_turn:
+        reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
     reply = _quiet_music_reply(reply, result_messages)
 
     # The action graph has no checkpointer — the turn lands on the REAL thread

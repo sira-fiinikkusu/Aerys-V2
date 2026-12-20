@@ -885,6 +885,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             turn_started(body.device_id, at=arrived)
             if owner_turn:
                 heard_owner(body.device_id)
+        if ambient:
+            # #330, the last layer (Chris 12/20): a turn let in with no wake word. She may judge it wasn't for her
+            # and stay quiet (ambient.QUIET_MARKER); never on a wake-word or typed turn, which never get here.
+            identity["ambient"] = True
         # Consume even when OFF, so re-enabling cannot resurrect an answered mic.
         dismissed = is_voice and consume_dismissal(body.device_id, body.text)
         # D34 barge-in, 11/13: while her voice plays on the desk speakers (or more is queued), anything
@@ -912,6 +916,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if dismissed and toggle.enabled():
             return AskReply(reply="", thread_id=thread_id)
         reply = ask_fn(body.text, identity, thread_id)
+        if ambient and not str(reply or "").strip():
+            # #330: she stayed quiet. No follow-up window, no speaker, no mic, no memory: the moment passes.
+            log.info("voice: ambient on %s: she stayed quiet", body.device_id)
+            return AskReply(reply="", thread_id=thread_id, keep_listening=False)
         if is_voice:
             from aerys_v2.service import strip_emotion_tags as _plain
 

@@ -69,6 +69,29 @@ def says_her_real_name(text: str) -> bool:
     return bool(_REAL_NAME.search(str(text or "")))
 
 
+#: #330, the last layer (Chris 12/20: "Aerys herself under the LangChain watch mode could determine not to respond if
+#: it doesnt make sense"). On a turn the room's no-wake-word path let in (identity["ambient"]), she may answer with
+#: this marker instead of words: nothing is spoken, nothing lands in her thread, no mic reopens. Not a bracket tag:
+#: "[quietly]" is an emotion tag the speech engine performs, and the two must never be confused.
+QUIET_MARKER = "<<QUIET>>"
+#: Counts only at the START of her reply (after any emotion tags she put first). Anywhere else it is a slip, cleaned
+#: out of what is said, and the words around it are her answer.
+_QUIET_AT_START = re.compile(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)*<<\s*quiet\s*>>", re.I)
+_QUIET_ANYWHERE = re.compile(r"<<\s*quiet\s*>>", re.I)
+#: The turn record's marker for a turn she chose to stay quiet on (no words in the row: nothing kept that isn't for her).
+AMBIENT_QUIET_MARKER = "ambient_quiet"
+
+
+def chose_quiet(reply: str) -> bool:
+    """She answered with the quiet marker: the words she heard were not for her."""
+    return bool(_QUIET_AT_START.match(str(reply or "")))
+
+
+def without_quiet(text: str) -> str:
+    """TEXT with any stray quiet marker taken out (never spoken, never shown)."""
+    return _QUIET_ANYWHERE.sub("", str(text or ""))
+
+
 _WORD = re.compile(r"[a-z0-9']+")
 
 

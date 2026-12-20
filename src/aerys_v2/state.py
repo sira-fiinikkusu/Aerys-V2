@@ -32,6 +32,10 @@ class Identity(TypedDict, total=False):
     # the SAME device the voice turn came from. Absent = fall back to the single
     # configured announce entity (today's single-satellite behavior).
     device_id: str
+    # #330 (Chris 12/20, the last layer): True on a voice turn the room's no-wake-word gate let in (said with no
+    # wake word, not by his own voice calling her by name). Only on such a turn may she stay quiet (QUIET_MARKER):
+    # the gates before her can be wrong about whether the words were for her, and she is the last judge.
+    ambient: bool
     # Human room label for shared channels (e.g. Discord "#general", a Telegram
     # group title). Set by the transport resolver from the event; display-only,
     # feeds the "where you're talking" line so she can name the public channel

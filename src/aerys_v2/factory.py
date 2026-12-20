@@ -1852,6 +1852,19 @@ VOICE_BANTER_OVERLAY = (
 )
 
 
+# #330, the last layer (Chris 12/20): appended to the voice banter styling on a turn the room's no-wake-word path let
+# in (identity["ambient"]). The gates before her judged it was probably said to her; she is the last judge, and may
+# stay quiet (ambient.QUIET_MARKER: nothing spoken, nothing kept). Never on a wake-word, typed or lens turn.
+AMBIENT_QUIET_OVERLAY = (
+    "This was heard in the room without a wake word: the microphone here listens all the time, and the checks "
+    "before you judged it was probably said to you. They can be wrong, and you are the last judge. If it plainly "
+    "wasn't meant for you (people talking to each other, someone on a call, a show playing, or a fragment that "
+    "doesn't make sense as something said to you), reply with exactly <<QUIET>> and nothing else: nothing is "
+    "spoken and the moment passes. Don't ask what they meant when it wasn't for you. If it was for you, answer "
+    "as you normally would."
+)
+
+
 # Appended when identity.surface == 'lens' (state.is_lens_surface): the G2
 # glasses TEXT display. Rides ON TOP of the voice overlays — the words come in
 # spoken (STT), but the reply is READ on a ~350-char lens, and anything longer
@@ -2273,6 +2286,8 @@ def _action_prompt_builder(
             # Voice-always-action banter branch: no ack was spoken (synchronous
             # single-reply turn) — style the reply for voice instead.
             ack_block = f"\n\n{VOICE_BANTER_OVERLAY}"
+            if identity.get("ambient") is True and not is_lens_surface(identity):
+                ack_block += f"\n\n{AMBIENT_QUIET_OVERLAY}"
         elif not is_voice_turn(identity, thread) and not is_lens_surface(identity):
             # The typed counterpart, same reason as the chat node: this mind shares
             # the same person-keyed thread, so it inherits the same voice precedent.
