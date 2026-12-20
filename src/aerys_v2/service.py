@@ -285,6 +285,12 @@ def _fire_turn_record(
         cap["outcome"] = "the turn failed" if fields.get("error") else "answered normally"
     if record_turn is None:
         return
+    from aerys_v2.factory import PRIMARY_REFUSED_KEY
+
+    if any((getattr(m, "response_metadata", None) or {}).get(PRIMARY_REFUSED_KEY)
+           for m in (fields.get("messages") or [])):
+        # #340: the primary refused and the lifeboat answered: the row says so, beside local_model_fallback.
+        fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), MODEL_REFUSAL_MARKER]))
     if reflex is None:
         # Live mode: the decider left its record on the turn's context (see
         # reflex.live_router_for); nothing is threaded through the call sites.
@@ -1109,6 +1115,8 @@ def text_one_loop_flag(settings) -> Callable[[], bool]:
 # judgment gets audited and tuned). By-design telemetry, skipped by the gaps
 # miner like the handoff pair.
 DROPPED_UNADDRESSED_MARKER = "dropped_unaddressed"
+#: #340: the primary model refused the turn; the local lifeboat answered instead (beside local_model_fallback).
+MODEL_REFUSAL_MARKER = "model_refusal"
 # J10 (Chris 2026-09-19, "silent on voice"): the speaker withdrew the request.
 # Voice: dropped like a false wake (no ack, no action, no history write, always
 # this receipt). Typed/lens: one word back so the withdrawal is acknowledged.

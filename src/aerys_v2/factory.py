@@ -727,6 +727,30 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS):
     return [SystemMessage(content=LIFEBOAT_SYSTEM + (hardening or "")), *kept]
 
 
+class ModelRefusal(RuntimeError):
+    """#340: the primary ended its turn with stop_reason "refusal". The libraries return that as an ordinary
+    message (the words written before it, refusal only in response_metadata), so nothing failed over and her
+    reply was the refused half-answer. Raised by the failover wrappers so a refusal is answered like an outage."""
+
+
+#: #340: set on the message the lifeboat answered with when the primary REFUSED (not when it was down), so the
+#: turn record can say so (service._fire_turn_record adds the model_refusal marker).
+PRIMARY_REFUSED_KEY = "primary_refused"
+
+
+def refused(message: object) -> bool:
+    """The model ended this message with stop_reason "refusal" (Anthropic API and the oauth backend alike)."""
+    return (getattr(message, "response_metadata", None) or {}).get("stop_reason") == "refusal"
+
+
+def _mark_refused(message: object) -> object:
+    try:
+        meta = {**(getattr(message, "response_metadata", None) or {}), PRIMARY_REFUSED_KEY: True}
+        return message.model_copy(update={"response_metadata": meta})
+    except Exception:  # noqa: BLE001 - a marker must never cost the answer
+        return message
+
+
 class LocalFailoverModel(BaseChatModel):
     """A metered primary with a local lifeboat (owner call 2026-08-03: automatic
     failover is fine PROVIDED the logs reflect it).
@@ -748,6 +772,8 @@ class LocalFailoverModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
         try:
             msg = self.primary.invoke(messages, stop=stop)
+            if refused(msg):
+                raise ModelRefusal("the primary model refused this turn")   # #340: answered like an outage
         except Exception as e:  # noqa: BLE001 — ANY primary death means the lifeboat rows
             log.warning(
                 "local_model_fallback: metered call failed (%s) — answering on the local model",
@@ -758,6 +784,8 @@ class LocalFailoverModel(BaseChatModel):
             if receipt is not None:
                 receipt.append(True)
             msg = self.lifeboat.invoke(lifeboat_prompt(messages), stop=stop)
+            if isinstance(e, ModelRefusal):
+                msg = _mark_refused(msg)
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
@@ -1983,6 +2011,7 @@ def is_lifeboat_failure(e: BaseException) -> bool:
         anthropic.APIConnectionError, anthropic.APITimeoutError,
         httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
         OAuthBackendError,  # the subscription client died twice — same class as a connection failure
+        ModelRefusal,       # #340: a refusal is answered by the lifeboat like an outage, never spoken as hers
     ))
 
 
@@ -2024,13 +2053,17 @@ class LocalToolFailoverModel:
         if config is not None:
             kwargs["config"] = config
         try:
-            return self.primary.invoke(messages, **kwargs)
+            msg = self.primary.invoke(messages, **kwargs)
+            if refused(msg):
+                raise ModelRefusal("the primary tool model refused this turn")     # #340
+            return msg
         except Exception as e:
             if not is_lifeboat_failure(e):
                 raise
             lifeboat_fired(e)
             prompt = lifeboat_prompt(messages, hardening=LOCAL_ACTION_HARDENING)
-            return self.lifeboat.invoke(prompt, **kwargs)
+            msg = self.lifeboat.invoke(prompt, **kwargs)
+            return _mark_refused(msg) if isinstance(e, ModelRefusal) else msg
 
 
 class ToolModelPair:
