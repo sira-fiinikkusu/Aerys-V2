@@ -1480,7 +1480,9 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
         )
     from aerys_v2.factory import ModelRefusal
 
-    if isinstance(exc, ModelRefusal) or isinstance(exc.__context__, ModelRefusal):
+    from aerys_v2.factory import refusal_in_chain
+
+    if refusal_in_chain(exc):
         # #340: the model declined and no backup could answer: say so plainly instead of going silent.
         return "I can't help with that one, sorry."
     return rate_limit_reply(str(exc) or type(exc).__name__)
@@ -3953,14 +3955,18 @@ def _voice_parallel_start(
             reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
         if spoken is not None:
             reply = spoken.finish(reply)    # #147: what was said is the reply; nothing said = the reply, whole
-        from aerys_v2.factory import REFUSAL_FLAG, TURN_FLAGS
+        from aerys_v2.factory import reply_refused
 
-        if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
-            # #340 B (Chris 12/20 "#340 is good for B"): the model refused mid-reply and the local model answered.
+        if reply_refused():
+            # #340 B (Chris 12/20 "#340 is good for B"): her reply was refused mid-way and the local model answered.
             # What she already said stands as said (the record keeps it), but her thread keeps only the honest
-            # answer, never the refused words.
-            box["refused_said"] = reply
-            reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
+            # answer, never the refused words. (r3: only HER reply's refusal, not a tool's own model call.)
+            kept = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
+            if ambient_turn:
+                kept = without_quiet(kept).strip() or VOICE_EMPTY_REPLY
+            if spoken is not None and spoken.said:
+                box["refused_said"] = reply
+            reply = kept
         return result_messages, reply, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
 
     def _quiet_verdict(result_messages: list, reply: str) -> str | None:
@@ -4024,7 +4030,10 @@ def _voice_parallel_start(
             _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
             followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
         # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
-        heard = f"{box['spoken']} {final}" if box.get("spoken") else final
+        from aerys_v2.factory import reply_refused
+
+        # #340 r3: after a refusal her thread keeps only the honest answer, not what the refused pass said first.
+        heard = f"{box['spoken']} {final}" if box.get("spoken") and not reply_refused() else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread
             graph,
             {"configurable": real_configurable},
@@ -4101,15 +4110,20 @@ def _voice_parallel_start(
         # #147: words that were already streamed were heard. The record and the thread keep them, and an honest
         # failure line is SAID after them (down the same stream), never only written (review 12/13).
         already = spoken.spoken() if spoken is not None else ""
+        from aerys_v2.factory import refusal_in_chain
+
+        said_all = honest
         if already and honest is not None:
             sink(honest if spoken.said[-1][-1:].isspace() else " " + honest)
-            honest = f"{already} {honest}"
+            said_all = f"{already} {honest}"
+            if not refusal_in_chain(e):     # #340 r3: refused words are never kept in her thread as hers
+                honest = said_all
         _record_turn_failure(
             record_turn, config, text, started, e,
             reflex=reflex,
             classifier_intent="chat", tier=DEFAULT_TIER,
             base_degraded=["local_model_fallback"] if LOCAL_FALLBACK_FIRED.get() else None,
-            emitted_reply=honest if honest is not None else (already or None),
+            emitted_reply=said_all if said_all is not None else (already or None),
         )
         if honest is None:
             if already:

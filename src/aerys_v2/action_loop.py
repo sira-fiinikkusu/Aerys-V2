@@ -184,11 +184,14 @@ def _act_middleware(build_prompt, models):
         # checked here, after the call: answered on the lifeboat like an outage, never kept as her words.
         last = next((m for m in reversed(response.result) if isinstance(m, AIMessage)), None)
         if last is not None and refused(last):
-            note_refusal("action")
+            note_refusal("action", her_reply=True)
             refusal = ModelRefusal("the primary model refused this turn")
             if surface.lifeboat is None:
                 raise refusal
-            return on_lifeboat(refusal, REFUSED_LIFEBOAT_SYSTEM)
+            try:
+                return on_lifeboat(refusal, REFUSED_LIFEBOAT_SYSTEM)
+            except Exception as boat:   # #340 r3: the refusal stays the reason when the lifeboat is down too
+                raise ModelRefusal("the model refused and the local lifeboat failed") from boat
         return response
 
     def _direct(prompt: list, specialist: bool, fast: bool):
@@ -294,9 +297,20 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         from aerys_v2.factory import ModelRefusal, note_refusal, refused
 
         if refused(out):
-            # #340: a correction pass has no lifeboat of its own; the turn's honest failure line answers instead.
-            note_refusal("reply_only")
-            raise ModelRefusal("the primary model refused a reply-only pass")
+            # #340: the correction pass answers on the lifeboat when there is one (no tools: words only), else the
+            # turn's honest failure line answers instead.
+            note_refusal("reply_only", her_reply=True)
+            surface = models.current() if isinstance(models, SurfaceSplitAgentModels) else models
+            boat = getattr(surface, "lifeboat", None)
+            if boat is None:
+                raise ModelRefusal("the primary model refused a reply-only pass")
+            from aerys_v2.factory import REFUSED_LIFEBOAT_SYSTEM, lifeboat_fired, lifeboat_prompt
+
+            lifeboat_fired(ModelRefusal("reply_only"))
+            try:
+                out = boat.invoke(lifeboat_prompt(prompt, system=REFUSED_LIFEBOAT_SYSTEM))
+            except Exception as e:
+                raise ModelRefusal("the model refused and the local lifeboat failed") from e
         content = out.content
         if not isinstance(content, str):
             content = "".join(p.get("text", "") for p in content

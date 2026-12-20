@@ -154,7 +154,7 @@ def test_a_typed_turn_never_keeps_the_refused_words_and_only_that_turn_is_marked
     assert MODEL_REFUSAL_MARKER not in marks(wait_rows(rows, 2)[-1])
 
 
-def test_a_refusal_with_the_lifeboat_down_says_so_and_the_row_keeps_the_reason():
+def test_a_refusal_with_the_lifeboat_down_says_so_and_the_row_keeps_the_reason():  # (raises inside except)
     class Down:
         def invoke(self, *a, **k):
             raise anthropic.APIConnectionError(request=httpx.Request("POST", "http://local"))
@@ -169,37 +169,107 @@ def test_a_refusal_with_the_lifeboat_down_says_so_and_the_row_keeps_the_reason()
 
 
 class RefusedThenRescued:
-    """The voice action graph as the native engine runs it on a refusal: the primary's words stream, the engine
-    flags the refusal, the lifeboat's honest answer streams after them as a second run."""
+    """The voice action graph as the native engine runs it on a refusal: the primary's words stream, its last chunk
+    carries stop_reason "refusal", the engine flags her reply refused, and the lifeboat's answer streams as run-2."""
+
+    def __init__(self, her_reply=True):
+        self.her_reply = her_reply
 
     def invoke(self, inp, config):
-        factory.note_refusal("action")
+        factory.note_refusal("action", her_reply=self.her_reply)
         return {"messages": [*inp["messages"], AIMessage(content=LIFEBOAT)]}
 
     def stream(self, inp, config, stream_mode=None):
         yield "values", {"messages": list(inp["messages"])}
         for i in range(0, len(PARTIAL), 6):
             yield "messages", (AIMessageChunk(content=PARTIAL[i:i + 6], id="run-1"), {"langgraph_node": "model"})
-        factory.note_refusal("action")
+        yield "messages", (AIMessageChunk(content="", id="run-1", response_metadata={"stop_reason": "refusal"}),
+                           {"langgraph_node": "model"})
+        factory.note_refusal("action", her_reply=self.her_reply)
         yield "messages", (AIMessageChunk(content=LIFEBOAT, id="run-2"), {"langgraph_node": "model"})
         yield "values", {"messages": [*inp["messages"], AIMessage(content=LIFEBOAT)]}
 
 
-def test_voice_option_b_said_stands_as_said_but_her_thread_keeps_only_the_honest_answer(monkeypatch):
+def voice_turn(monkeypatch, loop, thread):
     monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
     graph = factory.build_graph(fake_model("never used"), soul="s")
     rows, said = [], []
     token = VOICE_STREAM_SINK.set(said.append)
     try:
         out = ask(graph, "how does it work?", identity={**CHRIS, "device_id": "dev-office", "voice": True},
-                  thread_id="voice:refusal-b", router=chat_router, action_graph=RefusedThenRescued(),
+                  thread_id=thread, router=chat_router, action_graph=loop,
                   followup_router=lambda text, device: None, record_turn=rows.append)
     finally:
         VOICE_STREAM_SINK.reset(token)
-    spoken = "".join(said)
-    assert LIFEBOAT in spoken                                    # she said the honest line
+    msgs = graph.get_state({"configurable": {"thread_id": thread}}).values["messages"]
+    return out, "".join(said), msgs, wait_rows(rows)[-1]
+
+
+def test_voice_option_b_said_stands_as_said_but_her_thread_keeps_only_the_honest_answer(monkeypatch):
+    out, spoken, msgs, row = voice_turn(monkeypatch, RefusedThenRescued(), "voice:refusal-b")
+    assert spoken.startswith("Here is how that works.") and LIFEBOAT in spoken
+    assert "The first step is to" not in spoken, "the refused pass's unsent tail is never spoken (r3)"
     assert out == LIFEBOAT
-    msgs = graph.get_state({"configurable": {"thread_id": "voice:refusal-b"}}).values["messages"]
     assert [m.content for m in msgs] == ["how does it work?", LIFEBOAT], "the thread keeps only the honest answer"
-    row = wait_rows(rows)[-1]
     assert MODEL_REFUSAL_MARKER in marks(row) and row["emitted_reply"].strip() == spoken.strip()
+
+
+def test_a_refusal_inside_a_tool_does_not_rewrite_her_own_reply(monkeypatch):
+    class ToolRefused:
+        def stream(self, inp, config, stream_mode=None):
+            yield "values", {"messages": list(inp["messages"])}
+            factory.note_refusal("chat")          # e.g. the video narrator's own model call, not her reply
+            yield "messages", (AIMessageChunk(content="It's sunny today.", id="run-1"), {"langgraph_node": "model"})
+            yield "values", {"messages": [*inp["messages"], AIMessage(content="It's sunny today.")]}
+
+    out, spoken, msgs, row = voice_turn(monkeypatch, ToolRefused(), "voice:tool-refused")
+    assert out == "It's sunny today." and msgs[-1].content == "It's sunny today."
+    assert MODEL_REFUSAL_MARKER in marks(row)          # the record still says a refusal happened in the turn
+
+
+def test_a_held_claim_from_a_refused_pass_is_never_released():
+    from aerys_v2.voice_stream import SpokenStream
+    from aerys_v2.service import claims_effect_done
+
+    out: list = []
+    spoken = SpokenStream(lambda p: out.append(p) or True, claims=claims_effect_done)
+    for piece in ["Sure. ", "I've turned the office light off. ", "Then do this"]:
+        spoken.chunk(AIMessageChunk(content=piece, id="run-1"))
+    spoken.chunk(AIMessageChunk(content="", id="run-1", response_metadata={"stop_reason": "refusal"}))
+    spoken.chunk(AIMessageChunk(content=LIFEBOAT, id="run-2"))
+    spoken.message(AIMessage(content=LIFEBOAT))
+    said = spoken.finish(LIFEBOAT)
+    assert "light off" not in said and "Then do this" not in said and LIFEBOAT in said
+
+
+def test_a_refusal_with_a_real_dead_lifeboat_still_says_the_honest_line():
+    from langchain_openai import ChatOpenAI
+
+    dead = ChatOpenAI(model="x", base_url="http://127.0.0.1:9/v1", api_key="local", max_retries=0, timeout=2)
+    model = LocalFailoverModel(primary=fake_model(refusal()), lifeboat=dead)
+    graph = factory.build_graph(model, soul="s")
+    rows: list = []
+    out = ask(graph, "how does it work?", identity=CHRIS, thread_id="discord:refusal-dead", record_turn=rows.append)
+    assert out == "I can't help with that one, sorry."
+    assert MODEL_REFUSAL_MARKER in marks(wait_rows(rows)[-1])
+
+
+def test_the_action_engine_with_a_dead_lifeboat_raises_the_refusal_not_the_outage():
+    log = []
+    primary = Rec(label="std", script=[refusal(), refusal()], log=log)
+
+    class DeadBoat(Rec):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise anthropic.APIConnectionError(request=httpx.Request("POST", "http://local"))
+
+    models = AgentToolModels(primary, (primary, True), lifeboat=DeadBoat(label="boat", script=[], log=log),
+                             lifeboat_tools=[home_control])
+    graph = build_agent_action_graph(models, "SOUL", TOOLS)
+    with in_a_turn():
+        try:
+            graph.invoke({"messages": [HumanMessage(content="how does it work?")]}, SURFACES["voice banter"])
+        except Exception as e:  # noqa: BLE001
+            assert factory.refusal_in_chain(e)
+            assert service._honest_reply_for_failure(e) == "I can't help with that one, sorry."
+        else:
+            raise AssertionError("expected the refusal to surface")

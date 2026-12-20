@@ -96,6 +96,12 @@ class SpokenStream:
     # ---- the agent loop's stream ---------------------------------------------------------------------------
     def chunk(self, chunk: AIMessageChunk) -> None:
         """A piece of a model pass, as it is written."""
+        if (getattr(chunk, "response_metadata", None) or {}).get("stop_reason") == "refusal":
+            # #340 r3: the model refused this pass. What already went out stays said (option B), but its unsent
+            # tail and any held claim are never spoken: the lifeboat's honest answer follows on its own.
+            self._buf, self._pass, self._held, self._holding = "", "", "", False
+            self._run_id = None
+            return
         piece = chunk_text(chunk.content)
         if not piece:
             return

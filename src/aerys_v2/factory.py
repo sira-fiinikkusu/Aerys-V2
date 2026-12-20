@@ -748,6 +748,9 @@ class ModelRefusal(RuntimeError):
 #: action), so a flag raised there reaches the turn's record, and never a later turn's (the v1 message scan stuck).
 TURN_FLAGS: ContextVar[set | None] = ContextVar("turn_flags", default=None)
 REFUSAL_FLAG = "model_refusal"
+#: #340 r3: HER reply was refused (the action engine's own pass), not some model a tool asked inside the turn.
+#: Only this one changes what is said and kept; REFUSAL_FLAG (any refusal in the turn) only marks the record.
+REPLY_REFUSED_FLAG = "reply_refused"
 
 
 def refused(message: object) -> bool:
@@ -755,12 +758,32 @@ def refused(message: object) -> bool:
     return (getattr(message, "response_metadata", None) or {}).get("stop_reason") == "refusal"
 
 
-def note_refusal(where: str) -> None:
-    """The primary refused this turn: one WARNING, and the turn's record will carry model_refusal."""
+def note_refusal(where: str, *, her_reply: bool = False) -> None:
+    """The primary refused in this turn: one WARNING, and the turn's record will carry model_refusal. her_reply:
+    the refused pass was her own reply (the action engine), so the voice path keeps only the honest answer."""
     log.warning("model_refusal: the primary model refused (%s); answering on the local model", where)
     flags = TURN_FLAGS.get()
     if flags is not None:
         flags.add(REFUSAL_FLAG)
+        if her_reply:
+            flags.add(REPLY_REFUSED_FLAG)
+
+
+def reply_refused() -> bool:
+    """#340 r3: her own reply was refused in this turn (set by the action engine)."""
+    return REPLY_REFUSED_FLAG in (TURN_FLAGS.get() or ())
+
+
+def refusal_in_chain(exc: BaseException | None) -> bool:
+    """#340 r3: a ModelRefusal anywhere in EXC's cause/context chain (the real lifeboat client wraps its own
+    connection error several hops deep, so one hop is not enough)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ModelRefusal):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 class LocalFailoverModel(BaseChatModel):
@@ -799,8 +822,13 @@ class LocalFailoverModel(BaseChatModel):
             receipt = _LOCAL_TOOL_FALLBACK.get()
             if receipt is not None:
                 receipt.append(True)
-            msg = self.lifeboat.invoke(
-                lifeboat_prompt(messages, system=REFUSED_LIFEBOAT_SYSTEM if refusal else None), stop=stop)
+            try:
+                msg = self.lifeboat.invoke(
+                    lifeboat_prompt(messages, system=REFUSED_LIFEBOAT_SYSTEM if refusal else None), stop=stop)
+            except Exception as boat:
+                if refusal:     # #340 r3: the refusal stays the turn's reason, whatever the lifeboat's failure
+                    raise ModelRefusal("the model refused and the local lifeboat failed") from boat
+                raise
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
@@ -2081,7 +2109,12 @@ class LocalToolFailoverModel:
             lifeboat_fired(e)
             prompt = lifeboat_prompt(messages, hardening=LOCAL_ACTION_HARDENING,
                                      system=REFUSED_LIFEBOAT_SYSTEM if refusal else None)
-            return self.lifeboat.invoke(prompt, **kwargs)
+            try:
+                return self.lifeboat.invoke(prompt, **kwargs)
+            except Exception as boat:
+                if refusal:     # #340 r3
+                    raise ModelRefusal("the model refused and the local lifeboat failed") from boat
+                raise
 
 
 class ToolModelPair:
