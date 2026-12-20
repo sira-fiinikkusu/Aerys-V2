@@ -501,8 +501,74 @@ def test_voice_first_passes_the_listed_voice_whole_to_the_transcriber(monkeypatc
     assert [n for n, _ in hass.bus.fired] == ["aerys_speaker_detected"]
 
 
+def _named_source(result_cls, state, heard, text):
+    class Source:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for chunk in stream:
+                heard.append(chunk)
+            return result_cls(text, state.SUCCESS)
+    return Source()
+
+
 @pytest.mark.parametrize("recognize", ["another", "none", "timeout", "error"])
-def test_voice_first_never_transcribes_anyone_else_and_fails_closed(monkeypatch, recognize):
+@pytest.mark.parametrize("said, kept", [
+    ("turn the office lights off", False),                 # no name: dropped
+    ("Aerys, what's the weather like?", True),             # her real name: passed on for the gate to judge
+    ("hey aerys turn on the fan", True),
+    ("I talked to Harris about it", False),                # the loose catcher's 'Arris' must not count for guests
+    ("did Aerith say that?", False),                       # nor 'Aerith'
+])
+def test_voice_first_keeps_another_voice_only_when_it_says_her_name(monkeypatch, recognize, said, kept):
+    """Chris 12/20 (option B): anyone not listed is transcribed, but kept only if it calls her by her real name."""
+    async def slow(audio, metadata):
+        await asyncio.sleep(5)
+
+    async def boom(audio, metadata):
+        raise RuntimeError("recognizer down")
+
+    async def nothing(audio, metadata):
+        return None
+    fn = {"another": _says("someone_else"), "none": nothing, "timeout": slow, "error": boom}[recognize]
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    heard = []
+    hass = _hass(_named_source(SpeechResult, State, heard, said))
+    ent = _vf_entity(stt, hass)
+    ent._recognize = fn
+    result, run = _run_record(ent, _meta(Codec, Channels), [b"x" * 3200, b"y" * 3200])
+    assert heard, "another voice is transcribed (option B)"
+    assert result.result == State.SUCCESS
+    assert (result.text == said) is kept and (result.text == "") is (not kept)
+    assert run["text"] == (said if kept else "")             # a dropped sentence leaves nothing in the run record
+    assert bool(run.get("guest_named")) is kept
+
+
+def test_voice_first_drops_another_voice_when_its_transcription_fails(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+
+    class Broken:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            raise RuntimeError("whisper down")
+    ent = _vf_entity(stt, _hass(Broken()))
+    ent._recognize = _says("someone_else")
+    result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+    assert result.text == "" and result.result == State.SUCCESS
+
+
+def test_voice_first_never_logs_a_dropped_sentence(monkeypatch, caplog):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    secret = "this is a private conversation about the surprise party"
+    ent = _vf_entity(stt, _hass(_named_source(SpeechResult, State, [], secret)))
+    ent._recognize = _says("someone_else")
+    caplog.set_level("DEBUG")
+    asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+    assert "surprise" not in caplog.text and "private" not in caplog.text
+    assert "dropped" in caplog.text
+
+
+@pytest.mark.parametrize("recognize", ["another", "none", "timeout", "error"])
+def test_voice_first_never_passes_an_unnamed_other_voice_on(monkeypatch, recognize):
     async def slow(audio, metadata):
         await asyncio.sleep(5)
 
@@ -514,7 +580,7 @@ def test_voice_first_never_transcribes_anyone_else_and_fails_closed(monkeypatch,
     fn = {"another": _says("someone_else"), "none": nothing, "timeout": slow, "error": boom}[recognize]
     ent, hass, heard, meta, State = _vf(monkeypatch, fn)
     result = asyncio.run(ent.async_process_audio_stream(meta, _stream([b"x" * 3200, b"y" * 3200])))
-    assert heard == []                                             # the transcriber never heard a byte
+    # 12/20 option B: it IS transcribed now ("turn the office lights off", no name), and dropped.
     assert result.text == "" and result.result == State.SUCCESS    # HA: "no text recognized", not a failure
 
 
@@ -553,7 +619,7 @@ def test_voice_first_keeps_the_run_record_on_both_paths(monkeypatch):
     assert run["text"] == "turn the office lights off" and run["verdict"]["user_id"] == "owner" and run["done_at"]
     ent2, hass2, heard2, meta2, _ = _vf(monkeypatch, _says("someone_else"))
     result2, run2 = _run_record(ent2, meta2, [b"a" * 3200])
-    assert run2["text"] == "" and run2["verdict"]["user_id"] == "someone_else" and run2["done_at"] and heard2 == []
+    assert run2["text"] == "" and run2["verdict"]["user_id"] == "someone_else" and run2["done_at"]
 
 
 def test_voice_first_with_its_source_missing_is_no_text_not_an_error_light(monkeypatch):
@@ -574,4 +640,4 @@ def test_voice_first_takes_a_list_of_voices(monkeypatch):
         heard.clear()
         ent._recognize = _says(who)
         r = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 100])))
-        assert (r.text != "") is passes and (heard != []) is passes
+        assert (r.text != "") is passes          # 12/20: others are transcribed too, but no name = no text

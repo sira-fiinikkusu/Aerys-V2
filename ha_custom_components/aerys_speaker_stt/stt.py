@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import base64
 import contextvars
 import logging
@@ -34,6 +35,11 @@ EVENT_SPEAKER = "aerys_speaker_detected"
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     async_add_entities([AerysSpeakerSttEntity(hass, entry)])
 
+
+
+#: Chris 12/20: a voice he did not list reaches her only by calling her by name. Her REAL name only, as a whole word
+#: (the brain's name catcher is looser on purpose, for his own voice: "Aris"/"Arris" would catch a guest named Harris).
+GUEST_NAME = re.compile(r"(?<![A-Za-z])aerys(?![A-Za-z])", re.IGNORECASE)
 
 class AerysSpeakerSttEntity(SpeechToTextEntity):
     _attr_should_poll = False
@@ -178,9 +184,11 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
 
     async def _voice_first_turn(self, metadata: SpeechMetadata, stream: AsyncIterable[bytes], source, run: dict) -> SpeechResult:
         """#330 (12/18, the peer's order, Chris "i like your planned direction"): with no wake word, the room's every
-        sentence reaches this wrapper. Score the whole clip FIRST; only the named voice is passed on to be transcribed,
-        and anyone else's words are never turned into text. Fails closed: no audio, a recognizer that fails or runs
-        out of time, or any other voice means no transcript (Home Assistant then reports no text recognized)."""
+        sentence reaches this wrapper. Score the whole clip FIRST; a listed voice is passed on to be transcribed.
+        12/20 (Chris, option B): anyone else (another voice, or no verdict) is transcribed too, but the text is kept
+        only if it says her real name; otherwise it is dropped right here, before Home Assistant sees it, and only its
+        length is logged. The brain's gate then judges a named guest sentence like any other. No audio, or a failed
+        transcription of another voice, means no transcript (Home Assistant reports no text recognized)."""
         buffer = bytearray()
         async for chunk in stream:
             buffer.extend(chunk)
@@ -195,21 +203,41 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         if verdict:
             run["verdict"] = verdict
             self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
-        if not verdict or str(verdict.get("user_id") or "").strip().lower() not in self._voice_first:
-            _LOGGER.info("speaker: voice first: %s; not transcribed (%d bytes)",
-                         "another voice" if verdict else "no verdict", len(buffer))
+        listed = bool(verdict) and str(verdict.get("user_id") or "").strip().lower() in self._voice_first
+        if not buffer:
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
-        _LOGGER.info("speaker: voice first: a listed voice (%.2f); transcribing", verdict["confidence"])
 
         async def replay() -> AsyncIterable[bytes]:
             step = 3200                                       # 100 ms of 16 kHz PCM16 per chunk, as a satellite sends
             for i in range(0, len(buffer), step):
                 yield bytes(buffer[i:i + step])
 
-        result = await source.async_process_audio_stream(metadata, replay())
-        run["text"] = getattr(result, "text", None)
-        run["done_at"] = time.monotonic()
+        if listed:
+            _LOGGER.info("speaker: voice first: a listed voice (%.2f); transcribing", verdict["confidence"])
+            result = await source.async_process_audio_stream(metadata, replay())
+            run["text"] = getattr(result, "text", None)
+            run["done_at"] = time.monotonic()
+            return result
+        # Chris 12/20 10:26 (option B, "we discard it anyways"): anyone else's sentence is transcribed HERE and kept
+        # only if it calls her by her real name. Otherwise the text is dropped inside this wrapper, before Home
+        # Assistant (or its pipeline debug history) ever sees it, and nothing logs it: only its length.
+        try:
+            result = await source.async_process_audio_stream(metadata, replay())
+        except Exception:  # noqa: BLE001 -- a guest's turn fails closed
+            _LOGGER.warning("speaker: voice first: transcribing another voice failed; dropped")
+            run["text"], run["done_at"] = "", time.monotonic()
+            return SpeechResult("", SpeechResultState.SUCCESS)
+        text = getattr(result, "text", None) or ""
+        if not GUEST_NAME.search(text):
+            _LOGGER.info("speaker: voice first: %s, no name; transcribed and dropped (%d chars)",
+                         "another voice" if verdict else "no verdict", len(text))
+            run["text"], run["done_at"] = "", time.monotonic()
+            return SpeechResult("", SpeechResultState.SUCCESS)
+        _LOGGER.info("speaker: voice first: %s said her name; passed on for the gate to judge",
+                     "another voice" if verdict else "no verdict")
+        run["guest_named"] = True
+        run["text"], run["done_at"] = text, time.monotonic()
         return result
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
