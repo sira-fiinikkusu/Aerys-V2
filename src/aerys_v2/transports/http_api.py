@@ -917,8 +917,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             return AskReply(reply="", thread_id=thread_id)
         reply = ask_fn(body.text, identity, thread_id)
         if ambient and not str(reply or "").strip():
-            # #330: she stayed quiet. No follow-up window, no speaker, no mic, no memory: the moment passes.
-            log.info("voice: ambient on %s: she stayed quiet", body.device_id)
+            # #330: nothing to say (she stayed quiet, or the turn was a cancel or a silent command). No follow-up
+            # window, no speaker, no mic, no memory: the moment passes.
+            log.info("voice: ambient on %s: nothing said back", body.device_id)
             return AskReply(reply="", thread_id=thread_id, keep_listening=False)
         if is_voice:
             from aerys_v2.service import strip_emotion_tags as _plain

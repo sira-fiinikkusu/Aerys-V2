@@ -2286,7 +2286,8 @@ def _action_prompt_builder(
             # Voice-always-action banter branch: no ack was spoken (synchronous
             # single-reply turn) — style the reply for voice instead.
             ack_block = f"\n\n{VOICE_BANTER_OVERLAY}"
-            if identity.get("ambient") is True and not is_lens_surface(identity):
+            # Banter only (review 12/20): an action pass (specialist, even with an empty ack) has no quiet path.
+            if identity.get("ambient") is True and not specialist and not is_lens_surface(identity):
                 ack_block += f"\n\n{AMBIENT_QUIET_OVERLAY}"
         elif not is_voice_turn(identity, thread) and not is_lens_surface(identity):
             # The typed counterpart, same reason as the chat node: this mind shares

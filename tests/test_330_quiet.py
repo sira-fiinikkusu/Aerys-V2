@@ -9,7 +9,7 @@ import json
 
 from aerys_v2 import factory
 import aerys_v2.service as service
-from aerys_v2.ambient import AMBIENT_QUIET_MARKER, QUIET_MARKER, chose_quiet, without_quiet
+from aerys_v2.ambient import AMBIENT_QUIET_MARKER, QUIET_ACTED_REPLY, QUIET_MARKER, chose_quiet, without_quiet
 from aerys_v2.factory import AMBIENT_QUIET_OVERLAY, build_graph
 from aerys_v2.service import VOICE_STREAM_SINK, ask
 from test_330_ambient import Door
@@ -106,14 +106,79 @@ def test_a_wake_word_turn_never_goes_quiet(monkeypatch):
     assert AMBIENT_QUIET_MARKER not in (turns[-1].get("degraded") or [])
 
 
-def test_quiet_after_the_short_line_says_no_follow_up(monkeypatch):
+def test_quiet_after_the_short_line_says_no_follow_up_and_takes_the_words_back_out(monkeypatch):
     loop = ScriptedLoop([(QUIET_MARKER, None, None)], before=0.5)
-    out, said, followups, turns, msgs = turn(monkeypatch, loop, handoff_s=0.15, thread="voice:quiet-late")
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 0.15)
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    followups, turns = [], []
+    out = ask(graph, HEARD, identity={**CHRIS, "device_id": "dev-office", "voice": True, "ambient": True},
+              thread_id="voice:quiet-late", router=chat_router, action_graph=loop,
+              followup_router=lambda text, device: followups.append((text, device)), record_turn=turns.append)
     assert out in service.VOICE_HANDOFF_LINES
     assert wait_until(lambda: any(AMBIENT_QUIET_MARKER in (t.get("degraded") or []) for t in turns))
     assert followups == []
-    graph_turn = turns[-1]
-    assert HEARD not in json.dumps(graph_turn, default=str) and graph_turn["emitted_reply"] == out
+    assert HEARD not in json.dumps(turns[-1], default=str) and turns[-1]["emitted_reply"] == out
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:quiet-late"}}).values.get("messages", [])
+    assert all(HEARD not in str(m.content) for m in msgs), "the room's words come back out of her thread"
+
+
+def test_a_stray_marker_after_the_short_line_is_never_said(monkeypatch):
+    loop = ScriptedLoop([("Oh, that was for someone else. <<QUIET>>", None, None)], before=0.5)
+    out, said, followups, turns, msgs = turn(monkeypatch, loop, handoff_s=0.15, thread="voice:stray-late",
+                                             sink=False)
+    assert wait_until(lambda: followups)
+    assert "<<" not in followups[0][0] and "someone else" in followups[0][0]
+
+
+TOOL = [{"name": "remember", "args": {}, "id": "t1", "type": "tool_call"}]
+
+
+def test_quiet_after_a_tool_ran_says_nothing_but_keeps_what_she_did(monkeypatch):
+    loop = ScriptedLoop([("", TOOL, "kept"), (QUIET_MARKER, None, None)])
+    out, said, followups, turns, msgs = turn(monkeypatch, loop, thread="voice:acted")
+    assert out == "" and said == [] and followups == []
+    assert [m.content for m in msgs] == [HEARD, QUIET_ACTED_REPLY]
+    assert turns[-1].get("tool_calls") or "remember" in json.dumps(turns[-1], default=str)
+
+
+def test_quiet_on_the_retry_after_a_bounced_claim_is_still_quiet(monkeypatch):
+    from test_voice_stream import CLAIM
+    loop = ScriptedLoop([(CLAIM, None, None)], [("<<QUIET>> Sorry, not for me.", None, None)])
+    out, said, followups, turns, msgs = turn(monkeypatch, loop, thread="voice:bounce-quiet")
+    assert out == "" and said == [] and msgs == []
+
+
+def test_a_tag_alone_on_its_line_before_the_marker_is_never_sent(monkeypatch):
+    out, said, *_ , msgs = turn(monkeypatch, ScriptedLoop([("[softly]\n<<QUIET>>", None, None)]))
+    assert out == "" and said == [] and msgs == []
+
+
+def test_an_answer_after_a_tag_alone_on_its_line_is_still_said_whole(monkeypatch):
+    text = "[warmly]\nTwelve sounds right."
+    out, said, *_ = turn(monkeypatch, ScriptedLoop([(text, None, None)]))
+    assert "Twelve sounds right." in out and "".join(said).strip() == out.strip()
+
+
+def test_an_action_pass_never_gets_the_quiet_instruction_even_with_no_ack():
+    from langchain_core.messages import AIMessage, HumanMessage
+    from aerys_v2.factory import build_action_graph
+
+    class Model:
+        def __init__(self):
+            self.systems = []
+
+        def invoke(self, messages, **kw):
+            self.systems.append(str(messages[0].content))
+            return AIMessage(content="done")
+
+    for ack in ("", "On it."):
+        model = Model()
+        build_action_graph(model, "SOUL", tools=[]).invoke(
+            {"messages": [HumanMessage(content="lamp off")]},
+            {"configurable": {"thread_id": "t", "spoken_ack": ack, "specialist": True,
+                              "identity": {"user_id": "owner-1", "display_name": "Chris", "voice": True,
+                                           "ambient": True}}})
+        assert QUIET_HEAD not in model.systems[0]
 
 
 # ---- the door -------------------------------------------------------------------------------------------------------

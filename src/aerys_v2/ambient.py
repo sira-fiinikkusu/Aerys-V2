@@ -78,6 +78,11 @@ QUIET_MARKER = "<<QUIET>>"
 #: out of what is said, and the words around it are her answer.
 _QUIET_AT_START = re.compile(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)*<<\s*quiet\s*>>", re.I)
 _QUIET_ANYWHERE = re.compile(r"<<\s*quiet\s*>>", re.I)
+#: Inside the turn only (never from the model, never said): she answered with the quiet marker after a tool had run.
+#: What she did must not go unrecorded, so that turn lands in her thread and the record with QUIET_ACTED_REPLY as her
+#: reply, and nothing is spoken.
+QUIET_ACTED = "<<QUIET:ACTED>>"
+QUIET_ACTED_REPLY = "(I stayed quiet.)"
 #: The turn record's marker for a turn she chose to stay quiet on (no words in the row: nothing kept that isn't for her).
 AMBIENT_QUIET_MARKER = "ambient_quiet"
 
@@ -85,6 +90,14 @@ AMBIENT_QUIET_MARKER = "ambient_quiet"
 def chose_quiet(reply: str) -> bool:
     """She answered with the quiet marker: the words she heard were not for her."""
     return bool(_QUIET_AT_START.match(str(reply or "")))
+
+
+_TAGS_ONLY = re.compile(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)+$")
+
+
+def only_tags(text: str) -> bool:
+    """TEXT is emotion tags and nothing else so far (whatever follows may still be the quiet marker)."""
+    return bool(_TAGS_ONLY.match(str(text or "")))
 
 
 def without_quiet(text: str) -> str:

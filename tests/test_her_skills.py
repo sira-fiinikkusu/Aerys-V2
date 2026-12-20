@@ -469,7 +469,7 @@ def test_service_ai_writer_inventory():
         ('_action_turn', '_action_reply'): 1,  # includes replacement/escalation
         ('_complete_action', '_action_reply'): 1,  # voice background success/failure
         ('_voice_parallel_start', '_action_reply'): 3,  # banter success/failure; #147: the words she had streamed before a failure (no messages survive a raise, as for the honest failure line)
-        ('_finish_handed_off', '_action_reply'): 2,  # banter handed off past HA's wait (#214): late success/failure; #330 quiet after the short line (the short line itself)
+        ('_finish_handed_off', '_action_reply'): 1,  # banter handed off past HA's wait (#214): late success/failure
         ('finish', '_action_reply'): 1,  # D79 one-loop typed turn: the one exit, success and failure alike
         ('_judged_action_pass', 'AIMessage'): 1,  # D79 action path: a failed correction's evidence line, landed by _action_turn's _action_reply
     })

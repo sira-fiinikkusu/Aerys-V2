@@ -45,7 +45,8 @@ from langgraph.errors import GraphRecursionError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from aerys_v2.factory import LOCAL_FALLBACK_FIRED, track_local_tool_fallback
-from aerys_v2.ambient import AMBIENT_QUIET_MARKER, QUIET_MARKER, chose_quiet, without_quiet
+from aerys_v2.ambient import (AMBIENT_QUIET_MARKER, QUIET_ACTED, QUIET_ACTED_REPLY, QUIET_MARKER, chose_quiet,
+                              only_tags, without_quiet)
 from aerys_v2.history import window_messages
 from aerys_v2.services.location_guard import LOCATION_TURN
 from aerys_v2.services.presence import TRAVEL_ZONE
@@ -3707,7 +3708,9 @@ def _voice_parallel_start(
                     action_config,
                 )
                 result_messages = result["messages"]
-                final = _strip_handoff(_reply_text(result_messages[-1]))
+                final = _strip_handoff(_reply_text(result_messages[-1]))  # #330 belt: a stray quiet marker is never said
+                if ambient_turn:
+                    final = without_quiet(final).strip()
             except Exception as e:  # honest failure into history, never silence
                 log.warning("background action turn failed", exc_info=True)
                 final = _honest_reply_for_failure(e) or f"(The action didn't complete — {e})"
@@ -3885,7 +3888,9 @@ def _voice_parallel_start(
         spoken = SpokenStream(
             _say,
             # #330: on an ambient turn a reply that opens with the quiet marker is held like a claim, then dropped.
-            claims=(lambda t: claims_effect_done(t) or chose_quiet(t)) if ambient_turn else claims_effect_done,
+            # A line of emotion tags alone is held too (review 12/20): "[softly]" then "<<QUIET>>" on the next line.
+            claims=((lambda t: claims_effect_done(t) or chose_quiet(t) or only_tags(t)) if ambient_turn
+                    else claims_effect_done),
             clean=lambda s: without_quiet(s.replace(HANDOFF_MARKER, "")),
             quiet=_music_writes_only, spoke_then_tool=_spoke_then_tool,
         )
@@ -3904,11 +3909,8 @@ def _voice_parallel_start(
         result = _run(_action_history_seed(graph, real_configurable, text))
         result_messages = result["messages"]
         reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
-        if ambient_turn and chose_quiet(reply) and not extract_tool_calls(result_messages):
-            # #330: she judged the words were not for her. Nothing she held is spoken; the caller keeps nothing.
-            if spoken is not None:
-                spoken.drop_held()
-            return result_messages, QUIET_MARKER, [], bool(LOCAL_FALLBACK_FIRED.get())
+        if (quiet := _quiet_verdict(result_messages, reply)) is not None:
+            return result_messages, quiet, [], bool(LOCAL_FALLBACK_FIRED.get())
         # Effectful-claim postcondition (the 2026-07-25 22:08 fabrication class,
         # narrowed per cross-review): a ZERO-tool reply claiming an externally
         # effectful act gets one bounce with the same correction the action gate
@@ -3929,9 +3931,23 @@ def _voice_parallel_start(
                     "tools — emitting with the %s marker", NO_TOOL_ACTION_MARKER,
                 )
                 work_degraded = [NO_TOOL_ACTION_MARKER]
+            if (quiet := _quiet_verdict(result_messages, reply)) is not None:    # review: the retry may go quiet too
+                return result_messages, quiet, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
+        if ambient_turn:
+            reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
         if spoken is not None:
             reply = spoken.finish(reply)    # #147: what was said is the reply; nothing said = the reply, whole
         return result_messages, reply, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
+
+    def _quiet_verdict(result_messages: list, reply: str) -> str | None:
+        """#330: decided ONCE, here. QUIET_MARKER: she judged the words were not for her (nothing is said or kept).
+        QUIET_ACTED: she said nothing but a tool ran, so what she did lands in her thread and the record (review
+        12/20: an effect must never go unrecorded). None: an ordinary reply. Either way nothing held is spoken."""
+        if not (ambient_turn and chose_quiet(reply)):
+            return None
+        if spoken is not None:
+            spoken.drop_held()
+        return QUIET_ACTED if extract_tool_calls(result_messages) else QUIET_MARKER
 
     def _banter_worker() -> None:
         try:
@@ -3948,31 +3964,41 @@ def _voice_parallel_start(
 
     def _finish_handed_off(out, fallback: bool) -> None:
         failed = isinstance(out, Exception)
+        acted = False
         if failed:
             log.warning("voice banter turn failed after the handoff", exc_info=out)
             final = _honest_reply_for_failure(out) or "Sorry, I couldn't finish looking that up."
             result_messages, work_degraded = [], ["action_failed"]
         else:
             result_messages, final, work_degraded, _ = out
-            if ambient_turn and chose_quiet(final):
-                # #330: past the short line, she chose quiet. No follow-up is said. His words already landed with
-                # her short line as the answer they got; the audit row keeps no words.
+            if ambient_turn and final == QUIET_MARKER:
+                # #330: past the short line, she chose quiet. No follow-up is said, and the room's words that
+                # landed at the hand-off come back out of her thread (review 12/20); the row keeps no words.
                 log.info("voice banter turn (ambient): she chose to stay quiet after the short line")
                 _face(face_push, "idle")
                 _note_outcome(str(real_configurable.get("thread_id", "")), "dropped as background speech")
-                _locked_update_state(
-                    graph, {"configurable": real_configurable},
-                    {"messages": [_action_reply(interim, config)]}, as_node="chat",
-                )
+                if human_id:
+                    from langchain_core.messages import RemoveMessage
+
+                    _locked_update_state(
+                        graph, {"configurable": real_configurable},
+                        {"messages": [RemoveMessage(id=human_id)]}, as_node="chat",
+                    )
                 _fire_turn_record(
                     record_turn, config, "", int((time.monotonic() - started) * 1000),
-                    reflex=reflex, classifier_intent="unaddressed", raw_reply="", emitted_reply=interim,
+                    reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply=interim,
                     extra_degraded=[AMBIENT_QUIET_MARKER, VOICE_HANDOFF_MARKER],
                 )
                 return
-            final = _quiet_music_reply(final, result_messages)
-        _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
-        followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
+            acted = ambient_turn and final == QUIET_ACTED
+            final = QUIET_ACTED_REPLY if acted else _quiet_music_reply(final, result_messages)
+        if acted:
+            # #330: she acted, then stayed quiet: no follow-up is said; the thread and the record keep what she did.
+            _face(face_push, "idle")
+            followup = FOLLOWUP_SENT
+        else:
+            _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
+            followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
         # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
         heard = f"{box['spoken']} {final}" if box.get("spoken") else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread
@@ -4087,7 +4113,7 @@ def _voice_parallel_start(
         _face(face_push, "speaking", honest)
         return honest
 
-    if ambient_turn and chose_quiet(reply):
+    if ambient_turn and reply == QUIET_MARKER:
         # #330, the last layer (Chris 12/20): she judged the room's words were not for her. Nothing is spoken and
         # nothing lands in her thread (the action graph has no checkpointer, so not writing is all it takes). The
         # receipt row still lands, without the words: nothing kept that isn't for her (ambient.py).
@@ -4096,12 +4122,17 @@ def _voice_parallel_start(
         _face(face_push, "idle")
         _fire_turn_record(
             record_turn, config, "", int((time.monotonic() - started) * 1000),
-            reflex=reflex, classifier_intent="unaddressed", raw_reply="", emitted_reply="",
+            # reflex={}: the live reflex record carries the router's ack, which can echo the words (review 12/20).
+            reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply="",
             extra_degraded=[AMBIENT_QUIET_MARKER, *gate_degraded],
         )
         return ""
-    if ambient_turn:
-        reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
+    acted_quietly = ambient_turn and reply == QUIET_ACTED
+    if acted_quietly:
+        # #330: she went quiet after a tool ran. Nothing is said, but what she did lands in her thread and the record.
+        log.info("voice route decision | thread=%s she acted, then stayed quiet (ambient)",
+                 real_configurable.get("thread_id"))
+        reply = QUIET_ACTED_REPLY
     reply = _quiet_music_reply(reply, result_messages)
 
     # The action graph has no checkpointer — the turn lands on the REAL thread
@@ -4151,7 +4182,7 @@ def _voice_parallel_start(
     # display is capped at 500 bytes by upstream firmware — push the FULL
     # text through the uncapped display door (closure delays so it lands
     # after the capped write and wins the ink; non-display devices no-op).
-    if display_push is not None:
+    if display_push is not None and not acted_quietly:
         try:
             display_push(
                 reply, real_configurable.get("identity", {}).get("device_id")
@@ -4159,6 +4190,9 @@ def _voice_parallel_start(
         except Exception:
             log.warning("display push failed (spoken reply unaffected)",
                         exc_info=True)
+    if acted_quietly:
+        _face(face_push, "idle")
+        return ""                   # #330: nothing is said; the thread and the record above keep what she did
     # The pipeline TTS speaks this return value; the pusher's estimate settles
     # her back to the reply's mood-idle when the words run out.
     _face(face_push, "speaking", reply)
