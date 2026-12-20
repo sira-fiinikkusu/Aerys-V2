@@ -19,9 +19,9 @@
     "step": {
       "init": {
         "title": "Voice first (no wake word)",
-        "description": "Name one enrolled voice to transcribe only that voice's clips; every other clip is dropped before transcription. Leave empty to transcribe everything.",
+        "description": "Name the enrolled voices (comma-separated) whose clips may be transcribed; every other clip is dropped before transcription. Leave empty to transcribe everything.",
         "data": {
-          "voice_first_speaker": "Only transcribe this enrolled voice"
+          "voice_first_speaker": "Only transcribe these enrolled voices (comma-separated)"
         }
       }
     },

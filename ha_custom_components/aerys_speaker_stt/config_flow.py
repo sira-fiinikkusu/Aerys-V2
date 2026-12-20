@@ -43,7 +43,7 @@ class AerysSpeakerSttOptionsFlow(OptionsFlow):
         if user_input is not None:
             name = str(user_input.get(CONF_VOICE_FIRST) or "").strip()
             # "unknown" is what the recognizer says for a voice it can't place: listing it would pass the TV.
-            if name.lower() == "unknown":
+            if "unknown" in {v.strip().lower() for v in name.split(",")}:
                 errors[CONF_VOICE_FIRST] = "not_a_voice"
             else:
                 return self.async_create_entry(data={CONF_VOICE_FIRST: name})

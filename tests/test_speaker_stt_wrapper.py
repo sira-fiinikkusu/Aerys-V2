@@ -563,3 +563,15 @@ def test_voice_first_with_its_source_missing_is_no_text_not_an_error_light(monke
     ent = _vf_entity(stt, hass)
     result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a"])))
     assert result.text == "" and result.result == State.SUCCESS
+
+
+def test_voice_first_takes_a_list_of_voices(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    heard = []
+    hass = _hass(_counting_source(SpeechResult, State, heard))
+    ent = _vf_entity(stt, hass, voice="owner, second")
+    for who, passes in (("Second", True), ("owner", True), ("someone_else", False)):
+        heard.clear()
+        ent._recognize = _says(who)
+        r = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 100])))
+        assert (r.text != "") is passes and (heard != []) is passes

@@ -45,7 +45,9 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         self._url: str = entry.data[CONF_RECOGNIZER_URL].rstrip("/")
         self._timeout: float = float(entry.data.get(CONF_TIMEOUT, DEFAULT_TIMEOUT))
         options = getattr(entry, "options", None) or {}
-        self._voice_first: str = str(options.get(CONF_VOICE_FIRST) or "").strip().lower()
+        # one enrolled voice, or several separated by commas (12/19: the household voices he approved for this room)
+        self._voice_first: frozenset[str] = frozenset(
+            v.strip().lower() for v in str(options.get(CONF_VOICE_FIRST) or "").split(",") if v.strip())
         self._attr_unique_id = entry.entry_id
         self._attr_name = f"Aerys speaker ({self._source_id.split('.', 1)[-1]})"
 
@@ -193,12 +195,12 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         if verdict:
             run["verdict"] = verdict
             self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
-        if not verdict or str(verdict.get("user_id") or "").strip().lower() != self._voice_first:
+        if not verdict or str(verdict.get("user_id") or "").strip().lower() not in self._voice_first:
             _LOGGER.info("speaker: voice first: %s; not transcribed (%d bytes)",
                          "another voice" if verdict else "no verdict", len(buffer))
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
-        _LOGGER.info("speaker: voice first: the listed voice (%.2f); transcribing", verdict["confidence"])
+        _LOGGER.info("speaker: voice first: a listed voice (%.2f); transcribing", verdict["confidence"])
 
         async def replay() -> AsyncIterable[bytes]:
             step = 3200                                       # 100 ms of 16 kHz PCM16 per chunk, as a satellite sends
