@@ -218,9 +218,12 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     last_human = None
     images: dict[int, list[dict]] = {}
     turn = ""
-    current = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
-    sectioned = current is not None and isinstance(current.content, list) and any(
-        is_turn_block(b) for b in current.content)
+    turn_at = None
+    # His message carries the section (history.prompt_with_context): usually the last human, but on the
+    # honesty bounce a correction follows it, and the section stays before HIS words.
+    current = next((m for m in reversed(messages) if isinstance(m, HumanMessage) and isinstance(m.content, list)
+                    and any(is_turn_block(b) for b in m.content)), None)
+    sectioned = current is not None
     clean = (lambda text: _defang(_neutralize(text))) if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
@@ -229,6 +232,7 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
             last_human = len(lines)
             content = m.content
             if sectioned and m is current:
+                turn_at = len(lines)
                 turn = _turn_section([b for b in content if is_turn_block(b)], clean)
                 content = [b for b in content if not is_turn_block(b)]
             if isinstance(content, list):
@@ -282,6 +286,8 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
         tail += "\n" + _RESULTS_FINAL_LINE
     if force_tool:
         tail += "\n" + _FORCE_TOOL_LINE
+    if turn_at is not None:
+        last_human = turn_at   # the section (and the history mark) go before HIS line
     return head, lines, tail + "\nAerys:", last_human, images, turn
 
 
@@ -326,6 +332,14 @@ def _prompt_blocks(messages: list[BaseMessage], *, force_tool: bool = False, ext
     mark = offset + last_human - 1 if last_human is not None else len(blocks) - 1
     if 0 <= mark < len(blocks):
         blocks[mark]["cache_control"] = dict(_CACHE_MARK)
+    if turn and head and mark != 0:
+        # A second mark at the end of the head (persona, overlays, and the byte-stable portable and family
+        # blocks): a voice command's 12-message seed slides every turn, so the history mark alone never
+        # matches the next turn and the whole head would be rewritten. With the CLI's own marks (one on its
+        # system prompt, one on the last block) this is four, the API's limit; a refusal drops this one
+        # first, for the life of the process (_query_blocks). Only with a turn section: trailing off keeps
+        # its single mark.
+        blocks[0]["cache_control"] = dict(_CACHE_MARK)
     # Her images ride right after the line they came with (the current turn's, after
     # the mark, so they never enter the cached prefix).
     for index in sorted(images, reverse=True):
@@ -338,6 +352,34 @@ def _prompt_blocks(messages: list[BaseMessage], *, force_tool: bool = False, ext
 def _without_marks(blocks: list[dict]) -> list[dict]:
     """The same blocks without our cache breakpoint: the text is unchanged."""
     return [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
+
+
+#: Set the first time the API refuses a request carrying our head mark: from then on this process sends
+#: only the history mark, so an over-the-limit count costs one refused call, not one per turn.
+_HEAD_MARK_REFUSED = threading.Event()
+
+
+def _without_head_mark(blocks: list[dict]) -> list[dict]:
+    """The blocks without the head mark when it is one of two of ours (else unchanged, same object)."""
+    if len([b for b in blocks if "cache_control" in b]) < 2 or "cache_control" not in blocks[0]:
+        return blocks
+    return [{k: v for k, v in blocks[0].items() if k != "cache_control"}, *blocks[1:]]
+
+
+def _mark_ladder(blocks: list[dict]) -> list[list[dict]]:
+    """What to send, in order, if the API refuses a cache_control: ours as built, then without the head
+    mark, then unmarked. With one mark (trailing off) that is exactly the old two steps."""
+    lean = _without_head_mark(blocks)
+    steps = ([] if lean is not blocks and _HEAD_MARK_REFUSED.is_set() else [blocks])
+    if lean is not blocks:
+        steps.append(lean)
+    steps.append(_without_marks(blocks))
+    return steps
+
+
+def _refused(step: list[dict]) -> None:
+    if _without_head_mark(step) is not step:
+        _HEAD_MARK_REFUSED.set()
 
 
 def _prompt_text(prompt) -> str:
@@ -777,7 +819,9 @@ class ClaudeOAuthChatModel(BaseChatModel):
         blocks = _prompt_blocks(messages)
         out = None
         said = False
-        for last, attempt in ((False, blocks), (True, _without_marks(blocks))):
+        ladder = _mark_ladder(blocks)
+        for step, attempt in enumerate(ladder):
+            last = step == len(ladder) - 1
             try:
                 turn = self._query_stream(attempt)
                 try:
@@ -797,6 +841,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
             except CacheMarkRefused:
                 if said or last:
                     raise
+                _refused(attempt)
                 log.warning("oauth: the API refused our cache breakpoint; asking again without it")
         _text_done, tool_calls, meta = out if out is not None else ("", [], {})
         tool_calls, _dropped = _valid_tool_calls(tool_calls)
@@ -817,11 +862,14 @@ class ClaudeOAuthChatModel(BaseChatModel):
         """Ask with our cache breakpoint. If the API refuses a cache_control (a CLI that
         adds breakpoints of its own could push a request past the API's four), ask once
         more without ours: the same text, just uncached (Gemini review, 2026-09-28)."""
-        try:
-            return self._query(blocks)
-        except CacheMarkRefused:
-            log.warning("oauth: the API refused our cache breakpoint; asking again without it")
-            return self._query(_without_marks(blocks))
+        ladder = _mark_ladder(blocks)
+        for attempt in ladder[:-1]:
+            try:
+                return self._query(attempt)
+            except CacheMarkRefused:
+                _refused(attempt)
+                log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+        return self._query(ladder[-1])
 
     def _query(self, prompt):
         if self._warm is None:

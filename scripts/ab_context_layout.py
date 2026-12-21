@@ -214,6 +214,35 @@ def build(spans_path: Path, soul_path: Path, out: Path, n: int, person: str) -> 
 
 
 # ---- the two layouts ----------------------------------------------------------------------------
+# Where the captured context's blocks start (factory: caller, knowledge, clock, presence, intro, voice_room,
+# room, portable, jobs, family, shared). Used to re-split a capture the way the trailing layout splits it.
+PORTABLE_START = "\n\n[Recently between "
+FAMILY_START = "\n\n[Family-visible notes"
+INTRO_START = "\n\n[Your introduction is on"
+SHARED_START = "\n\nThis message arrived via a HOUSEHOLD surface"
+AFTER_INTRO = ("\n\n[Recently in this room", "\n\n[Recent activity in this channel", PORTABLE_START,
+               FAMILY_START, SHARED_START)
+
+
+def _span(text: str, start: str, ends: tuple) -> tuple[str, str]:
+    """(the block that opens with START, text without it); the block runs to the first of ENDS after it."""
+    i = text.find(start)
+    if i < 0:
+        return "", text
+    j = min([k for k in (text.find(e, i + len(start)) for e in ends) if k >= 0] or [len(text)])
+    return text[i:j], text[:i] + text[j:]
+
+
+def split_dynamic(dynamic: str) -> tuple[str, str, str]:
+    """A captured context as the trailing layout places it: (head: the byte-stable portable and family
+    blocks, background: the rest, instructions: intro and shared-surface note)."""
+    shared, rest = _span(dynamic, SHARED_START, ())
+    intro, rest = _span(rest, INTRO_START, AFTER_INTRO)
+    portable, rest = _span(rest, PORTABLE_START, (FAMILY_START, SHARED_START))   # jobs, if any, rides along
+    family, rest = _span(rest, FAMILY_START, (SHARED_START,))
+    return portable + family, rest, intro + shared
+
+
 def layouts(case: dict) -> tuple[list, list]:
     """(A, B): A is the live layout (every block in the head), B the trailing section."""
     from aerys_v2.history import prompt_with_context
@@ -222,9 +251,10 @@ def layouts(case: dict) -> tuple[list, list]:
     skills = [{"type": "text", "text": s} for s in case["skills"]]
     a = [SystemMessage(content=[{"type": "text", "text": case["static"] + "\n" + case["dynamic"]}, *skills]),
          *messages]
-    static, instructions = _trailing(case["static"])
-    b = prompt_with_context(static, messages, case["dynamic"], instructions=instructions)
-    b[0] = SystemMessage(content=[{"type": "text", "text": static}, *skills])
+    static, ack = _trailing(case["static"])
+    stable, background, instructions = split_dynamic(case["dynamic"])
+    b = prompt_with_context(static + stable, messages, background, instructions=ack + instructions)
+    b[0] = SystemMessage(content=[{"type": "text", "text": static + stable}, *skills])
     return a, b
 
 
@@ -247,7 +277,7 @@ def _redacted(text: str) -> list[str]:
     old head's context, and what anyone said (a speaker's continuation lines folded into one <words>)."""
     from aerys_v2.history import BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_INSTRUCTIONS_OPEN
 
-    placeholder = "<context: clock, memories, presence, room, portable, family>"
+    placeholder = "<context: caller, memories, clock, presence, voice_room, room, jobs>"
     text = re.sub(re.escape(BACKGROUND_OPEN) + r"\n.*?\n" + re.escape(BACKGROUND_CLOSE),
                   f"{BACKGROUND_OPEN}\n{placeholder}\n{BACKGROUND_CLOSE}", text, flags=re.S)
     cut = text.find(CALLER)

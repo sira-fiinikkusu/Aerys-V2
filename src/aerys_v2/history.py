@@ -1,5 +1,7 @@
 """Model-only history views; the checkpointer keeps the literal record."""
 
+from collections.abc import Callable
+
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
 
@@ -72,7 +74,8 @@ def without_turn_keys(messages: list[BaseMessage]) -> list[BaseMessage]:
 
 
 def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
-                        instructions: str = "") -> list[BaseMessage]:
+                        instructions: str = "",
+                        anchor: Callable[[BaseMessage], bool] | None = None) -> list[BaseMessage]:
     """Attach live context to a COPY so privacy retagging still sees the original.
 
     The minute clock ahead of history caused cache writes every turn (2026-09-19).
@@ -81,9 +84,15 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
     The copy's content is [background, (this turn's instructions), *his blocks]: his words stay last.
     The oauth renderer lifts the first two out of his "User:" line into their own section between the
     history and his line; the API path sends them as separate content blocks of the same turn.
+
+    anchor: which human message is HIS (default: the last). The honesty bounce appends a system
+    correction as a human message after her first answer; the background must sit before his words,
+    not between them and the correction.
     """
     prompt = list(messages)
-    for i in range(len(prompt) - 1, -1, -1):
+    humans = [i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)]
+    chosen = [i for i in humans if anchor is None or anchor(prompt[i])] or humans
+    for i in chosen[-1:]:
         current = prompt[i]
         if isinstance(current, HumanMessage):
             blocks = ([{"type": "text", "text": current.content}]

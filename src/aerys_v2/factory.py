@@ -637,6 +637,28 @@ def track_local_tool_fallback():
             LOCAL_FALLBACK_FIRED.set(True)
 
 
+_LOCAL_CHAT = None
+
+
+def _local_chat_class():
+    """ChatOpenAI that takes the trailing context's block key off before the request (history.TURN_BLOCK_KEY):
+    an OpenAI-style client passes unknown block keys through to the server. The text is unchanged, and a
+    prompt without the key (PROMPT_CONTEXT_TRAILING off) is sent exactly as before."""
+    global _LOCAL_CHAT
+    if _LOCAL_CHAT is None:
+        from langchain_openai import ChatOpenAI
+
+        from aerys_v2.history import without_turn_keys
+
+        class LocalChatOpenAI(ChatOpenAI):
+            def _get_request_payload(self, input_, *, stop=None, **kwargs):
+                messages = without_turn_keys(self._convert_input(input_).to_messages())
+                return super()._get_request_payload(messages, stop=stop, **kwargs)
+
+        _LOCAL_CHAT = LocalChatOpenAI
+    return _LOCAL_CHAT
+
+
 def local_model_for(settings: Settings, *, base_url: str | None = None) -> BaseChatModel:
     """The local OpenAI-compatible door (Ollama/llama.cpp serving e.g. Hermes-3).
 
@@ -644,9 +666,7 @@ def local_model_for(settings: Settings, *, base_url: str | None = None) -> BaseC
     the soul file and the owner, not a vendor. The placeholder api key satisfies
     clients that insist on one; Ollama ignores it.
     """
-    from langchain_openai import ChatOpenAI
-
-    return ChatOpenAI(
+    return _local_chat_class()(
         model=settings.local_model_name,
         base_url=base_url or settings.local_model_base_url,
         api_key="local",
@@ -2315,6 +2335,13 @@ def _home_progress_fn_for(settings):
     return home_progress_fn_for(settings)
 
 
+def _his_message(message) -> bool:
+    """Not the honesty gate's correction (action_loop._honesty_middleware appends it as a human message)."""
+    from aerys_v2.turns import ACTION_NO_TOOL_CORRECTION
+
+    return message.content != ACTION_NO_TOOL_CORRECTION
+
+
 def _action_prompt_builder(
     soul: str,
     *,
@@ -2501,12 +2528,16 @@ def _action_prompt_builder(
 
         if context_trailing:
             # His images are inlined BEFORE the turn's background joins his message, so a link or a photo
-            # marker in the background is never taken for his. The spoken-ack overlay is this turn's
-            # instructions, not background: it rides labelled as system words.
+            # marker in the background is never taken for his. The spoken-ack overlay, the introduction and
+            # the shared-surface note tell her how to act this turn: they ride labelled as system words, not
+            # as background. The portable and family blocks are byte-stable from turn to turn (measured 12/20:
+            # same bytes in every consecutive voice pair, ~17K and ~1.7K tokens): they stay in the head, where
+            # the old layout had them, so the cache keeps them.
             prompt = prompt_with_context(
-                f"{persona}\n\n{turn_overlay}{static_ack}", inline(messages),
-                f"{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}",
-                instructions=dynamic_ack,
+                f"{persona}\n\n{turn_overlay}{static_ack}{portable}{family}", inline(messages),
+                f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{jobs}",
+                instructions=f"{dynamic_ack}{intro}{shared}",
+                anchor=_his_message,
             )
         else:
             # The pre-2026-09-19 layout, byte for byte: every block in the
@@ -4586,8 +4617,8 @@ def build_graph(
         if context_trailing:
             # Images first, then the background joins his message (see the action prompt).
             prompt = prompt_with_context(
-                f"{soul}\n\n{guest_overlay}{capability}{voice_style}", inline_current_images(messages),
-                f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}",
+                f"{soul}\n\n{guest_overlay}{capability}{voice_style}{portable}{family}", inline_current_images(messages),
+                f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}",
             )
         else:
             # The pre-2026-09-19 layout, byte for byte (see Settings.prompt_context_trailing).

@@ -46,15 +46,48 @@ def test_background_is_its_own_section_and_his_words_come_last():
     assert _thread()[-1].content == "I set up the new thing"
 
 
-def test_the_cache_mark_stays_on_the_last_history_block():
+def _history_mark(blocks):
+    return max(i for i, b in enumerate(blocks) if "cache_control" in b)
+
+
+def test_the_cache_marks_sit_on_the_head_and_the_last_history_block():
     prompt = prompt_with_context("SOUL", _thread(), "CLOCK 10:01")
     blocks = _prompt_blocks(prompt)
     assert _prompt_text(blocks) == _flatten(prompt)
     marked = [i for i, b in enumerate(blocks) if "cache_control" in b]
-    assert len(marked) == 1
-    assert blocks[marked[0]]["text"] == "\nAerys: hey"
-    assert blocks[marked[0] + 1]["text"].startswith("\n" + BACKGROUND_OPEN)
-    assert blocks[marked[0] + 2]["text"] == "\nUser: I set up the new thing"
+    assert marked == [0, marked[-1]] and len(marked) == 2, "head, then the last history block: no more"
+    assert blocks[marked[1]]["text"] == "\nAerys: hey"
+    assert blocks[marked[1] + 1]["text"].startswith("\n" + BACKGROUND_OPEN)
+    assert blocks[marked[1] + 2]["text"] == "\nUser: I set up the new thing"
+
+
+def test_a_sliding_seed_still_reads_the_head():
+    """A voice command's 12-message seed loses its first message every turn: only the head mark matches."""
+    now = _prompt_blocks(prompt_with_context("SOUL", _thread(), "CLOCK 10:01"))
+    slid = [AIMessage(content="hey"), HumanMessage(content="I set up the new thing"), AIMessage(content="nice"),
+            HumanMessage(content="what next?")]
+    after = _prompt_blocks(prompt_with_context("SOUL", slid, "CLOCK 10:04"))
+    assert "cache_control" in now[0] and after[0] == now[0]
+
+
+def test_a_refused_head_mark_is_dropped_first_and_remembered(monkeypatch):
+    from aerys_v2 import oauth_model as om
+
+    monkeypatch.setattr(om, "_HEAD_MARK_REFUSED", __import__("threading").Event())
+    sent = []
+
+    def query(self, blocks):
+        sent.append(sum("cache_control" in b for b in blocks))
+        if sent[-1] > 1:
+            raise om.CacheMarkRefused("400 cache_control")
+        return "ok"
+
+    monkeypatch.setattr(om.ClaudeOAuthChatModel, "_query", query)
+    model = om.ClaudeOAuthChatModel()
+    prompt = prompt_with_context("SOUL", _thread(), "CLOCK")
+    model.invoke(prompt)
+    model.invoke(prompt)
+    assert sent == [2, 1, 1], "one refused call, then the history mark alone for the life of the process"
 
 
 def test_next_turn_reads_head_and_history_from_the_cache():
@@ -62,7 +95,7 @@ def test_next_turn_reads_head_and_history_from_the_cache():
     of the next turn's prompt, though the clock and the background changed."""
     thread = _thread()
     now = _prompt_blocks(prompt_with_context("SOUL", thread, "CLOCK 10:01\nroom: A"))
-    cut = next(i for i, b in enumerate(now) if "cache_control" in b)
+    cut = _history_mark(now)
     thread += [AIMessage(content="nice"), HumanMessage(content="what next?")]
     after = _prompt_blocks(prompt_with_context("SOUL", thread, "CLOCK 10:04\nroom: B"))
     assert [b["text"] for b in after[:cut + 1]] == [b["text"] for b in now[:cut + 1]]
@@ -97,7 +130,7 @@ def test_tool_loop_keeps_the_section_before_his_line():
     second = _prompt_blocks(prompt_with_context("SOUL", thread, "CLOCK"), force_tool=True)
     text = _prompt_text(second)
     assert text.index(BACKGROUND_CLOSE) < text.index("User: office light on") < text.index("<called tool home_control")
-    cut = next(i for i, b in enumerate(first) if "cache_control" in b)
+    cut = _history_mark(first)
     assert [b["text"] for b in second[:cut + 1]] == [b["text"] for b in first[:cut + 1]]
     assert text.endswith("[System instructions] You MUST call one of the provided tools before answering.\nAerys:")
 
@@ -197,3 +230,84 @@ def test_links_in_the_background_are_not_taken_as_his_images(monkeypatch):
     content = model.prompts[0][-1].content
     assert link in content[0]["text"] and all(b["type"] == "text" for b in content)
     assert content[-1] == {"type": "text", "text": "hello"}
+
+
+def test_local_model_door_gets_the_text_without_our_block_key():
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import local_model_for
+
+    model = local_model_for(Settings(_env_file=None, anthropic_api_key="sk-test", model_backend="local"))
+    prompt = prompt_with_context("SOUL", _thread(), "CLOCK")
+    payload = model._get_request_payload(prompt)
+    last = payload["messages"][-1]["content"]
+    assert all(TURN_BLOCK_KEY not in b for b in last)
+    assert [b["text"] for b in last] == [b["text"] for b in prompt[-1].content]
+    plain = [SystemMessage(content="SOUL"), HumanMessage(content="hi")]
+    from langchain_openai import ChatOpenAI
+
+    base = ChatOpenAI(model=model.model_name, base_url=model.openai_api_base, api_key="local", max_tokens=4096)
+    assert model._get_request_payload(plain)["messages"] == base._get_request_payload(plain)["messages"]
+
+
+def _voice_action(monkeypatch, *, configurable=None, tools=(), replies=None, **kwargs):
+    from aerys_v2.factory import build_action_graph
+
+    monkeypatch.setattr("aerys_v2.factory._where_when_line", lambda *_: "\nCLOCK_SENTINEL")
+    model = Recorder(replies)
+    graph = build_action_graph(model, "SOUL_SENTINEL", list(tools), overlay="OVERLAY_SENTINEL",
+                               context_fn=lambda *_: "KNOWLEDGE_SENTINEL", context_trailing=True, **kwargs)
+    conf = {"thread_id": "t", "identity": {"privacy_context": "private", "voice": True,
+                                           "user_id": "6e6bcbed-0000-4000-8000-000000000001",
+                                           "display_name": "Owner", "device_id": "sticky1"},
+            **(configurable or {})}
+    graph.invoke({"messages": [HumanMessage(content="earlier", id="e1"), AIMessage(content="sure", id="e2"),
+                               HumanMessage(content="I set up the new thing", id="h1")]},
+                 {"configurable": conf})
+    return model
+
+
+def test_portable_and_family_stay_in_the_head_where_the_old_layout_had_them(monkeypatch):
+    from aerys_v2.services.portable_context import HEADING
+
+    model = _voice_action(monkeypatch, portable_context_fn=lambda person: "[stick] PORTABLE_SENTINEL",
+                          family_notes_fn=lambda *_: "\n\n[Family-visible notes]\nFAMILY_SENTINEL")
+    system = model.prompts[0][0].content
+    assert HEADING in system and "PORTABLE_SENTINEL" in system and "FAMILY_SENTINEL" in system
+    text = _flatten(model.prompts[0])
+    assert text.index("FAMILY_SENTINEL") < text.index("User: earlier") < text.index(BACKGROUND_OPEN)
+    background = text[text.index(BACKGROUND_OPEN):text.index(BACKGROUND_CLOSE)]
+    assert "KNOWLEDGE_SENTINEL" in background and "CLOCK_SENTINEL" in background
+    assert "PORTABLE_SENTINEL" not in background and "FAMILY_SENTINEL" not in background
+
+
+def test_intro_and_shared_surface_note_ride_as_this_turns_instructions(monkeypatch):
+    monkeypatch.setattr("aerys_v2.intro.intro_block", lambda *a, **k: "\n\n[INTRO_SENTINEL] introduce yourself")
+    model = _voice_action(monkeypatch, shared_surface_ids={"sticky1": "Kitchen"},
+                          configurable={"spoken_ack": "One second"})
+    text = _flatten(model.prompts[0])
+    tail = text[text.index(BACKGROUND_CLOSE):]
+    assert tail.startswith(f"{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\nThis command arrived by voice")
+    assert tail.index("'One second'") < tail.index("[INTRO_SENTINEL]") < tail.index("HOUSEHOLD surface") \
+        < tail.index("User: I set up the new thing")
+    assert tail.endswith("User: I set up the new thing\nAerys:")
+    background = text[text.index(BACKGROUND_OPEN):text.index(BACKGROUND_CLOSE)]
+    assert "INTRO_SENTINEL" not in background and "HOUSEHOLD" not in background
+
+
+def test_honesty_bounce_keeps_the_background_before_his_words(monkeypatch):
+    from langchain_core.tools import tool
+
+    from aerys_v2.turns import ACTION_NO_TOOL_CORRECTION
+
+    @tool
+    def read_status() -> str:
+        """Read a fake status."""
+        return "ready"
+
+    model = _voice_action(monkeypatch, tools=[read_status], configurable={"honesty_gate": True},
+                          replies=[AIMessage(content="done"), AIMessage(content="I did not do anything.")])
+    assert len(model.prompts) == 2, "the gate bounced once"
+    text = _flatten(model.prompts[1])
+    assert text.index(BACKGROUND_CLOSE) < text.index("User: I set up the new thing") < text.index("Aerys: done") \
+        < text.index("User: " + ACTION_NO_TOOL_CORRECTION[:40])
+    assert text.count(BACKGROUND_OPEN) == 1
