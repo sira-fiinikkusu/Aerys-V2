@@ -293,6 +293,21 @@ ORDER BY h.held DESC, m.created_at DESC
 LIMIT %(limit)s
 """
 
+# #344 (HOUSEHOLD_SHELF only): the same two reads, also finding the roster's household rows on a turn that opened the
+# shelf. Never used with the setting off (the column may not exist then); the Python re-check (recall_search
+# .memory_allowed) still decides every row.
+_SEARCH_WHERE_HOUSEHOLD = """\
+WHERE ((m.person_id = ANY(%(person_ids)s::uuid[]) AND m.privacy_level = ANY(%(levels)s))
+       OR (m.scope = 'household' AND m.person_id = ANY(%(household)s::uuid[])))
+  AND m.deleted_at IS NULL
+  AND (m.key_label IS NULL OR (m.key_label NOT LIKE 'a2a\\_%%' AND m.key_label NOT LIKE 'skill.%%'))
+  AND m.source_platform IS DISTINCT FROM 'kael_line'"""
+_SEARCH_COLUMNS_HOUSEHOLD = (*_SEARCH_COLUMNS, "scope")
+SEARCH_SEMANTIC_HOUSEHOLD_SQL = (SEARCH_SEMANTIC_SQL.replace(_SEARCH_WHERE, _SEARCH_WHERE_HOUSEHOLD)
+                                 .replace("m.context, m.category\n", "m.context, m.category, m.scope\n", 1))
+SEARCH_KEYWORD_HOUSEHOLD_SQL = (SEARCH_KEYWORD_SQL.replace(_SEARCH_WHERE, _SEARCH_WHERE_HOUSEHOLD)
+                                .replace("m.context, m.category\n", "m.context, m.category, m.scope\n", 1))
+
 _SEARCH_STOP = frozenset(
     "the and for with what who where when which about tell know does did you your have has "
     "from that this are was were any some said say told ever".split())
@@ -317,6 +332,7 @@ def search_memories(
     embed: Embedder | None = None,
     query_embedding: Sequence[float] | None = None,
     limit: int = SEARCH_LIMIT,
+    household: Sequence[str] = (),
 ) -> list[dict]:
     """Rows holding EVERY query word first, then the vector ranking, then rows holding some
     of the words (the stick's order, so both bodies search alike). Deduplicated by id.
@@ -330,14 +346,19 @@ def search_memories(
         return []
     base = {"person_ids": list(person_ids), "levels": list(levels), "caller": caller,
             "limit": SEARCH_POOL}
+    keyword_sql, semantic_sql, columns = SEARCH_KEYWORD_SQL, SEARCH_SEMANTIC_SQL, _SEARCH_COLUMNS
+    if household:
+        base["household"] = list(household)
+        keyword_sql, semantic_sql, columns = (SEARCH_KEYWORD_HOUSEHOLD_SQL, SEARCH_SEMANTIC_HOUSEHOLD_SQL,
+                                              _SEARCH_COLUMNS_HOUSEHOLD)
     words = search_words(query)
     keyword: list[dict] = []
     if words:
         from aerys_v2.services.people_memory import postgres_word
 
-        rows = conn.execute(SEARCH_KEYWORD_SQL,
+        rows = conn.execute(keyword_sql,
                             {**base, "patterns": [postgres_word(w) for w in words]}).fetchall()
-        keyword = [dict(zip(_SEARCH_COLUMNS, row)) for row in rows]
+        keyword = [dict(zip(columns, row)) for row in rows]
     ranked: list[dict] = []
     vector = query_embedding
     if vector is None and embed is not None:
@@ -346,9 +367,9 @@ def search_memories(
         except Exception:
             vector = None
     if vector:
-        rows = conn.execute(SEARCH_SEMANTIC_SQL,
+        rows = conn.execute(semantic_sql,
                             {**base, "embedding": embedding_to_pgvector(vector)}).fetchall()
-        ranked = [dict(zip(_SEARCH_COLUMNS, row)) for row in rows]
+        ranked = [dict(zip(columns, row)) for row in rows]
     complete = [r for r in keyword if words and int(r.get("score") or 0) >= len(words)]
     out: list[dict] = []
     seen: set[str] = set()

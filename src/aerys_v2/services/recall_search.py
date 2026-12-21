@@ -81,6 +81,9 @@ class RecallScope:
     display_name: str = ""
     #: Why a private turn got only the public view ('' when it didn't).
     unsure: str = ""
+    #: #344 (HOUSEHOLD_SHELF): the roster whose household rows this turn may also find ('' tuple = closed). Set only
+    #: by scope_for(household_ok=True), from services/household.household_shelf (the identity, never the model).
+    household: tuple = ()
 
     @property
     def in_room(self) -> bool:
@@ -144,8 +147,11 @@ def unsure_who(identity: dict, thread_id: str = "", shared_surfaces: Iterable[st
 
 
 def scope_for(identity: dict | None, thread_id: str = "", *,
-              shared_surfaces: Iterable[str] = ()) -> RecallScope | None:
-    """The caller's scope from the per-call identity, or None for anyone not linked to a person."""
+              shared_surfaces: Iterable[str] = (), household_ok: bool = False) -> RecallScope | None:
+    """The caller's scope from the per-call identity, or None for anyone not linked to a person.
+
+    household_ok (#344): only her search_memory tool asks; then a turn that opens the household shelf also carries
+    the roster (with the setting off, or for any other caller, the scope is exactly as before)."""
     ident = identity if isinstance(identity, dict) else {}
     person = str(ident.get("user_id") or "").strip()
     if not _is_uuid(person):
@@ -159,7 +165,16 @@ def scope_for(identity: dict | None, thread_id: str = "", *,
         cid = str(ident.get("channel_id") or "").strip()
         if surface in PUBLIC_CHANNELS and cid:
             room_channel, room_id = surface, cid
+    extra = {}
+    if household_ok:
+        from aerys_v2.services.household import current, household_shelf
+
+        if current().enabled:
+            roster = household_shelf(ident, thread_id)
+            if roster:
+                extra["household"] = tuple(roster)
     return RecallScope(
+        **extra,
         person_id=person,
         own=own,
         levels=("public", "private") if own else ("public",),
@@ -251,6 +266,13 @@ def memory_people(scope: RecallScope, present: Iterable[str] = ()) -> list[str]:
 
 def memory_allowed(row: dict, scope: RecallScope, people: Sequence[str]) -> bool:
     """May this memory row reach this caller? The Python half of the gate."""
+    if getattr(scope, "household", ()) and row.get("scope") == "household":
+        # #344: a household row of a roster member, on a turn that opened the shelf: the read-time check decides,
+        # whatever the turn's privacy level (a household-only room is 'public', and DM facts are stored private).
+        from aerys_v2.services.household import norm_id, read_allowed
+
+        if norm_id(row.get("person_id")) in scope.household and read_allowed(row):
+            return True
     person = str(row.get("person_id") or "")
     level = str(row.get("privacy_level") or "")
     label = str(row.get("key_label") or "")
@@ -495,15 +517,28 @@ def format_memories(rows: list[dict], query: str, scope: RecallScope) -> str:
             marks.add(kind)
         return f"- {day} · {who}{mark}{_fact(row)}{src}"
     own = [line(r) for r in rows if str(r.get("person_id")) == scope.person_id]
+    household = getattr(scope, "household", ())
+    shelf_rows = [r for r in rows if household and str(r.get("person_id")) != scope.person_id
+                  and r.get("scope") == "household"]
     others = [line(r, _label(r.get("display_name"), "Someone") + ": ")
-              for r in rows if str(r.get("person_id")) != scope.person_id]
+              for r in rows if str(r.get("person_id")) != scope.person_id and not any(r is h for h in shelf_rows)]
     out = [MEMORY_HEADER]
-    if scope.unsure:
+    if scope.unsure and not household:
         out.append(PUBLIC_ONLY_NOTE.format(why=scope.unsure))
     out.extend(own)
     if others:
         out.append(ROOM_PEOPLE_HEADER)
         out.extend(others)
+    if shelf_rows:
+        # #344: another member's household fact, by its author's name from config, the fact alone (never their
+        # context line).
+        from aerys_v2.services.household import HOUSEHOLD_SEARCH_HEAD, current, shelf_text
+
+        out.append(HOUSEHOLD_SEARCH_HEAD)
+        for r in shelf_rows:
+            created = r.get("created_at")
+            day = created.date().isoformat() if isinstance(created, datetime) else "?"
+            out.append(f"- {day} · {current().name_of(r.get('person_id'))}: {shelf_text(r.get('content'))}")
     if marks:
         out.append(source_notes(marks))
     return "\n".join(out)

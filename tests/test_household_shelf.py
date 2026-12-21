@@ -276,17 +276,33 @@ def test_the_shelf_dedups_caps_and_vetoes_at_read(caplog):
     _on()
     rows = [_shelf(0, "basic.location: Lives in Exampleville", "basic.location"),   # same words as her own line
             _shelf(1, "pet.cat.vet: The cat sees the vet for her anxiety meds", "pet.cat.vet"),   # content veto
-            _shelf(2, "work.schedule: Leaves at 7 for the office", "work.schedule"),              # denied key
-            _shelf(3, "relationship.spouse: Married in April", "relationship.spouse"),             # denied key
-            _shelf(4, "home.x: A not-household row", "home.x", scope="person")]                  # not household
+            _shelf(2, "home.wifi: The wifi password is on the router", "home.wifi"),               # content veto
+            _shelf(3, "home.x: A not-household row", "home.x", scope="person"),                 # not household
+            _shelf(4, "aerys.told.x: Aerys told them the cats eat at 6", "aerys.told.x"),         # her own words
+            # an approved row under a key a NEW write could not take stays readable (Chris's list decides)
+            _shelf(5, "relationship.family: The whole family hosts the holiday dinner", "relationship.family")]
     rows += [_shelf(10 + i, f"home.fact{i}: Home fact number {i}", f"home.fact{i}") for i in range(8)]
     with caplog.at_level(logging.WARNING):
         block, _, _ = _build([_own(1, "basic.location: Lives in Exampleville", "basic.location")], rows)
     shelf = block.partition(HOUSEHOLD_HEAD)[2]
-    assert "Exampleville" not in shelf and "anxiety" not in shelf and "office" not in shelf
-    assert "Married" not in shelf and "not-household" not in shelf
+    assert "Exampleville" not in shelf and "anxiety" not in shelf and "password" not in shelf
+    assert "not-household" not in shelf and "eat at 6" not in shelf
+    assert "* The whole family hosts the holiday dinner (from Chris)" in shelf
     assert shelf.count("\n* ") == hh.HOUSEHOLD_CAP
     assert "hh-1" in caplog.text and "anxiety" not in caplog.text          # ids only in the log, never the words
+
+
+def test_the_shelf_never_shows_the_authors_context_line():
+    """An extractor row is 'key: value -- context (date)' (extraction._compose_content): only the value is shown."""
+    from aerys_v2.workers.extraction import _compose_content
+
+    _on()
+    content, _ = _compose_content({"key_label": "pet.cat.names", "value_text": "The cats are Alpha and Beta",
+                                   "context": "came up while she talked about her sister's visit"}, "Dec 1")
+    block, _, _ = _build([], [_shelf(1, content, "pet.cat.names")])
+    shelf = block.partition(HOUSEHOLD_HEAD)[2]
+    assert "* The cats are Alpha and Beta (from Chris)" in shelf
+    assert "sister" not in shelf and "came up" not in shelf and "Dec 1" not in shelf
 
 
 def test_no_household_argument_means_no_shelf_read():
@@ -414,8 +430,15 @@ def test_triage_restatement_only_tightens():
     assert _triage(scope=PERSON_SCOPE, routes=[same]) == ("update", [])
     assert _triage(scope=HOUSEHOLD_SCOPE, routes=[same]) == ("update", [])
     # new words that fail a check take it off the shelf; the model calling it private does too
-    vetoed = _triage(scope=PERSON_SCOPE, over={"context": "she said it while upset"}, routes=[same])
+    vetoed = _triage(scope=PERSON_SCOPE, over={"context": "came up while she talked about her salary"},
+                     routes=[same])
     assert vetoed == ("update", [(SCOPE_TIGHTEN_SQL, {"id": "old-id"})])
+    # an approved row is judged by its words, never its key: a relationship. key restated cleanly stays
+    family = ("LIMIT 1", [("old-id", "relationship.family: The family hosts the holiday dinner")])
+    assert _triage(scope=PERSON_SCOPE, over={"key_label": "relationship.family",
+                                             "value_text": "The family hosts the holiday dinner",
+                                             "content": "relationship.family: The family hosts the holiday dinner"},
+                   routes=[family]) == ("update", [])
     assert _triage(scope=HOUSEHOLD_SCOPE, scope_private=True, routes=[same])[1] == [(SCOPE_TIGHTEN_SQL,
                                                                                      {"id": "old-id"})]
     # only an explicit remember on an open turn may put an existing row on the shelf
@@ -430,7 +453,8 @@ def test_triage_value_change_carries_the_old_rows_scope():
     changed = ("LIMIT 1", [("old-id", "pet.cat.names: The cats are Delta")])
     action, scoped = _triage(scope=PERSON_SCOPE, routes=[changed, NEW])
     assert action == "replace" and scoped == [(SCOPE_CARRY_SQL, {"id": "new-id", "old_id": "old-id"})]
-    assert _triage(scope=PERSON_SCOPE, over={"context": "while crying"}, routes=[changed, NEW]) == ("replace", [])
+    assert _triage(scope=PERSON_SCOPE, over={"context": "while talking about the mortgage"},
+                   routes=[changed, NEW]) == ("replace", [])
     retired = ("RETURNING id, key_label", [("old-id", "pet.cat.names")])
     action, scoped = _triage(scope=PERSON_SCOPE, replace_id="old-id", routes=[retired, NEW])
     assert action == "replace" and scoped == [(SCOPE_CARRY_SQL, {"id": "new-id", "old_id": "old-id"})]
@@ -722,3 +746,92 @@ def test_household_helpers():
     assert hh.may_forget("household", OWNER, HOUSE) and not hh.may_forget("household", MEMBER, HOUSE)
     assert hh.may_forget("person", MEMBER, HOUSE) and hh.may_forget(None, MEMBER, HOUSE)
     assert format_household([], household=HOUSE) == ""
+
+
+# ── her search_memory ───────────────────────────────────────────────────────
+
+
+def test_search_scope_carries_the_shelf_only_for_her_search_tool():
+    from aerys_v2.services.recall_search import scope_for
+
+    _on()
+    identity, thread = OPEN["household-only room"]
+    assert scope_for(identity, thread).household == ()                         # every other caller: as before
+    assert scope_for(identity, thread, household_ok=True).household == (OWNER, MEMBER)
+    for name in ("guest voice", "shared room (a stranger heard)", "carried clip"):
+        identity, thread = CLOSED[name]
+        scope = scope_for(identity, thread, household_ok=True)
+        assert scope is None or scope.household == (), name
+    hh._CURRENT = Household()
+    assert scope_for(*OPEN["household-only room"], household_ok=True).household == ()
+
+
+def test_search_finds_other_members_household_facts_under_their_own_heading():
+    from aerys_v2.services import memory as mem
+    from aerys_v2.services.recall_search import format_memories, memory_allowed, memory_people, scope_for
+
+    _on()
+    identity, thread = OPEN["household-only room"]                              # public turn: levels ('public',)
+    scope = scope_for(identity, thread, household_ok=True)
+    rows = [("m-1", OWNER, "pet.cat.names: The cats are Alpha and Beta -- came up at dinner (Dec 1)",
+             "pet.cat.names", "discord", "private", T0, 0.9, "Chris", None, None, "household"),
+            ("m-2", OWNER, "basic.job: His private fact", "basic.job", "discord", "private", T0, 0.8, "Chris", None,
+             None, "person"),
+            ("m-3", MEMBER, "home.thermostat: The heat runs at 68", "home.thermostat", "voice", "private", T0, 0.7,
+             "Sam", None, None, "household"),
+            ("m-4", OWNER, "home.x: The wifi password is taped to the router", "home.x", "discord", "private", T0,
+             0.6, "Chris", None, None, "household")]
+    people = memory_people(scope, [])
+    conn = Conn([("FROM memories m", rows)])
+    found = mem.search_memories(conn, people, scope.levels, "cats", caller=scope.person_id,
+                                query_embedding=[0.1], household=scope.household)
+    assert all(s in (mem.SEARCH_KEYWORD_HOUSEHOLD_SQL, mem.SEARCH_SEMANTIC_HOUSEHOLD_SQL) for s, _ in conn.log)
+    assert all(p["household"] == [OWNER, MEMBER] for _, p in conn.log)
+    kept = [r for r in found if memory_allowed(r, scope, people)]
+    assert [r["id"] for r in kept] == ["m-1", "m-3"]          # never his person row, never the vetoed one
+    text = format_memories(kept, "cats", scope)
+    head, _, shelf = text.partition(hh.HOUSEHOLD_SEARCH_HEAD)
+    assert "The heat runs at 68" in head                       # her own household row, as her own
+    assert "Chris: The cats are Alpha and Beta" in shelf and "dinner" not in shelf
+
+
+def test_search_household_sql_is_pinned():
+    from aerys_v2.services import memory as mem
+
+    for sql in (mem.SEARCH_KEYWORD_HOUSEHOLD_SQL, mem.SEARCH_SEMANTIC_HOUSEHOLD_SQL):
+        flat = " ".join(sql.split())
+        assert ("WHERE ((m.person_id = ANY(%(person_ids)s::uuid[]) AND m.privacy_level = ANY(%(levels)s)) "
+                "OR (m.scope = 'household' AND m.person_id = ANY(%(household)s::uuid[])))") in flat
+        assert "AND m.deleted_at IS NULL" in flat and "m.key_label NOT LIKE 'a2a\\_%%'" in flat
+        assert "AND m.source_platform IS DISTINCT FROM 'kael_line'" in flat and "m.category, m.scope FROM" in flat
+    assert mem._SEARCH_WHERE not in mem.SEARCH_KEYWORD_HOUSEHOLD_SQL
+
+
+def test_search_never_files_another_members_fact_as_recalled_about_the_caller():
+    from aerys_v2.services.context import RECALLED
+    from aerys_v2.tools.recall import build_search_memory_tool
+    from contextlib import contextmanager
+
+    _on()
+    rows = [("m-1", OWNER, "pet.cat.names: The cats are Alpha", "pet.cat.names", "discord", "private", T0, 0.9,
+             "Chris", None, None, "household"),
+            ("m-3", MEMBER, "home.thermostat: The heat runs at 68", "home.thermostat", "voice", "private", T0, 0.7,
+             "Sam", None, None, "household")]
+
+    @contextmanager
+    def db():
+        yield Conn([("FROM memories m", rows)])
+
+    tool = build_search_memory_tool(db)
+    identity, thread = OPEN["member private voice (alone in a place)"]
+    sink: list = []
+    token = RECALLED.set(sink)
+    from types import SimpleNamespace
+
+    try:
+        out = tool.func(runtime=SimpleNamespace(config={"configurable": {"identity": identity, "thread_id": thread}}),
+                        query="cats")
+    finally:
+        RECALLED.reset(token)
+    assert "Chris: The cats are Alpha" in out
+    assert sink == ["m-3"]

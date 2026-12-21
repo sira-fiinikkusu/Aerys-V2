@@ -58,7 +58,7 @@ def build_search_memory_tool(memories_db: ConnFactory, *, turns_db: ConnFactory 
         query: the words, name or topic to look for.
         """
         identity, thread = runtime_identity(runtime)
-        scope = scope_for(identity, thread, shared_surfaces=surfaces)
+        scope = scope_for(identity, thread, shared_surfaces=surfaces, household_ok=True)
         if scope is None:
             return NOT_LINKED
         q = " ".join((query or "").split())[:QUERY_CAP]
@@ -77,13 +77,22 @@ def build_search_memory_tool(memories_db: ConnFactory, *, turns_db: ConnFactory 
                     present = people_in_room(conn, scope.room_id, scope.room_channel)
             people = memory_people(scope, present)
             with memories_db() as conn:
-                rows = search_memories(conn, people, scope.levels, q, caller=scope.person_id,
-                                       query_embedding=vector)
+                if scope.household:   # #344: only on a turn that opened the household shelf
+                    rows = search_memories(conn, people, scope.levels, q, caller=scope.person_id,
+                                           query_embedding=vector, household=scope.household)
+                else:
+                    rows = search_memories(conn, people, scope.levels, q, caller=scope.person_id,
+                                           query_embedding=vector)
         except Exception:
             log.warning("search_memory failed for person %s", scope.person_id, exc_info=True)
             return MEMORY_FAILED
         kept = [r for r in rows if memory_allowed(r, scope, people)]
-        note_recalled(r.get("id") for r in kept)            # #291: re-read by id at night, never kept as text
+        if scope.household:
+            # #344: another member's household fact is never filed as recalled about this caller.
+            note_recalled(r.get("id") for r in kept
+                          if not (r.get("scope") == "household" and str(r.get("person_id")) != scope.person_id))
+        else:
+            note_recalled(r.get("id") for r in kept)            # #291: re-read by id at night, never kept as text
         if any(str(r.get("person_id") or "") != scope.person_id for r in kept):
             _other_peoples_words(runtime)          # Codex 11/25: facts about others count like their words
         return format_memories(kept, q, scope)

@@ -344,12 +344,12 @@ def correct(
     if household is not None and getattr(household, "enabled", False):
         # #344: a corrected household row stays on the shelf when the new words pass the household checks (a value
         # that reads as personal lands as the author's own). The replacement is one statement, as below.
-        from aerys_v2.services.household import HOUSEHOLD_SCOPE, household_allowed
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, restatement_allowed
 
         old_scope = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
         new_row = conn.execute(CORRECT_REPLACE_SQL.rstrip() + "\nRETURNING id", replace_params).fetchone()
         if (old_scope and old_scope[0] == HOUSEHOLD_SCOPE and new_row is not None
-                and household_allowed(key_label, value, context)):
+                and restatement_allowed(value, context)):
             conn.execute(SCOPE_HOUSEHOLD_SQL, {"id": new_row[0]})
     else:
         conn.execute(CORRECT_REPLACE_SQL, replace_params)

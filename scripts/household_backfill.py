@@ -93,7 +93,7 @@ def roster_from_env(env: dict | None = None) -> set[str]:
 
 def plan(conn: Any, approved: list[str], roster: set[str]) -> dict:
     """Read the listed rows and sort them: to change, already household, gone, missing. Refuses a non-roster author."""
-    from aerys_v2.services.household import household_allowed
+    from aerys_v2.services.household import HOUSEHOLD_SCOPE, read_allowed
 
     rows = conn.execute(SELECT_SQL, {"ids": approved}).fetchall()
     found = {str(r[0]): r for r in rows}
@@ -111,7 +111,8 @@ def plan(conn: Any, approved: list[str], roster: set[str]) -> dict:
         "deleted": [i for i in approved if i in found and found[i][3]],
         "missing": [i for i in approved if i not in found],
         # the shelf's read check hides these anyway; listed so the list can be looked at again (ids only)
-        "hidden_at_read": [i for i in change if not household_allowed(found[i][4], found[i][5])],
+        "hidden_at_read": [i for i in change if not read_allowed({"scope": HOUSEHOLD_SCOPE, "key_label": found[i][4],
+                                                                   "content": found[i][5]})],
     }
 
 

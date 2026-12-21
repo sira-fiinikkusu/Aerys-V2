@@ -9,7 +9,8 @@ The golden file (tests/fixtures/household_off_golden.json) was written by runnin
 - the extractor's system prompt, schema and key pattern, and the live pass's LLM calls and writes;
 - /aerys-forget, /aerys-correct and the portable tombstone, statement by statement;
 - the place posture over a set of ledgers;
-- both minds' calls into the memory seam (the exact arguments) for owner, member and guest identities.
+- both minds' calls into the memory seam (the exact arguments) for owner, member and guest identities;
+- her search_memory: each identity's scope, the statements, the re-check and the formatted answer.
 
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m household_off_cases > tests/fixtures/household_off_golden.json
 Placeholder ids, names and text only.
@@ -285,6 +286,56 @@ def graph_outputs() -> dict:
     return out
 
 
+def search_outputs() -> dict:
+    """Her search_memory: the scope each identity gets, the statements search_memories runs, the Python re-check and
+    the formatted answer."""
+    from aerys_v2.services.memory import search_memories
+    from aerys_v2.services.recall_search import format_memories, memory_allowed, memory_people, scope_for
+
+    identities = {
+        "owner_dm": ({"user_id": OWNER, "privacy_context": "private", "platform": "discord", "channel_kind": "dm",
+                      "display_name": "Chris"}, "person:x"),
+        "member_voice": ({"user_id": MEMBER, "privacy_context": "private", "voice": True, "device_id": "kitchen",
+                          "display_name": "Sam (Voice)", "speaker": {"id": "sam", "confidence": 0.8}}, "voice:beta"),
+        "member_household_place": ({"user_id": MEMBER, "privacy_context": "public", "voice": True,
+                                    "device_id": "kitchen", "display_name": "Sam (Voice)", "house_place": "shared",
+                                    "house_household": True, "speaker": {"id": "sam", "confidence": 0.8}},
+                                   "voice:beta"),
+        "guild": ({"user_id": OWNER, "privacy_context": "public", "platform": "discord", "channel_kind": "guild",
+                   "channel_id": "g-1", "channel_name": "general", "display_name": "Chris"}, "guild:g-1"),
+    }
+    rows = [("m-1", OWNER, "pet.cat.names: The cats are Alpha and Beta -- came up at dinner (Dec 1)",
+             "pet.cat.names", "discord", "private", T0, 0.9, "Chris", None, None),
+            ("m-2", MEMBER, "home.thermostat: The heat runs at 68", "home.thermostat", "voice", "private", T0, 0.8,
+             "Sam", None, None),
+            ("m-3", MEMBER, "basic.location: Lives in Exampleville", "basic.location", "voice", "public", T0, 0.7,
+             "Sam", None, None)]
+    out = {}
+    for name, (identity, thread) in identities.items():
+        scope = scope_for(identity, thread)
+        tool_scope = scope_for(identity, thread, **({"household_ok": True} if _has_household_ok() else {}))
+        people = memory_people(scope, [MEMBER])
+        conn = Conn([("FROM memories m", rows)])
+        found = search_memories(conn, people, scope.levels, "cats", caller=scope.person_id,
+                                query_embedding=[0.1, 0.2])
+        kept = [r for r in found if memory_allowed(r, scope, people)]
+        out[name] = {"scope": [scope.person_id, scope.own, list(scope.levels), scope.room_id, scope.unsure],
+                     "tool_scope_same": [tool_scope.person_id, tool_scope.own, list(tool_scope.levels),
+                                         tool_scope.room_id, tool_scope.unsure] ==
+                                        [scope.person_id, scope.own, list(scope.levels), scope.room_id, scope.unsure],
+                     "people": people, "log": conn.log, "kept": [r["id"] for r in kept],
+                     "text": format_memories(kept, "cats", scope)}
+    return out
+
+
+def _has_household_ok() -> bool:
+    import inspect
+
+    from aerys_v2.services.recall_search import scope_for
+
+    return "household_ok" in inspect.signature(scope_for).parameters
+
+
 def door_outputs() -> list:
     import house_room_off_cases as cases
 
@@ -294,7 +345,7 @@ def door_outputs() -> list:
 def golden() -> dict:
     return {"context": context_outputs(), "triage": triage_outputs(), "remember": remember_outputs(),
             "extraction": extraction_outputs(), "commands": commands_outputs(), "posture": posture_outputs(),
-            "graphs": graph_outputs(), "door": door_outputs()}
+            "graphs": graph_outputs(), "door": door_outputs(), "search": search_outputs()}
 
 
 if __name__ == "__main__":

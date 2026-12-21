@@ -972,11 +972,12 @@ WHERE id = %(id)s AND EXISTS (SELECT 1 FROM memories o WHERE o.id = %(old_id)s A
 def _apply_scope(conn: Any, action: str, row_id, wish: str, *, key_label, texts, private: bool, explicit: bool,
                  old_id=None, outcome: dict | None = None) -> None:
     """Set the written row's scope (see triage_memory's scope). In the write's own transaction."""
-    from aerys_v2.services.household import HOUSEHOLD_SCOPE, clamp_scope, household_allowed
+    from aerys_v2.services.household import HOUSEHOLD_SCOPE, clamp_scope, restatement_allowed
 
     if action not in ("insert", "update", "replace"):
         return
-    allowed = household_allowed(key_label, *texts) and not private
+    # a row already on the shelf (the approved backfill included) is judged by its new WORDS only, never its key
+    allowed = restatement_allowed(*texts) and not private
     clamped = clamp_scope(wish, key_label, *texts, private=private)
     if action == "insert" and old_id is None:
         if clamped == HOUSEHOLD_SCOPE:
