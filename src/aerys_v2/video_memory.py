@@ -248,8 +248,10 @@ def _remember(library, writer, who, cid, entry, note, identity, *, his_own: bool
     record = {
         "person_id": who, "fact": fact, "key_label": f"aerys.watched.video_{cid}",
         # A sealed room is private by membership (as remember and the extractor's seal_rows say).
+        # #343: a video watched for a shared place in the house is still house voice, never public-by-origin.
         "privacy_level": "private" if (identity.get("privacy_context") == "private"
-                                       or identity.get("sealed_room")) else "public",
+                                       or identity.get("sealed_room")
+                                       or identity.get("house_place") == "shared") else "public",
         "trust": "assistant", "read": [], "origin": "video_library", "owner_asked": False, "supersede_key": True,
         "his_own": his_own,
         "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),

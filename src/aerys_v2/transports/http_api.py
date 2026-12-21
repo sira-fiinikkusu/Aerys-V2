@@ -483,7 +483,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     if house_devices:
         from aerys_v2.house_room import PlaceLedger
 
-        house_ledger = PlaceLedger(clock=lambda: clock())
+        # Fail closed at boot: every place is shared until his verified voice is the only one in a fresh window.
+        house_ledger = PlaceLedger(clock=lambda: clock(), devices=sorted(house_devices),
+                                   window_s=settings.voice_house_shared_minutes * 60)
 
     def heard_owner(device_id) -> None:
         if not device_id:
@@ -857,8 +859,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 from aerys_v2.house_room import HIS, MEMBER, NEUTRAL, OTHER
 
                 kind = (HIS if house_his else MEMBER if house_placed else NEUTRAL if house_neutral else OTHER)
-                house_ledger.note(body.device_id, kind, str(identity.get("user_id") or ""))
+                house_ledger.note(body.device_id, kind, house_who())
                 house_noted.append(True)
+
+        def house_who() -> str:
+            """Who this clip is in the ledger: the placed person, else 'unplaced:' + whoever answers it (so a clip
+            only his by default never borrows his verified arrival)."""
+            who = str(identity.get("user_id") or "")
+            return who if house_placed else f"unplaced:{who}"
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
@@ -969,10 +977,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             speaker_redirect.stop(body.device_id, hush_at=hushed)
             if _ends_with_stop(body.text, said):
                 log.info("voice: barge-in on %s; he said stop", body.device_id)
+                house_heard()           # #343: a person spoke there (her own echo above is not one)
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             turn_started(body.device_id)        # his new words start after the hush: their answer plays
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
         if dismissed and toggle.enabled():
+            house_heard()               # #343: a person spoke there
             return AskReply(reply="", thread_id=thread_id)
         if ambient and heard_cue_fn is not None:
             # #330 heard cue (12/20): a no-wake-word sentence let in (judged, or her name in his voice) and past every
@@ -989,16 +999,22 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             # alone: private for her, Chris 12/21 11:59). Anyone else, two people, or a voice nobody placed: shared,
             # with the guild's fence (privacy_context 'public'). A line his by default only is answered on this
             # satellite's own unplaced thread, never written into his as his words; the house room keeps it in view.
-            from aerys_v2.house_room import (HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE,
-                                             UNPLACED_VOICE_ID)
+            from aerys_v2.house_room import (CONTINUITY_S, HOUSE_CONTINUITY_KEY, HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY,
+                                             HOUSE_SINCE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE, UNPLACED_VOICE_ID)
 
             house_heard()
-            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, settings.voice_house_shared_minutes * 60,
-                                                             identity.get("user_id"))
+            window_s = settings.voice_house_shared_minutes * 60
+            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, window_s, identity.get("user_id"))
             if not house_placed:
                 identity[HOUSE_UNPLACED_KEY] = True
             if house_neutral:
                 identity[HOUSE_NEUTRAL_KEY] = True
+                if house_ledger.his_verified_within(body.device_id, http_user_id, CONTINUITY_S):
+                    identity[HOUSE_CONTINUITY_KEY] = True
+            if not house_his:
+                # A reader who is not his verified voice reads the room only from their own first clip here.
+                since = house_ledger.heard_since(body.device_id, house_who(), window_s)
+                identity[HOUSE_SINCE_KEY] = round(since if since is not None else 0.0, 3)
             if identity[HOUSE_PLACE_KEY] == SHARED_PLACE:
                 identity["privacy_context"] = "public"
             if (owner_person_id and identity.get("user_id") == http_user_id

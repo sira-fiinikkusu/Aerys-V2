@@ -4122,10 +4122,10 @@ def _voice_room_reader_for(settings: Settings):
 
 
 def house_room_fn_for(settings: Settings, legacy=None):
-    """#343: (device_id, whole_house) -> the house room's recent lines, place- and speaker-labelled; None when there
-    is no database or no satellite map. whole_house: every satellite's lines (his verified voice in a private place);
-    otherwise only this satellite's lines said in a shared posture, within voice_house_shared_minutes. Read-only and
-    fail-open."""
+    """#343: (device_id, scope, since_s) -> the house room's recent lines, place- and speaker-labelled; None when there
+    is no database or no satellite map. Scopes (house_room.read_scope): the whole house, this satellite's every line,
+    or this satellite's lines said in a shared posture; since_s limits a non-owner reader to lines from their own
+    arrival on. Read-only and fail-open."""
     if settings.database_url is None:
         return None
     devices = sorted(satellite_map_from(settings.ha_satellite_map))
@@ -4139,14 +4139,18 @@ def house_room_fn_for(settings: Settings, legacy=None):
     names = {pid: name.capitalize() for name, pid in speaker_person_map(settings).items()}
     place_of = place_label_fn(devices, satellite_room_fn_for(settings))
 
-    def house_room(device_id: str, whole_house: bool) -> str:
+    def house_room(device_id: str, scope: str, since_s: float | None = None) -> str:
+        from aerys_v2.house_room import HOUSE_SCOPE, PLACE_SCOPE
+
         device_id = str(device_id or "")
         if device_id not in devices:
             return ""
-        params = ({"devices": devices, "minutes": settings.voice_house_room_minutes,
-                   "limit": settings.voice_house_room_turns, "whole_house": True} if whole_house else
-                  {"devices": [device_id], "minutes": settings.voice_house_shared_minutes,
-                   "limit": settings.voice_house_room_turns, "whole_house": False})
+        params = {"devices": devices if scope == HOUSE_SCOPE else [device_id],
+                  "minutes": (settings.voice_house_room_minutes if scope == HOUSE_SCOPE
+                              else settings.voice_house_shared_minutes),
+                  "limit": settings.voice_house_room_turns,
+                  "all_lines": scope in (HOUSE_SCOPE, PLACE_SCOPE),
+                  "since_s": None if since_s is None else float(since_s)}
         try:
             with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
                 conn.read_only = True

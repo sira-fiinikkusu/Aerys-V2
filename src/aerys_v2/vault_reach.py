@@ -91,6 +91,10 @@ def allowed(identity: dict, thread_id: str, channels: frozenset[str], owner) -> 
     where = surface_of(ident)
     if not where or where not in channels:
         return False
+    if where == "voice" and (ident.get("house_place") == "shared" or ident.get("house_unplaced")):
+        # #343 (privacy review 12/21): his second brain stays shut in a shared place in the house, and to a line voice
+        # ID placed as nobody (it rides the unplaced thread). Neither key exists with VOICE_HOUSE_ROOM off.
+        return False
     return where != "voice" or his_voice(ident)
 
 
