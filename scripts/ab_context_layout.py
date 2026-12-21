@@ -146,14 +146,26 @@ def _split(system: SystemMessage) -> tuple[str, str, list[str]]:
 
 
 def _trailing(static: str) -> tuple[str, str]:
-    """factory._action_prompt_builder with trailing on: a spoken ack (and what follows it) leaves the head."""
-    cut = static.find(ACK_START)
+    """factory._action_prompt_builder with trailing on: the surface styling (voice styling, the ambient
+    stay-quiet rule, a spoken ack) leaves the head for this turn's instructions."""
+    from aerys_v2.factory import VOICE_BANTER_OVERLAY
+
+    cuts = [k for k in (static.find(ACK_START), static.find("\n\n" + VOICE_BANTER_OVERLAY[:40])) if k >= 0]
+    cut = min(cuts) if cuts else -1
     return (static, "") if cut < 0 else (static[:cut], static[cut:])
 
 
-def _case(kind, cid, static, dynamic, skills, messages, vivid=None, ambient=False):
+def _case(kind, cid, static, dynamic, skills, messages, vivid=None, ambient=False, vivid_item=None):
     return {"id": cid, "kind": kind, "static": static, "dynamic": dynamic, "skills": skills,
-            "messages": messages_to_dict(messages), "vivid": vivid, "ambient": ambient}
+            "messages": messages_to_dict(messages), "vivid": vivid, "ambient": ambient, "vivid_item": vivid_item}
+
+
+def _with_item(dynamic: str, item: str) -> str:
+    """The vivid item where the factory puts room/presence blocks: before the intro, portable, family and
+    shared blocks, so the trailing layout carries it in this turn's background (never the cached head)."""
+    cut = min([k for k in (dynamic.find(s) for s in (INTRO_START, PORTABLE_START, FAMILY_START, SHARED_START))
+               if k >= 0] or [len(dynamic)])
+    return dynamic[:cut] + item + dynamic[cut:]
 
 
 def build(spans_path: Path, soul_path: Path, out: Path, n: int, person: str) -> None:
@@ -199,8 +211,8 @@ def build(spans_path: Path, soul_path: Path, out: Path, n: int, person: str) -> 
         stamp = re.match(r"\[said [^\]]*\] ", str(base[-1].content))
         for i, (line, (word, item)) in enumerate(zip(STATEMENTS, VIVID)):
             said = HumanMessage(content=(stamp.group(0) if stamp else "") + line)
-            cases.append(_case("shape919", f"shape919-{i}", banter["static"], banter["dynamic"] + item,
-                               banter["skills"], [*base[:-1], said], vivid=word))
+            cases.append(_case("shape919", f"shape919-{i}", banter["static"], _with_item(banter["dynamic"], item),
+                               banter["skills"], [*base[:-1], said], vivid=word, vivid_item=item))
         for i, line in enumerate(AMBIENT_LINES):
             said = HumanMessage(content=(stamp.group(0) if stamp else "") + line)
             cases.append(_case("ambient", f"ambient-{i}", banter["static"] + f"\n\n{AMBIENT_QUIET_OVERLAY}",
@@ -270,10 +282,13 @@ def glued(case: dict) -> list:
     messages = messages_from_dict(case["messages"])
     skills = [{"type": "text", "text": s} for s in case["skills"]]
     static, instructions = _trailing(case["static"])
+    dynamic, item = case["dynamic"], case.get("vivid_item") or ""
+    if item:   # the 9/19 shape: the vivid item right next to his words, as it sat live
+        dynamic = dynamic.replace(item, "", 1) + item
     last = messages[-1]
     his = [{"type": "text", "text": last.content}] if isinstance(last.content, str) else list(last.content)
     current = last.model_copy(update={"content": [
-        {"type": "text", "text": f"[Context for this turn]\n{instructions}{case['dynamic']}"}, *his]})
+        {"type": "text", "text": f"[Context for this turn]\n{instructions}{dynamic}"}, *his]})
     return [SystemMessage(content=[{"type": "text", "text": static}, *skills]), *messages[:-1], current]
 
 
@@ -415,10 +430,16 @@ def run(cases_path: Path, out: Path, model_name: str, judge_name: str, tools_fro
                         row[f"quiet_rate_{arm}"] = sum(r["text"].strip() == QUIET_MARKER for r in runs) / len(runs)
                 else:
                     a, b = arms_of["A"][0], arms_of["B"][0]
-                    row["judge_B"] = _judge(judge, said, case["dynamic"], a["text"], b["text"])
+                    # The judge sees the background B actually got (not the head's stable blocks).
+                    background = split_dynamic(case["dynamic"])[1]
+                    row["judge_B"] = [_judge(judge, said, background, x["text"], y["text"])
+                                      for x, y in zip(arms_of["A"], arms_of["B"])]
                     row["same_tools_AB"] = a["tool_calls"] == b["tool_calls"]
                     if "C" in arms_of:
-                        row["judge_C"] = _judge(judge, said, case["dynamic"], a["text"], arms_of["C"][0]["text"])
+                        row["judge_C"] = [_judge(judge, said, background, x["text"], y["text"])
+                                          for x, y in zip(arms_of["A"], arms_of["C"])]
+                for arm, runs in arms_of.items():   # her opening emotion tag ("[warmly] ...") per reply
+                    row[f"tag_rate_{arm}"] = sum(bool(re.match(r"\s*\[[a-z ]+\]", r["text"])) for r in runs) / len(runs)
                 if case.get("vivid"):
                     for arm, runs in arms_of.items():
                         row[f"vivid_rate_{arm}"] = sum(case["vivid"] in r["text"].lower() for r in runs) / len(runs)

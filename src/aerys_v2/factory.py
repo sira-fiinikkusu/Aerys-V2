@@ -708,7 +708,9 @@ def _trim_section(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     lines = text.split("\n")
-    head, close = lines[0], (lines[-1] if len(lines) > 1 and lines[-1].startswith(">>> end of background") else "")
+    from aerys_v2.history import BACKGROUND_CLOSE
+
+    head, close = lines[0], (lines[-1] if len(lines) > 1 and lines[-1].startswith(BACKGROUND_CLOSE) else "")
     body = "\n".join(lines[1:-1] if close else lines[1:])
     room = max(0, limit - len(head) - len(close) - 4)
     return f"{head}\n{body[:room]}\u2026" + (f"\n{close}" if close else "")
@@ -2543,12 +2545,6 @@ def _action_prompt_builder(
         intro = intro_block(identity, thread, messages, _OWNER_ID)
         # Helpers run every pass; only exact raw reads share the per-invoke memo.
         # Context attaches to a fresh copy, never accumulating in tool-loop state.
-        # The spoken-ack overlay quotes THIS turn's generated ack, so it is
-        # per-turn text and rides with the dynamic block; the other ack_block
-        # variants (banter / typed / lens styling) are per-surface and stay in
-        # the static prefix so the cache survives from one voice command to the
-        # next.
-        static_ack, dynamic_ack = ("", ack_block) if spoken_ack else (ack_block, "")
         # The current turn's image, for her tool-using side too (board #28, 2026-09-29):
         # a Telegram photo has no URL for analyze_image, so a photo whose words ask for
         # a tool ("search where to buy this") was invisible here. Same inlining as chat.
@@ -2565,15 +2561,18 @@ def _action_prompt_builder(
 
         if context_trailing:
             # His images are inlined BEFORE the turn's background joins his message, so a link or a photo
-            # marker in the background is never taken for his. The spoken-ack overlay, the introduction and
-            # the shared-surface note tell her how to act this turn: they ride labelled as system words, not
-            # as background. The portable and family blocks are byte-stable from turn to turn (measured 12/20:
-            # same bytes in every consecutive voice pair, ~17K and ~1.7K tokens): they stay in the head, where
-            # the old layout had them, so the cache keeps them.
+            # marker in the background is never taken for his. The portable and family blocks are byte-stable
+            # from turn to turn (measured 12/20: same bytes in every consecutive voice pair, ~17K and ~1.7K
+            # tokens): they stay in the head, where the old layout had them, so the cache keeps them.
+            # How to speak on this surface (the voice styling with its emotion tags, the ambient stay-quiet
+            # rule, the typed/lens/desk styling, the spoken ack), the introduction and the shared-surface note
+            # ride as this turn's system instructions, the last thing before his line. The 12/20 A/B: with the
+            # styling up in the head and the background between it and his line, she dropped her opening
+            # emotion tag on 4 of 11 voice replies and answered an overheard line she had left alone.
             prompt = prompt_with_context(
-                f"{persona}\n\n{turn_overlay}{static_ack}{portable}{family}", inline(messages),
+                f"{persona}\n\n{turn_overlay}{portable}{family}", inline(messages),
                 f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{jobs}",
-                instructions=f"{dynamic_ack}{intro}{shared}",
+                instructions=f"{ack_block}{intro}{shared}",
                 anchor=_his_message,
             )
         else:
@@ -4653,9 +4652,11 @@ def build_graph(
 
         if context_trailing:
             # Images first, then the background joins his message (see the action prompt).
+            # The surface styling rides as this turn's instructions, last before his line (see the action prompt).
             prompt = prompt_with_context(
-                f"{soul}\n\n{guest_overlay}{capability}{voice_style}{portable}{family}", inline_current_images(messages),
+                f"{soul}\n\n{guest_overlay}{capability}{portable}{family}", inline_current_images(messages),
                 f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}",
+                instructions=voice_style,
             )
         else:
             # The pre-2026-09-19 layout, byte for byte (see Settings.prompt_context_trailing).

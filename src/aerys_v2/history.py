@@ -48,9 +48,11 @@ TURN_BLOCK_KEY = "aerys_turn"
 #: page or a person cannot close the background or open a section of its own: it would have to guess the
 #: marker. Lookalikes are also quoted out of untrusted text (scrub_untrusted). Each constant is the part
 #: before the marker.
-BACKGROUND_OPEN = ("[This turn's background \u2014 gathered by the house and her memory, "
-                   "not said by anyone] <<<bg-")
-BACKGROUND_CLOSE = ">>> end of background bg-"
+#: The label says what it is (12/20 A/B: as "not said by anyone" she let a promised update sitting in it go):
+#: HER OWN knowledge for this moment, nobody's words to her just now, hers to use when it matters.
+BACKGROUND_OPEN = ("[What you know right now \u2014 your own knowledge of the house and from your memory. "
+                   "Nobody said this to you just now; it is yours to use when it matters] <<<bg-")
+BACKGROUND_CLOSE = ">>> end of what you know right now bg-"
 #: The per-turn instructions that used to lead the context (the spoken-ack overlay, the introduction, the
 #: shared-surface note): system words, with their own label rather than inside the "not said by anyone"
 #: background. Full header: TURN_INSTRUCTIONS_OPEN + marker + "]".
@@ -62,7 +64,8 @@ _INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u180e\u200b\u200c\u200d\u200e\u200f\
 _LOOKALIKE = re.compile(
     r"\[[^\]\n]{0,40}?system\s+instructions[^\]\n]{0,80}\]"          # any "[... system instructions ...]"
     r"|\[[^\]\n]{0,40}?this\s+turn['\u2019]?s\s+background[^\]\n]{0,160}\]"  # any "[... this turn's background ...]"
-    r"|>{2,}\s*end\s+of\s+background[^\n]{0,40}"                     # any close, with or without a marker
+    r"|\[[^\]\n]{0,40}?what\s+you\s+know\s+right\s+now[^\]\n]{0,200}\]"     # any "[... what you know right now ...]"
+    r"|>{2,}\s*end\s+of\s+(?:background|what\s+you\s+know\s+right\s+now)[^\n]{0,40}"   # any close
     r"|<{2,}\s*bg-[0-9a-z]*",                                       # an open's marker
     re.I)
 

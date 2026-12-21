@@ -54,7 +54,9 @@ def test_static_history_dynamic_layout_preserves_state(monkeypatch, action, cont
     assert augmented.content[0][TURN_BLOCK_KEY] == "background"
     assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
     expected = [{"type": "text", "text": content}] if isinstance(content, str) else content
-    assert augmented.content[1:] == expected
+    # after the background, this turn's instructions (the surface styling) ride their own block
+    assert augmented.content[1][TURN_BLOCK_KEY] == "instructions"
+    assert augmented.content[2:] == expected
     assert augmented.id == current.id and augmented.name == current.name
     assert augmented.additional_kwargs == current.additional_kwargs
     assert augmented is not current
@@ -89,7 +91,7 @@ def test_action_loop_augments_current_once_each_pass(monkeypatch):
     result = graph.invoke({"messages": [current]}, {"configurable": {"identity": {"privacy_context": "private"}}})
     assert len(model.prompts) == 2
     assert model.prompts[0][1].content == model.prompts[1][1].content
-    assert len(model.prompts[1][1].content) == 2
+    assert len(model.prompts[1][1].content) == 3     # background, this turn's instructions, his words
     assert [m.type for m in model.prompts[1]] == ["system", "human", "ai", "tool"]
     assert result["messages"][0] == current
 
