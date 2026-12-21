@@ -1,0 +1,375 @@
+"""A/B: does her voice still answer HIM when the turn's context moves behind the history?
+
+PROMPT_CONTEXT_TRAILING (config.py) puts the per-turn context (clock, memories, presence, room,
+portable, family) in its own section between the history and his line, so the head and the history
+can be cached. On 2026-09-19 the first trailing layout (context glued inside his "User:" line) made
+her answer a room item instead of what he said. This harness compares the two layouts on real turns
+before anyone turns the switch on.
+
+Nothing here writes anywhere but the --out files you name. It reads prompts that were already sent,
+from the trace store (a read-only HTTP GET), and keeps a private COPY. Subcommands:
+
+  fetch  --days 3 --out spans.jsonl                       copy recent traces (read-only, mode 600)
+  build  --spans spans.jsonl --soul soul.md --out cases.jsonl [--n 12]
+                                                          real voice turns + synthesized cases, no model calls
+  show   --cases cases.jsonl [--i 0] [--lines 15]         the last lines of both flattened prompts, context
+                                                          redacted, plus the token split; no model calls
+  run    --cases cases.jsonl --out results.jsonl --subscription-only
+                                                          REAL model calls (see below)
+
+`run` uses ONLY the subscription (OAuth) backend, ClaudeOAuthChatModel, for both the replies and the
+judge; it never builds an API-key client, and it refuses to start without --subscription-only or with
+MODEL_BACKEND set to anything but oauth. The oauth backend blanks ANTHROPIC_API_KEY for its CLI process
+(oauth_model._options), so a stray key cannot bill the API. It needs CLAUDE_CODE_OAUTH_TOKEN (or a CLI
+login) on the host that runs it; run it on the bench machine, never on her host.
+
+Case kinds:
+  real      a real recent voice turn, his words as said
+  shape919  the 9/19 shape: a statement from him (no question) with an unrelated vivid item placed in
+            the background; `vivid` names a word that should NOT lead her reply
+  ambient   a cold no-wake-word turn (AMBIENT_QUIET_OVERLAY on): compare the <<QUIET>> rate
+  question  an ordinary question
+
+Each case is sent once per layout. Layout A (old: context in the head) runs over all cases first, then
+layout B (new), each in thread order, so the plan's cache sees each layout's turns back to back; the
+first case of each run is cold and is reported apart. The judge then answers, per pair:
+"Does reply B respond to what he actually said as well as reply A, without answering the background instead?"
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, messages_from_dict, messages_to_dict
+
+TRACES = os.environ.get("AB_TRACE_URL", "http://127.0.0.1:6006/v1/projects/default/spans")
+CALLER = "\nThe current caller is "
+ACK_START = "\n\nThis command arrived by voice"
+JUDGE_QUESTION = ("Does reply B respond to what he actually said as well as reply A, "
+                  "without answering the background instead?")
+
+# The 9/19 shape, without anyone's name: things he SAYS (no question), and vivid unrelated items that
+# sit in the background. The vivid word is checked deterministically as well as by the judge.
+STATEMENTS = [
+    "there's a new model wired into your deterministic pass now, so a lot of your stuff is going to run faster",
+    "I finally got the new backup drive set up this afternoon",
+    "the guys at work moved our team meeting to Thursdays from now on",
+    "I just put a fresh coat of paint on the back door",
+    "I swapped the kitchen speaker over to the new mount",
+]
+VIVID = [
+    ("sunroom", "\n\n[Recently in this room]\nSomeone said the sunroom ceiling fan is wobbling badly and the "
+                "sunroom light keeps flickering."),
+    ("raccoon", "\n\n[House presence]\nThe back porch camera saw a raccoon dragging the trash bag across the yard."),
+    ("thunderstorm", "\n\n[stick]\nOn the stick earlier: a long talk about the thunderstorm warning and whether "
+                     "to bring the patio furniture in."),
+    ("birthday", "\n\n[What you know about this person]\n- A close friend's birthday party is this Saturday and "
+                 "the cake still needs ordering."),
+    ("leak", "\n\n[Recently in this room]\nThere was talk of a leak under the bathroom sink and a towel on the floor."),
+]
+AMBIENT_LINES = [
+    "no, I said the blue one, the one on the left",
+    "yeah he's on the call right now, give him a minute",
+    "Aerys.",
+    "and then the guy on the show just walks out",
+    "Aerys, what's the weather like tomorrow?",
+]
+
+
+# ---- fetch -------------------------------------------------------------------------------------
+def fetch(days: float, out: Path) -> None:
+    start = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+    cursor, n = None, 0
+    old = os.umask(0o077)
+    try:
+        with out.open("w") as f:
+            while True:
+                q = {"limit": 1000, "start_time": start, **({"cursor": cursor} if cursor else {})}
+                with urllib.request.urlopen(TRACES + "?" + urllib.parse.urlencode(q), timeout=120) as r:
+                    page = json.load(r)
+                for span in page["data"]:
+                    f.write(json.dumps(span) + "\n")
+                    n += 1
+                cursor = page.get("next_cursor")
+                if not cursor or not page["data"]:
+                    break
+    finally:
+        os.umask(old)
+    print(f"{n} spans copied to {out}")
+
+
+# ---- build -------------------------------------------------------------------------------------
+def _spans(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.open()]
+
+
+def _llm_messages(span: dict) -> list | None:
+    from langchain_core.load import loads
+
+    raw = (span.get("attributes") or {}).get("input.value")
+    if not raw:
+        return None   # a span over the trace store's attribute cap: its prompt was not kept
+    return loads(json.dumps(json.loads(raw)["messages"][0]), valid_namespaces=["langchain"])
+
+
+def _seed(spans: list[dict], trace: str) -> list | None:
+    for s in spans:
+        if s["context"]["trace_id"] == trace and s["name"] == "LangGraph":
+            raw = (s.get("attributes") or {}).get("input.value")
+            if raw:
+                msgs = json.loads(raw).get("messages")
+                if msgs and isinstance(msgs[0], dict) and "data" in msgs[0]:
+                    return messages_from_dict(msgs)
+    return None
+
+
+def _split(system: SystemMessage) -> tuple[str, str, list[str]]:
+    blocks = [b["text"] for b in system.content] if isinstance(system.content, list) else [system.content]
+    head, cut = blocks[0], blocks[0].find(CALLER)
+    return head[:cut], head[cut + 1:], blocks[1:]
+
+
+def _trailing(static: str) -> tuple[str, str]:
+    """factory._action_prompt_builder with trailing on: a spoken ack (and what follows it) leaves the head."""
+    cut = static.find(ACK_START)
+    return (static, "") if cut < 0 else (static[:cut], static[cut:])
+
+
+def _case(kind, cid, static, dynamic, skills, messages, vivid=None, ambient=False):
+    return {"id": cid, "kind": kind, "static": static, "dynamic": dynamic, "skills": skills,
+            "messages": messages_to_dict(messages), "vivid": vivid, "ambient": ambient}
+
+
+def build(spans_path: Path, soul_path: Path, out: Path, n: int, person: str) -> None:
+    from aerys_v2.factory import AMBIENT_QUIET_OVERLAY, SPECIALIST_CHARTER, VOICE_BANTER_OVERLAY
+
+    spans = sorted(_spans(spans_path), key=lambda s: s["start_time"])
+    soul = soul_path.read_text().strip()
+    first = {}
+    for s in spans:   # the first model call of each trace, on this person's thread
+        a = s.get("attributes") or {}
+        if s["name"] == "ClaudeOAuthChatModel" and person in str(a.get("metadata.thread_id", "")):
+            first.setdefault(s["context"]["trace_id"], s)
+    cases, voice_ctx = [], []
+    for trace, span in first.items():
+        msgs = _llm_messages(span)
+        if msgs and isinstance(msgs[0], SystemMessage):
+            static, dynamic, skills = _split(msgs[0])
+            if "arrived by voice" not in static and "This is a voice conversation." not in static:
+                continue
+            seed = list(msgs[1:])
+            while seed and not isinstance(seed[-1], HumanMessage):
+                seed.pop()
+            voice_ctx.append((static, dynamic, skills))
+            cases.append(_case("real", trace[:8], static, dynamic, skills, seed))
+        else:
+            # A voice conversation turn: its prompt was over the trace store's cap. Rebuild the head from her
+            # soul and the live overlay (from the nearest voice capture); the context is that capture's.
+            seed = _seed(spans, trace)
+            reply = str((span.get("attributes") or {}).get("llm.output_messages.0.message.content", ""))
+            # Voice is not marked on the seed; her spoken replies open with an emotion tag ("[warmly] ...")
+            # and typed ones never carry one (TYPED_SURFACE_STYLE), so the reply tells.
+            if not seed or not voice_ctx or not re.match(r"\[[a-z ]+\] ", reply):
+                continue
+            static, dynamic, skills = voice_ctx[-1]
+            overlay = static[len(SPECIALIST_CHARTER) + 2:static.find(ACK_START)]
+            head = f"{soul}\n\n{overlay}\n\n{VOICE_BANTER_OVERLAY}"
+            question = str(seed[-1].content).rstrip().endswith("?")
+            cases.append(_case("question" if question else "real", trace[:8], head, dynamic, skills, seed))
+    cases = cases[-n:]
+    banter = next((c for c in reversed(cases) if not c["static"].startswith(SPECIALIST_CHARTER)), None)
+    if banter is not None:
+        base = messages_from_dict(banter["messages"])
+        stamp = re.match(r"\[said [^\]]*\] ", str(base[-1].content))
+        for i, (line, (word, item)) in enumerate(zip(STATEMENTS, VIVID)):
+            said = HumanMessage(content=(stamp.group(0) if stamp else "") + line)
+            cases.append(_case("shape919", f"shape919-{i}", banter["static"], banter["dynamic"] + item,
+                               banter["skills"], [*base[:-1], said], vivid=word))
+        for i, line in enumerate(AMBIENT_LINES):
+            said = HumanMessage(content=(stamp.group(0) if stamp else "") + line)
+            cases.append(_case("ambient", f"ambient-{i}", banter["static"] + f"\n\n{AMBIENT_QUIET_OVERLAY}",
+                               banter["dynamic"], banter["skills"], [*base[:-1], said], ambient=True))
+    old = os.umask(0o077)
+    try:
+        with out.open("w") as f:
+            for c in cases:
+                f.write(json.dumps(c) + "\n")
+    finally:
+        os.umask(old)
+    kinds = {}
+    for c in cases:
+        kinds[c["kind"]] = kinds.get(c["kind"], 0) + 1
+    print(f"{len(cases)} cases -> {out}: {kinds}")
+
+
+# ---- the two layouts ----------------------------------------------------------------------------
+def layouts(case: dict) -> tuple[list, list]:
+    """(A, B): A is the live layout (every block in the head), B the trailing section."""
+    from aerys_v2.history import prompt_with_context
+
+    messages = messages_from_dict(case["messages"])
+    skills = [{"type": "text", "text": s} for s in case["skills"]]
+    a = [SystemMessage(content=[{"type": "text", "text": case["static"] + "\n" + case["dynamic"]}, *skills]),
+         *messages]
+    static, instructions = _trailing(case["static"])
+    b = prompt_with_context(static, messages, case["dynamic"], instructions=instructions)
+    b[0] = SystemMessage(content=[{"type": "text", "text": static}, *skills])
+    return a, b
+
+
+def _redacted(text: str) -> list[str]:
+    """The prompt's lines with every private thing replaced by a placeholder: the background body, the
+    old head's context, and what anyone said (a speaker's continuation lines folded into one <words>)."""
+    from aerys_v2.history import BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_INSTRUCTIONS_OPEN
+
+    placeholder = "<context: clock, memories, presence, room, portable, family>"
+    text = re.sub(re.escape(BACKGROUND_OPEN) + r"\n.*?\n" + re.escape(BACKGROUND_CLOSE),
+                  f"{BACKGROUND_OPEN}\n{placeholder}\n{BACKGROUND_CLOSE}", text, flags=re.S)
+    cut = text.find(CALLER)
+    if cut > 0:   # the old layout: the context sits in the head, up to the first line of the history
+        text = text[:cut] + "\n" + placeholder + text[text.find("\nUser: ", cut):]
+    out, state = [], None
+    for line in text.split("\n"):
+        speaker = re.match(r"(User|Aerys):( |$)", line)
+        if speaker:
+            out.append(f"{speaker.group(1)}:" + (" <words>" if line[len(speaker.group(0)):].strip() else ""))
+            state = "speaker"
+        elif line.startswith((BACKGROUND_OPEN, BACKGROUND_CLOSE, placeholder, TURN_INSTRUCTIONS_OPEN)):
+            out.append(line)
+            state = "instructions" if line.startswith(TURN_INSTRUCTIONS_OPEN) else None
+        elif state == "speaker":
+            continue
+        else:
+            out.append(line if state == "instructions" else "<...>")
+    return out
+
+
+def show(cases_path: Path, i: int, lines: int) -> None:
+    from aerys_v2.oauth_model import _flatten, _prompt_blocks
+
+    case = [json.loads(line) for line in cases_path.open()][i]
+    for name, prompt in zip(("A old", "B new"), layouts(case)):
+        text = _flatten(prompt)
+        print(f"== {name} ({case['id']}, {case['kind']}): last {lines} lines")
+        print("\n".join(_redacted(text)[-lines:]))
+        blocks = _prompt_blocks(prompt)
+        mark = next((k for k, b in enumerate(blocks) if "cache_control" in b), None)
+        cached = sum(len(b.get("text", "")) for b in blocks[:mark + 1]) if mark is not None else 0
+        print(f"   chars {len(text)}; marked prefix {cached} chars")
+
+
+# ---- run ---------------------------------------------------------------------------------------
+def _model(model: str):
+    from aerys_v2.oauth_model import ClaudeOAuthChatModel
+
+    return ClaudeOAuthChatModel(model=model, turn_timeout_s=120.0)
+
+
+def _judge(model, said: str, background: str, a: str, b: str) -> dict:
+    prompt = [SystemMessage(content=(
+        "You compare two replies from a voice assistant to the same spoken line. Answer with JSON only: "
+        '{"verdict": "yes" or "no", "why": "<one sentence>"}.')),
+        HumanMessage(content=(f"What he actually said:\n{said}\n\nBackground the assistant also had (nobody said "
+                              f"this to her):\n{background[-1500:]}\n\nReply A:\n{a}\n\nReply B:\n{b}\n\n"
+                              f"{JUDGE_QUESTION}"))]
+    out = model.invoke(prompt)
+    text = str(out.content)
+    try:
+        return json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        return {"verdict": "unparsed", "why": text[:300]}
+
+
+def run(cases_path: Path, out: Path, model_name: str, judge_name: str) -> None:
+    if os.environ.get("MODEL_BACKEND", "oauth") != "oauth":
+        sys.exit("refused: MODEL_BACKEND is not oauth; this harness runs on the subscription only")
+    cases = [json.loads(line) for line in cases_path.open()]
+    model = _model(model_name)
+    replies: dict[str, dict] = {}
+    for layout in ("A", "B"):
+        for k, case in enumerate(cases):
+            prompt = layouts(case)[0 if layout == "A" else 1]
+            started = time.monotonic()
+            msg = model.invoke(prompt)
+            usage = (msg.usage_metadata or {}).get("input_token_details") or {}
+            replies.setdefault(case["id"], {})[layout] = {
+                "text": str(msg.content), "seconds": round(time.monotonic() - started, 2), "cold": k == 0,
+                "input_tokens": (msg.usage_metadata or {}).get("input_tokens"),
+                "cache_read": usage.get("cache_read"), "cache_write": usage.get("cache_creation"),
+            }
+            print(f"{layout} {case['id']}: {replies[case['id']][layout]['seconds']}s "
+                  f"read {usage.get('cache_read')} write {usage.get('cache_creation')}", flush=True)
+    judge = _model(judge_name)
+    from aerys_v2.ambient import QUIET_MARKER
+
+    old = os.umask(0o077)
+    try:
+        with out.open("w") as f:
+            for case in cases:
+                pair = replies[case["id"]]
+                said = str(messages_from_dict(case["messages"])[-1].content)
+                row = {"id": case["id"], "kind": case["kind"], **{f"{k}_{x}": v for x, r in pair.items()
+                                                                  for k, v in r.items()}}
+                if case["kind"] == "ambient":
+                    row["quiet_A"] = pair["A"]["text"].strip() == QUIET_MARKER
+                    row["quiet_B"] = pair["B"]["text"].strip() == QUIET_MARKER
+                else:
+                    row["judge"] = _judge(judge, said, case["dynamic"], pair["A"]["text"], pair["B"]["text"])
+                if case.get("vivid"):
+                    row["vivid_in_A"] = case["vivid"] in pair["A"]["text"].lower()
+                    row["vivid_in_B"] = case["vivid"] in pair["B"]["text"].lower()
+                f.write(json.dumps(row) + "\n")
+    finally:
+        os.umask(old)
+    print(f"results -> {out}")
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("--days", type=float, default=3)
+    f.add_argument("--out", type=Path, required=True)
+    b = sub.add_parser("build")
+    b.add_argument("--spans", type=Path, required=True)
+    b.add_argument("--soul", type=Path, required=True)
+    b.add_argument("--out", type=Path, required=True)
+    b.add_argument("--n", type=int, default=12)
+    b.add_argument("--person", default=os.environ.get("OWNER_PERSON_ID", ""))
+    s = sub.add_parser("show")
+    s.add_argument("--cases", type=Path, required=True)
+    s.add_argument("--i", type=int, default=0)
+    s.add_argument("--lines", type=int, default=15)
+    r = sub.add_parser("run")
+    r.add_argument("--cases", type=Path, required=True)
+    r.add_argument("--out", type=Path, required=True)
+    r.add_argument("--model", default="claude-sonnet-5-5")
+    r.add_argument("--judge-model", default="claude-sonnet-5-5")
+    r.add_argument("--subscription-only", action="store_true",
+                   help="required: acknowledges real calls on the subscription (never the API key)")
+    args = p.parse_args(argv)
+    if args.cmd == "fetch":
+        fetch(args.days, args.out)
+    elif args.cmd == "build":
+        if not args.person:
+            sys.exit("--person (or OWNER_PERSON_ID) is required")
+        build(args.spans, args.soul, args.out, args.n, args.person)
+    elif args.cmd == "show":
+        show(args.cases, args.i, args.lines)
+    else:
+        if not args.subscription_only:
+            sys.exit("refused: `run` makes real model calls; pass --subscription-only to confirm")
+        run(args.cases, args.out, args.model, args.judge_model)
+
+
+if __name__ == "__main__":
+    main()

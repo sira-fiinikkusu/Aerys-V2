@@ -683,9 +683,10 @@ REFUSED_LIFEBOAT_SYSTEM = (
 
 def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, system=None):
     """Fit the local context without splitting human-led exchanges (gap #118)."""
+    from aerys_v2.history import without_turn_keys
     from aerys_v2.images import without_images
 
-    prompt = without_images(messages)
+    prompt = without_turn_keys(without_images(messages))
 
     def size(message):
         content = message.content
@@ -2484,10 +2485,28 @@ def _action_prompt_builder(
         # the static prefix so the cache survives from one voice command to the
         # next.
         static_ack, dynamic_ack = ("", ack_block) if spoken_ack else (ack_block, "")
+        # The current turn's image, for her tool-using side too (board #28, 2026-09-29):
+        # a Telegram photo has no URL for analyze_image, so a photo whose words ask for
+        # a tool ("search where to buy this") was invisible here. Same inlining as chat.
+        from aerys_v2.images import inline_current_images
+
+        watch = watch_video      # #305: the tool is bound on this side
+
+        def inline(prompt):
+            if memo is None:
+                return inline_current_images(prompt, watch=watch)
+            from aerys_v2.images import fetch_image
+
+            return inline_current_images(prompt, fetch=memoized(fetch_image, memo), watch=watch)
+
         if context_trailing:
+            # His images are inlined BEFORE the turn's background joins his message, so a link or a photo
+            # marker in the background is never taken for his. The spoken-ack overlay is this turn's
+            # instructions, not background: it rides labelled as system words.
             prompt = prompt_with_context(
-                f"{persona}\n\n{turn_overlay}{static_ack}", messages,
-                f"{dynamic_ack}{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}",
+                f"{persona}\n\n{turn_overlay}{static_ack}", inline(messages),
+                f"{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}",
+                instructions=dynamic_ack,
             )
         else:
             # The pre-2026-09-19 layout, byte for byte: every block in the
@@ -2495,19 +2514,7 @@ def _action_prompt_builder(
             system = SystemMessage(
                 content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}"
             )
-            prompt = [system, *messages]
-        # The current turn's image, for her tool-using side too (board #28, 2026-09-29):
-        # a Telegram photo has no URL for analyze_image, so a photo whose words ask for
-        # a tool ("search where to buy this") was invisible here. Same inlining as chat.
-        from aerys_v2.images import inline_current_images
-
-        watch = watch_video      # #305: the tool is bound on this side
-        if memo is None:
-            prompt = inline_current_images(prompt, watch=watch)
-        else:
-            from aerys_v2.images import fetch_image
-
-            prompt = inline_current_images(prompt, fetch=memoized(fetch_image, memo), watch=watch)
+            prompt = inline([system, *messages])
         return prompt, specialist, fast
 
     def build(messages: list, config: RunnableConfig) -> tuple[list, bool, bool]:
@@ -4571,9 +4578,15 @@ def build_graph(
         elif is_desk_surface(identity):
             voice_style = f"{voice_style}\n\n{DESK_SURFACE_OVERLAY}"
         messages = window_messages(messages, history_window_messages)
+        # Her own eyes (2026-09-28): the current turn's Discord images are fetched and
+        # inlined for THIS call, so the model answering him is the one looking. The
+        # stored message keeps its URL; nothing else about the prompt changes.
+        from aerys_v2.images import inline_current_images
+
         if context_trailing:
+            # Images first, then the background joins his message (see the action prompt).
             prompt = prompt_with_context(
-                f"{soul}\n\n{guest_overlay}{capability}{voice_style}", messages,
+                f"{soul}\n\n{guest_overlay}{capability}{voice_style}", inline_current_images(messages),
                 f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}",
             )
         else:
@@ -4581,13 +4594,7 @@ def build_graph(
             system = SystemMessage(
                 content=f"{soul}\n\n{guest_overlay}{capability}\n{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}{voice_style}"
             )
-            prompt = [system, *messages]
-        # Her own eyes (2026-09-28): the current turn's Discord images are fetched and
-        # inlined for THIS call, so the model answering him is the one looking. The
-        # stored message keeps its URL; nothing else about the prompt changes.
-        from aerys_v2.images import inline_current_images
-
-        prompt = inline_current_images(prompt)
+            prompt = inline_current_images([system, *messages])
         # Tier -> model, resolved per turn (normalize_tier at the node too, not
         # just ask() — belt-and-braces: whatever garbage reaches config,
         # the node answers with a REAL model and the trace shows which).

@@ -31,11 +31,56 @@ def window_messages(messages: list[BaseMessage], limit: int) -> list[BaseMessage
     return kept[start:]
 
 
-def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str) -> list[BaseMessage]:
+#: PROMPT_CONTEXT_TRAILING's section for this turn's context. 2026-09-19 16:55 live: with the context glued
+#: inside his line ("User: [Context for this turn] ... his words") she answered the context instead of him. So
+#: it is its own block now, named as nobody's speech, ahead of his words: his words are the last thing she reads.
+#: The block key below is how the renderers (oauth_model._flatten_parts) tell it from anything he sent: it is
+#: set only here, never by an adapter, and langchain-anthropic drops unknown keys before the API sees them.
+TURN_BLOCK_KEY = "aerys_turn"
+BACKGROUND_OPEN = ("[This turn's background \u2014 gathered by the house and her memory, "
+                   "not said by anyone] <<<")
+BACKGROUND_CLOSE = ">>> end of background"
+#: The per-turn instructions that used to lead the context (the spoken-ack overlay): system words, so they
+#: carry their own label instead of riding inside the "not said by anyone" background.
+TURN_INSTRUCTIONS_OPEN = "[System instructions for this turn]"
+
+
+def background_text(dynamic: str) -> str:
+    body = dynamic.strip("\n")
+    return f"{BACKGROUND_OPEN}\n{body}\n{BACKGROUND_CLOSE}"
+
+
+def instructions_text(instructions: str) -> str:
+    body = instructions.strip("\n")
+    return f"{TURN_INSTRUCTIONS_OPEN}\n{body}"
+
+
+def is_turn_block(block) -> bool:
+    return isinstance(block, dict) and block.get(TURN_BLOCK_KEY) in ("background", "instructions")
+
+
+def without_turn_keys(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """The same messages with the turn-block key taken off (for models that might pass unknown block keys
+    through, e.g. the local lifeboat's OpenAI-style API). The text is unchanged."""
+    out = []
+    for m in messages:
+        if isinstance(m, HumanMessage) and isinstance(m.content, list) and any(is_turn_block(b) for b in m.content):
+            m = m.model_copy(update={"content": [
+                {k: v for k, v in b.items() if k != TURN_BLOCK_KEY} if is_turn_block(b) else b for b in m.content]})
+        out.append(m)
+    return out
+
+
+def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
+                        instructions: str = "") -> list[BaseMessage]:
     """Attach live context to a COPY so privacy retagging still sees the original.
 
     The minute clock ahead of history caused cache writes every turn (2026-09-19).
     Keep the system prefix stable, including on later passes through a tool loop.
+
+    The copy's content is [background, (this turn's instructions), *his blocks]: his words stay last.
+    The oauth renderer lifts the first two out of his "User:" line into their own section between the
+    history and his line; the API path sends them as separate content blocks of the same turn.
     """
     prompt = list(messages)
     for i in range(len(prompt) - 1, -1, -1):
@@ -43,9 +88,10 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str) 
         if isinstance(current, HumanMessage):
             blocks = ([{"type": "text", "text": current.content}]
                       if isinstance(current.content, str) else list(current.content))
-            prompt[i] = current.model_copy(update={"content": [
-                {"type": "text", "text": f"[Context for this turn]\n{dynamic}"}, *blocks,
-            ]})
+            ours = [{"type": "text", "text": background_text(dynamic), TURN_BLOCK_KEY: "background"}]
+            if instructions.strip():
+                ours.append({"type": "text", "text": instructions_text(instructions), TURN_BLOCK_KEY: "instructions"})
+            prompt[i] = current.model_copy(update={"content": [*ours, *blocks]})
             return [SystemMessage(content=static), *prompt]
     # Defensive: even malformed/no-human inputs must retain their live context.
-    return [SystemMessage(content=f"{static}\n{dynamic}"), *prompt]
+    return [SystemMessage(content=f"{static}\n{instructions}{dynamic}"), *prompt]

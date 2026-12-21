@@ -104,6 +104,37 @@ def _neutralize(text: str) -> str:
     return text.replace("\n\nHuman:", "\n\n> Human:").replace("\n\nAssistant:", "\n\n> Assistant:")
 
 
+# The turn's own sections (history.prompt_with_context): untrusted text must not be able to close the
+# background early or open a section of its own. Applied only to a prompt that HAS a turn section, so a
+# prompt without one (PROMPT_CONTEXT_TRAILING off) keeps its exact bytes.
+_SECTION_RE = re.compile(r">>>(\s*end of background)|\[(\s*this turn's background)|\[(\s*system instructions for this turn)",
+                         re.I)
+
+
+def _defang(text: str) -> str:
+    return _SECTION_RE.sub(lambda m: (f"> > >{m.group(1)}" if m.group(1) is not None
+                                      else f"[ {(m.group(2) or m.group(3)).lstrip()}"), text)
+
+
+def _turn_section(blocks: list, clean) -> str:
+    """The turn's background (and instructions) as one non-speaker section, its untrusted body cleaned."""
+    from aerys_v2.history import (BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_BLOCK_KEY, TURN_INSTRUCTIONS_OPEN,
+                                  background_text, instructions_text)
+
+    parts = []
+    for block in blocks:
+        text = str(block.get("text", ""))
+        if block.get(TURN_BLOCK_KEY) == "background":
+            if text.startswith(BACKGROUND_OPEN + "\n") and text.endswith("\n" + BACKGROUND_CLOSE):
+                text = text[len(BACKGROUND_OPEN) + 1:-(len(BACKGROUND_CLOSE) + 1)]
+            parts.append(background_text(clean(text)))
+        else:
+            if text.startswith(TURN_INSTRUCTIONS_OPEN + "\n"):
+                text = text[len(TURN_INSTRUCTIONS_OPEN) + 1:]
+            parts.append(instructions_text(_defang(text)))   # system words (the overlay): only defanged
+    return "\n".join(parts)
+
+
 def _valid_tool_calls(calls: list[dict]) -> tuple[list[dict], int]:
     """Codex #6: a call with no id, or a duplicate id, must never reach the ToolNode
     (it executed a null-id call and ran duplicates twice). Drop and log, keep the rest;
@@ -163,10 +194,12 @@ MODEL_MAX_PICTURES = 100
 
 
 def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
-    """_flatten's pieces: (head, lines, tail, last_human, images), last_human being the
-    index in `lines` of the last user line (None without one) and images the image blocks
+    """_flatten's pieces: (head, lines, tail, last_human, images, turn), last_human being the
+    index in `lines` of the last user line (None without one), images the image blocks
     of each user line ({line index: [blocks]}: images.inline_current_images puts them on
-    the current turn so she sees them; only _prompt_blocks can carry them).
+    the current turn so she sees them; only _prompt_blocks can carry them) and turn this
+    turn's background section ("" without one): it goes right BEFORE lines[last_human],
+    after the history, so his words are the last thing she reads and nobody's line holds it.
 
     Serialize LangChain messages into one speaker-labeled prompt.
 
@@ -177,21 +210,32 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     closes with the results-are-final line; force_tool adds the must-call line
     (the forced first specialist pass, tool_choice="any").
     """
+    from aerys_v2.history import is_turn_block
+
     system_parts: list[str] = []
     lines: list[str] = []
     names: dict[str, str] = {}
     last_human = None
     images: dict[int, list[dict]] = {}
+    turn = ""
+    current = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
+    sectioned = current is not None and isinstance(current.content, list) and any(
+        is_turn_block(b) for b in current.content)
+    clean = (lambda text: _defang(_neutralize(text))) if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
             system_parts.append(str(m.content))
         elif isinstance(m, HumanMessage):
             last_human = len(lines)
-            if isinstance(m.content, list):
-                pictures = [b for b in m.content if isinstance(b, dict) and b.get("type") == "image"]
+            content = m.content
+            if sectioned and m is current:
+                turn = _turn_section([b for b in content if is_turn_block(b)], clean)
+                content = [b for b in content if not is_turn_block(b)]
+            if isinstance(content, list):
+                pictures = [b for b in content if isinstance(b, dict) and b.get("type") == "image"]
                 if pictures:
                     images[len(lines)] = pictures
-            lines.append(f"User: {_neutralize(_text(m.content))}")
+            lines.append(f"User: {clean(_text(content))}")
         elif isinstance(m, ToolMessage):
             name = names.get(m.tool_call_id, "tool")
             # A tool may hand back pictures (watch_video's frames, #305): they ride right after its result line,
@@ -201,12 +245,12 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
                 if pictures:
                     images[len(lines)] = pictures
             # Delimited AND neutralized: the model sees a quoted block, not a speaker.
-            lines.append(f"[Tool result {name}] <<<\n{_neutralize(_text(m.content))}\n>>> end of tool result {name}")
+            lines.append(f"[Tool result {name}] <<<\n{clean(_text(m.content))}\n>>> end of tool result {name}")
         elif isinstance(m, AIMessage):
             parts = []
             text = _text(m.content)
             if text:
-                parts.append(_neutralize(text))   # her own free text is neutralized like any text…
+                parts.append(clean(text))   # her own free text is neutralized like any text…
             for tc in m.tool_calls:
                 names[tc.get("id", "")] = tc["name"]
                 # …the marker is OURS (built from the structured tool_calls), never neutralized
@@ -238,12 +282,21 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
         tail += "\n" + _RESULTS_FINAL_LINE
     if force_tool:
         tail += "\n" + _FORCE_TOOL_LINE
-    return head, lines, tail + "\nAerys:", last_human, images
+    return head, lines, tail + "\nAerys:", last_human, images, turn
+
+
+def _with_turn(lines: list[str], last_human, images: dict, turn: str) -> tuple[list[str], dict]:
+    """lines with the turn's section placed right before the last user line (images re-indexed to match)."""
+    if not turn or last_human is None:
+        return lines, images
+    return ([*lines[:last_human], turn, *lines[last_human:]],
+            {(i + 1 if i >= last_human else i): v for i, v in images.items()})
 
 
 def _flatten(messages: list[BaseMessage], *, force_tool: bool = False) -> str:
     """The whole prompt as one string (what _prompt_blocks sends, joined)."""
-    head, lines, tail, _, _ = _flatten_parts(messages, force_tool=force_tool)
+    head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
+    lines, _ = _with_turn(lines, last_human, images, turn)
     return head + "\n".join(lines) + tail
 
 
@@ -260,8 +313,13 @@ def _prompt_blocks(messages: list[BaseMessage], *, force_tool: bool = False, ext
     Portable, 2026-09-28: 0 read / 11,083 written; as blocks 10,848 read / 236 written).
     The mark sits before the last user line because prompt_with_context puts this
     turn's context on THAT line's copy only; the stored thread keeps it plain, so
-    everything before it is exactly the start of the next turn's prompt."""
-    head, lines, tail, last_human, images = _flatten_parts(messages, force_tool=force_tool)
+    everything before it is exactly the start of the next turn's prompt.
+
+    With PROMPT_CONTEXT_TRAILING on, that context is its own section (see _flatten_parts) between the
+    history and his line; the mark stays on the last history block, BEFORE the section, so the head and
+    the history are what gets cached."""
+    head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
+    lines, images = _with_turn(lines, last_human, images, turn)
     offset = 1 if head else 0
     texts = ([head] if head else []) + [("\n" if i else "") + line for i, line in enumerate(lines)]
     blocks = [{"type": "text", "text": text} for text in texts]

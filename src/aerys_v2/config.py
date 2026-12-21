@@ -182,6 +182,9 @@ class Settings(BaseSettings):
     # current message (cache-friendly). Live on 2026-09-19 16:55 the trailing
     # layout made her answer the context instead of the owner ("you explained
     # Jev; she answered about the sunroom"), so it is OFF until evaluated.
+    # Since 12/20 the trailing context is its own labelled section between the
+    # history and his line (history.prompt_with_context, oauth_model._flatten_parts),
+    # never inside "User: ..."; still OFF until scripts/ab_context_layout.py says so.
     prompt_context_trailing: bool = False
     soul_file_path: Path = Path("config/soul.md")
     otlp_endpoint: str | None = None

@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from aerys_v2.factory import build_action_graph, build_graph
+from aerys_v2.history import BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_BLOCK_KEY
 
 
 class Recorder:
@@ -47,7 +48,8 @@ def test_static_history_dynamic_layout_preserves_state(monkeypatch, action, cont
     assert isinstance(augmented, HumanMessage)
     assert isinstance(augmented.content, list)
     context = augmented.content[0]["text"]
-    assert context.startswith("[Context for this turn]\n")
+    assert context.startswith(BACKGROUND_OPEN + "\n") and context.endswith("\n" + BACKGROUND_CLOSE)
+    assert augmented.content[0][TURN_BLOCK_KEY] == "background"
     assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
     expected = [{"type": "text", "text": content}] if isinstance(content, str) else content
     assert augmented.content[1:] == expected
