@@ -681,23 +681,34 @@ _LASTING = re.compile(
     r"\b(?:always|usually|normally|typically|every|each|daily|weekly|nightly|favou?rite|prefers?|preferred"
     r"|loves?|likes?|enjoys?|hates?|dislikes?|only|never)\b", re.I,
 )
+#: A standing want or routine is not a receipt: "wants the porch lights turned off at 11 pm".
+_STANDING = re.compile(r"\b(?:wants?|wanted|would like|whenever|when|routine|schedule[sd]?)\b", re.I)
+#: Something else he states beside the request ("..., I'm allergic to dairy"): a subject and at least two more words.
+_OTHER_STATEMENT = re.compile(r"\b(?:i|we|he|she|they)(?:'m|'ve|'d|'re|'s)?\s+\w[\w']*\s+\w", re.I)
+
+
+def _receipt_only(text: str | None) -> bool:
+    """These words are an errand and nothing more: the receipt shape, no lasting or standing word, and nothing else
+    stated once the receipt itself is taken out."""
+    text = text or ""
+    if not _ERRAND_RECEIPT.search(text) or _LASTING.search(text) or _STANDING.search(text):
+        return False
+    return not _OTHER_STATEMENT.search(_ERRAND_RECEIPT.sub(" ", text))
 
 
 def errand_shaped(key: str | None, value_text: str | None, source_text: str | None = None) -> bool:
     """An errand or action receipt, not a memory (Chris 12/21).
 
-    True when the value or the quoted source is a list add, a timer/alarm/reminder set or a device switched, and
-    those same words carry no lasting signal (_LASTING). The model's context line is never read: it narrates how a
-    fact came up, so "came up while adding it to the list" never sinks a taste stated in his own words. Her
-    promises (aerys.promised.*) are hers to keep and stay. Anything unsure stays: this only catches the clear shape.
+    True when the value or the quoted source is ONLY a list add, a timer/alarm/reminder set or a device switched
+    (_receipt_only): a lasting word ("always"), a standing want or routine ("wants ... at 11 pm") or anything else
+    stated beside it ("put puppy food on the list, we adopted a puppy today") keeps it, because a drop here is for
+    good. The model's context line is never read: it narrates how a fact came up, so "came up while adding it to the
+    list" never sinks a taste stated in his own words. Her promises (aerys.promised.*) are hers to keep and stay.
+    Anything unsure stays: this only catches the clear shape.
     """
     if (key or "").startswith("aerys.promised."):
         return False
-    for text in (value_text, source_text):
-        text = text or ""
-        if _ERRAND_RECEIPT.search(text) and not _LASTING.search(text):
-            return True
-    return False
+    return _receipt_only(value_text) or _receipt_only(source_text)
 
 
 def canonical_key(key: str | None, value: str) -> str | None:

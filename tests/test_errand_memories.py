@@ -1,9 +1,10 @@
 """Errands are not memories (Chris 12/21, "its worth doing").
 
-A memory row read "Uses or needs creamer regularly -- Requested creamer be added to shopping list": a one-off
-list add, filed as a lasting habit. A list add, a timer, a reminder set or a device switched is done the moment it
+A memory row was a one-off shopping-list add, filed as a lasting habit (the case below keeps its shape: a habit
+inferred from a list-add request). A list add, a timer, a reminder set or a device switched is done the moment it
 happens. The prompt says so (two new REJECT lines), and parse_observations drops the clear shape in code
-(errand_shaped), counted as 'errand'. A taste stated as lasting ("I always buy oat creamer") is still kept, and the
+(errand_shaped), counted as 'errand', only when the words are the errand and nothing more. A taste stated as lasting
+("I always buy oat creamer"), a standing want, or another fact said beside the request is still kept, and the
 remember tool's labeler still labels a fact kept on purpose. Placeholder text only."""
 
 from __future__ import annotations
@@ -57,8 +58,8 @@ def test_the_old_rules_stand_beside_it():
 
 DROPPED = [
     # the row Chris found: an inferred habit, quoted from a list-add request
-    obs("basic.item_preference", "Uses or needs creamer regularly", "add creamer to the shopping list",
-        "Requested creamer be added to shopping list"),
+    obs("basic.item_preference", "Goes through creamer regularly", "add creamer to the shopping list",
+        "Asked for creamer on the shopping list"),
     # a plain receipt in the value
     obs("event.shopping", "Creamer was added to the shopping list", "put creamer on the grocery list"),
     obs("preference.shopping", "Asked to add eggs to their grocery list", "please add eggs to my grocery list"),
@@ -68,6 +69,8 @@ DROPPED = [
     obs("home.office.lights", "Turned off the office lights", "turn off the office lights"),
     obs("event.device", "Switched the kitchen fan on", "switch the kitchen fan on"),
     obs("event.device", "Requested the office lights be turned on", "the office lights were turned on."),
+    # said in the first person, it is still only the receipt
+    obs("event.shopping", "Added creamer to the shopping list", "I added creamer to the shopping list"),
     obs("aerys.told.list", "Aerys added milk to the shopping list", "Added milk to the shopping list."),
 ]
 
@@ -80,7 +83,7 @@ def test_an_errand_or_action_receipt_is_dropped_and_counted(item):
 
 def test_an_inferred_habit_is_dropped_by_its_quote_even_when_the_value_says_regularly():
     # "regularly" in the model's value is the model's inference; the quote is his request, which has no lasting word
-    assert errand_shaped("basic.item_preference", "Uses or needs creamer regularly",
+    assert errand_shaped("basic.item_preference", "Goes through creamer regularly",
                          "add creamer to the shopping list")
 
 
@@ -100,6 +103,13 @@ KEPT = [
     obs("home.lights.routine", "Turns off the porch lights every night at 11", "I turn off the porch lights every night at 11"),
     obs("preference.reminders", "Prefers a reminder set the night before appointments",
         "I prefer a reminder set the night before appointments"),
+    # another fact said beside the request: a drop is for good, so it stays (the model keys the fact itself)
+    obs("basic.allergy.dairy", "Allergic to dairy", "add oat milk to the shopping list, I'm allergic to dairy"),
+    obs("event.puppy", "Adopted a puppy on Dec 2", "put puppy food on the grocery list, we adopted a puppy today"),
+    # a standing want or routine, not a receipt
+    obs("home.porch.lights", "Wants the porch lights turned off at 11 pm", "Wants the porch lights turned off at 11 pm"),
+    obs("preference.laundry", "Wants Aerys to set a timer when he starts the laundry",
+        "I want you to set a timer when I start the laundry"),
     # her promise is hers to keep
     obs("aerys.promised.vet_call", "Aerys promised to set a reminder to call the vet on Dec 3",
         "I'll set a reminder to call the vet on Dec 3."),
@@ -133,7 +143,7 @@ def test_a_mixed_batch_drops_only_the_errand():
 def test_the_group_pass_drops_the_errand_and_counts_it():
     text = "add creamer to the shopping list"
     group = {"messages": [{"id": "1", "content": text, "reply": None}]}
-    llm = FakeLlm([json.dumps([obs("basic.item_preference", "Uses or needs creamer regularly", text)])])
+    llm = FakeLlm([json.dumps([obs("basic.item_preference", "Goes through creamer regularly", text)])])
     stats = {}
     observations, _ = ex._extract_group(llm, group, stats)
     assert observations == [] and stats["rejected"] == {"errand": 1} and len(llm.calls) == 1
