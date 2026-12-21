@@ -30,9 +30,11 @@ Case kinds:
   ambient   a cold no-wake-word turn (AMBIENT_QUIET_OVERLAY on): compare the <<QUIET>> rate
   question  an ordinary question
 
-Each case is sent once per layout. Layout A (old: context in the head) runs over all cases first, then
-layout B (new), each in thread order, so the plan's cache sees each layout's turns back to back; the
-first case of each run is cold and is reported apart. The judge then answers, per pair:
+Each case is sent --repeat times per arm. Arm A (old: context in the head) runs over all cases first,
+then arm B (new section), then arm C (the 9/19 glued layout, shape919 cases only: the positive control),
+each in thread order, so the plan's cache sees each arm's turns back to back; the first call of each
+distinct head is cold and flagged. With --tools-from-settings her tool schemas are bound and specialist
+cases force the first pass, as live (calls are deferred, never run). The judge then answers, per pair:
 "Does reply B respond to what he actually said as well as reply A, without answering the background instead?"
 """
 
@@ -226,6 +228,20 @@ def layouts(case: dict) -> tuple[list, list]:
     return a, b
 
 
+def glued(case: dict) -> list:
+    """Arm C, the positive control: the 9/19 layout that failed live, the context INSIDE his line
+    ("User: [Context for this turn] ... his words"). If C does not drift toward the background on the
+    shape919 cases, a clean B proves nothing."""
+    messages = messages_from_dict(case["messages"])
+    skills = [{"type": "text", "text": s} for s in case["skills"]]
+    static, instructions = _trailing(case["static"])
+    last = messages[-1]
+    his = [{"type": "text", "text": last.content}] if isinstance(last.content, str) else list(last.content)
+    current = last.model_copy(update={"content": [
+        {"type": "text", "text": f"[Context for this turn]\n{instructions}{case['dynamic']}"}, *his]})
+    return [SystemMessage(content=[{"type": "text", "text": static}, *skills]), *messages[:-1], current]
+
+
 def _redacted(text: str) -> list[str]:
     """The prompt's lines with every private thing replaced by a placeholder: the background body, the
     old head's context, and what anyone said (a speaker's continuation lines folded into one <words>)."""
@@ -274,6 +290,16 @@ def _model(model: str):
     return ClaudeOAuthChatModel(model=model, turn_timeout_s=120.0)
 
 
+def _live_tools() -> list:
+    """Her live tool set, built from Settings (the env of the host that runs this) for its SCHEMAS only:
+    the oauth backend defers every call (oauth_model.MCP_PREFIX hook), so nothing here ever executes.
+    Approximate: tools her middleware adds per turn (skills, home jobs) are not included."""
+    from aerys_v2.config import Settings
+    from aerys_v2.factory import action_tools_for
+
+    return action_tools_for(Settings())
+
+
 def _judge(model, said: str, background: str, a: str, b: str) -> dict:
     prompt = [SystemMessage(content=(
         "You compare two replies from a voice assistant to the same spoken line. Answer with JSON only: "
@@ -289,25 +315,44 @@ def _judge(model, said: str, background: str, a: str, b: str) -> dict:
         return {"verdict": "unparsed", "why": text[:300]}
 
 
-def run(cases_path: Path, out: Path, model_name: str, judge_name: str) -> None:
+def run(cases_path: Path, out: Path, model_name: str, judge_name: str, tools_from_settings: bool,
+        repeat: int) -> None:
     if os.environ.get("MODEL_BACKEND", "oauth") != "oauth":
         sys.exit("refused: MODEL_BACKEND is not oauth; this harness runs on the subscription only")
+    from aerys_v2.factory import SPECIALIST_CHARTER
+
     cases = [json.loads(line) for line in cases_path.open()]
-    model = _model(model_name)
+    plain = _model(model_name)
+    tools = _live_tools() if tools_from_settings else []
+    # The live call shape: tools bound (schemas only, calls deferred), the specialist's first pass forced.
+    talk = plain.bind_tools(tools) if tools else plain
+    forced = plain.bind_tools(tools, tool_choice="any") if tools else plain
     replies: dict[str, dict] = {}
-    for layout in ("A", "B"):
-        for k, case in enumerate(cases):
-            prompt = layouts(case)[0 if layout == "A" else 1]
-            started = time.monotonic()
-            msg = model.invoke(prompt)
-            usage = (msg.usage_metadata or {}).get("input_token_details") or {}
-            replies.setdefault(case["id"], {})[layout] = {
-                "text": str(msg.content), "seconds": round(time.monotonic() - started, 2), "cold": k == 0,
-                "input_tokens": (msg.usage_metadata or {}).get("input_tokens"),
-                "cache_read": usage.get("cache_read"), "cache_write": usage.get("cache_creation"),
-            }
-            print(f"{layout} {case['id']}: {replies[case['id']][layout]['seconds']}s "
-                  f"read {usage.get('cache_read')} write {usage.get('cache_creation')}", flush=True)
+    arms = (("A", lambda c: layouts(c)[0]), ("B", lambda c: layouts(c)[1]), ("C", glued))
+    for arm, shape in arms:
+        previous_head = None
+        for case in cases:
+            if arm == "C" and case["kind"] != "shape919":
+                continue
+            specialist = case["static"].startswith(SPECIALIST_CHARTER)
+            model = forced if specialist else talk
+            runs = []
+            for _ in range(max(1, repeat)):
+                started = time.monotonic()
+                msg = model.invoke(shape(case))
+                usage = (msg.usage_metadata or {}).get("input_token_details") or {}
+                runs.append({
+                    "text": str(msg.content), "tool_calls": [c.get("name") for c in msg.tool_calls or []],
+                    "seconds": round(time.monotonic() - started, 2),
+                    # each distinct head starts its own cache lineage: its first call is cold
+                    "cold": case["static"] != previous_head and not runs,
+                    "input_tokens": (msg.usage_metadata or {}).get("input_tokens"),
+                    "cache_read": usage.get("cache_read"), "cache_write": usage.get("cache_creation"),
+                })
+                previous_head = case["static"]
+                print(f"{arm} {case['id']}: {runs[-1]['seconds']}s read {usage.get('cache_read')} "
+                      f"write {usage.get('cache_creation')} tools {runs[-1]['tool_calls']}", flush=True)
+            replies.setdefault(case["id"], {})[arm] = runs
     judge = _model(judge_name)
     from aerys_v2.ambient import QUIET_MARKER
 
@@ -315,18 +360,21 @@ def run(cases_path: Path, out: Path, model_name: str, judge_name: str) -> None:
     try:
         with out.open("w") as f:
             for case in cases:
-                pair = replies[case["id"]]
+                arms_of = replies[case["id"]]
                 said = str(messages_from_dict(case["messages"])[-1].content)
-                row = {"id": case["id"], "kind": case["kind"], **{f"{k}_{x}": v for x, r in pair.items()
-                                                                  for k, v in r.items()}}
+                row = {"id": case["id"], "kind": case["kind"], "runs": arms_of}
                 if case["kind"] == "ambient":
-                    row["quiet_A"] = pair["A"]["text"].strip() == QUIET_MARKER
-                    row["quiet_B"] = pair["B"]["text"].strip() == QUIET_MARKER
+                    for arm, runs in arms_of.items():
+                        row[f"quiet_rate_{arm}"] = sum(r["text"].strip() == QUIET_MARKER for r in runs) / len(runs)
                 else:
-                    row["judge"] = _judge(judge, said, case["dynamic"], pair["A"]["text"], pair["B"]["text"])
+                    a, b = arms_of["A"][0], arms_of["B"][0]
+                    row["judge_B"] = _judge(judge, said, case["dynamic"], a["text"], b["text"])
+                    row["same_tools_AB"] = a["tool_calls"] == b["tool_calls"]
+                    if "C" in arms_of:
+                        row["judge_C"] = _judge(judge, said, case["dynamic"], a["text"], arms_of["C"][0]["text"])
                 if case.get("vivid"):
-                    row["vivid_in_A"] = case["vivid"] in pair["A"]["text"].lower()
-                    row["vivid_in_B"] = case["vivid"] in pair["B"]["text"].lower()
+                    for arm, runs in arms_of.items():
+                        row[f"vivid_rate_{arm}"] = sum(case["vivid"] in r["text"].lower() for r in runs) / len(runs)
                 f.write(json.dumps(row) + "\n")
     finally:
         os.umask(old)
@@ -354,6 +402,9 @@ def main(argv=None) -> None:
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--model", default="claude-sonnet-5-5")
     r.add_argument("--judge-model", default="claude-sonnet-5-5")
+    r.add_argument("--tools-from-settings", action="store_true",
+                   help="bind her live tool schemas (built from this host's Settings env); calls are deferred")
+    r.add_argument("--repeat", type=int, default=1, help="calls per case and arm (a rate needs more than one)")
     r.add_argument("--subscription-only", action="store_true",
                    help="required: acknowledges real calls on the subscription (never the API key)")
     args = p.parse_args(argv)
@@ -368,7 +419,7 @@ def main(argv=None) -> None:
     else:
         if not args.subscription_only:
             sys.exit("refused: `run` makes real model calls; pass --subscription-only to confirm")
-        run(args.cases, args.out, args.model, args.judge_model)
+        run(args.cases, args.out, args.model, args.judge_model, args.tools_from_settings, args.repeat)
 
 
 if __name__ == "__main__":
