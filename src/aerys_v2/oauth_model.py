@@ -397,10 +397,16 @@ class _WarmClient:
         client, cwd = entry
         if interrupt:
             # A turn cancelled mid-call (its deadline, or a voice run the router did not keep): stop the model's
-            # generation now, before the process is let go. A disconnect alone closes stdin and waits up to 5 s for
-            # the CLI to finish the call it is in.
+            # generation now, then end the process at once. A disconnect alone closes stdin and waits up to 5 s for
+            # the CLI to finish the call it is in, then 5 s more after SIGTERM: on a host short of memory a
+            # cancelled CLI (about 200 MB) must not linger. Its session is thrown away with its private cwd, so
+            # nothing is lost by not letting it flush.
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(client.interrupt(), timeout=2)
+                await asyncio.wait_for(client.interrupt(), timeout=1)
+            process = getattr(getattr(client, "_transport", None), "_process", None)
+            if process is not None and getattr(process, "returncode", 0) is None:
+                with contextlib.suppress(Exception):
+                    process.terminate()
         try:
             await asyncio.wait_for(client.disconnect(), timeout=10)
         except Exception:
@@ -545,7 +551,7 @@ class _WarmClient:
             except Exception as first:
                 from aerys_v2 import speculation
 
-                speculation.check()     # an abandoned voice run is never asked again
+                speculation.hold_current()      # a voice run the router has not kept yet asks again only at chat
                 # A dead spare (idle timeout, OOM, upgrade) — one retry on a fresh process.
                 try:
                     return self._run(self._turn(prompt))
@@ -566,7 +572,10 @@ class _WarmClient:
             raise OAuthBackendError("ask_stream needs a partial pool")
         with self._lock:
             for attempt in (1, 2):
-                speculation.check()     # an abandoned voice run is never asked (again)
+                if attempt == 1:
+                    speculation.check()             # an abandoned voice run is never asked
+                else:
+                    speculation.hold_current()      # nor asked again before the router keeps it
                 pieces: queue.SimpleQueue = queue.SimpleQueue()
                 said = False
                 fut = asyncio.run_coroutine_threadsafe(self._turn(prompt, on_text=pieces.put), self._loop)
@@ -713,6 +722,9 @@ class ClaudeOAuthChatModel(BaseChatModel):
             # would read as a fabricated success ("the light is off" with nothing run).
             # One more try, then a deterministic honest line the gate can mark. A pass
             # whose calls were all MALFORMED says so instead (Gemini 2nd pass).
+            from aerys_v2 import speculation
+
+            speculation.hold_current()      # a second call of an early voice run waits for the router's chat
             out = self._query_blocks(_prompt_blocks(messages, force_tool=True, extra="\n" + _FORCE_TOOL_LINE))
             text, tool_calls, meta = (out, [], {}) if isinstance(out, str) else out
             metas.append(meta)
@@ -772,6 +784,9 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 if said or last:
                     raise
                 log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+                from aerys_v2 import speculation
+
+                speculation.hold_current()      # a second call of an early voice run waits for the router's chat
         _text_done, tool_calls, meta = out if out is not None else ("", [], {})
         tool_calls, _dropped = _valid_tool_calls(tool_calls)
         total = _sum_usage(meta)
@@ -795,6 +810,9 @@ class ClaudeOAuthChatModel(BaseChatModel):
             return self._query(blocks)
         except CacheMarkRefused:
             log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+            from aerys_v2 import speculation
+
+            speculation.hold_current()      # a second call of an early voice run waits for the router's chat
             return self._query(_without_marks(blocks))
 
     def _query(self, prompt):

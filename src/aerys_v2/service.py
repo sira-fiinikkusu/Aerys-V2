@@ -3839,9 +3839,12 @@ def _voice_parallel_start(
         return ack
 
     # voice_router_parallel: the banter run starts BESIDE the router instead of after it (speculation.py). Only a
-    # loop that holds tools and words for the gate (the create_agent loop) is run this way; anything else runs as
-    # it always did, after the verdict.
-    spec = SpeculationGate() if router_parallel and getattr(action_graph, "speculation_gate", False) is True else None
+    # loop that holds tools and words for the gate (the create_agent loop) is run this way, and only when the caller
+    # armed it (cli: voice on the oauth pool, where an early call is cancelled for real); anything else runs as it
+    # always did, after the verdict.
+    # Only on the streaming voice door (a sink is set; all satellite traffic): the plain /ask door keeps the old order.
+    spec = (SpeculationGate() if router_parallel and VOICE_STREAM_SINK.get() is not None
+            and getattr(action_graph, "speculation_gate", False) is True else None)
     # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
     # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
     # she says a short line now and the answer follows as a spoken follow-up, the way action turns
@@ -4046,102 +4049,107 @@ def _voice_parallel_start(
 
     device_id = real_configurable.get("identity", {}).get("device_id")
     interim = random.choice(VOICE_HANDOFF_LINES)
-    if spec is not None:
-        threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
-
-    def _abandon() -> None:
-        """Not chat: the speculative run is stopped (its model call cancelled) and leaves nothing behind."""
-        if spec is not None:
-            spec.abandon()
-
     try:
-        decision = router(text)
-        # The live reflex record the router just left on THIS context, for a record written from the worker's.
-        box["reflex"] = reflex if reflex is not None else LAST_REFLEX.get(None)
-        if reflex is not None:
-            reflex.observe_router(decision)
-    except BaseException:
-        _abandon()
-        raise
-    registry = _THREAD_ACTIVITY if activity_registry is None else activity_registry
-    thread_key = str(real_configurable.get("thread_id", ""))
-    if decision.cancelled:
-        # J10: "cancel" / "never mind" on voice — silence is the ruling.
-        _abandon()
-        log.info(
-            "voice route decision | thread=%s DROPPED (cancelled by the speaker)",
-            real_configurable.get("thread_id"),
-        )
-        _fire_turn_record(
-            record_turn, config, text,
-            int((time.monotonic() - started) * 1000),
-            reflex=reflex,
-            classifier_intent="cancelled",
-            raw_reply="", emitted_reply="",
-            extra_degraded=[DROPPED_CANCELLED_MARKER],
-        )
-        return ""
-    if (
-        drop_unaddressed
-        and decision.unaddressed
-        # Option A: a STRONG verdict (both judges agree) drops even inside the grace
-        # window — the second TV fragment on 2026-09-20 rode a 58 s-old reply through it.
-        and (getattr(decision, "unaddressed_strong", False) or not _conversation_in_flight(
-            registry, thread_key, drop_conversation_window_s
-        ))
-    ):
-        # False-wake grace (owner ask 2026-08-27): the router judged this
-        # capture was never directed at Aerys — a wake-word misfire during a
-        # human conversation. Drop it Alexa-style: nothing spoken, nothing run,
-        # and the human turn is NOT written into the thread history (a stray
-        # fragment must not pollute her memory of the conversation) — but the
-        # receipt row ALWAYS lands, so drop judgment is auditable and tunable.
-        _abandon()
-        log.info(
-            "voice route decision | thread=%s DROPPED (unaddressed capture)",
-            real_configurable.get("thread_id"),
-        )
-        _note_outcome(thread_key, "dropped as background speech")
-        _fire_turn_record(
-            record_turn, config, text,
-            int((time.monotonic() - started) * 1000),
-            reflex=reflex,
-            classifier_intent="unaddressed",
-            raw_reply="", emitted_reply="",
-            extra_degraded=[DROPPED_UNADDRESSED_MARKER],
-        )
-        return ""
-    if decision.route == "action":
-        _abandon()
-        log.info(
-            "voice route decision | thread=%s route=action",
-            real_configurable.get("thread_id"),
-        )
-        # J8 (2026-09-19): a plain device command the code will carry out itself
-        # speaks NO ack on voice — the light changing is the feedback, and it
-        # happens before an ack could finish playing. Refusals and failures are
-        # still spoken by the follow-up. Empty content is a valid pipeline reply.
-        ack = "" if _direct_silent_ack() else decision.ack
-        return _launch_background_action(ack, escalated=False)
+        if spec is not None:
+            threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
 
-    # ---- banter branch: synchronous action-graph turn, single spoken reply ----
-    log.info(
-        "voice route decision | thread=%s route=chat (action graph, synchronous)",
-        real_configurable.get("thread_id"),
-    )
-    _face(face_push, "working")
-    LOCAL_FALLBACK_FIRED.set(False)
-    if spec is None:
-        threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
-    elif not spec.adopt():      # the run already under way is the turn: its words and tools may go now
-        # It gave up waiting (the router took over speculation.VERDICT_WAIT_S, far past HA's 15 s) and is gone.
-        log.error("voice banter: the router answered after the early run gave up waiting; nothing to say")
-        _record_turn_failure(
-            record_turn, config, text, started, TimeoutError("the router outlasted the early banter run"),
-            reflex=reflex, classifier_intent="chat", tier=DEFAULT_TIER, emitted_reply=VOICE_EMPTY_REPLY,
+        def _abandon() -> None:
+            """Not chat: the speculative run is stopped (its model call cancelled) and leaves nothing behind."""
+            if spec is not None:
+                spec.abandon()
+
+        try:
+            decision = router(text)
+            # The live reflex record the router just left on THIS context, for a record written from the worker's.
+            box["reflex"] = reflex if reflex is not None else LAST_REFLEX.get(None)
+            if reflex is not None:
+                reflex.observe_router(decision)
+        except BaseException:
+            _abandon()
+            raise
+        registry = _THREAD_ACTIVITY if activity_registry is None else activity_registry
+        thread_key = str(real_configurable.get("thread_id", ""))
+        if decision.cancelled:
+            # J10: "cancel" / "never mind" on voice — silence is the ruling.
+            _abandon()
+            log.info(
+                "voice route decision | thread=%s DROPPED (cancelled by the speaker)",
+                real_configurable.get("thread_id"),
+            )
+            _fire_turn_record(
+                record_turn, config, text,
+                int((time.monotonic() - started) * 1000),
+                reflex=reflex,
+                classifier_intent="cancelled",
+                raw_reply="", emitted_reply="",
+                extra_degraded=[DROPPED_CANCELLED_MARKER],
+            )
+            return ""
+        if (
+            drop_unaddressed
+            and decision.unaddressed
+            # Option A: a STRONG verdict (both judges agree) drops even inside the grace
+            # window — the second TV fragment on 2026-09-20 rode a 58 s-old reply through it.
+            and (getattr(decision, "unaddressed_strong", False) or not _conversation_in_flight(
+                registry, thread_key, drop_conversation_window_s
+            ))
+        ):
+            # False-wake grace (owner ask 2026-08-27): the router judged this
+            # capture was never directed at Aerys — a wake-word misfire during a
+            # human conversation. Drop it Alexa-style: nothing spoken, nothing run,
+            # and the human turn is NOT written into the thread history (a stray
+            # fragment must not pollute her memory of the conversation) — but the
+            # receipt row ALWAYS lands, so drop judgment is auditable and tunable.
+            _abandon()
+            log.info(
+                "voice route decision | thread=%s DROPPED (unaddressed capture)",
+                real_configurable.get("thread_id"),
+            )
+            _note_outcome(thread_key, "dropped as background speech")
+            _fire_turn_record(
+                record_turn, config, text,
+                int((time.monotonic() - started) * 1000),
+                reflex=reflex,
+                classifier_intent="unaddressed",
+                raw_reply="", emitted_reply="",
+                extra_degraded=[DROPPED_UNADDRESSED_MARKER],
+            )
+            return ""
+        if decision.route == "action":
+            _abandon()
+            log.info(
+                "voice route decision | thread=%s route=action",
+                real_configurable.get("thread_id"),
+            )
+            # J8 (2026-09-19): a plain device command the code will carry out itself
+            # speaks NO ack on voice — the light changing is the feedback, and it
+            # happens before an ack could finish playing. Refusals and failures are
+            # still spoken by the follow-up. Empty content is a valid pipeline reply.
+            ack = "" if _direct_silent_ack() else decision.ack
+            return _launch_background_action(ack, escalated=False)
+
+        # ---- banter branch: synchronous action-graph turn, single spoken reply ----
+        log.info(
+            "voice route decision | thread=%s route=chat (action graph, synchronous)",
+            real_configurable.get("thread_id"),
         )
-        _face(face_push, "idle")
-        return VOICE_EMPTY_REPLY
+        _face(face_push, "working")
+        LOCAL_FALLBACK_FIRED.set(False)
+        if spec is None:
+            threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
+        elif not spec.adopt():      # the run already under way is the turn: its words and tools may go now
+            # It gave up waiting (the router took over speculation.VERDICT_WAIT_S, far past HA's 15 s) and is gone.
+            log.error("voice banter: the router answered after the early run gave up waiting; nothing to say")
+            _record_turn_failure(
+                record_turn, config, text, started, TimeoutError("the router outlasted the early banter run"),
+                reflex=reflex, classifier_intent="chat", tier=DEFAULT_TIER, emitted_reply=VOICE_EMPTY_REPLY,
+            )
+            _face(face_push, "idle")
+            return VOICE_EMPTY_REPLY
+    finally:
+        # Whatever left this stretch (a verdict that is not chat, a raise anywhere), the early run never outlives it.
+        if spec is not None and not spec.decided:
+            spec.abandon()
     # Counted from the verdict, as before: a run that began early only has more of its budget behind it.
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:

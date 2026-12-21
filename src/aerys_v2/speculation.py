@@ -147,6 +147,24 @@ def abandoned() -> bool:
     return gate is not None and gate.abandoned
 
 
+def hold_current() -> None:
+    """Before a retry or a second call: wait for this context's verdict (go on at chat, stop otherwise). A no-op
+    outside a speculative run."""
+    gate = CURRENT.get()
+    if gate is not None:
+        gate.hold()
+
+
+def enabled_for(settings) -> bool:
+    """voice_router_parallel takes effect only where an early call can be cancelled for real: voice on the oauth
+    pool (build_agent_tool_models picks it exactly when all three backends say oauth). A metered API voice model's
+    non-streamed call cannot be stopped and is billed, so there the reply starts after the router, as before."""
+    return bool(getattr(settings, "voice_router_parallel", False)
+                and getattr(settings, "model_backend", "") == "oauth"
+                and getattr(settings, "oauth_tool_backend", "") == "oauth"
+                and getattr(settings, "oauth_voice_backend", "") == "oauth")
+
+
 def check() -> None:
     """Raise SpeculationAbandoned when this context's run was abandoned (a retry is never started)."""
     if abandoned():

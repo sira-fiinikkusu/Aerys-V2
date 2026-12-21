@@ -110,6 +110,24 @@ def _agent_models(settings, tools: list, *, backend: str, timeout_s: float = 60.
                            lifeboat=lifeboat, lifeboat_tools=house)
 
 
+def _hold_for_verdict(site: str) -> None:
+    """In a voice run started before the router answered (speculation.py), wait here for the verdict: go on at
+    chat, stop the run (SpeculationAbandoned) at anything else. Any other run passes straight through. SITE names
+    the caller (the tool-calling pass, the lifeboat), so each lock can be tested on its own."""
+    from langgraph.config import get_config
+
+    from aerys_v2 import speculation
+
+    gate = None
+    try:
+        gate = speculation.gate_of(get_config())
+    except Exception:   # noqa: BLE001 - outside a runnable context: the worker's own gate, if any
+        pass
+    gate = gate or speculation.current()
+    if gate is not None:
+        gate.hold()
+
+
 def _honesty_middleware():
     """Bounce once inside the model node, without spending another graph step."""
     from langchain.agents.middleware import AgentMiddleware, ModelResponse
@@ -168,11 +186,7 @@ def _act_middleware(build_prompt, models):
         def on_lifeboat(e: BaseException, header=None):
             # A voice run started before the router answered (speculation.py) makes its one early call only: the
             # local lifeboat's answer waits for chat, and an abandoned run never asks it.
-            from aerys_v2 import speculation
-
-            gate = speculation.gate_of(get_config()) or speculation.current()
-            if gate is not None:
-                gate.hold()
+            _hold_for_verdict("lifeboat")
             lifeboat_fired(e)
             return handler(request.override(
                 model=surface.lifeboat, tools=list(surface.lifeboat_tools), tool_choice=None,
@@ -223,11 +237,7 @@ def _act_middleware(build_prompt, models):
             if calls:
                 # A voice run started before the router answered (speculation.py): nothing about a tool call
                 # leaves this pass, not even the panel line below, until the router says chat.
-                from aerys_v2 import speculation
-
-                gate = speculation.gate_of(get_config()) or speculation.current()
-                if gate is not None:
-                    gate.hold()
+                _hold_for_verdict("tool_pass")
                 # her panel status line names what she is about to do (tool names only)
                 from aerys_v2.panel_corner import report_activity
 
