@@ -279,6 +279,9 @@ class Settings(BaseSettings):
     # lmao". These are his own turns with her, not a whole room, so the count can be
     # generous; the door's own ceiling for the mirror direction is 100.
     portable_context_limit: int = 100
+    # 12/20 (Chris 22:47, after hearing the block was the same ~18K tokens on every private turn because he rarely
+    # uses a stick at home): only stick turns from the last N days are read back. 0 = no age limit (the old way).
+    portable_context_max_age_days: int = 14
     # PORTABLE_TEST_BODIES (test_bodies.py, 11/09): bodies whose door turns are tests,
     # never his words (Kael's gate body, the home body's test jobs). Comma list; their
     # turns stay in v2_turns but never reach her portable block, her memory, the plan
