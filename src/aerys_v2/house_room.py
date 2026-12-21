@@ -37,8 +37,13 @@ HOUSE_SHARED_MARKER = "house_shared"
 #: The pseudo person whose per-satellite threads hold the lines that were his by default only (point 1 above).
 UNPLACED_VOICE_ID = "voice-unplaced"
 
-#: Ledger kinds. HIS: a line voice ID placed as the owner (a named match at or above the floor). OTHER: anything else.
-HIS, OTHER = "his", "other"
+#: Ledger kinds (Chris 12/21 11:59). HIS: a line voice ID placed as the owner (a named match at or above the floor).
+#: MEMBER: a line it placed as another enrolled person. NEUTRAL: a clip his by default only because it was carried from
+#: him moments before (D43) or is unsure but clearly leans him (11/30): it neither makes a place shared nor counts as
+#: his verified voice. OTHER: anyone else, or a voice nobody could place.
+HIS, MEMBER, NEUTRAL, OTHER = "his", "member", "neutral", "other"
+#: Identity flag for a NEUTRAL line (set by the voice door with the house room on).
+HOUSE_NEUTRAL_KEY = "house_neutral"
 
 UNKNOWN_VOICE = "unknown voice"
 QUIET_LINE = "(heard, not answered)"
@@ -47,40 +52,50 @@ _LEDGER_MAX = 512
 
 
 class PlaceLedger:
-    """Who was heard near each satellite lately: (when, HIS|OTHER) per device, in memory, never the words.
+    """Who was heard near each satellite lately: (when, kind, person) per device, in memory, never the words.
 
-    Fed by the voice door for every clip it scores, before any early return (a sentence the room gate skipped was
-    still heard near that satellite). A restart forgets it; the current clip still counts on its own."""
+    Fed by the voice door for every clip it scores, including a sentence the room gate skipped (still heard near that
+    satellite). A restart forgets it; the current clip still counts on its own."""
 
     def __init__(self, clock=time.monotonic, keep_s: float = 3600.0):
         self.clock, self.keep_s = clock, keep_s
-        self._heard: dict[str, list[tuple[float, str]]] = {}
+        self._heard: dict[str, list[tuple[float, str, str]]] = {}
         self._lock = threading.Lock()
 
-    def note(self, device_id, kind: str) -> None:
+    def note(self, device_id, kind: str, person: str = "") -> None:
         if not device_id:
             return
+        kind = kind if kind in (HIS, MEMBER, NEUTRAL) else OTHER
         with self._lock:
             now = self.clock()
-            seen = [(at, k) for at, k in self._heard.get(str(device_id), []) if now - at <= self.keep_s]
-            seen.append((now, HIS if kind == HIS else OTHER))
+            seen = [e for e in self._heard.get(str(device_id), []) if now - e[0] <= self.keep_s]
+            seen.append((now, kind, str(person or "") if kind in (HIS, MEMBER) else ""))
             self._heard[str(device_id)] = seen[-_LEDGER_MAX:]
 
-    def events(self, device_id) -> list[tuple[float, str]]:
+    def events(self, device_id) -> list[tuple[float, str, str]]:
         with self._lock:
             return list(self._heard.get(str(device_id or ""), []))
 
-    def posture(self, device_id, window_s: float) -> str:
-        return place_posture(self.events(device_id), self.clock(), window_s)
+    def posture(self, device_id, window_s: float, person) -> str:
+        return place_posture(self.events(device_id), self.clock(), window_s, person)
 
 
-def place_posture(events, now: float, window_s: float) -> str:
-    """PRIVATE when every clip heard near this satellite in the last window_s seconds was his verified voice, SHARED
-    when any was anyone else's or a voice nobody could place. No clips at all is SHARED: nobody verified him."""
-    recent = [kind for at, kind in events if 0 <= now - at <= window_s]
-    if recent and all(kind == HIS for kind in recent):
-        return PRIVATE_PLACE
-    return SHARED_PLACE
+def private_for(events, now: float, window_s: float) -> str | None:
+    """The one person this place is private for: every non-neutral clip heard near it in the window was that
+    person's verified voice. None (shared) when anyone else or a voice nobody placed was heard, when two verified
+    people were, or when nobody verified was heard at all."""
+    recent = [(kind, person) for at, kind, person in events if 0 <= now - at <= window_s and kind != NEUTRAL]
+    people = {person for kind, person in recent if kind in (HIS, MEMBER) and person}
+    if recent and len(people) == 1 and all(kind in (HIS, MEMBER) for kind, _ in recent):
+        return next(iter(people))
+    return None
+
+
+def place_posture(events, now: float, window_s: float, person) -> str:
+    """PRIVATE for this caller when the place is private for exactly them (his verified voice alone, or a verified
+    household member alone, Chris 12/21 11:59); SHARED otherwise."""
+    owner = private_for(events, now, window_s)
+    return PRIVATE_PLACE if owner is not None and owner == str(person or "") else SHARED_PLACE
 
 
 HOUSE_ROOM_TURNS_SQL = """\
@@ -135,10 +150,10 @@ def format_house_room(rows, place_of, names: dict) -> str:
         place = place_of(device)
         who = speaker_label(person_id, display_name, degraded, names)
         text = _clip(input_text)
-        if text:
+        if "ambient_quiet" in _markers(degraded):
+            lines.append(f"[{place}] {who}: {QUIET_LINE}")      # never its words, even if a row held them (12/18)
+        elif text:
             lines.append(f"[{place}] {who}: {text}")
-        elif "ambient_quiet" in _markers(degraded):
-            lines.append(f"[{place}] {who}: {QUIET_LINE}")
         else:
             continue
         said = _clip(reply)
@@ -166,13 +181,12 @@ def place_label_fn(devices, satellite_room_fn=None):
 
 
 def owner_verified_private(identity: dict, owner_id: str | None) -> bool:
-    """His verified voice in a private place: the one caller who gets the whole house."""
-    from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY
-
+    """Him in a place private for him: the one caller who gets the whole house. His verified voice, or a neutral
+    clip (carried from him, or leaning him) in a place where only he was verified."""
     return (bool(owner_id) and identity.get("user_id") == owner_id
             and identity.get(HOUSE_PLACE_KEY) == PRIVATE_PLACE
             and identity.get("privacy_context") == "private"
-            and not identity.get(VOICE_OWNER_ASSUMED_KEY) and not identity.get(HOUSE_UNPLACED_KEY))
+            and (not identity.get(HOUSE_UNPLACED_KEY) or bool(identity.get(HOUSE_NEUTRAL_KEY))))
 
 
 #: The block's framing (short and neutral; Kael reviews the wording before it is switched on).

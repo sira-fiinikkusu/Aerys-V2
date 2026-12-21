@@ -22,9 +22,9 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 import house_room_off_cases as cases
 from aerys_v2.factory import build_action_graph, set_owner_id
-from aerys_v2.house_room import (HOUSE_PLACE_KEY, HOUSE_ROOM_TURNS_SQL, HOUSE_UNPLACED_KEY, PRIVATE_PLACE,
-                                 QUIET_LINE, SHARED_PLACE, UNKNOWN_VOICE, HIS, OTHER, format_house_room,
-                                 house_room_block, place_posture, speaker_label)
+from aerys_v2.house_room import (HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY, HOUSE_ROOM_TURNS_SQL, HOUSE_UNPLACED_KEY,
+                                 PRIVATE_PLACE, QUIET_LINE, SHARED_PLACE, UNKNOWN_VOICE, HIS, MEMBER, NEUTRAL, OTHER,
+                                 format_house_room, house_room_block, place_posture, speaker_label)
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY
 from aerys_v2.transports.http_api import build_app
 from aerys_v2.turns import build_turn_row
@@ -149,7 +149,7 @@ def prompt_for(identity, house_fn, prior=(), trailing=True) -> str:
     model = Recorder()
     graph = build_action_graph(
         model, "SOUL", [], overlay="OVERLAY", context_trailing=trailing, voice_room_fn=house_fn,
-        context_fn=lambda pid, q, priv="public": ("PRIVATE_MEMORY_SENTINEL; " if priv == "private" else "")
+        context_fn=lambda pid, q, priv="public": (f"PRIVATE_MEMORY_SENTINEL[{pid}]; " if priv == "private" else "")
         + "PUBLIC_MEMORY_SENTINEL")
     # The per-invoke memo live voice turns carry: the house reader reaches the block through its memo wrapper.
     config = {"configurable": {"thread_id": "t-prompt", "identity": identity, "action_context_memo": {}}}
@@ -216,12 +216,71 @@ def test_the_kitchen_is_shared_while_the_office_stays_private_at_the_same_moment
     assert later[0][HOUSE_PLACE_KEY] == PRIVATE_PLACE, "past the window, only his voice was heard there"
 
 
-def test_a_household_member_named_is_shared_and_never_his():
+def test_a_household_member_alone_is_private_for_her_and_his_stay_fenced():
+    """Chris 12/21 11:59: a verified household member who is the only verified voice near a place is private FOR
+    HER: her own memories open to her turns there; his stay fenced, as in any non-owner turn."""
     h = House()
     sam = h.say(SAM_SURE, "kitchen", "is there coffee")
-    assert sam[1] == f"person:{SAM}" and sam[0][HOUSE_PLACE_KEY] == SHARED_PLACE
-    assert HOUSE_UNPLACED_KEY not in sam[0]
-    assert "[kitchen] Sam: is there coffee" in h.house_fn()("kitchen", False)
+    assert sam[1] == f"person:{SAM}" and sam[0][HOUSE_PLACE_KEY] == PRIVATE_PLACE
+    assert sam[0]["privacy_context"] == "private" and HOUSE_UNPLACED_KEY not in sam[0]
+    again = h.say(SAM_SURE, "kitchen", "and milk")
+    text = prompt_for(again[0], h.house_fn())
+    assert f"PRIVATE_MEMORY_SENTINEL[{SAM}]" in text and OWNER not in text
+    assert "around the house" not in text, "the whole house is his view alone"
+
+
+def test_him_plus_her_or_anyone_unknown_with_her_is_shared():
+    h = House()
+    h.say(HIM, "kitchen", "morning")
+    sam = h.say(SAM_SURE, "kitchen", "is there coffee")
+    assert sam[0][HOUSE_PLACE_KEY] == SHARED_PLACE and sam[0]["privacy_context"] == "public"
+    text = prompt_for(sam[0], h.house_fn())
+    assert "PRIVATE_MEMORY_SENTINEL" not in text
+    h2 = House()
+    h2.say(STRAY, "office", "hello")                       # a stranger, never carried (he hasn't spoken)
+    sam = h2.say(SAM_SURE, "office", "who was that")
+    assert sam[0][HOUSE_PLACE_KEY] == SHARED_PLACE and sam[0]["privacy_context"] == "public"
+
+
+def test_a_carried_thank_you_leaves_his_office_private():
+    """Chris 12/21 11:59: a carried clip, or an unsure clip leaning him, is neutral for the place. It doesn't make
+    the office shared and isn't his verified voice: its line still goes to the unplaced thread, never his."""
+    h = House()
+    h.say(HIM, "office", "set a timer for the oven")
+    thanks = h.say(STRAY, "office", "thank you", after=20)
+    leaning = h.say({"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "sam": 0.1}}, "office",
+                    "and one for the rice", after=5)
+    untagged = h.say(None, "office", "great", after=5)
+    for turn in (thanks, leaning, untagged):
+        identity, thread = turn
+        assert identity[HOUSE_PLACE_KEY] == PRIVATE_PLACE and identity["privacy_context"] == "private"
+        assert identity[HOUSE_NEUTRAL_KEY] is True and identity[HOUSE_UNPLACED_KEY] is True
+        assert thread.startswith("person:voice-unplaced:office") and thread != f"person:{OWNER}"
+    him = h.say(HIM, "office", "what did I set", after=5)
+    assert him[0][HOUSE_PLACE_KEY] == PRIVATE_PLACE and him[1] == f"person:{OWNER}"
+    text = prompt_for(thanks[0], h.house_fn())
+    assert "[office] Chris: set a timer for the oven" in text, "the carried line keeps the conversation in view"
+    assert f"[office] {UNKNOWN_VOICE}: thank you" in h.house_fn()("office", True), "never 'Chris said'"
+    alone = House()
+    first = alone.say(STRAY, "office", "thank you")      # nothing carried it: a voice nobody placed
+    assert first[0][HOUSE_PLACE_KEY] == SHARED_PLACE and HOUSE_NEUTRAL_KEY not in first[0]
+
+
+def test_a_guest_never_sees_a_line_from_when_the_place_was_private_to_him():
+    """Guests and the household tier read the room's SHARED lines only (Chris 12/21 11:59, kept as built)."""
+    h = House()
+    h.reply = "the results look fine"
+    h.say(HIM, "kitchen", "read me my test results")
+    h.reply = "ok"
+    guest = h.say(STRAY, "kitchen", "hello", after=90)                 # past the carry window: a guest
+    household = h.say(None, "kitchen", "lights on", after=5)            # untagged, not carried: the household tier
+    assert guest[1].startswith("person:voice-guest:") and household[1].startswith("person:voice-household:")
+    for identity, _ in (guest, household):
+        assert identity[HOUSE_PLACE_KEY] == SHARED_PLACE
+        text = prompt_for(identity, h.house_fn())
+        assert "test results" not in text and "look fine" not in text
+        assert "PRIVATE_MEMORY_SENTINEL" not in text
+    assert f"[kitchen] {UNKNOWN_VOICE}: hello" in prompt_for(household[0], h.house_fn())
 
 
 def test_private_memories_and_his_private_history_are_fenced_in_a_shared_place():
@@ -231,7 +290,8 @@ def test_private_memories_and_his_private_history_are_fenced_in_a_shared_place()
 
     h = House()
     h.say(HIM, "office", "my test results came back")
-    h.say(SAM_SURE, "kitchen", "is there coffee", after=60)
+    h.say(HIM, "kitchen", "alone for a second", after=60)
+    h.say(SAM_SURE, "kitchen", "is there coffee", after=5)
     shared = h.say(HIM, "kitchen", "morning", after=5)
     private = h.say(HIM, "office", "back at the desk", after=5)
     prior = [_human_turn("my private worry", "private", "p1"), AIMessage(content="noted", id="p2")]
@@ -242,6 +302,7 @@ def test_private_memories_and_his_private_history_are_fenced_in_a_shared_place()
         assert "my private worry" not in text
         assert "my test results came back" not in text, "the office's lines stay out of the shared kitchen"
         assert "[kitchen] Sam: is there coffee" in text
+        assert "alone for a second" not in text, "his private moment in this kitchen stays out"
         mine = prompt_for(private[0], h.house_fn(), prior, trailing)
         assert "PRIVATE_MEMORY_SENTINEL" in mine and "my private worry" in mine
         assert "[office] Chris: my test results came back" in mine and "[kitchen] Sam: is there coffee" in mine
@@ -327,10 +388,15 @@ def test_voices_nobody_placed_are_labelled_unknown_voice():
 
 
 def test_place_posture():
-    assert place_posture([], 100, 60) == SHARED_PLACE, "nobody verified him"
-    assert place_posture([(90, HIS), (95, HIS)], 100, 60) == PRIVATE_PLACE
-    assert place_posture([(90, HIS), (95, OTHER)], 100, 60) == SHARED_PLACE
-    assert place_posture([(10, OTHER), (95, HIS)], 100, 60) == PRIVATE_PLACE, "the other voice was long ago"
+    assert place_posture([], 100, 60, OWNER) == SHARED_PLACE, "nobody verified him"
+    assert place_posture([(90, HIS, OWNER), (95, HIS, OWNER)], 100, 60, OWNER) == PRIVATE_PLACE
+    assert place_posture([(90, HIS, OWNER), (95, OTHER, "")], 100, 60, OWNER) == SHARED_PLACE
+    assert place_posture([(10, OTHER, ""), (95, HIS, OWNER)], 100, 60, OWNER) == PRIVATE_PLACE, "long ago"
+    assert place_posture([(90, HIS, OWNER), (95, NEUTRAL, "")], 100, 60, OWNER) == PRIVATE_PLACE, "neutral"
+    assert place_posture([(95, NEUTRAL, "")], 100, 60, OWNER) == SHARED_PLACE, "neutral is not his voice"
+    assert place_posture([(95, MEMBER, SAM)], 100, 60, SAM) == PRIVATE_PLACE, "private for her"
+    assert place_posture([(95, MEMBER, SAM)], 100, 60, OWNER) == SHARED_PLACE, "not for him"
+    assert place_posture([(90, HIS, OWNER), (95, MEMBER, SAM)], 100, 60, SAM) == SHARED_PLACE, "him plus her"
 
 
 def test_the_block_gate():
@@ -347,7 +413,10 @@ def test_the_block_gate():
     guest = {"voice": True, "user_id": "voice-guest", "device_id": "office", "privacy_context": "public",
              HOUSE_PLACE_KEY: SHARED_PLACE, HOUSE_UNPLACED_KEY: True}
     assert "in this room" in house_room_block(guest, fn, OWNER) and calls[-1] == ("office", False)
-    assert house_room_block({**his, VOICE_OWNER_ASSUMED_KEY: True}, fn, OWNER) and calls[-1][1] is False
+    assert house_room_block({**his, HOUSE_UNPLACED_KEY: True}, fn, OWNER) and calls[-1][1] is False
+    assert house_room_block({**his, HOUSE_UNPLACED_KEY: True, HOUSE_NEUTRAL_KEY: True}, fn, OWNER)
+    assert calls[-1][1] is True, "a neutral clip of his in a place private for him"
+    assert house_room_block({**his, "user_id": SAM}, fn, OWNER) and calls[-1][1] is False, "hers is this room"
     assert house_room_block({**his, "voice": False}, fn, OWNER) == ""
     assert house_room_block(his, lambda d, w: "x", OWNER) == "", "only the house reader"
     assert house_room_block(his, None, OWNER) == ""
@@ -369,3 +438,40 @@ def test_the_reader_is_wired_only_when_on():
     on = voice_room_fn_for(Settings(**base, voice_house_room=True))
     assert not getattr(off, "house_room", False)
     assert getattr(on, "house_room", False) and on.legacy is not None
+
+
+def test_a_quiet_or_skipped_line_leaves_its_words_nowhere(caplog):
+    """His 12/18 rule, "nothing kept that isn't for her", with the house room on: a sentence the room gate skipped
+    never reaches her or any log; a quiet choice's receipt and thread keep no words (the real service path, with the
+    house marks on the identity); and a quiet row renders wordless even if a row ever held words."""
+    import logging
+
+    import aerys_v2.service as service
+    from aerys_v2.ambient import QUIET_MARKER
+    from aerys_v2.factory import build_graph
+    from test_action_orchestration import CHRIS, chat_router, fake_model
+    from test_voice_stream import ScriptedLoop
+
+    h = House()
+    secret = "my sister is pregnant but nobody knows"
+    with caplog.at_level(logging.DEBUG):
+        assert h.say(STRAY, "kitchen", f"not for you {secret}", ambient=True) is None
+    assert all(secret not in r.getMessage() for r in caplog.records)
+    assert all(secret not in json.dumps(r, default=str) for r in h.rows) and h.seen == []
+
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    turns: list = []
+    identity = {**CHRIS, "device_id": "kitchen", "voice": True, "ambient": True, "privacy_context": "public",
+                HOUSE_PLACE_KEY: SHARED_PLACE, HOUSE_UNPLACED_KEY: True}
+    out = service.ask(graph, secret, identity=identity, thread_id="voice:house-quiet", router=chat_router,
+                      action_graph=ScriptedLoop([(QUIET_MARKER, None, None)]), record_turn=turns.append)
+    assert out == ""
+    assert secret not in json.dumps(turns[-1], default=str)
+    marks = turns[-1]["degraded"]
+    assert {"ambient_quiet", "voice_unplaced", "house_shared"} <= set(json.loads(marks) if isinstance(marks, str)
+                                                                     else marks)
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:house-quiet"}}).values.get("messages", [])
+    assert all(secret not in str(m.content) for m in msgs)
+
+    row = ("kitchen", "Sam (Voice)", SAM, None, secret, "", '["ambient_quiet"]', 1)
+    assert format_house_room([row], lambda d: d, NAMES) == f"[kitchen] Sam: {QUIET_LINE}"

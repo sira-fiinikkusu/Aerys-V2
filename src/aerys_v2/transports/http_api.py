@@ -828,7 +828,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         is_voice = bool(identity.get("voice"))
         # #343: a line in the house room (a mapped satellite, voice, not his glasses). Voice ID placed it as a person
         # only on a scored, named match at or above the floor that the door kept as theirs; anything else (carried,
-        # unsure, leaning, untagged, demoted, a guest, the household tier) is a voice nobody placed.
+        # unsure, leaning, untagged, demoted, a guest, the household tier) is a voice nobody placed. Of those, a clip
+        # his by default only because it was carried from him (D43) or clearly leans him (11/30) is NEUTRAL for the
+        # place (Chris 12/21 11:59): it neither makes the place shared nor counts as his verified voice.
         house_line = (house_ledger is not None and is_voice and not is_lens_surface(identity)
                       and str(body.device_id or "") in house_devices)
         house_his = house_placed = False
@@ -841,14 +843,21 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                             and not identity.get(VOICE_OWNER_ASSUMED_KEY)
                             and not any(_hs.get(k) for k in ("carried", "unsure", "demoted", "household")))
             house_his = house_placed and bool(owner_person_id) and identity.get("user_id") == http_user_id
+        house_neutral = False
+        if house_line and not house_placed and owner_person_id and identity.get("user_id") == http_user_id \
+                and identity.get(VOICE_OWNER_ASSUMED_KEY):
+            _hs = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            house_neutral = (bool(_hs.get("carried") or _hs.get(SPEAKER_LEANS_OWNER)) if body.speaker is not None
+                             else owner_just_spoke(body.device_id) is not None)     # untagged, carried from him
 
         def house_heard() -> None:
             """#343: this clip was heard near its satellite (who, never what). Once per clip; never for her echo or
             a noise the door already dropped (those return before any call here)."""
             if house_line and not house_noted:
-                from aerys_v2.house_room import HIS, OTHER
+                from aerys_v2.house_room import HIS, MEMBER, NEUTRAL, OTHER
 
-                house_ledger.note(body.device_id, HIS if house_his else OTHER)
+                kind = (HIS if house_his else MEMBER if house_placed else NEUTRAL if house_neutral else OTHER)
+                house_ledger.note(body.device_id, kind, str(identity.get("user_id") or ""))
                 house_noted.append(True)
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
@@ -975,16 +984,21 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             except Exception as exc:
                 log.info("voice: heard cue on %s not started (%s)", body.device_id, type(exc).__name__)
         if house_line:
-            # #343, before she answers on this satellite: who was heard near it lately decides the posture. Only his
-            # verified voice: private, as before. Anyone else, or a voice nobody placed: shared, with the guild's
-            # fence (privacy_context 'public'). A line his by default only is answered on this satellite's own
-            # unplaced thread, never written into his as his words; the house room keeps the conversation in view.
-            from aerys_v2.house_room import (HOUSE_PLACE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE, UNPLACED_VOICE_ID)
+            # #343, before she answers on this satellite: who was heard near it lately decides the posture. Private
+            # for the caller when they are the only verified voice heard there (him, as before; or a household member
+            # alone: private for her, Chris 12/21 11:59). Anyone else, two people, or a voice nobody placed: shared,
+            # with the guild's fence (privacy_context 'public'). A line his by default only is answered on this
+            # satellite's own unplaced thread, never written into his as his words; the house room keeps it in view.
+            from aerys_v2.house_room import (HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE,
+                                             UNPLACED_VOICE_ID)
 
             house_heard()
-            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, settings.voice_house_shared_minutes * 60)
+            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, settings.voice_house_shared_minutes * 60,
+                                                             identity.get("user_id"))
             if not house_placed:
                 identity[HOUSE_UNPLACED_KEY] = True
+            if house_neutral:
+                identity[HOUSE_NEUTRAL_KEY] = True
             if identity[HOUSE_PLACE_KEY] == SHARED_PLACE:
                 identity["privacy_context"] = "public"
             if (owner_person_id and identity.get("user_id") == http_user_id
