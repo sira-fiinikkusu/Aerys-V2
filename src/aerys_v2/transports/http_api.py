@@ -1004,7 +1004,22 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
             house_heard()
             window_s = settings.voice_house_shared_minutes * 60
-            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, window_s, identity.get("user_id"))
+            if getattr(settings, "household_shelf", False):
+                # #344 (Chris 12/21 12:19): a place where only verified household members were heard lately is
+                # household-only. It stays SHARED for every fence below and everywhere else; the one difference is
+                # the household shelf, opened by HOUSE_HOUSEHOLD_KEY for a caller voice ID placed as themselves.
+                from aerys_v2.house_room import HOUSE_HOUSEHOLD_KEY, HOUSEHOLD_PLACE
+                from aerys_v2.services.household import ensure as _household
+
+                posture = house_ledger.posture(body.device_id, window_s, identity.get("user_id"),
+                                               _household(settings).roster)
+                if posture == HOUSEHOLD_PLACE:
+                    posture = SHARED_PLACE
+                    if house_placed:
+                        identity[HOUSE_HOUSEHOLD_KEY] = True
+                identity[HOUSE_PLACE_KEY] = posture
+            else:
+                identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, window_s, identity.get("user_id"))
             if not house_placed:
                 identity[HOUSE_UNPLACED_KEY] = True
             if house_neutral:

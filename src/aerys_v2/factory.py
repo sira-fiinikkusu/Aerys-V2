@@ -242,6 +242,9 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
 
     from aerys_v2.services.context import build_context, embedder_from_settings
 
+    if getattr(settings, "household_shelf", False):
+        _household_on(settings)          # #344: the shelf's roster before the first turn (off: never touched)
+
     # profile_only skips the embedding seam entirely: build_context with
     # embed=None emits just the profile block (who the person IS). The action
     # subgraph uses this — identity facts per tool-loop hop for one ~1ms LAN
@@ -249,7 +252,7 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
     embed = None if profile_only else embedder_from_settings(settings)
 
     def context_fn(
-        person_id: str, query_text: str, privacy_context: str = "public"
+        person_id: str, query_text: str, privacy_context: str = "public", household: tuple = ()
     ) -> str:
         # Fenced end-to-end: a NAS outage or DNS hiccup = empty context, never
         # a dead turn. build_context is graceful inside; this catch covers the
@@ -259,6 +262,12 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
         try:
             with psycopg.connect(settings.memories_database_url) as conn:
                 conn.read_only = True
+                if household:
+                    # #344: only ever passed when the turn opened the household shelf (household_shelf_args)
+                    return build_context(
+                        person_id, query_text, conn,
+                        embed=embed, privacy_context=privacy_context, household=tuple(household),
+                    )
                 return build_context(
                     person_id, query_text, conn,
                     embed=embed, privacy_context=privacy_context,
@@ -311,6 +320,28 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
     people.with_memo = people_with_memo
     context_fn.people = people
     return context_fn
+
+
+def thread_id_of(config) -> str:
+    return str(((config or {}).get("configurable") or {}).get("thread_id") or "")
+
+
+def _household_on(settings: Settings) -> bool:
+    """#344: configure the household shelf from Settings (if nothing did yet) and say whether it is armed."""
+    from aerys_v2.services.household import ensure
+
+    return ensure(settings).enabled
+
+
+def household_shelf_args(identity: dict, thread_id: str = "") -> dict:
+    """#344: {'household': roster} when this turn opened the household shelf, else {} (and the memory call is made
+    exactly as before: with HOUSEHOLD_SHELF off this is always {})."""
+    from aerys_v2.services.household import current, household_shelf
+
+    if not current().enabled:
+        return {}
+    roster = household_shelf(identity, thread_id)
+    return {"household": roster} if roster else {}
 
 
 def people_window(messages, query_text: str, *, last: int = 6) -> str:
@@ -1545,6 +1576,9 @@ def remember_writer_for(settings: Settings):
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
                 his_own=his_own,                                  # 12/14: his own place may land (item 23)
+                # #344: only a flag-on remember sets "scope" (the tool checked the gate and the household checks)
+                **({"scope": record["scope"], "scope_explicit": record.get("scope_explicit") is True}
+                   if record.get("scope") else {}),
             )
             if supersede and action in ("skipped", "held"):
                 conn.rollback()               # the old words stay rather than leaving nothing
@@ -2497,6 +2531,7 @@ def _action_prompt_builder(
                     str(identity.get("user_id", "")),
                     query_text,
                     identity.get("privacy_context", "public"),
+                    **household_shelf_args(identity, thread_id_of(config)),
                 )
             except Exception:
                 log.warning("action context_fn raised; continuing without profile", exc_info=True)
@@ -3157,7 +3192,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             from aerys_v2.their_words import their_words_for
             tools.append(build_remember_tool(remember_writer, key_labeler=memory_key_labeler_for(settings),
                                              their_words=their_words_for(settings),
-                                             owner_person_id=settings.owner_person_id))
+                                             owner_person_id=settings.owner_person_id,
+                                             **({"household_shelf": _household_on(settings)}
+                                                if getattr(settings, "household_shelf", False) else {})))
         # SEARCH (D95-A, Chris 11/24): she looks past the recalled handful, at her long-term facts
         # and her past conversations, scoped by the caller's identity and room
         # (services/recall_search.py). Household graph only for now; read-only connections.
@@ -3916,6 +3953,10 @@ def presence_fn_for(settings: Settings):
     never something a turn may block on.
     """
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
+    if getattr(settings, "household_shelf", False):
+        from aerys_v2.services.household import configure as configure_household
+
+        configure_household(settings)        # #344: the household shelf's roster and names (off: never touched)
     from aerys_v2.intro import set_desk_url
     set_desk_url(getattr(settings, "panel_mirror_url", None))   # #304 piece79: where her desk's opener is told to play
     if not settings.presence_context or settings.ha_token is None:
@@ -4630,6 +4671,7 @@ def build_graph(
                     str(identity.get("user_id", "")),
                     query_text,
                     identity.get("privacy_context", "public"),
+                    **household_shelf_args(identity, thread_id_of(config)),
                 )
             except Exception:
                 # the seam promises graceful, but memory NEVER kills a turn —

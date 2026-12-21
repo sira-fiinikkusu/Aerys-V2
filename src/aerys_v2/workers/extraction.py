@@ -237,6 +237,23 @@ The user message may list memories she already has, as `id · key · value`. The
 
 If nothing worth remembering, return []."""
 
+#: #344 (Chris 12/21 12:19, HOUSEHOLD_SHELF only): appended to the system prompt when the household shelf is on. The
+#: prompt above, the response schema and every key rule stay exactly as they are with the setting off. The two new
+#: prefixes ARE the model's proposal: code (services/household.clamp_scope) decides whether the row is shared.
+HOUSEHOLD_PROMPT_ADDENDUM = """
+
+## The household (shared home facts):
+Two more prefixes, for facts about the shared home that everyone living there would naturally know:
+- pet.<subject>: the household's pets (names, breed, age, habits, food, vet visits that are routine), e.g. pet.cat.names, pet.cat.food. Use pet. for these instead of relationship. or basic.
+- home.<subject>: the house itself, its rooms, devices and routines, and plans the household shares (a holiday they host, a delivery for the house), e.g. home.thermostat.schedule, home.garden.tomatoes.
+NEVER use pet. or home. for health, money, work, relationships, feelings or anything one person told in confidence, or for one person's own tastes, history or plans: those keep their usual prefix. When unsure, use the usual prefix."""
+#: The prefixes whose new rows the household shelf may take (after the code's checks).
+HOUSEHOLD_PREFIXES = ("pet.", "home.")
+
+
+def extraction_system_prompt(household: bool = False) -> str:
+    return EXTRACTION_SYSTEM_PROMPT + HOUSEHOLD_PROMPT_ADDENDUM if household else EXTRACTION_SYSTEM_PROMPT
+
 # Both source queries return the SAME column tuple so downstream code is
 # source-agnostic. created_at comes back twice: as a datetime (for ordering /
 # batch-date math) and as ::text (the RAW string the watermark stores).
@@ -713,8 +730,18 @@ def triage_memory(
     outcome: dict | None = None,
     owner_asked: bool = False,
     his_own: bool = False,
+    scope: str | None = None,
+    scope_private: bool = False,
+    scope_explicit: bool = False,
 ) -> str:
     """The "Insert Memory" node's real dedup branch, ported to prod `memories`.
+
+    scope (#344, HOUSEHOLD_SHELF only; None = the column is never named, exactly as before): the scope the caller
+    asks for ('household' or 'person'). Code clamps it (services/household.clamp_scope: key deny-list, content veto,
+    scope_private = the model's own privacy call). A NEW row takes the clamped scope. A restatement (update) or a
+    value change (replace) keeps the old row's scope unless the new words fail a check (then 'person'): a routine
+    re-extraction never undoes the approved backfill, and only tightens. scope_explicit (her remember tool, asked on
+    purpose in a turn that opened the shelf) may also put an existing row on the shelf, under the same checks.
 
     his_own (12/14, item 23): set by code only, when the memory comes from Chris's own verified turn (the remember
     tool's is_his_own_turn, or an extractor group of his own rows: his_group); then a place may land, and it lands
@@ -801,11 +828,17 @@ def triage_memory(
         "created_at": created_at,
     }
 
+    scope_old: list = []      # #344: the row a replace retires, whose scope the new row may carry
+
     def finish(action, row_id=None, kept_text=False):
         # #132 (Chris's fix: "the rack keeps the body's id"): the row this write landed on, so the door can link
         # the rack's row to the body's own memory id and its feed never echoes a twin back.
         if outcome is not None and row_id is not None:
             outcome["id"] = str(row_id)
+        if scope is not None and row_id is not None:
+            _apply_scope(conn, action, row_id, scope, key_label=key_label, texts=(value_text, content, context),
+                         private=scope_private, explicit=scope_explicit,
+                         old_id=scope_old[0] if scope_old else None, outcome=outcome)
         # Optional portable provenance is committed in the SAME transaction as
         # insert/update/replace. Existing callers retain their exact behavior.
         # An append key's write names its own row: its siblings are other memories.
@@ -857,6 +890,8 @@ def triage_memory(
                   if str(r[0]) != str(replace_id)]
         if not others:
             retired = conn.execute(TRIAGE_RETIRE_SQL, {"old_id": replace_id, "person_id": person_id}).fetchone()
+            if retired and scope is not None:
+                scope_old.append(replace_id)
         if outcome is not None:
             outcome["retired"] = bool(retired)   # the explicit replace's own result (Codex r2 #2)
 
@@ -904,18 +939,80 @@ def triage_memory(
         )
         return finish("update", existing_id)
 
+    if scope is not None:
+        scope_old.append(existing_id)
     replaced = conn.execute(TRIAGE_REPLACE_SQL.rstrip() + "\nRETURNING id", {**params, "old_id": existing_id}).fetchone()
     return finish("replace", replaced[0] if replaced else None)
 
 
-def soft_delete_memory(conn: Any, *, person_id: str, key_label: str) -> str:
+def household_write_args(household: Any, group: dict, obs: dict) -> dict:
+    """#344: the extractor's scope for one observation (HOUSEHOLD_SHELF only). The model proposes with the key: a new
+    pet. or home. fact by a household member asks for the shelf; code clamps it in triage_memory (key deny-list,
+    content veto) and the model's own privacy call keeps a fact it calls private the author's. A sealed room's fact,
+    a guest's, or a fact under any other prefix asks for 'person' (a restatement still keeps an existing row's
+    scope: see triage_memory)."""
+    from aerys_v2.services.household import HOUSEHOLD_SCOPE, PERSON_SCOPE
+
+    key = str(obs.get("key_label") or "").strip().lower()
+    wish = (HOUSEHOLD_SCOPE if key.startswith(HOUSEHOLD_PREFIXES) and household.is_member(group.get("person_id"))
+            and not group.get("sealed") else PERSON_SCOPE)
+    return {"scope": wish, "scope_private": obs.get("privacy_level") == PRIVATE_LEVEL}
+
+
+# --- #344 the household shelf: a write's scope (HOUSEHOLD_SHELF only; never run with the setting off) -----------------
+SCOPE_SET_SQL = "UPDATE memories SET scope = %(scope)s WHERE id = %(id)s"
+#: A restatement only ever tightens: household -> person when the new words fail a check.
+SCOPE_TIGHTEN_SQL = "UPDATE memories SET scope = 'person' WHERE id = %(id)s AND scope = 'household'"
+#: A value change carries the retired row's scope to the new row (the approved backfill survives a new value).
+SCOPE_CARRY_SQL = """UPDATE memories SET scope = 'household'
+WHERE id = %(id)s AND EXISTS (SELECT 1 FROM memories o WHERE o.id = %(old_id)s AND o.scope = 'household')
+"""
+
+
+def _apply_scope(conn: Any, action: str, row_id, wish: str, *, key_label, texts, private: bool, explicit: bool,
+                 old_id=None, outcome: dict | None = None) -> None:
+    """Set the written row's scope (see triage_memory's scope). In the write's own transaction."""
+    from aerys_v2.services.household import HOUSEHOLD_SCOPE, clamp_scope, household_allowed
+
+    if action not in ("insert", "update", "replace"):
+        return
+    allowed = household_allowed(key_label, *texts) and not private
+    clamped = clamp_scope(wish, key_label, *texts, private=private)
+    if action == "insert" and old_id is None:
+        if clamped == HOUSEHOLD_SCOPE:
+            conn.execute(SCOPE_SET_SQL, {"scope": HOUSEHOLD_SCOPE, "id": row_id})
+    elif action == "update":
+        if not allowed:
+            conn.execute(SCOPE_TIGHTEN_SQL, {"id": row_id})
+        elif explicit and clamped == HOUSEHOLD_SCOPE:
+            conn.execute(SCOPE_SET_SQL, {"scope": HOUSEHOLD_SCOPE, "id": row_id})
+    else:   # a replace (or an insert that retired the row it supersedes): the new row starts 'person' by default
+        if explicit and clamped == HOUSEHOLD_SCOPE:
+            conn.execute(SCOPE_SET_SQL, {"scope": HOUSEHOLD_SCOPE, "id": row_id})
+        elif allowed and old_id is not None:
+            conn.execute(SCOPE_CARRY_SQL, {"id": row_id, "old_id": old_id})
+    if outcome is not None:
+        outcome["scope_checked"] = clamped
+
+
+def soft_delete_memory(conn: Any, *, person_id: str, key_label: str, keep_household: bool = False) -> str:
     """Portable tombstone path; caller holds the extraction lease and mutex.
 
     Matches the same live (person_id, key_label) identity as triage_memory.
     Retrying an already deleted key is harmless. Never inserts a blank fact.
+
+    keep_household (#344, HOUSEHOLD_SHELF only): a household row under the key is left as it is (only Chris, on his
+    own verified turn, may make her forget one; a body's tombstone is not that).
     """
     if not key_label or not key_label.strip():
         return "skipped"
+    if keep_household:
+        conn.execute("""
+        UPDATE memories SET deleted_at = now(), updated_at = now()
+        WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s
+          AND deleted_at IS NULL AND scope = 'person'
+    """, {"person_id": person_id, "key_label": key_label})
+        return "tombstone"
     conn.execute("""
         UPDATE memories SET deleted_at = now(), updated_at = now()
         WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s
@@ -1455,7 +1552,8 @@ _FORMAT_CORRECTION = (
 
 
 def _extract_group(llm: Llm, group: dict, stats: dict, known: Sequence[dict] = (),
-                   asking_ok: bool = False, his_own: bool = False) -> tuple[list[dict] | None, LlmReply]:
+                   asking_ok: bool = False, his_own: bool = False,
+                   system: str = EXTRACTION_SYSTEM_PROMPT) -> tuple[list[dict] | None, LlmReply]:
     """One group's observations, or None when the watermark must be held.
 
     None now means TRUNCATION AND NOTHING ELSE. A complete reply that ignored the
@@ -1486,6 +1584,8 @@ def _extract_group(llm: Llm, group: dict, stats: dict, known: Sequence[dict] = (
     # M1: with the stated-as-true check armed, a group of only question lines is still worth a look.
     if not his and not any(t.get("role") == "aerys" or (asking_ok and t.get("role") == "context") for t in turns):
         return [], LlmReply("[]", False)
+    if system is not EXTRACTION_SYSTEM_PROMPT:
+        return _extract_messages(llm, turns, stats, known, his_own=his_own, system=system)
     return _extract_messages(llm, turns, stats, known, his_own=his_own)
 
 
@@ -1632,7 +1732,8 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
 
 
 def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequence[dict] = (),
-                      *, his_own: bool = False) -> tuple[list[dict] | None, LlmReply]:
+                      *, his_own: bool = False,
+                      system: str = EXTRACTION_SYSTEM_PROMPT) -> tuple[list[dict] | None, LlmReply]:
     """_extract_group's body for one run of messages; it calls itself on halves.
 
     #173 (2026-11-07): one dense 2.2 kB turn (~26 facts) truncated under the schema
@@ -1646,7 +1747,7 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
         + "Extract observations from this conversation:\n\n"
         f"{build_transcript(messages)}"
     )
-    reply = _call_llm(llm, EXTRACTION_SYSTEM_PROMPT, prompt)
+    reply = _call_llm(llm, system, prompt)
     rejected = stats.setdefault("rejected", {})
     observations = parse_observations(reply.text, rejected, his_own=his_own)
     if observations is not None:
@@ -1664,17 +1765,17 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
         stats["schema_fallbacks"] = stats.get("schema_fallbacks", 0) + 1
         log.warning("extraction reply truncated under response_format — retrying plain (group of %d)",
                     len(messages))
-        reply = _call_llm(llm, EXTRACTION_SYSTEM_PROMPT, prompt, plain=True)
+        reply = _call_llm(llm, system, prompt, plain=True)
         observations = parse_observations(reply.text, rejected, his_own=his_own)
         if observations is None and reply.truncated and len(messages) > 1:
             stats["splits"] = stats.get("splits", 0) + 1
             mid = len(messages) // 2
             log.warning("extraction still truncated plain — splitting the group (%d -> %d + %d)",
                         len(messages), mid, len(messages) - mid)
-            first, reply = _extract_messages(llm, messages[:mid], stats, known, his_own=his_own)
+            first, reply = _extract_messages(llm, messages[:mid], stats, known, his_own=his_own, system=system)
             if first is None:
                 return None, reply
-            second, reply = _extract_messages(llm, messages[mid:], stats, known, his_own=his_own)
+            second, reply = _extract_messages(llm, messages[mid:], stats, known, his_own=his_own, system=system)
             if second is None:
                 return None, reply
             return first + second, reply
@@ -1682,7 +1783,7 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
             return observations, reply
 
     stats["format_retries"] += 1
-    reply = _call_llm(llm, EXTRACTION_SYSTEM_PROMPT, prompt + _FORMAT_CORRECTION)
+    reply = _call_llm(llm, system, prompt + _FORMAT_CORRECTION)
     observations = parse_observations(reply.text, rejected, his_own=his_own)
     if observations is not None or reply.truncated:
         return observations, reply
@@ -1893,6 +1994,7 @@ def run_live_extraction(
     test_bodies: Sequence[str] = DEFAULT_TEST_BODY_PATTERNS,
     stated: StatedCheck | None = None,
     owner_person_id: str | None = None,
+    household: Any = None,
 ) -> dict:
     """The live counterpart of run_extraction(): same read -> group -> LLM ->
     embed pipeline, same watermark table (both modes share the high-water
@@ -1980,6 +2082,7 @@ def run_live_extraction(
         groups = group_by_person(rows, owner_person_id=owner_person_id)
         stats["groups"] = len(groups)
         failed_row_ids: set[str] = set()
+        shelf_on = bool(household is not None and getattr(household, "enabled", False))
 
         for group in groups:
             # Only a group with something to extract earns the KNOWN lookup (and its embedding):
@@ -1990,8 +2093,12 @@ def run_live_extraction(
             known = known_memories(source_conn, group, embedder) if extractable else []
             known_keys = {k["id"]: k["key"] for k in known}
             his_own = his_group(group, owner_person_id)
-            observations, reply = _extract_group(llm, group, stats, known, asking_ok=stated is not None,
-                                                 his_own=his_own)
+            if shelf_on:
+                observations, reply = _extract_group(llm, group, stats, known, asking_ok=stated is not None,
+                                                     his_own=his_own, system=extraction_system_prompt(True))
+            else:
+                observations, reply = _extract_group(llm, group, stats, known, asking_ok=stated is not None,
+                                                     his_own=his_own)
             if observations is None:
                 # TRUNCATION only (see _extract_group). Never triage anything for
                 # this group, and never let the watermark advance past it.
@@ -2050,6 +2157,7 @@ def run_live_extraction(
                     replace_id=replace_id,
                     outcome=outcome,
                     his_own=his_own,
+                    **(household_write_args(household, group, obs) if shelf_on else {}),
                 )
                 if replace_id:
                     counted = "replaces_used" if outcome.get("retired") else "replaces_ignored"

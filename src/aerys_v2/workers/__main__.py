@@ -90,6 +90,15 @@ def stated_check(settings):
     return jev_stated_check(key.get_secret_value())
 
 
+def _household_args(settings: Settings) -> dict:
+    """#344: the household shelf's roster for the live writer, only when HOUSEHOLD_SHELF is on ({} = as before)."""
+    if not getattr(settings, "household_shelf", False):
+        return {}
+    from aerys_v2.services.household import configure
+
+    return {"household": configure(settings)}
+
+
 def _run_once(settings: Settings, *, live: bool = False) -> dict:
     """One pass: shadow staging by default, or prod triage when --live."""
     import psycopg
@@ -124,6 +133,7 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
                         test_bodies=test_body_patterns(settings),
                         stated=stated_check(settings),
                         owner_person_id=settings.owner_person_id,
+                        **_household_args(settings),
                     )
             else:
                 summary = run_extraction(

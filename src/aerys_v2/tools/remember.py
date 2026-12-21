@@ -473,11 +473,28 @@ def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str 
     return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
 
 
+#: #344 (Chris 12/21 12:19, HOUSEHOLD_SHELF only): what the flag-on tool adds to its description. With the setting off
+#: the tool, its arguments and its description are exactly as before.
+HOUSEHOLD_HELP = """
+
+        Household: pass household=true when the fact is about the shared home
+        or its pets (the cats' names, the thermostat schedule, a plan the whole
+        household shares) and everyone living there should be able to hear it
+        from you too. Never for health, money, work, feelings or anything one
+        person told you for themselves. It only goes on the household shelf on a
+        household member's own turn, when you're sure who is talking; otherwise
+        it is kept as theirs alone, and the reply says so."""
+HOUSEHOLD_NOT_OPEN = "(kept as theirs only: the household shelf isn't open on this turn)"
+HOUSEHOLD_REFUSED = "(kept as theirs only: it reads as personal, so it stays off the household shelf)"
+HOUSEHOLD_KEPT = "(on the household shelf: everyone in the household may hear it from you)"
+
+
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
-                        owner_person_id: str | None = None):
+                        owner_person_id: str | None = None, household_shelf: bool = False):
     """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
     words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
-    owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep)."""
+    owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep).
+    household_shelf (#344): arm the household argument (off: the tool exactly as before)."""
     @tool
     def remember(fact: str, config: RunnableConfig = None) -> str:
         """KEEP a fact for the future, on purpose, in your long-term memory.
@@ -502,6 +519,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         separately, so a paragraph holding four facts is four calls, not one. A
         longer one is refused rather than trimmed; nothing is ever half-kept.
         """
+        return keep(fact, config, None)
+
+    def keep(fact: str, config: RunnableConfig, household_wish: bool | None) -> str:
         text = (fact or "").strip()
         caller = identity_from_config(config) if config else {}
         # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): in his own turn (is_his_own_turn)
@@ -574,6 +594,20 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         record["owner_asked"] = owner_asked is True
         # 12/14: set by code from the verified identity, read by the writer and triage_memory (his place may land).
         record["his_own"] = his_own is True
+        note = ""
+        if household_wish is not None:
+            # #344: the shelf only from a turn that opened it (a verified member, private or household-only, sure who
+            # is talking), and only for a fact the household checks pass; otherwise it is kept as theirs alone.
+            from aerys_v2.services.household import HOUSEHOLD_SCOPE, PERSON_SCOPE, household_allowed
+            from aerys_v2.services.household import household_shelf as shelf_for
+
+            open_ = bool(shelf_for(identity, str(((config or {}).get("configurable") or {}).get("thread_id")
+                                                       or "")))
+            on_shelf = household_wish and open_ and household_allowed(label, text)
+            record["scope"] = HOUSEHOLD_SCOPE if on_shelf else PERSON_SCOPE
+            record["scope_explicit"] = bool(on_shelf)
+            if household_wish:
+                note = (HOUSEHOLD_KEPT if on_shelf else HOUSEHOLD_NOT_OPEN if not open_ else HOUSEHOLD_REFUSED)
         try:
             action = writer(record)
         except Exception:
@@ -588,8 +622,16 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         if action == "skipped":
             return "Nothing was kept: the fact did not pass memory checks. State a specific fact."
         if action in ("insert", "update", "replace"):
-            return f"{KEPT_PREFIX} {text}"
+            return f"{KEPT_PREFIX} {text} {note}" if note else f"{KEPT_PREFIX} {text}"
         log.warning("remember: writer returned an unknown action %r", action)
         return NOT_KEPT
 
-    return remember
+    if not household_shelf:
+        return remember
+
+    def remember_household(fact: str, household: bool = False, config: RunnableConfig = None) -> str:
+        return keep(fact, config, household is True)
+
+    remember_household.__name__ = "remember"
+    remember_household.__doc__ = remember.func.__doc__.rstrip() + HOUSEHOLD_HELP
+    return tool(remember_household)

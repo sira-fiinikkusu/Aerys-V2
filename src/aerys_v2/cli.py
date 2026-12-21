@@ -708,6 +708,7 @@ def main() -> None:
                 gaps_fn=gaps_reader_for(settings),
                 owner_person_id=settings.owner_person_id,
                 telegram_notify=telegram_notify_for(settings),
+                **_household_kw(settings),
             )
             log.info("slash commands attached (guild %s)", settings.discord_guild_id)
         # The owner's approval button (approvals.py): this gateway posts it to his DMs and
@@ -874,3 +875,12 @@ def main() -> None:
     log.info(
         "aerys-v2 has stopped gracefully"
     )  # once we get here, we know the shutdown signal was received and we can exit cleanly
+
+
+def _household_kw(settings) -> dict:
+    """#344: the household shelf for /aerys-forget and /aerys-correct, only when HOUSEHOLD_SHELF is on."""
+    if not getattr(settings, "household_shelf", False):
+        return {}
+    from aerys_v2.services.household import ensure
+
+    return {"household": ensure(settings)}

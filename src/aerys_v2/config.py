@@ -358,6 +358,15 @@ class Settings(BaseSettings):
     voice_house_room_turns: int = Field(default=12, ge=1, le=40)
     voice_house_room_minutes: int = Field(default=45, ge=1, le=1440)
     voice_house_shared_minutes: int = Field(default=10, ge=1, le=240)
+    # #344 (Chris 12/21 12:19): the household shelf (services/household.py). A fact about the shared home or its pets
+    # (memories.scope = 'household', migration 043 on the aerys database, applied BEFORE this goes on) stays on its
+    # author and may also be read by the other verified household members, on a private turn or in a household-only
+    # room (every voice heard there lately a verified member). Never a guest, an unsure or carried voice, or a shared
+    # room. Off (the default): no reader or writer names the column and everything is exactly as before.
+    household_shelf: bool = False
+    # The household's other members' person_ids (CSV). The owner is always on the roster; this adds the rest. Their
+    # display names come from voice_speaker_persons. Empty = the owner alone (then the shelf only ever holds his rows).
+    household_person_ids: str = ""
 
     # 2026-09-24: contact sensors whose hardware is gone read PERMANENTLY OPEN. Home
     # Assistant holds the one authoritative list (group.adt_retired_contacts) and the

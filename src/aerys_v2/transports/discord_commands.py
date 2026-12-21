@@ -200,12 +200,71 @@ def recall(conn: Any, person_id: str) -> str:
     return "**What I remember about you:**\n" + "\n".join(lines)
 
 
-def forget(conn: Any, person_id: str, fact: str) -> str:
+# --- #344 the household shelf (HOUSEHOLD_SHELF only; with the setting off none of these run) -----------------------
+#: The caller's own first match, with its scope.
+FIND_SCOPED_SQL = """\
+SELECT id, content, scope, person_id::text
+FROM memories
+WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL
+  AND content ILIKE %(pattern)s
+LIMIT 1
+"""
+#: Chris only: another household member's household row (ruling 5: only he may make her forget one).
+FIND_HOUSEHOLD_SQL = """\
+SELECT id, content, scope, person_id::text
+FROM memories
+WHERE scope = 'household' AND person_id = ANY(%(roster)s::uuid[]) AND person_id <> %(person_id)s::uuid
+  AND deleted_at IS NULL AND content ILIKE %(pattern)s
+LIMIT 1
+"""
+FORGET_HOUSEHOLD_SQL = """\
+UPDATE memories SET deleted_at = now()
+WHERE id = %(id)s AND person_id = %(author)s::uuid AND scope = 'household' AND deleted_at IS NULL
+"""
+SCOPE_OF_SQL = "SELECT scope FROM memories WHERE id = %(id)s"
+SCOPE_HOUSEHOLD_SQL = "UPDATE memories SET scope = 'household' WHERE id = %(id)s"
+
+
+def _forget_with_shelf(conn: Any, person_id: str, fact: str, household: Any) -> str:
+    from aerys_v2.services.household import FORGET_REFUSAL, HOUSEHOLD_SCOPE, may_forget, norm_id
+
+    pattern = "%" + fact + "%"
+    row = conn.execute(FIND_SCOPED_SQL, {"person_id": person_id, "pattern": pattern}).fetchone()
+    if row is not None:
+        memory_id, content, scope = row[0], row[1], row[2]
+        if not may_forget(scope, person_id, household):
+            return FORGET_REFUSAL
+        conn.execute(FORGET_SQL, {"id": memory_id, "person_id": person_id})
+        _audit(conn, "memory.forget", {"person_id": person_id, "memory_id": str(memory_id), "content": content,
+                                       "scope": scope or "person"})
+        return f"Done — I've forgotten: **{content}**"
+    if household.owner_id and norm_id(person_id) == household.owner_id:
+        others = [p for p in household.roster if p != household.owner_id]
+        row = conn.execute(FIND_HOUSEHOLD_SQL, {"person_id": person_id, "roster": others,
+                                                "pattern": pattern}).fetchone() if others else None
+        if row is not None:
+            memory_id, content, author = row[0], row[1], row[3]
+            conn.execute(FORGET_HOUSEHOLD_SQL, {"id": memory_id, "author": author})
+            _audit(conn, "memory.forget", {"person_id": author, "memory_id": str(memory_id), "content": content,
+                                           "scope": HOUSEHOLD_SCOPE, "forgotten_by": person_id})
+            return f"Done — I've forgotten: **{content}** (it was on the household shelf)"
+    return _not_found(fact)
+
+
+def forget(conn: Any, person_id: str, fact: str, *, household: Any = None) -> str:
     """/aerys-forget — n8n "Forget Search" -> Override API 'retract'.
 
     Soft-deletes the first live match and audits it. The V1 locked-row refusal
     is gone with the locked column.
+
+    household (#344, HOUSEHOLD_SHELF only): a household row is forgotten only on Chris's own turn (his Discord
+    account, resolved to him); anyone else gets a polite no and the row stays. He may also forget another member's
+    household row. Absent: exactly as before.
     """
+    if household is not None and getattr(household, "enabled", False):
+        if not fact or not fact.strip():
+            return "Tell me what to forget — I need something to search for."
+        return _forget_with_shelf(conn, person_id, fact, household)
     if not fact or not fact.strip():
         return "Tell me what to forget — I need something to search for."
     row = _find_memory(conn, person_id, fact)
@@ -222,7 +281,8 @@ def forget(conn: Any, person_id: str, fact: str) -> str:
 
 
 def correct(
-    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False
+    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False,
+    household: Any = None,
 ) -> str:
     """/aerys-correct — n8n "Correct Search" -> Override API 'correct'.
 
@@ -271,19 +331,28 @@ def correct(
         embedding = embedding_to_pgvector(embedder(value))
     except Exception:
         return _EMBED_DOWN
-    conn.execute(
-        CORRECT_REPLACE_SQL,
-        {
-            "old_id": old_id,
-            "person_id": person_id,
-            "content": value,
-            "key_label": key_label,
-            "context": context,
-            "embedding": embedding,
-            "privacy_level": privacy_level,
-            "created_at": created_at,
-        },
-    )
+    replace_params = {
+        "old_id": old_id,
+        "person_id": person_id,
+        "content": value,
+        "key_label": key_label,
+        "context": context,
+        "embedding": embedding,
+        "privacy_level": privacy_level,
+        "created_at": created_at,
+    }
+    if household is not None and getattr(household, "enabled", False):
+        # #344: a corrected household row stays on the shelf when the new words pass the household checks (a value
+        # that reads as personal lands as the author's own). The replacement is one statement, as below.
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, household_allowed
+
+        old_scope = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
+        new_row = conn.execute(CORRECT_REPLACE_SQL.rstrip() + "\nRETURNING id", replace_params).fetchone()
+        if (old_scope and old_scope[0] == HOUSEHOLD_SCOPE and new_row is not None
+                and household_allowed(key_label, value, context)):
+            conn.execute(SCOPE_HOUSEHOLD_SQL, {"id": new_row[0]})
+    else:
+        conn.execute(CORRECT_REPLACE_SQL, replace_params)
     _audit(
         conn,
         "memory.correct",

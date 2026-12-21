@@ -26,6 +26,12 @@ import time
 #: is the switch: with VOICE_HOUSE_ROOM off no turn carries it, and every reader below does exactly what it did before.
 HOUSE_PLACE_KEY = "house_place"
 PRIVATE_PLACE, SHARED_PLACE = "private", "shared"
+#: #344 (Chris 12/21 12:19, HOUSEHOLD_SHELF): the third posture. Every non-neutral voice heard near the place lately was
+#: a verified household member, and more than one was (one alone is PRIVATE for them). The place stays SHARED for every
+#: other fence (the identity's house_place still says "shared", privacy_context 'public': his private memories, his
+#: private history and his private-only blocks stay out); only the household shelf opens, through HOUSE_HOUSEHOLD_KEY.
+HOUSEHOLD_PLACE = "household"
+HOUSE_HOUSEHOLD_KEY = "house_household"
 #: Identity flag: voice ID did not place this line as anyone (unsure, carried, untagged, demoted, a guest). The turn
 #: row then carries HOUSE_UNPLACED_MARKER, so the house room labels it "unknown voice" whatever identity answered it.
 HOUSE_UNPLACED_KEY = "house_unplaced"
@@ -90,8 +96,10 @@ class PlaceLedger:
         with self._lock:
             return list(self._heard.get(str(device_id or ""), []))
 
-    def posture(self, device_id, window_s: float, person) -> str:
-        return place_posture(self.events(device_id), self.clock(), window_s, person)
+    def posture(self, device_id, window_s: float, person, household=None) -> str:
+        if household is None:
+            return place_posture(self.events(device_id), self.clock(), window_s, person)
+        return place_posture(self.events(device_id), self.clock(), window_s, person, household)
 
     def heard_since(self, device_id, person, window_s: float) -> float | None:
         """Seconds since this person's first clip at this place within the window, or None."""
@@ -117,11 +125,42 @@ def private_for(events, now: float, window_s: float) -> str | None:
     return None
 
 
-def place_posture(events, now: float, window_s: float, person) -> str:
+def place_posture(events, now: float, window_s: float, person, household=None) -> str:
     """PRIVATE for this caller when the place is private for exactly them (his verified voice alone, or a verified
-    household member alone, Chris 12/21 11:59); SHARED otherwise."""
+    household member alone, Chris 12/21 11:59); SHARED otherwise. With a household roster given (#344, only when
+    HOUSEHOLD_SHELF is on): HOUSEHOLD_PLACE when it is not private for the caller but household_only holds and the
+    caller is one of the verified voices heard there."""
     owner = private_for(events, now, window_s)
-    return PRIVATE_PLACE if owner is not None and owner == str(person or "") else SHARED_PLACE
+    if owner is not None and owner == str(person or ""):
+        return PRIVATE_PLACE
+    if household and household_only(events, now, window_s, household) and _pid(person) in {
+            _pid(who) for at, kind, who in events if 0 <= now - at <= window_s and kind in (HIS, MEMBER)}:
+        return HOUSEHOLD_PLACE
+    return SHARED_PLACE
+
+
+def _pid(value) -> str:
+    """A person id in canonical form for the roster compare ('' for anything that is not a uuid: never a member)."""
+    import uuid
+
+    try:
+        return str(uuid.UUID(str(value).strip()))
+    except (ValueError, AttributeError, TypeError):
+        return ""
+
+
+def household_only(events, now: float, window_s: float, household) -> bool:
+    """#344: every non-neutral clip heard near the place in the window was a verified voice (HIS or MEMBER) of a person
+    on the household roster, and at least two of them were heard. Anyone else, a voice nobody placed (OTHER, the
+    boot mark included) or a roster member's unverified clip: False. Neutral clips (carried, leaning) count for
+    neither side, as in private_for."""
+    roster = {_pid(p) for p in household or ()} - {""}
+    recent = [(kind, _pid(who)) for at, kind, who in events if 0 <= now - at <= window_s and kind != NEUTRAL]
+    if not roster or not recent:
+        return False
+    if not all(kind in (HIS, MEMBER) and who in roster for kind, who in recent):
+        return False
+    return len({who for _kind, who in recent}) >= 2
 
 
 HOUSE_ROOM_TURNS_SQL = """\

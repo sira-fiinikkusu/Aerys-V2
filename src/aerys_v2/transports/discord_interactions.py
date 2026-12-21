@@ -145,6 +145,7 @@ def attach_interactions(
     gaps_fn: Callable[[], str] | None,
     owner_person_id: str | None,
     telegram_notify: Callable[[str, str], bool] | None = None,
+    household: Any = None,
 ) -> app_commands.CommandTree:
     """Register the full slash-command set on `client` and sync it on login.
 
@@ -165,6 +166,8 @@ def attach_interactions(
 
     tree = app_commands.CommandTree(client)
     guild = discord.Object(id=guild_id)
+    # #344: the household shelf, passed to forget/correct only when it is on ({} = the calls exactly as before)
+    hh = {"household": household} if household is not None and getattr(household, "enabled", False) else {}
 
     def _resolve(user_id: int) -> str | None:
         with conn_factory() as conn:
@@ -209,7 +212,7 @@ def attach_interactions(
         await _run(
             interaction,
             _known_person_work(
-                interaction.user.id, lambda conn, pid: cmds.forget(conn, pid, fact)
+                interaction.user.id, lambda conn, pid: cmds.forget(conn, pid, fact, **hh)
             ),
         )
 
@@ -225,7 +228,7 @@ def attach_interactions(
             interaction,
             _known_person_work(
                 interaction.user.id,
-                lambda conn, pid: cmds.correct(conn, pid, fact, value, embedder, owner=_is_owner(pid)),
+                lambda conn, pid: cmds.correct(conn, pid, fact, value, embedder, owner=_is_owner(pid), **hh),
             ),
         )
 
