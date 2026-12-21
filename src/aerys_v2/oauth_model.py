@@ -293,6 +293,12 @@ async def _one_message(blocks: list[dict], session_id: str):
            "parent_tool_use_id": None, "session_id": session_id}
 
 
+def cli_process(client):
+    """The CLI subprocess behind a ClaudeSDKClient (its transport's process), or None. These are the SDK's private
+    names; a test checks them against the real SDK classes, so a rename fails there instead of going quiet here."""
+    return getattr(getattr(client, "_transport", None), "_process", None)
+
+
 class _WarmClient:
     """Owns the event-loop thread and a SPARE connected ClaudeSDKClient (one pool per model + tool set)."""
 
@@ -395,6 +401,9 @@ class _WarmClient:
         import shutil
 
         client, cwd = entry
+        # The CLI process itself, held before disconnect drops the transport (SDK private names, pinned by a test
+        # against the real SDK classes).
+        process = cli_process(client)
         if interrupt:
             # A turn cancelled mid-call (its deadline, or a voice run the router did not keep): stop the model's
             # generation now, then end the process at once. A disconnect alone closes stdin and waits up to 5 s for
@@ -403,7 +412,6 @@ class _WarmClient:
             # nothing is lost by not letting it flush.
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(client.interrupt(), timeout=1)
-            process = getattr(getattr(client, "_transport", None), "_process", None)
             if process is not None and getattr(process, "returncode", 0) is None:
                 with contextlib.suppress(Exception):
                     process.terminate()
@@ -411,6 +419,13 @@ class _WarmClient:
             await asyncio.wait_for(client.disconnect(), timeout=10)
         except Exception:
             pass
+        if process is not None and getattr(process, "returncode", 0) is None:
+            # Still alive past its disconnect (slow to obey SIGTERM under heavy swap, say): it must not survive.
+            log.warning("oauth: a discarded CLI process outlived its disconnect; killing it")
+            with contextlib.suppress(Exception):
+                process.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=5)
         shutil.rmtree(cwd, ignore_errors=True)
 
     def close(self) -> None:
@@ -462,8 +477,16 @@ class _WarmClient:
 
         entry = await self._take()
         client, _cwd = entry
-        # The next turn's process starts connecting NOW, behind this reply.
-        self._prewarm()
+        gate = getattr(self, "_turn_gate", None)
+        if gate is not None and not gate.decided:
+            # A voice run started before the router answered (speculation.py). If the router keeps it, the next
+            # process connects at once, as below. If not, it connects only once the turn has settled (its action
+            # call done, or a few seconds on): on a host short of memory one new CLI spawns at a time per turn.
+            loop = self._loop
+            gate.when_settled(lambda: loop.call_soon_threadsafe(self._prewarm))
+        else:
+            # The next turn's process starts connecting NOW, behind this reply.
+            self._prewarm()
         session = uuid.uuid4().hex
         result_text: str | None = None
         assistant_text: list[str] = []
@@ -539,8 +562,14 @@ class _WarmClient:
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
         import concurrent.futures
 
+        from aerys_v2 import speculation
+
         with self._lock:
+            # The turn's speculation gate, read by _turn on the pool's loop (its own context there is the loop's).
+            # One turn at a time per pool (this lock), so the attribute is this turn's.
+            self._turn_gate = speculation.current()
             try:
+                speculation.check()             # an abandoned voice run is never asked
                 return self._run(self._turn(prompt))
             except concurrent.futures.TimeoutError as hung:
                 # Cancelled by _run; the process is discarded by _turn's finally when the
@@ -549,8 +578,6 @@ class _WarmClient:
             except CacheMarkRefused:
                 raise              # deterministic: a fresh process would be refused the same way
             except Exception as first:
-                from aerys_v2 import speculation
-
                 speculation.hold_current()      # a voice run the router has not kept yet asks again only at chat
                 # A dead spare (idle timeout, OOM, upgrade) — one retry on a fresh process.
                 try:
@@ -578,6 +605,7 @@ class _WarmClient:
                     speculation.hold_current()      # nor asked again before the router keeps it
                 pieces: queue.SimpleQueue = queue.SimpleQueue()
                 said = False
+                self._turn_gate = speculation.current()     # read by _turn on the loop (see ask)
                 fut = asyncio.run_coroutine_threadsafe(self._turn(prompt, on_text=pieces.put), self._loop)
                 unregister = (speculation.current().on_abandon(fut.cancel) if speculation.current() is not None
                               else (lambda: None))

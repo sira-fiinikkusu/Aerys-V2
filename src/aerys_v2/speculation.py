@@ -31,6 +31,9 @@ CURRENT: contextvars.ContextVar["SpeculationGate | None"] = contextvars.ContextV
 #: How long a held run waits for a verdict before it gives up. The router's own worst case is about 21 s (the 0.6 s
 #: reflex, then a 10 s Haiku call with one retry); HA itself stops listening at 15 s.
 VERDICT_WAIT_S = 60.0
+#: After a verdict that is not chat, how long the early run's pool waits for the turn's own call to finish before it
+#: starts its next CLI anyway.
+SETTLE_AFTER_S = 5.0
 
 
 class SpeculationAbandoned(BaseException):
@@ -49,6 +52,8 @@ class SpeculationGate:
         self._pending: list[Callable[[], None]] = []     # writes held until chat
         self._on_abandon: list[Callable[[], None]] = []  # cancels for calls in flight
         self._passes = 0                                 # model passes begun by the run
+        self._settled = False                            # the turn is done with the run's pool (see when_settled)
+        self._on_settled: list[Callable[[], None]] = []
 
     @property
     def decided(self) -> bool:
@@ -66,10 +71,16 @@ class SpeculationGate:
                 return self.adopted
             self.adopted = True
             pending, self._pending, self._on_abandon = self._pending, [], []
-            for write in pending:
-                write()
-            self._decided.set()
-            return True
+            try:
+                for write in pending:
+                    try:
+                        write()
+                    except Exception:   # noqa: BLE001 - one held write failing never undoes the verdict
+                        log.warning("speculation: a held write failed to land", exc_info=True)
+            finally:
+                self._decided.set()
+        self.settle()               # chat: the run is the turn; nothing to wait for
+        return True
 
     def abandon(self) -> None:
         """Not chat (or the turn ended without a verdict): stop the run, drop its held writes. A no-op once adopted."""
@@ -78,11 +89,46 @@ class SpeculationGate:
                 return
             cancels, self._on_abandon, self._pending = self._on_abandon, [], []
             self._decided.set()
+            waiting = bool(self._on_settled)
+        if waiting:
+            # Settled by the turn when its action call is done (service), or after SETTLE_AFTER_S at the latest.
+            timer = threading.Timer(SETTLE_AFTER_S, self.settle)
+            timer.daemon = True
+            timer.start()
         for cancel in cancels:
             try:
                 cancel()
             except Exception:   # noqa: BLE001 - a cancel that fails leaves that call to finish on its own
                 log.warning("speculation: a cancel failed", exc_info=True)
+
+    def when_settled(self, fn: Callable[[], None]) -> None:
+        """Run FN once the turn is done with this run's pool: at chat at once; after a verdict that is not chat,
+        when the turn's own model call has finished (settle) or SETTLE_AFTER_S on. Used to hold back the pool's next
+        CLI spawn (oauth_model), so one new CLI starts at a time per turn."""
+        with self._lock:
+            if not self._settled:
+                self._on_settled.append(fn)
+                late = self._decided.is_set() and not self.adopted     # abandoned before this registered
+            else:
+                late = None
+        if late is None:
+            fn()
+        elif late:
+            timer = threading.Timer(SETTLE_AFTER_S, self.settle)
+            timer.daemon = True
+            timer.start()
+
+    def settle(self) -> None:
+        with self._lock:
+            if self._settled:
+                return
+            self._settled = True
+            fns, self._on_settled = self._on_settled, []
+        for fn in fns:
+            try:
+                fn()
+            except Exception:   # noqa: BLE001
+                log.warning("speculation: a settled callback failed", exc_info=True)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until the verdict; True on chat. No verdict in time counts as abandoned (fail closed)."""

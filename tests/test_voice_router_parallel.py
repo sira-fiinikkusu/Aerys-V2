@@ -803,3 +803,178 @@ def test_a_raise_between_the_early_start_and_the_verdict_stops_the_early_run_at_
     assert gates and gates[0].abandoned, "abandoned on the way out, not left to time out"
     time.sleep(0.2)
     assert ran == [] and log == [True]
+
+
+# ---- the CLI process: ended for sure, found by the SDK's real names ----------------------------------------------
+
+def test_the_cli_process_is_found_through_the_real_sdk_classes():
+    """cli_process reads the SDK's private names (client._transport._process). A rename in the SDK fails here
+    instead of turning the SIGTERM and the kill into silent no-ops."""
+    import inspect
+
+    import anyio.abc
+    from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    client = ClaudeSDKClient(options=ClaudeAgentOptions())
+    assert "_transport" in vars(client), "ClaudeSDKClient still keeps its transport as _transport"
+    import claude_agent_sdk.client as sdk_client
+
+    assert "self._transport = SubprocessCLITransport(" in inspect.getsource(sdk_client)
+    transport = SubprocessCLITransport(prompt="", options=ClaudeAgentOptions())
+    assert "_process" in vars(transport), "the transport still keeps its process as _process"
+    assert "self._process = await anyio.open_process(" in inspect.getsource(SubprocessCLITransport)
+    for name in ("terminate", "kill", "wait", "returncode"):
+        assert hasattr(anyio.abc.Process, name)
+
+    class Proc:
+        returncode = None
+
+    transport._process = Proc()
+    client._transport = transport
+    assert oauth_model.cli_process(client) is transport._process
+
+
+def test_a_cli_that_outlives_its_disconnect_is_killed(monkeypatch):
+    events = []
+
+    class Stubborn:
+        returncode = None
+
+        def terminate(self):
+            events.append("terminate")          # ignored, as under heavy swap
+
+        def kill(self):
+            events.append("kill")
+            self.returncode = -9
+
+        async def wait(self):
+            events.append("reaped")
+
+    class Client:
+        def __init__(self):
+            self._transport = type("Transport", (), {"_process": Stubborn()})()
+
+        async def interrupt(self):
+            events.append("interrupt")
+
+        async def disconnect(self):
+            events.append("disconnect")         # returns with the process still running
+
+    pool = oauth_model._WarmClient("m", [], turn_timeout_s=20.0)
+    for interrupt in (True, False):
+        events.clear()
+        asyncio.run_coroutine_threadsafe(pool._discard((Client(), "/nonexistent-aerys-test-dir"),
+                                                       interrupt=interrupt), pool._loop).result(5)
+        assert events[-2:] == ["kill", "reaped"], events
+
+
+def test_an_abandoned_run_never_starts_a_call_on_the_plain_pool():
+    pool = ParkedPool()
+    gate = speculation.SpeculationGate()
+    gate.abandon()
+    worker, result = run_in_gate(gate, lambda: pool.ask("hi"))
+    worker.join(5.0)
+    assert isinstance(result.get("err"), speculation.SpeculationAbandoned) and pool.calls == 0
+
+
+def test_a_failing_held_write_never_leaves_the_gate_undecided():
+    gate = speculation.SpeculationGate()
+    landed = []
+    gate.commit(lambda: (_ for _ in ()).throw(RuntimeError("bad write")))
+    gate.commit(lambda: landed.append("next"))
+    assert gate.adopt() is True
+    assert gate.decided and gate.adopted and landed == ["next"]
+
+
+# ---- one new CLI at a time per turn ------------------------------------------------------------------------------
+
+def spare_watch(monkeypatch):
+    """A pool whose real _turn runs on a fake client, with its next-process start recorded."""
+    events = []
+
+    class Client:
+        _transport = None
+
+        async def query(self, prompt, session_id=None):
+            events.append("query")
+
+        async def receive_response(self):
+            await asyncio.Event().wait()
+            yield None
+
+        async def interrupt(self):
+            pass
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+    pool = oauth_model._WarmClient("m", [], turn_timeout_s=20.0, partial=True)
+
+    async def take():
+        return Client(), "/nonexistent-aerys-test-dir"
+
+    monkeypatch.setattr(pool, "_take", take)
+    monkeypatch.setattr(pool, "_prewarm", lambda: events.append("prewarm"))
+    return pool, events
+
+
+def test_an_abandoned_streamed_run_starts_its_next_cli_only_once_the_turn_settles(monkeypatch):
+    pool, events = spare_watch(monkeypatch)
+    gate = speculation.SpeculationGate()
+    worker, result = run_in_gate(gate, lambda: list(pool.ask_stream("hi")))
+    assert wait_until(lambda: "query" in events)
+    assert "prewarm" not in events, "no new CLI while the router decides"
+    gate.abandon()
+    worker.join(5.0)
+    time.sleep(0.3)
+    assert "prewarm" not in events, "nor while the turn's action call runs"
+    gate.settle()                               # the action call is done
+    assert wait_until(lambda: "prewarm" in events, 2.0)
+
+
+def test_without_a_settle_the_next_cli_starts_a_few_seconds_after_the_verdict(monkeypatch):
+    monkeypatch.setattr(speculation, "SETTLE_AFTER_S", 0.3)
+    pool, events = spare_watch(monkeypatch)
+    gate = speculation.SpeculationGate()
+    worker, _ = run_in_gate(gate, lambda: list(pool.ask_stream("hi")))
+    assert wait_until(lambda: "query" in events)
+    gate.abandon()
+    worker.join(5.0)
+    assert "prewarm" not in events
+    assert wait_until(lambda: "prewarm" in events, 2.0)
+
+
+def test_a_kept_run_starts_the_next_cli_at_once(monkeypatch):
+    pool, events = spare_watch(monkeypatch)
+    gate = speculation.SpeculationGate()
+    run_in_gate(gate, lambda: list(pool.ask_stream("hi")))
+    assert wait_until(lambda: "query" in events) and "prewarm" not in events
+    gate.adopt()
+    assert wait_until(lambda: "prewarm" in events, 2.0)
+
+
+def test_the_turn_settles_only_after_its_action_call_has_finished(monkeypatch, parked):
+    marks = []
+    original_settle = speculation.SpeculationGate.settle
+
+    def settle(self):
+        marks.append(("settle", time.monotonic()))
+        original_settle(self)
+
+    monkeypatch.setattr(speculation.SpeculationGate, "settle", settle)
+
+    def reply(messages, early):
+        if early:
+            return early_tool_call(messages, early)
+        time.sleep(0.2)                                     # the action call takes a while
+        marks.append(("action_call", time.monotonic()))
+        return early_tool_call(messages, early)
+
+    ran, turns = [], []
+    loop = real_loop(Script(reply=reply, log=[]), tools=[probe_tool(ran), echo])
+    voice_ask(loop, lambda _t: (parked.wait(5.0), verdict("action"))[1], thread="voice:settle", turns=turns)
+    assert wait_until(lambda: turns and any(m[0] == "settle" for m in marks), 5.0)
+    first_settle = next(t for kind, t in marks if kind == "settle")
+    last_call = max(t for kind, t in marks if kind == "action_call")
+    assert first_settle >= last_call, "the pool's next CLI waits for the turn's own call"

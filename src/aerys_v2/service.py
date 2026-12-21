@@ -3768,6 +3768,11 @@ def _voice_parallel_start(
                 log.warning("background action turn failed", exc_info=True)
                 final = _honest_reply_for_failure(e) or f"(The action didn't complete — {e})"
                 failed = True
+            finally:
+                # The early banter run this action replaced (voice_router_parallel) may now let its pool start its
+                # next CLI: one new process at a time per turn on a host short of memory.
+                if spec is not None:
+                    spec.settle()
             # No text at all (#3): after the ack, silence would leave him waiting. Her
             # blank-reply line speaks instead; it is not 'action_failed' (nothing raised).
             blank = not failed and not final.strip()
@@ -4058,6 +4063,12 @@ def _voice_parallel_start(
             if spec is not None:
                 spec.abandon()
 
+        def _abandon_settled() -> None:
+            """Not chat and no action call follows (cancel, drop): the early run's pool may start its next CLI."""
+            _abandon()
+            if spec is not None:
+                spec.settle()
+
         try:
             decision = router(text)
             # The live reflex record the router just left on THIS context, for a record written from the worker's.
@@ -4071,7 +4082,7 @@ def _voice_parallel_start(
         thread_key = str(real_configurable.get("thread_id", ""))
         if decision.cancelled:
             # J10: "cancel" / "never mind" on voice — silence is the ruling.
-            _abandon()
+            _abandon_settled()
             log.info(
                 "voice route decision | thread=%s DROPPED (cancelled by the speaker)",
                 real_configurable.get("thread_id"),
@@ -4100,7 +4111,7 @@ def _voice_parallel_start(
             # and the human turn is NOT written into the thread history (a stray
             # fragment must not pollute her memory of the conversation) — but the
             # receipt row ALWAYS lands, so drop judgment is auditable and tunable.
-            _abandon()
+            _abandon_settled()
             log.info(
                 "voice route decision | thread=%s DROPPED (unaddressed capture)",
                 real_configurable.get("thread_id"),
@@ -4150,6 +4161,7 @@ def _voice_parallel_start(
         # Whatever left this stretch (a verdict that is not chat, a raise anywhere), the early run never outlives it.
         if spec is not None and not spec.decided:
             spec.abandon()
+            spec.settle()
     # Counted from the verdict, as before: a run that began early only has more of its budget behind it.
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
