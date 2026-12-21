@@ -61,18 +61,21 @@ TURN_INSTRUCTIONS_OPEN = "[System instructions for this turn in-"
 # Invisible characters an attacker can put inside a lookalike to slip past a plain match.
 _INVISIBLE = dict.fromkeys(map(ord, "\u00ad\u180e\u200b\u200c\u200d\u200e\u200f\u2060\u2061\u2062\u2063"
                                     "\u2064\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"))
+# Linear on adversarial runs (whitespace, "<", ">"): possessive quantifiers, and a run of "<" or ">" is tried
+# only from its first character (the lookbehinds). Python 3.11+.
 _LOOKALIKE = re.compile(
-    r"\[[^\]\n]{0,40}?system\s+instructions[^\]\n]{0,80}\]"          # any "[... system instructions ...]"
-    r"|\[[^\]\n]{0,40}?this\s+turn['\u2019]?s\s+background[^\]\n]{0,160}\]"  # any "[... this turn's background ...]"
-    r"|\[[^\]\n]{0,40}?what\s+you\s+know\s+right\s+now[^\]\n]{0,200}\]"     # any "[... what you know right now ...]"
-    r"|>{2,}\s*end\s+of\s+(?:background|what\s+you\s+know\s+right\s+now)[^\n]{0,40}"   # any close
-    r"|<{2,}\s*bg-[0-9a-z]*",                                       # an open's marker
+    r"\[[^\]\n]{0,40}?system\s++instructions[^\]\n]{0,80}\]"           # any "[... system instructions ...]"
+    r"|\[[^\]\n]{0,40}?this\s++turn['\u2019]?s\s++background[^\]\n]{0,160}\]"  # any "[... this turn's background ...]"
+    r"|\[[^\]\n]{0,40}?what\s++you\s++know\s++right\s++now[^\]\n]{0,200}\]"  # any "[... what you know right now ...]"
+    r"|(?<!>)>{2,}+\s*+end\s++of\s++(?:background|what\s++you\s++know\s++right\s++now)[^\n]{0,40}"   # any close
+    r"|(?<!>)>{3,}+\s*+end\s++of\s++tool\s++result[^\n]{0,80}"     # a tool result's close
+    r"|(?<!<)<{2,}+\s*+bg-[0-9a-z]*+",                              # an open's marker
     re.I)
 
 
 #: outside_guard's markers (<outside_text>, </outside_text>) in a disguise (fullwidth, invisible characters):
 #: never live in what we emit, and quoted when found. The real ASCII markers the guard itself wrote are left as is.
-_OUTSIDE_LOOKALIKE = re.compile(r"<\s*/?\s*outside_text\s*>?", re.I)
+_OUTSIDE_LOOKALIKE = re.compile(r"<\s*+/?\s*+outside_text\s*+>?", re.I)
 
 
 def _shadow(text: str) -> tuple[str, list[int]]:
@@ -82,6 +85,8 @@ def _shadow(text: str) -> tuple[str, list[int]]:
     index: list[int] = []
     for i, ch in enumerate(text):
         for c in unicodedata.normalize("NFKC", ch).translate(_INVISIBLE):
+            if unicodedata.category(c) in ("Mn", "Me"):     # combining marks can't hide a lookalike either
+                continue
             chars.append(c)
             index.append(i)
     return "".join(chars), index
@@ -116,7 +121,9 @@ def scrub_untrusted(text: str) -> str:
     return "".join(out)
 
 
+# Every character whose NFKC form is "[", "]", "<" or ">" (Unicode 14, checked by a test over all code points).
 _QUOTED = str.maketrans({"[": "(", "]": ")", "<": "\u2039", ">": "\u203a",
+                         "\ufe47": "(", "\ufe48": ")", "\ufe64": "\u2039", "\ufe65": "\u203a",
                          "\uff3b": "(", "\uff3d": ")", "\uff1c": "\u2039", "\uff1e": "\u203a"})
 
 

@@ -92,14 +92,15 @@ def _text(content: Any) -> str:
 # that came from a user, a tool or a web page could open a line with "User:", "Aerys:"
 # or "[System instructions]" and impersonate the transcript. Every such line inside
 # untrusted text gets a visible quote mark so it reads as content, never as a speaker.
-_LABEL_RE = re.compile(r"^(\s*)(User|Aerys|Human|Assistant|System|\[System instructions\]|\[Tool result[^\]]*\])(\s*:?)", re.M | re.I)
+_LABEL_RE = re.compile(r"^([^\S\n]*+)(User|Aerys|Human|Assistant|System|\[System instructions\]|\[Tool result[^\]]*\])(\s*:?)", re.M | re.I)
 # Gemini 2nd pass: untrusted text could also forge "<called tool X with {...}>" — the marker
 # the model reads as ITS OWN past action — or the API's own role boundaries.
 _MARKER_RE = re.compile(r"<\s*called tool\b", re.I)
 
 
 # A tool result (or anything quoted) could also close a tool result's delimited block early.
-_TOOL_CLOSE_RE = re.compile(r">>>(\s*end of tool result)", re.I)
+# Linear: possessive, tried only from the first ">" of a run. A Python prompt (">>> import os") is left alone.
+_TOOL_CLOSE_RE = re.compile(r"(?<!>)>{3,}+(\s*+end\s++of\s++tool\s++result)", re.I)
 
 
 def _neutralize(text: str) -> str:
