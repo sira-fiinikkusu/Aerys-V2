@@ -670,7 +670,10 @@ _ERRAND_RECEIPT = re.compile(
     r"|\b(?:turn(?:ed|ing|s)?|switch(?:ed|ing|es)?)\s+(?:on|off)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
     r"(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\b"
     r"|\b(?:turn(?:ed|ing|s)?|switch(?:ed|ing|es)?)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?"
-    r"(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:on|off)\b",
+    r"(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:on|off)\b"
+    # ...or said the other way round: "the office lights were turned off", "requested the lights be turned on"
+    r"|\b(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:(?:be|been|was|were|got|get)\s+)?"
+    r"(?:turned|switched)\s+(?:on|off)\b",
     re.I,
 )
 #: A lasting signal in the same words keeps it: "always buys oat creamer, added it to the list" is a taste.

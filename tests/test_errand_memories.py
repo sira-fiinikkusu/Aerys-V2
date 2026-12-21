@@ -67,6 +67,7 @@ DROPPED = [
     obs("event.reminder", "Set a reminder to call the vet", "set a reminder to call the vet"),
     obs("home.office.lights", "Turned off the office lights", "turn off the office lights"),
     obs("event.device", "Switched the kitchen fan on", "switch the kitchen fan on"),
+    obs("event.device", "Requested the office lights be turned on", "the office lights were turned on."),
     obs("aerys.told.list", "Aerys added milk to the shopping list", "Added milk to the shopping list."),
 ]
 
