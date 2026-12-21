@@ -80,6 +80,7 @@ Adversarial-review fixes (2026-07-04), all in this file unless noted:
 
 import importlib
 import inspect
+import contextlib
 import json
 import logging
 import os
@@ -945,17 +946,62 @@ def triage_memory(
     return finish("replace", replaced[0] if replaced else None)
 
 
-def household_write_args(household: Any, group: dict, obs: dict) -> dict:
+#: #344 (privacy review of cb0c636): the only turns a household row may come from: a resolved account (Discord,
+#: Telegram, the desk) or a voice that voice ID placed (a voice turn that stayed the owner's only by default carries
+#: voice_owner_assumed and is never extracted at all). Never a portable body's or a relay's transcript, Kael's line,
+#: an /ask line, or the old n8n history (voice was mixed into it).
+HOUSEHOLD_VERIFIED_CHANNELS = frozenset({"discord_dm", "guild", "telegram_dm", "telegram_group", "telegram", "desk",
+                                         "voice"})
+HOUSEHOLD_UNVERIFIED_MARKERS = frozenset({"voice_unplaced", "voice_owner_assumed", "dropped_unaddressed"})
+HOUSEHOLD_VERIFY_SQL = """\
+SELECT /* household_verify */ id::text, channel, COALESCE(degraded, '[]'::jsonb)
+FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])
+"""
+
+
+def household_verified(staging_conn: Any, source: str, group: dict) -> bool:
+    """#344: every turn in this group was said by a speaker the house is sure of (HOUSEHOLD_VERIFIED_CHANNELS, no
+    unverified marker). Read from v2_turns itself, under a savepoint so a failure costs only this answer: False."""
+    if source != "v2_turns":
+        return False
+    messages = group.get("messages") or []
+    if not messages or any(m.get("source_platform") not in HOUSEHOLD_VERIFIED_CHANNELS for m in messages):
+        return False
+    try:
+        ids = [int(str(m["id"])) for m in messages]
+        fence = staging_conn.transaction() if hasattr(staging_conn, "transaction") else contextlib.nullcontext()
+        with fence:
+            rows = staging_conn.execute(HOUSEHOLD_VERIFY_SQL, {"ids": ids}).fetchall()
+    except Exception:
+        log.warning("household: couldn't check who spoke; the group's facts stay personal", exc_info=True)
+        return False
+    found = {str(r[0]): r for r in rows}
+    for m in messages:
+        r = found.get(str(m["id"]))
+        if r is None or r[1] not in HOUSEHOLD_VERIFIED_CHANNELS:
+            return False
+        marks = r[2]
+        if isinstance(marks, str):
+            try:
+                marks = json.loads(marks)
+            except ValueError:
+                return False
+        if {str(x) for x in (marks or ())} & HOUSEHOLD_UNVERIFIED_MARKERS:
+            return False
+    return True
+
+
+def household_write_args(household: Any, group: dict, obs: dict, *, verified: bool = False) -> dict:
     """#344: the extractor's scope for one observation (HOUSEHOLD_SHELF only). The model proposes with the key: a new
     pet. or home. fact by a household member asks for the shelf; code clamps it in triage_memory (key deny-list,
     content veto) and the model's own privacy call keeps a fact it calls private the author's. A sealed room's fact,
-    a guest's, or a fact under any other prefix asks for 'person' (a restatement still keeps an existing row's
-    scope: see triage_memory)."""
+    a guest's, a group whose speaker wasn't verified (household_verified), or a fact under any other prefix asks for
+    'person' (a restatement still keeps an existing row's scope: see triage_memory)."""
     from aerys_v2.services.household import HOUSEHOLD_SCOPE, PERSON_SCOPE
 
     key = str(obs.get("key_label") or "").strip().lower()
-    wish = (HOUSEHOLD_SCOPE if key.startswith(HOUSEHOLD_PREFIXES) and household.is_member(group.get("person_id"))
-            and not group.get("sealed") else PERSON_SCOPE)
+    wish = (HOUSEHOLD_SCOPE if verified and key.startswith(HOUSEHOLD_PREFIXES)
+            and household.is_member(group.get("person_id")) and not group.get("sealed") else PERSON_SCOPE)
     return {"scope": wish, "scope_private": obs.get("privacy_level") == PRIVATE_LEVEL}
 
 
@@ -996,17 +1042,22 @@ def _apply_scope(conn: Any, action: str, row_id, wish: str, *, key_label, texts,
         outcome["scope_checked"] = clamped
 
 
-def soft_delete_memory(conn: Any, *, person_id: str, key_label: str, keep_household: bool = False) -> str:
+def soft_delete_memory(conn: Any, *, person_id: str, key_label: str, keep_household: bool | None = None) -> str:
     """Portable tombstone path; caller holds the extraction lease and mutex.
 
     Matches the same live (person_id, key_label) identity as triage_memory.
     Retrying an already deleted key is harmless. Never inserts a blank fact.
 
     keep_household (#344, HOUSEHOLD_SHELF only): a household row under the key is left as it is (only Chris, on his
-    own verified turn, may make her forget one; a body's tombstone is not that).
+    own verified turn, may make her forget one; a body's tombstone is not that). None (the default) = whenever this
+    process's household shelf is on (services/household.current); off = exactly as before.
     """
     if not key_label or not key_label.strip():
         return "skipped"
+    if keep_household is None:
+        from aerys_v2.services.household import current
+
+        keep_household = current().enabled
     if keep_household:
         conn.execute("""
         UPDATE memories SET deleted_at = now(), updated_at = now()
@@ -2094,6 +2145,7 @@ def run_live_extraction(
             known = known_memories(source_conn, group, embedder) if extractable else []
             known_keys = {k["id"]: k["key"] for k in known}
             his_own = his_group(group, owner_person_id)
+            verified = shelf_on and household_verified(staging_conn, name, group)
             if shelf_on:
                 observations, reply = _extract_group(llm, group, stats, known, asking_ok=stated is not None,
                                                      his_own=his_own, system=extraction_system_prompt(True))
@@ -2158,7 +2210,7 @@ def run_live_extraction(
                     replace_id=replace_id,
                     outcome=outcome,
                     his_own=his_own,
-                    **(household_write_args(household, group, obs) if shelf_on else {}),
+                    **(household_write_args(household, group, obs, verified=verified) if shelf_on else {}),
                 )
                 if replace_id:
                     counted = "replaces_used" if outcome.get("retired") else "replaces_ignored"

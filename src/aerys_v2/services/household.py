@@ -124,9 +124,46 @@ def household_from(settings: Any) -> Household:
                      shared_surfaces=surfaces)
 
 
+#: The schema probe's answers, once per database (never per turn).
+_PROBED: dict = {}
+SCHEMA_SQL = ("SELECT (SELECT count(*) FROM information_schema.columns WHERE table_name = 'memories' "
+              "AND column_name = 'scope'), (SELECT count(*) FROM pg_constraint WHERE conname = 'memories_scope_chk')")
+
+
+def schema_ready(settings: Any) -> bool:
+    """Migration 043 is in the memories database: the scope column and its CHECK. Probed once per database url; a
+    missing piece, no url, or a failed probe is False (logged as an ERROR, never the url)."""
+    url = getattr(settings, "memories_database_url", None)
+    if not url:
+        log.error("household shelf: no memories database to probe; the shelf stays OFF")
+        return False
+    if url in _PROBED:
+        return _PROBED[url]
+    ok = False
+    try:
+        import psycopg
+
+        with psycopg.connect(url, connect_timeout=5) as conn:
+            conn.read_only = True
+            column, check = conn.execute(SCHEMA_SQL).fetchone()
+        ok = bool(column) and bool(check)
+        if not ok:
+            log.error("household shelf: migration 043 is not applied (scope column %s, memories_scope_chk %s); "
+                      "the shelf stays OFF", "present" if column else "MISSING", "present" if check else "MISSING")
+    except Exception as exc:
+        log.error("household shelf: couldn't probe the memories schema (%s); the shelf stays OFF", type(exc).__name__)
+    _PROBED[url] = ok
+    return ok
+
+
 def configure(settings: Any) -> Household:
+    """Set the process household from Settings. With the setting on, only after the boot probe finds migration 043:
+    otherwise Household() (off), so no reader or writer ever names a column that isn't there."""
     global _CURRENT
-    _CURRENT = household_from(settings)
+    house = household_from(settings)
+    if house.enabled and not schema_ready(settings):
+        house = Household()
+    _CURRENT = house
     return _CURRENT
 
 
@@ -199,20 +236,33 @@ def household_shelf(identity: dict | None, thread_id: str = "", *, household: Ho
 #: rows under relationship. and decision. keys): reads and restatements check the words only.
 DENIED_PREFIXES = ("health.", "emotional.", "work.", "technical.", "identity.", "aerys.", "a2a_", "skill", "gap",
                    "exec.", "session.", "portable.", "decision.", "video.", "financ", "money.", "vehicle.")
-#: Private basics: a basic./user. key naming one of these is the author's own, whatever its words say.
+#: A key naming one of these is the author's own, whatever its words say. Checked on EVERY key of a new household row
+#: (pet., home. and remember. included): a security code, an alarm, a password or an address is never shared.
 _PRIVATE_KEY = re.compile(r"health|medic|diagnos|trauma|address|email|phone|birth|dob|military|veteran|service|"
-                          r"disab|income|salary|debt|religio|orientation|ssn|social_security|password|weight|"
-                          r"allerg|pregnan|work|job|employ|career|school|finance|money", re.I)
+                          r"disab|income|salary|debt|religio|orientation|ssn|social_security|password|passw|weight|"
+                          r"allerg|pregnan|work|job|employ|career|school|finance|money|security|alarm|code|"
+                          r"wifi|ssid|keypad|lockbox|spare_key|combo|combination|street|zip|location|gps|"
+                          r"(?:^|[._])pins?(?:[._]|$)|therap|surgery|cancer|tumou?r|divorce|drink|sober|rehab", re.I)
 #: Work and money (design layer 2), on top of content_privacy's private markers. Checked on every write and on a
 #: restatement of a household row.
 _WORK_MONEY = re.compile(
     r"\b(?:job|boss|cowork\w*|co-work\w*|employer|work(?:s|ing|ed)? (?:at|for)|paycheck|payroll|promotion|layoffs?|"
     r"laid off|fired|interview\w*|mortgage|loans?|bank account|budget|invoice|tax(?:es)?|irs|lawyer|lawsuit)\b",
     re.I)
-#: Feelings and a person's own health: NEW writes only (a fact about how someone feels is theirs). Never words that
-#: are ordinary in a pet fact ("the cat is scared of the vacuum").
-_FEELINGS = re.compile(
-    r"\b(?:lonely|grie\w*|cried|crying|stress\w*|worried|upset|angry|sad|pregnan\w*|counsel\w*|doctor|hospital)\b",
+#: Feelings, a person's own health, their relationships, drinking, debts and their home's security: on every write
+#: AND every restatement of a household row (privacy review of cb0c636: a restatement must never carry these onto
+#: the shelf). Never words that are ordinary in a pet fact ("the cat is scared of the vacuum"). Fails closed: a pet
+#: fact that names a surgery is the author's own.
+_PRIVATE_LIFE = re.compile(
+    r"\b(?:lonely|depress\w*|grie\w*|cried|crying|stress\w*|worried|upset|angry|sad|miserable|heartbroken|"
+    r"pregnan\w*|miscarr\w*|fertility|ivf|counsel\w*|therap\w*|doctor|hospital\w*|surgery|surgeries|cancer|"
+    r"tumou?rs?|biopsy|chemo\w*|diagnos\w*|medications?|meds|prescri\w*|illness|sick|disease|injur\w*|"
+    r"divorc\w*|splitting up|split up|separated|separating|breakup|break up|broke up|affair|cheat\w*|"
+    r"drinking|drunk|alcohol\w*|sober|sobriety|rehab|relapse\w*|addict\w*|"
+    r"debts?|owes?|owed|bankrupt\w*|overdue|evict\w*|unemploy\w*|"
+    r"arrest\w*|police|probation|"
+    r"alarm codes?|security codes?|door codes?|gate codes?|passcodes?|passwords?|pins?|combination|keypad|"
+    r"lockbox|spare key|wi-?fi|address|street|zip code|lives at|lives on)\b",
     re.I)
 
 
@@ -225,9 +275,7 @@ def key_denied(key_label: object) -> bool:
         return True
     if key.startswith("relationship."):
         return not key.startswith("relationship.pet")
-    if key.startswith(("basic.", "user.", "preference.", "interest.", "event.")) and _PRIVATE_KEY.search(key):
-        return True
-    return False
+    return bool(_PRIVATE_KEY.search(key))
 
 
 def _keyword(text: str) -> bool:
@@ -242,8 +290,9 @@ def content_vetoed(*texts: object) -> bool:
 
 
 def write_vetoed(*texts: object) -> bool:
-    """A NEW household row: layer 2 plus feelings and a person's own health."""
-    return content_vetoed(*texts) or any(_FEELINGS.search(str(t or "")) for t in texts)
+    """Every household write and restatement: layer 2 plus a person's own life (health, feelings, relationships,
+    drinking, debts) and their home's security."""
+    return content_vetoed(*texts) or any(_PRIVATE_LIFE.search(str(t or "")) for t in texts)
 
 
 def household_allowed(key_label: object, *texts: object) -> bool:
@@ -252,8 +301,9 @@ def household_allowed(key_label: object, *texts: object) -> bool:
 
 
 def restatement_allowed(*texts: object) -> bool:
-    """May a row already on the shelf stay there with these new words? (layer 2 only: never the key list)"""
-    return not content_vetoed(*texts)
+    """May a row already on the shelf stay there with these new words? The full word veto (never the key list: an
+    approved row's key is Chris's call)."""
+    return not write_vetoed(*texts)
 
 
 def clamp_scope(wish: object, key_label: object, *texts: object, private: bool = False) -> str:

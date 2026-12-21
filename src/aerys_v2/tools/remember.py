@@ -490,11 +490,15 @@ HOUSEHOLD_KEPT = "(on the household shelf: everyone in the household may hear it
 
 
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
-                        owner_person_id: str | None = None, household_shelf: bool = False):
+                        owner_person_id: str | None = None, household_shelf: bool = False,
+                        privacy_judge: Callable[[str], str] | None = None):
     """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
     words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
     owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep).
-    household_shelf (#344): arm the household argument (off: the tool exactly as before)."""
+    household_shelf (#344): arm the household argument (off: the tool exactly as before).
+    privacy_judge (#344, privacy review of cb0c636): the content-privacy judge (factory.content_privacy_fn_for, the
+    keyword pass plus the model). A fact goes on the household shelf only on its 'public' verdict; no judge, a
+    'private' verdict or a judge that fails keeps it the author's own."""
     @tool
     def remember(fact: str, config: RunnableConfig = None) -> str:
         """KEEP a fact for the future, on purpose, in your long-term memory.
@@ -603,9 +607,20 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
 
             open_ = bool(shelf_for(identity, str(((config or {}).get("configurable") or {}).get("thread_id")
                                                        or "")))
-            on_shelf = household_wish and open_ and household_allowed(label, text)
+            checks = bool(household_wish and open_ and household_allowed(label, text))
+            verdict, judged = "private", False
+            if checks and privacy_judge is not None:
+                judged = True
+                try:
+                    verdict = str(privacy_judge(text) or "").strip().lower()
+                except Exception:
+                    log.warning("remember: the privacy judge failed; kept as theirs only")
+                    verdict = "private"
+            on_shelf = checks and verdict == "public"
             record["scope"] = HOUSEHOLD_SCOPE if on_shelf else PERSON_SCOPE
             record["scope_explicit"] = bool(on_shelf)
+            # the judge's own private call (a restatement it calls private leaves the shelf); unjudged = no verdict
+            record["scope_private"] = judged and verdict != "public"
             if household_wish:
                 note = (HOUSEHOLD_KEPT if on_shelf else HOUSEHOLD_NOT_OPEN if not open_ else HOUSEHOLD_REFUSED)
         try:

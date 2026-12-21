@@ -211,7 +211,7 @@ LIMIT 1
 """
 #: Chris only: another household member's household row (ruling 5: only he may make her forget one).
 FIND_HOUSEHOLD_SQL = """\
-SELECT id, content, scope, person_id::text
+SELECT id, key_label, scope, person_id::text
 FROM memories
 WHERE scope = 'household' AND person_id = ANY(%(roster)s::uuid[]) AND person_id <> %(person_id)s::uuid
   AND deleted_at IS NULL AND content ILIKE %(pattern)s
@@ -223,6 +223,9 @@ WHERE id = %(id)s AND person_id = %(author)s::uuid AND scope = 'household' AND d
 """
 SCOPE_OF_SQL = "SELECT scope FROM memories WHERE id = %(id)s"
 SCOPE_HOUSEHOLD_SQL = "UPDATE memories SET scope = 'household' WHERE id = %(id)s"
+#: What a member who is not Chris hears when she asks to change a household row (only he may change or forget one).
+CORRECT_REFUSAL = ("That one is on the household shelf, the facts the whole household shares, so only Chris can "
+                   "change it. I've left it as it is.")
 
 
 def _forget_with_shelf(conn: Any, person_id: str, fact: str, household: Any) -> str:
@@ -243,11 +246,13 @@ def _forget_with_shelf(conn: Any, person_id: str, fact: str, household: Any) -> 
         row = conn.execute(FIND_HOUSEHOLD_SQL, {"person_id": person_id, "roster": others,
                                                 "pattern": pattern}).fetchone() if others else None
         if row is not None:
-            memory_id, content, author = row[0], row[1], row[3]
+            # Someone else's words: neither the reply nor the audit row repeats them (or their context), only the
+            # row's key.
+            memory_id, key_label, author = row[0], str(row[1] or "a household fact"), row[3]
             conn.execute(FORGET_HOUSEHOLD_SQL, {"id": memory_id, "author": author})
-            _audit(conn, "memory.forget", {"person_id": author, "memory_id": str(memory_id), "content": content,
+            _audit(conn, "memory.forget", {"person_id": author, "memory_id": str(memory_id), "key_label": key_label,
                                            "scope": HOUSEHOLD_SCOPE, "forgotten_by": person_id})
-            return f"Done — I've forgotten: **{content}** (it was on the household shelf)"
+            return f"Done — I've forgotten the household fact filed under **{key_label}**."
     return _not_found(fact)
 
 
@@ -310,6 +315,15 @@ def correct(
     if row is None:
         return _not_found(fact)
     old_id, old_content, key_label, context, privacy_level, created_at = row
+    old_scope = None
+    if household is not None and getattr(household, "enabled", False):
+        # #344: only Chris may change a household row; anyone else's correction of one is refused, nothing written.
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, norm_id
+
+        scoped = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
+        old_scope = scoped[0] if scoped else None
+        if old_scope == HOUSEHOLD_SCOPE and not (household.owner_id and norm_id(person_id) == household.owner_id):
+            return CORRECT_REFUSAL
     if (any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context))
             or place_observation_blocked((key_label, context), his_own=owner)):   # copied into the new row
         return LOCATION_REFUSAL
@@ -342,14 +356,14 @@ def correct(
         "created_at": created_at,
     }
     if household is not None and getattr(household, "enabled", False):
-        # #344: a corrected household row stays on the shelf when the new words pass the household checks (a value
-        # that reads as personal lands as the author's own). The replacement is one statement, as below.
-        from aerys_v2.services.household import HOUSEHOLD_SCOPE, restatement_allowed
+        # #344: Chris's correction of a household row keeps it on the shelf when the new words pass the household
+        # checks (a value that reads as personal lands as his own). Anyone else's correction lands 'person' (the
+        # default): a household row of theirs was refused above. The replacement is one statement, as below.
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, norm_id, restatement_allowed
 
-        old_scope = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
         new_row = conn.execute(CORRECT_REPLACE_SQL.rstrip() + "\nRETURNING id", replace_params).fetchone()
-        if (old_scope and old_scope[0] == HOUSEHOLD_SCOPE and new_row is not None
-                and restatement_allowed(value, context)):
+        if (old_scope == HOUSEHOLD_SCOPE and new_row is not None and household.owner_id
+                and norm_id(person_id) == household.owner_id and restatement_allowed(value, context)):
             conn.execute(SCOPE_HOUSEHOLD_SQL, {"id": new_row[0]})
     else:
         conn.execute(CORRECT_REPLACE_SQL, replace_params)

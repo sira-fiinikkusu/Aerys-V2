@@ -39,11 +39,15 @@ T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
     hh._CURRENT = Household()
+    hh._PROBED.clear()
+    # the boot probe (migration 043 present?) has its own tests below; everywhere else the schema is there
+    monkeypatch.setattr(hh, "schema_ready", lambda settings: True)
     set_owner_id(OWNER)
     yield
     hh._CURRENT = Household()
+    hh._PROBED.clear()
     set_owner_id(None)
 
 
@@ -433,6 +437,16 @@ def test_triage_restatement_only_tightens():
     vetoed = _triage(scope=PERSON_SCOPE, over={"context": "came up while she talked about her salary"},
                      routes=[same])
     assert vetoed == ("update", [(SCOPE_TIGHTEN_SQL, {"id": "old-id"})])
+    # privacy review of cb0c636: a person's own life never rides a restatement onto the shelf
+    for words in ("I'm pregnant and the cats are Alpha and Beta", "The vet found a tumor on Alpha",
+                  "Lonely and sad since the cats are Alpha and Beta", "Splitting up but the cats are Alpha and Beta",
+                  "The alarm code is by the cats' food"):
+        action, scoped = _triage(scope=PERSON_SCOPE, over={"value_text": words, "content": f"pet.cat.names: {words}"},
+                                 routes=[same, NEW])
+        # a restatement is taken off the shelf; a new value never inherits it (the new row stays 'person')
+        assert (action, scoped) in (("update", [(SCOPE_TIGHTEN_SQL, {"id": "old-id"})]), ("replace", [])), words
+        action, scoped = _triage(scope=PERSON_SCOPE, over={"context": words}, routes=[same])
+        assert (action, scoped) == ("update", [(SCOPE_TIGHTEN_SQL, {"id": "old-id"})]), words
     # an approved row is judged by its words, never its key: a relationship. key restated cleanly stays
     family = ("LIMIT 1", [("old-id", "relationship.family: The family hosts the holiday dinner")])
     assert _triage(scope=PERSON_SCOPE, over={"key_label": "relationship.family",
@@ -461,16 +475,24 @@ def test_triage_value_change_carries_the_old_rows_scope():
     assert "o.scope = 'household'" in SCOPE_CARRY_SQL
 
 
-def _extract(person, obs_list, household=HOUSE):
+def _extract(person, obs_list, household=HOUSE, *, channel="voice", marks=(), source="v2_turns"):
+    """One live pass over one turn of PERSON's, from v2_turns (channel, degraded marks) or the old n8n history."""
     from test_extraction import FakeConn, FakeLlm, lease_conn, row
 
     from aerys_v2.workers import extraction as ex
 
-    prod = FakeConn([("FROM n8n_chat_histories", [row(person, " and ".join(o["source_text"] for o in obs_list))])])
+    said = row(person, " and ".join(o["source_text"] for o in obs_list), id="101", platform=channel,
+               thread=f"person:{person}")
+    if source == "v2_turns":
+        prod = FakeConn()
+        staging = lease_conn(holder="brain", routes=[("household_verify", [("101", channel, list(marks))]),
+                                                     ("FROM v2_turns t", [said])])
+    else:
+        prod = FakeConn([("FROM n8n_chat_histories", [said])])
+        staging = lease_conn(holder="brain")
     write = FakeConn([("RETURNING id", [("new-id",)])])
     llm = FakeLlm([json.dumps(obs_list)])
-    ex.run_live_extraction(prod, lease_conn(holder="brain"), write, llm, lambda t: [0.1], owner_person_id=OWNER,
-                           household=household)
+    ex.run_live_extraction(prod, staging, write, llm, lambda t: [0.1], owner_person_id=OWNER, household=household)
     return llm, [(s, p) for s, p in write.calls if "scope" in s]
 
 
@@ -500,6 +522,48 @@ def test_the_extractor_keeps_the_rest_personal(person, obs):
     assert scoped == []
 
 
+CATS = _obs("pet.cat.names", "The cats are Alpha and Beta", "the cats are Alpha")
+
+
+@pytest.mark.parametrize("name,kw", [
+    # a guest's line answered in his thread (voice ID placed it as nobody): never his, never the household's
+    ("a guest's line in his thread", {"person": OWNER, "marks": ["voice_unplaced"]}),
+    ("a voice his by default only", {"person": OWNER, "marks": ["voice_owner_assumed"]}),
+    ("a portable body's transcript", {"person": OWNER, "channel": "portable"}),
+    ("an /ask line", {"person": OWNER, "channel": "http"}),
+    ("Kael's line", {"person": OWNER, "channel": "kael"}),
+    ("the old n8n history (voice mixed in)", {"person": OWNER, "channel": "discord", "source": "prod_chat"}),
+])
+def test_the_extractor_shelves_only_what_a_verified_speaker_said(name, kw):
+    person = kw.pop("person")
+    _llm, scoped = _extract(person, [CATS], **kw)
+    assert scoped == [], name
+
+
+def test_the_extractor_shelves_a_verified_voice_and_a_resolved_account():
+    from aerys_v2.workers.extraction import SCOPE_SET_SQL
+
+    for channel in ("voice", "discord_dm", "telegram_dm", "guild"):
+        _llm, scoped = _extract(MEMBER, [CATS], channel=channel)
+        assert scoped == [(SCOPE_SET_SQL, {"scope": "household", "id": "new-id"})], channel
+
+
+def test_the_extractor_check_fails_closed():
+    """No row back, or a failing read: personal."""
+    from aerys_v2.workers.extraction import household_verified
+
+    class Broken:
+        def execute(self, sql, params=None):
+            raise RuntimeError("down")
+
+    group = {"messages": [{"id": "101", "source_platform": "voice"}]}
+    assert household_verified(Broken(), "v2_turns", group) is False
+    assert household_verified(Conn(), "v2_turns", group) is False
+    assert household_verified(Conn([("household_verify", [("101", "voice", [])])]), "v2_turns", group) is True
+    assert household_verified(Conn([("household_verify", [("101", "voice", '["voice_unplaced"]')])]),
+                              "v2_turns", group) is False
+
+
 def test_the_extractor_with_the_shelf_off_writes_no_scope():
     from aerys_v2.workers.extraction import EXTRACTION_SYSTEM_PROMPT
 
@@ -511,7 +575,11 @@ def test_the_extractor_with_the_shelf_off_writes_no_scope():
 # ── remember ────────────────────────────────────────────────────────────────
 
 
-def _remember(identity, fact, household=None, thread="voice:beta", label="pet.cat.names"):
+def _public(text):
+    return "public"
+
+
+def _remember(identity, fact, household=None, thread="voice:beta", label="pet.cat.names", judge=_public):
     from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
 
     records = []
@@ -520,7 +588,8 @@ def _remember(identity, fact, household=None, thread="voice:beta", label="pet.ca
         records.append(dict(record))
         return "insert"
 
-    tool = build_remember_tool(writer, key_labeler=lambda f: label, owner_person_id=OWNER, household_shelf=True)
+    tool = build_remember_tool(writer, key_labeler=lambda f: label, owner_person_id=OWNER, household_shelf=True,
+                               privacy_judge=judge)
     args = {"fact": fact} if household is None else {"fact": fact, "household": household}
     token = CURRENT_TURN_TEXT.set(fact)
     try:
@@ -558,6 +627,44 @@ def test_remember_keeps_it_personal_when_the_turn_or_the_fact_doesnt_qualify():
     assert record["scope"] == PERSON_SCOPE and reply == "Kept: The cats are Alpha"
     _, reply, record = _remember(OPEN["member private voice (alone in a place)"][0], "The cats are Alpha")
     assert record["scope"] == PERSON_SCOPE and reply == "Kept: The cats are Alpha"
+    assert record["scope_private"] is False                  # unjudged: no verdict, so it never demotes a row
+
+
+def _boom(text):
+    raise RuntimeError("judge down")
+
+
+@pytest.mark.parametrize("judge,why", [(lambda t: "private", "the judge calls it private"), (None, "no judge"),
+                                       (_boom, "the judge fails"), (lambda t: "unsure", "no clear verdict")])
+def test_remember_needs_a_public_privacy_verdict(judge, why):
+    from aerys_v2.tools.remember import HOUSEHOLD_REFUSED
+
+    _on()
+    _, reply, record = _remember(OPEN["member private voice (alone in a place)"][0], "The cats are Alpha",
+                                 household=True, judge=judge)
+    assert record["scope"] == PERSON_SCOPE and not record["scope_explicit"], why
+    assert reply.endswith(HOUSEHOLD_REFUSED), why
+
+
+@pytest.mark.parametrize("label", ["home.alarm", "home.wifi", "home.door_code", "home.security.cameras",
+                                   "home.garage_code", "home.lockbox", "home.address", "home.street", "home.gate_pin",
+                                   "pet.address", "pet.therapy", "pet.surgery", "remember.security",
+                                   "remember.password", "basic.zip"])
+def test_the_private_key_check_covers_every_key(label):
+    """No exemption for home., pet. or remember.: a NEW household row never carries one of these keys."""
+    assert key_denied(label) and clamp_scope(HOUSEHOLD_SCOPE, label, "The cats are Alpha") == PERSON_SCOPE
+
+
+@pytest.mark.parametrize("label,fact", [
+    ("basic.alarm", "The alarm is set at night"), ("preference.wifi", "The network is the blue one"),
+    ("user.address", "The cats were adopted nearby"), ("interest.security", "The cameras are on"),
+    ("basic.cats", "The alarm code is in the drawer"), ("basic.mail", "The spare key is under the mat"),
+    ("basic.home", "We live on Example Street"), ("basic.house", "The wifi is the blue network"),
+])
+def test_remember_never_shelves_security_or_addresses(label, fact):
+    _on()
+    _, _, record = _remember(OPEN["member private voice (alone in a place)"][0], fact, household=True, label=label)
+    assert record["scope"] == PERSON_SCOPE, (label, fact)
 
 
 def test_the_remember_writer_passes_scope_only_when_the_tool_set_it():
@@ -568,6 +675,7 @@ def test_the_remember_writer_passes_scope_only_when_the_tool_set_it():
 
     src = inspect.getsource(factory.remember_writer_for)
     assert '"scope": record["scope"], "scope_explicit": record.get("scope_explicit") is True' in src
+    assert '"scope_private": record.get("scope_private") is True' in src
     assert "if record.get(\"scope\") else {}" in src
 
 
@@ -599,16 +707,19 @@ def test_chris_may_forget_another_members_household_row():
         def execute(self, sql, params=None):
             self.log.append([sql, cases._plain(params)])
             if sql == cmds.FIND_HOUSEHOLD_SQL:
-                return cases.Cursor([HOUSEHOLD_ROW])
+                return cases.Cursor([("m-1", "pet.cat.names", "household", MEMBER)])
             return cases.Cursor([])
 
     conn = Routed()
     reply = cmds.forget(conn, OWNER, "cats", household=HOUSE)
-    assert reply.startswith("Done") and "household shelf" in reply
+    assert reply.startswith("Done") and "household fact" in reply and "pet.cat.names" in reply
+    assert "Alpha" not in reply
     forget = [p for s, p in conn.log if s == cmds.FORGET_HOUSEHOLD_SQL]
     assert forget == [{"id": "m-1", "author": MEMBER}]
     audit = [json.loads(p["details"]) for s, p in conn.log if "audit_log" in s]
     assert audit[0]["forgotten_by"] == OWNER and audit[0]["person_id"] == MEMBER
+    assert audit[0]["key_label"] == "pet.cat.names" and "content" not in audit[0] and "Alpha" not in str(audit)
+    assert "content" not in cmds.FIND_HOUSEHOLD_SQL.split("FROM")[0]          # her words are never even read
     find = [p for s, p in conn.log if s == cmds.FIND_HOUSEHOLD_SQL]
     assert find[0]["roster"] == [MEMBER]
     assert "AND scope = 'household'" in cmds.FORGET_HOUSEHOLD_SQL
@@ -618,14 +729,24 @@ def test_chris_may_forget_another_members_household_row():
     assert not any(s == cmds.FIND_HOUSEHOLD_SQL for s, _ in conn.log)
 
 
-def test_correct_keeps_a_household_row_on_the_shelf_only_when_the_new_words_pass():
+def test_only_chris_may_change_a_household_row():
     from aerys_v2.transports import discord_commands as cmds
 
     found = ("ILIKE", [("m-1", "pet.cat.names: The cats are Alpha", "pet.cat.names", None, "private", T0)])
     for value, expect in (("The cats are Alpha and Beta", True), ("The cat's therapy bill is due", False)):
         conn = Conn([found, ("SELECT scope", [("household",)]), ("RETURNING id", [("new-id",)])])
-        cmds.correct(conn, MEMBER, "cats", value, lambda t: [0.1], household=HOUSE)
+        cmds.correct(conn, OWNER, "cats", value, lambda t: [0.1], owner=True, household=HOUSE)
         assert any(s == cmds.SCOPE_HOUSEHOLD_SQL for s, _ in conn.log) is expect, value
+    # a member's correction of a household row: refused, nothing written, the row untouched
+    conn = Conn([found, ("SELECT scope", [("household",)]), ("RETURNING id", [("new-id",)])])
+    assert cmds.correct(conn, MEMBER, "cats", "The cats are Alpha and Beta", lambda t: [0.1],
+                        household=HOUSE) == cmds.CORRECT_REFUSAL
+    assert not any(s.lstrip().upper().startswith(("UPDATE", "INSERT", "WITH")) for s, _ in conn.log)
+    # her own person row: corrected as before, and lands 'person'
+    conn = Conn([found, ("SELECT scope", [("person",)]), ("RETURNING id", [("new-id",)])])
+    assert cmds.correct(conn, MEMBER, "cats", "The cats are Alpha and Beta", lambda t: [0.1],
+                        household=HOUSE).startswith("Updated")
+    assert not any(s == cmds.SCOPE_HOUSEHOLD_SQL for s, _ in conn.log)
 
 
 def test_a_portable_tombstone_leaves_household_rows():
@@ -633,6 +754,10 @@ def test_a_portable_tombstone_leaves_household_rows():
 
     conn = Conn()
     soft_delete_memory(conn, person_id=OWNER, key_label="pet.cat.names", keep_household=True)
+    assert "AND scope = 'person'" in conn.log[0][0]
+    _on()                                     # the default follows this process's shelf: on = keep them
+    conn = Conn()
+    soft_delete_memory(conn, person_id=OWNER, key_label="pet.cat.names")
     assert "AND scope = 'person'" in conn.log[0][0]
 
 
@@ -705,8 +830,9 @@ def test_backfill_dry_run_only_reads():
     conn = _bf_conn([(A, OWNER, "person", False, "pet.cat.names", "The cats are Alpha"),
                      (B, OWNER, "person", False, "health.x", "therapy on Tuesdays")])
     result = bf.plan(conn, [A, B], {OWNER})
-    assert result["change"] == [A, B] and result["hidden_at_read"] == [B]
+    assert result["change"] == [A] and result["skipped_hidden_at_read"] == [B]
     assert all(s.startswith("SELECT") for s, _ in conn.log)
+    assert "SKIPPED 1 row(s)" in bf._report(result, dry_run=True) and "therapy" not in bf._report(result, dry_run=True)
 
 
 def test_backfill_main_refuses_without_an_out_file(tmp_path, monkeypatch):
@@ -715,6 +841,11 @@ def test_backfill_main_refuses_without_an_out_file(tmp_path, monkeypatch):
     ids.write_text(A + "\n")
     with pytest.raises(SystemExit):
         bf.main(["--ids", str(ids)])
+    out = tmp_path / "backfilled.txt"
+    out.write_text("an earlier run's rollback list\n")
+    with pytest.raises(SystemExit):                            # never overwrite an earlier rollback list
+        bf.main(["--ids", str(ids), "--out", str(out)])
+    assert out.read_text() == "an earlier run's rollback list\n"
 
 
 # ── the migration ───────────────────────────────────────────────────────────
@@ -835,3 +966,73 @@ def test_search_never_files_another_members_fact_as_recalled_about_the_caller():
         RECALLED.reset(token)
     assert "Chris: The cats are Alpha" in out
     assert sink == ["m-3"]
+
+
+def test_search_never_lets_a_non_roster_household_row_through():
+    """The roster check in memory_allowed's household branch: a household row by someone not on the roster is
+    refused even when the SQL hands it back."""
+    from aerys_v2.services.recall_search import memory_allowed, scope_for
+
+    _on()
+    scope = scope_for(*OPEN["household-only room"], household_ok=True)
+    row = {"id": "x", "person_id": STRANGER, "content": "pet.cat.names: The cats are Alpha", "key_label": "pet.cat",
+           "privacy_level": "private", "scope": "household"}
+    assert memory_allowed(row, scope, [MEMBER, STRANGER]) is False
+    assert memory_allowed({**row, "person_id": OWNER}, scope, [MEMBER]) is True
+
+
+# ── the boot probe ──────────────────────────────────────────────────────────
+
+
+class _ProbeConn:
+    def __init__(self, answer):
+        self.answer, self.read_only = answer, False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        return cases.Cursor([self.answer])
+
+
+def _probe_settings():
+    return Settings(_env_file=None, anthropic_api_key="x", owner_person_id=OWNER, household_shelf=True,
+                    household_person_ids=MEMBER, memories_database_url="postgresql://probe.invalid/aerys")
+
+
+@pytest.mark.parametrize("answer,ready", [((1, 1), True), ((0, 0), False), ((1, 0), False), ((0, 1), False)])
+def test_the_boot_probe_needs_the_column_and_the_check(monkeypatch, caplog, answer, ready):
+    import psycopg
+
+    real = hh.__dict__.get("_real_schema_ready") or hh.schema_ready
+    monkeypatch.undo()
+    calls = []
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: calls.append(1) or _ProbeConn(answer))
+    with caplog.at_level(logging.ERROR):
+        house = hh.configure(_probe_settings())
+        again = hh.configure(_probe_settings())
+    assert house.enabled is ready and again.enabled is ready
+    assert len(calls) == 1                                               # probed once, never per turn
+    if not ready:
+        assert house == Household() and "migration 043 is not applied" in caplog.text
+        assert "probe.invalid" not in caplog.text                       # never the url
+    del real
+
+
+def test_the_boot_probe_fails_closed(monkeypatch, caplog):
+    import psycopg
+
+    monkeypatch.undo()
+
+    def down(*a, **k):
+        raise psycopg.OperationalError("no route to postgresql://probe.invalid/aerys")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    with caplog.at_level(logging.ERROR):
+        assert hh.configure(_probe_settings()) == Household()
+    assert "OperationalError" in caplog.text and "probe.invalid" not in caplog.text
+    bare = Settings(_env_file=None, anthropic_api_key="x", owner_person_id=OWNER, household_shelf=True)
+    assert hh.configure(bare) == Household()                             # no memories database at all

@@ -19,7 +19,9 @@ Fail closed, all or nothing:
   household_person_ids), refuses the run before anything is written;
 - the UPDATE names only the listed ids, live and still 'person'; a row already deleted or already household is
   reported and left alone;
-- if the database ever reports changing an id that is not in the file, the transaction is rolled back.
+- if the database ever reports changing an id that is not in the file, the transaction is rolled back;
+- a listed row whose words the shelf's read check would hide is skipped (and listed by id);
+- an --out file that already exists is refused (it may be an earlier run's rollback list).
 Output and logs carry ids and counts only, never a memory's words.
 
 Rollback: UPDATE memories SET scope = 'person' WHERE id = ANY(<the ids in the --out file>).
@@ -104,15 +106,18 @@ def plan(conn: Any, approved: list[str], roster: set[str]) -> dict:
     if outside:
         raise Refused(f"{len(outside)} listed row(s) belong to someone not on the household roster: {outside}; "
                       "nothing was done")
-    change = [i for i in approved if i in found and not found[i][3] and found[i][2] == "person"]
+    live = [i for i in approved if i in found and not found[i][3] and found[i][2] == "person"]
+    # A row the shelf's own read check would hide (its words carry a private marker) is never put on the shelf: it is
+    # skipped and listed by id, so the list can be looked at again.
+    hidden = [i for i in live if not read_allowed({"scope": HOUSEHOLD_SCOPE, "key_label": found[i][4],
+                                                   "content": found[i][5]})]
+    change = [i for i in live if i not in hidden]
     return {
         "change": change,
         "already": [i for i in approved if i in found and not found[i][3] and found[i][2] == "household"],
         "deleted": [i for i in approved if i in found and found[i][3]],
         "missing": [i for i in approved if i not in found],
-        # the shelf's read check hides these anyway; listed so the list can be looked at again (ids only)
-        "hidden_at_read": [i for i in change if not read_allowed({"scope": HOUSEHOLD_SCOPE, "key_label": found[i][4],
-                                                                   "content": found[i][5]})],
+        "skipped_hidden_at_read": hidden,
     }
 
 
@@ -135,7 +140,10 @@ def apply(conn: Any, approved: list[str], roster: set[str]) -> dict:
 
 def _report(result: dict, *, dry_run: bool) -> str:
     lines = [("DRY RUN: nothing was written." if dry_run else "Done.")]
-    for key in ("change", "changed", "already", "deleted", "missing", "hidden_at_read"):
+    if result.get("skipped_hidden_at_read"):
+        lines.append(f"SKIPPED {len(result['skipped_hidden_at_read'])} row(s): their words carry a private marker, so "
+                     "the shelf would hide them; they stay personal (ids under skipped_hidden_at_read).")
+    for key in ("change", "changed", "already", "deleted", "missing", "skipped_hidden_at_read"):
         if key in result:
             lines.append(f"{key}: {len(result[key])}")
             lines.extend(f"  {i}" for i in result[key])
@@ -150,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.dry_run and args.out is None:
         parser.error("--out is required for a real run (the ids are the rollback list)")
+    if not args.dry_run and args.out.exists():
+        parser.error(f"--out {args.out} already exists: refusing to overwrite a rollback list; pick a new name")
     url = os.environ.get("MEMORIES_DATABASE_URL")
     if not url:
         print("MEMORIES_DATABASE_URL is not set", file=sys.stderr)

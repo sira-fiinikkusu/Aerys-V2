@@ -1577,7 +1577,8 @@ def remember_writer_for(settings: Settings):
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
                 his_own=his_own,                                  # 12/14: his own place may land (item 23)
                 # #344: only a flag-on remember sets "scope" (the tool checked the gate and the household checks)
-                **({"scope": record["scope"], "scope_explicit": record.get("scope_explicit") is True}
+                **({"scope": record["scope"], "scope_explicit": record.get("scope_explicit") is True,
+                    "scope_private": record.get("scope_private") is True}
                    if record.get("scope") else {}),
             )
             if supersede and action in ("skipped", "held"):
@@ -3193,7 +3194,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             tools.append(build_remember_tool(remember_writer, key_labeler=memory_key_labeler_for(settings),
                                              their_words=their_words_for(settings),
                                              owner_person_id=settings.owner_person_id,
-                                             **({"household_shelf": _household_on(settings)}
+                                             **({"household_shelf": _household_on(settings),
+                                                 "privacy_judge": content_privacy_fn_for(settings)}
                                                 if getattr(settings, "household_shelf", False) else {})))
         # SEARCH (D95-A, Chris 11/24): she looks past the recalled handful, at her long-term facts
         # and her past conversations, scoped by the caller's identity and room
