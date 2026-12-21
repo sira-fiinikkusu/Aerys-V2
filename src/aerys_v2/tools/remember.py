@@ -514,6 +514,11 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         plainly. Recalling what you
         already know needs no tool.
 
+        Errands are not facts: an item added to the shopping list, a timer, a
+        reminder set, a light switched off is done the moment it's done, so
+        don't keep it. Keep the lasting taste behind it instead, if one was
+        said ("always buys oat creamer").
+
         Places: when Chris himself is the one talking to you, a place he tells
         you may be kept (write where he was as where he was, with the date). It
         is kept private. In anyone else's turn a place is not kept.

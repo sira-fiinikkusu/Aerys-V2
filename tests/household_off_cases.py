@@ -12,6 +12,10 @@ The golden file (tests/fixtures/household_off_golden.json) was written by runnin
 - both minds' calls into the memory seam (the exact arguments) for owner, member and guest identities;
 - her search_memory: each identity's scope, the statements, the re-check and the formatted answer.
 
+Regenerated on purpose once since (12/21, fix/extractor-errands): the only change is two inserted REJECT lines in the
+extractor's system prompt (errands and action receipts) and one inserted paragraph in the remember tool's
+description; every other byte is 9a3e147's.
+
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m household_off_cases > tests/fixtures/household_off_golden.json
 Placeholder ids, names and text only.
 """
