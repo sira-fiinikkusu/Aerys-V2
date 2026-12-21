@@ -858,6 +858,12 @@ class Settings(BaseSettings):
     # once"): enrolled voices (names from voice_speaker_persons) that may also use the no-wake-word office, under exactly
     # his rules. Empty = only the owner. Their scored named voice passes; their unsure, carried or guessed clips do not.
     voice_ambient_people: str = ""
+    # #330 heard cue (12/20): with no wake word the satellites stay quiet while they listen and think, so the 5-9 s
+    # before her answer looked the same as being ignored. csv of "device_id=domain.service" pairs (an ESPHome api
+    # action per satellite, e.g. "esphome.office_satellite_heard_cue"): the moment the door lets a no-wake-word
+    # sentence in, it calls that device's service so the ring shows she heard it. Fire-and-forget, never part of
+    # the turn. Empty = nothing is called. Needs ha_token.
+    voice_heard_cue_map: str = ""
     # The assist satellite entity that speaks follow-ups (e.g.
     # "assist_satellite.home_assistant_voice_..._assist_satellite").
     # None = no spoken follow-ups (history-only) — same arming pattern as every
@@ -1065,6 +1071,32 @@ def speaker_person_map(settings: "Settings") -> dict[str, str]:
             log.warning("voice_speaker_persons: skipping malformed entry %r", item)
             continue
         out[name] = person
+    return out
+
+
+def heard_cue_map(settings: "Settings | None") -> dict[str, tuple[str, str]]:
+    """voice_heard_cue_map ('device_id=esphome.service,...') -> {device_id: (domain, service)}. Malformed entries
+    (no '=', no 'domain.service' shape, or a domain other than esphome: the cue is a satellite's own api action,
+    never any other HA service) are skipped with a warning, never fatal: a bad line must not take the voice door
+    down. A device listed twice keeps its last entry, with a warning. None or empty -> {}."""
+    out: dict[str, tuple[str, str]] = {}
+    raw = str(getattr(settings, "voice_heard_cue_map", "") or "") if settings is not None else ""
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        device, sep, target = item.partition("=")
+        device, target = device.strip(), target.strip()
+        domain, dot, service = target.partition(".")
+        if not sep or not device or not dot or not re.fullmatch(r"[a-z0-9_]+", service):
+            log.warning("voice_heard_cue_map: skipping malformed entry %r", item)
+            continue
+        if domain != "esphome":
+            log.warning("voice_heard_cue_map: skipping %r: only esphome.* satellite actions are allowed", item)
+            continue
+        if device in out:
+            log.warning("voice_heard_cue_map: device %s is listed twice; the last entry wins", device)
+        out[device] = (domain, service)
     return out
 
 

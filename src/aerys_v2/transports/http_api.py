@@ -293,7 +293,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
               guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None,
-              conversation_summary_fn=None, ambient_gate=None) -> FastAPI:
+              conversation_summary_fn=None, ambient_gate=None, heard_cue_fn=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -335,6 +335,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         from aerys_v2.ambient import AmbientGate
 
         ambient_gate = AmbientGate()
+
+    if heard_cue_fn is None:
+        # #330 heard cue (12/20): None unless ha_token and voice_heard_cue_map are both set.
+        from aerys_v2.heard_cue import heard_cue_for
+
+        heard_cue_fn = heard_cue_for(settings)
 
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
     # #330: whose named voice may use the no-wake-word room: the owner always, plus voice_ambient_people (Chris 12/19).
@@ -921,6 +927,15 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
         if dismissed and toggle.enabled():
             return AskReply(reply="", thread_id=thread_id)
+        if ambient and heard_cue_fn is not None:
+            # #330 heard cue (12/20): a no-wake-word sentence let in (judged, or her name in his voice) and past every
+            # early return above: the satellite shows she heard it until she speaks. Fire-and-forget on its own
+            # thread; it never delays, changes or fails the turn. Wake-word turns light their own ring and never
+            # get here.
+            try:
+                heard_cue_fn(body.device_id)
+            except Exception as exc:
+                log.info("voice: heard cue on %s not started (%s)", body.device_id, type(exc).__name__)
         reply = ask_fn(body.text, identity, thread_id)
         if ambient and not str(reply or "").strip():
             # #330: nothing to say (she stayed quiet, or the turn was a cancel or a silent command). No follow-up
