@@ -191,8 +191,10 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     index in `lines` of the last user line (None without one), images the image blocks
     of each user line ({line index: [blocks]}: images.inline_current_images puts them on
     the current turn so she sees them; only _prompt_blocks can carry them) and turn this
-    turn's background section ("" without one): it goes right BEFORE lines[last_human],
-    after the history, so his words are the last thing she reads and nobody's line holds it.
+    turn's sections, [(line index, text)], each placed right BEFORE that line (_with_turn), never
+    inside anyone's line: the background before his previous exchange, this turn's instructions
+    before his words, which come last. With a background, last_human is the background's line: the
+    history mark goes on the block before it.
 
     Serialize LangChain messages into one speaker-labeled prompt.
 
@@ -203,20 +205,21 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     closes with the results-are-final line; force_tool adds the must-call line
     (the forced first specialist pass, tool_choice="any").
     """
-    from aerys_v2.history import is_turn_block
+    from aerys_v2.history import TURN_BLOCK_KEY, is_turn_block
 
     system_parts: list[str] = []
     lines: list[str] = []
     names: dict[str, str] = {}
     last_human = None
     images: dict[int, list[dict]] = {}
-    turn = ""
-    turn_at = None
-    # His message carries the section (history.prompt_with_context): usually the last human, but on the
-    # honesty bounce a correction follows it, and the section stays before HIS words.
-    current = next((m for m in reversed(messages) if isinstance(m, HumanMessage) and isinstance(m.content, list)
-                    and any(is_turn_block(b) for b in m.content)), None)
-    sectioned = current is not None
+    turn: list[tuple[int, str]] = []
+    background_at = None
+    # The turn's sections ride on human messages (history.prompt_with_context): the background on his
+    # previous exchange (or his message), this turn's instructions on his message. Each goes right before
+    # the line of the message that carries it.
+    carriers = [m for m in messages if isinstance(m, HumanMessage) and isinstance(m.content, list)
+                and any(is_turn_block(b) for b in m.content)]
+    sectioned = bool(carriers)
     clean = _clean_untrusted if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
@@ -224,9 +227,11 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
         elif isinstance(m, HumanMessage):
             last_human = len(lines)
             content = m.content
-            if sectioned and m is current:
-                turn_at = len(lines)
-                turn = _turn_section([b for b in content if is_turn_block(b)])
+            if sectioned and any(m is c for c in carriers):
+                ours = [b for b in content if is_turn_block(b)]
+                if any(b.get(TURN_BLOCK_KEY) == "background" for b in ours):
+                    background_at = len(lines)
+                turn.append((len(lines), _turn_section(ours)))
                 content = [b for b in content if not is_turn_block(b)]
             if isinstance(content, list):
                 pictures = [b for b in content if isinstance(b, dict) and b.get("type") == "image"]
@@ -279,23 +284,28 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
         tail += "\n" + _RESULTS_FINAL_LINE
     if force_tool:
         tail += "\n" + _FORCE_TOOL_LINE
-    if turn_at is not None:
-        last_human = turn_at   # the section (and the history mark) go before HIS line
+    if background_at is not None:
+        last_human = background_at   # the history mark goes on the block right before the background
     return head, lines, tail + "\nAerys:", last_human, images, turn
 
 
-def _with_turn(lines: list[str], last_human, images: dict, turn: str) -> tuple[list[str], dict]:
-    """lines with the turn's section placed right before the last user line (images re-indexed to match)."""
-    if not turn or last_human is None:
-        return lines, images
-    return ([*lines[:last_human], turn, *lines[last_human:]],
-            {(i + 1 if i >= last_human else i): v for i, v in images.items()})
+def _with_turn(lines: list[str], last_human, images: dict, turn: list) -> tuple[list[str], dict, object]:
+    """lines with the turn's sections placed (each right before the line of its message), images re-indexed
+    to match, and last_human moved the same way (where the mark's block now is)."""
+    if not turn:
+        return lines, images, last_human
+    out = list(lines)
+    for at, text in sorted(turn, reverse=True):
+        out.insert(at, text)
+    before = lambda i: sum(1 for at, _ in turn if at < i)       # sections placed ahead of line i
+    return (out, {i + sum(1 for at, _ in turn if at <= i): v for i, v in images.items()},
+            None if last_human is None else last_human + before(last_human))
 
 
 def _flatten(messages: list[BaseMessage], *, force_tool: bool = False) -> str:
     """The whole prompt as one string (what _prompt_blocks sends, joined)."""
     head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
-    lines, _ = _with_turn(lines, last_human, images, turn)
+    lines, _, _ = _with_turn(lines, last_human, images, turn)
     return head + "\n".join(lines) + tail
 
 
@@ -318,7 +328,7 @@ def _prompt_blocks(messages: list[BaseMessage], *, force_tool: bool = False, ext
     history and his line; the mark stays on the last history block, BEFORE the section, so the head and
     the history are what gets cached."""
     head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
-    lines, images = _with_turn(lines, last_human, images, turn)
+    lines, images, last_human = _with_turn(lines, last_human, images, turn)
     offset = 1 if head else 0
     texts = ([head] if head else []) + [("\n" if i else "") + line for i, line in enumerate(lines)]
     blocks = [{"type": "text", "text": text} for text in texts]

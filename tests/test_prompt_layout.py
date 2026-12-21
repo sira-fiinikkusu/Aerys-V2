@@ -43,20 +43,24 @@ def test_static_history_dynamic_layout_preserves_state(monkeypatch, action, cont
     assert ("OVERLAY_SENTINEL" if action else "Your conversation memory is durable") in system.content
     assert "CLOCK_SENTINEL" not in system.content
     assert "KNOWLEDGE_SENTINEL" not in system.content
-    assert shown[:-1] == prior
-    augmented = shown[-1]
-    assert isinstance(augmented, HumanMessage)
-    assert isinstance(augmented.content, list)
-    context = augmented.content[0]["text"]
+    # v5: the background rides ahead of his previous exchange (a copy of it), his message carries this
+    # turn's instructions, then his words
+    assert shown[1] == prior[1]
+    earlier = shown[0]
+    assert earlier is not prior[0] and earlier.id == prior[0].id and prior[0].content == "earlier"
+    assert earlier.content[0][TURN_BLOCK_KEY] == "background"
+    assert earlier.content[1:] == [{"type": "text", "text": "earlier"}]
+    context = earlier.content[0]["text"]
     marker = context.split("\n", 1)[0][len(BACKGROUND_OPEN):]
     assert context.startswith(BACKGROUND_OPEN + marker + "\n") and context.endswith("\n" + BACKGROUND_CLOSE + marker)
     assert len(marker) == 8
-    assert augmented.content[0][TURN_BLOCK_KEY] == "background"
     assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
+    augmented = shown[-1]
+    assert isinstance(augmented, HumanMessage)
+    assert isinstance(augmented.content, list)
     expected = [{"type": "text", "text": content}] if isinstance(content, str) else content
-    # after the background, this turn's instructions (the surface styling) ride their own block
-    assert augmented.content[1][TURN_BLOCK_KEY] == "instructions"
-    assert augmented.content[2:] == expected
+    assert augmented.content[0][TURN_BLOCK_KEY] == "instructions"
+    assert augmented.content[1:] == expected
     assert augmented.id == current.id and augmented.name == current.name
     assert augmented.additional_kwargs == current.additional_kwargs
     assert augmented is not current

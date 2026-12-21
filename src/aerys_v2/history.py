@@ -135,18 +135,27 @@ def lift_turn_blocks(messages: list[BaseMessage], kinds=("background", "instruct
     return out, "", None
 
 
+def _prepend(message: HumanMessage, blocks: list[dict]) -> HumanMessage:
+    content = ([{"type": "text", "text": message.content}] if isinstance(message.content, str)
+               else list(message.content))
+    return message.model_copy(update={"content": [*blocks, *content]})
+
+
 def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
                         instructions: str = "",
                         anchor: Callable[[BaseMessage], bool] | None = None,
                         marker: str | None = None) -> list[BaseMessage]:
-    """Attach live context to a COPY so privacy retagging still sees the original.
+    """Attach live context to COPIES so privacy retagging still sees the original.
 
     The minute clock ahead of history caused cache writes every turn (2026-09-19).
     Keep the system prefix stable, including on later passes through a tool loop.
 
-    The copy's content is [background, (this turn's instructions), *his blocks]: his words stay last.
-    The oauth renderer lifts the first two out of his "User:" line into their own section between the
-    history and his line; the API path sends them as separate content blocks of the same turn.
+    The background rides ahead of his PREVIOUS exchange (the last earlier human message she replied to), so
+    the most recent exchange, and any note that came in since, reads unbroken right before his new words
+    (12/20 A/B: between a Kael note and his line, the background made her drop the update the note
+    carried). No earlier exchange in view: it rides ahead of his words. This turn's instructions ride on his
+    message, his words after them, last. The oauth renderer lifts both out into their own sections; the API
+    path sends the background as a block of that earlier turn and the instructions as a system block.
 
     anchor: which human message is HIS (default: the last). The honesty bounce appends a system
     correction as a human message after her first answer; the background must sit before his words,
@@ -154,6 +163,8 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
 
     marker: the delimiters' secret marker (new_marker(his message) unless given, for tests).
     """
+    from langchain_core.messages import AIMessage
+
     prompt = list(messages)
     humans = [i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)]
     chosen = [i for i in humans if anchor is None or anchor(prompt[i])] or humans
@@ -161,13 +172,16 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
         current = prompt[i]
         if isinstance(current, HumanMessage):
             marker = marker or new_marker(current)
-            blocks = ([{"type": "text", "text": current.content}]
-                      if isinstance(current.content, str) else list(current.content))
-            ours = [{"type": "text", "text": background_text(dynamic, marker), TURN_BLOCK_KEY: "background"}]
-            if instructions.strip():
-                ours.append({"type": "text", "text": instructions_text(instructions, marker),
-                             TURN_BLOCK_KEY: "instructions"})
-            prompt[i] = current.model_copy(update={"content": [*ours, *blocks]})
+            background = {"type": "text", "text": background_text(dynamic, marker), TURN_BLOCK_KEY: "background"}
+            ours = ([{"type": "text", "text": instructions_text(instructions, marker),
+                      TURN_BLOCK_KEY: "instructions"}] if instructions.strip() else [])
+            previous = next((j for j in range(i - 1, -1, -1) if isinstance(prompt[j], HumanMessage)
+                             and isinstance(prompt[j + 1], AIMessage)), None)
+            if previous is None:
+                ours.insert(0, background)
+            else:
+                prompt[previous] = _prepend(prompt[previous], [background])
+            prompt[i] = _prepend(current, ours) if ours else current
             return [SystemMessage(content=static), *prompt]
     # Defensive: even malformed/no-human inputs must retain their live context.
     return [SystemMessage(content=f"{static}\n{instructions}{dynamic}"), *prompt]

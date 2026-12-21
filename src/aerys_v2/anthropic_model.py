@@ -77,6 +77,41 @@ def mark_cached_prefix(payload: dict) -> dict:
     return payload
 
 
+_MARKABLE = ("text", "image", "tool_use", "tool_result", "document")
+
+
+def _mark_before_background(payload: dict) -> dict:
+    """PROMPT_CONTEXT_TRAILING: the history breakpoint goes on the block right before the turn's background
+    (it rides ahead of his previous exchange, history.prompt_with_context), not on the last assistant
+    message, which now sits after the background. Without a background: unchanged."""
+    from aerys_v2.history import BACKGROUND_OPEN
+
+    messages = payload.get("messages") or []
+    found = next(((mi, bi) for mi, m in enumerate(messages) if isinstance(m.get("content"), list)
+                  for bi, b in enumerate(m["content"]) if isinstance(b, dict) and b.get("type") == "text"
+                  and str(b.get("text", "")).startswith(BACKGROUND_OPEN)), None)
+    if found is None:
+        return payload
+    for m in messages:   # mark_cached_prefix's last-assistant mark: the background is before it now
+        if isinstance(m.get("content"), list):
+            m["content"] = [{k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b
+                            for b in m["content"]]
+    mi, bi = found
+    for j in range(mi, -1, -1):
+        content = messages[j].get("content")
+        if isinstance(content, str):
+            if content and j < mi:
+                messages[j]["content"] = [{"type": "text", "text": content, "cache_control": EPHEMERAL}]
+                break
+            continue
+        for k in range((bi if j == mi else len(content)) - 1, -1, -1):
+            block = content[k]
+            if isinstance(block, dict) and block.get("type") in _MARKABLE:
+                block["cache_control"] = EPHEMERAL
+                return payload
+    return payload
+
+
 class _PrefixCached(ChatAnthropic):
     """ChatAnthropic with system and last-assistant prompt-cache breakpoints.
 
@@ -95,10 +130,10 @@ class _PrefixCached(ChatAnthropic):
         messages, instructions, _ = lift_turn_blocks(self._convert_input(input_).to_messages(), ("instructions",))
         if not instructions:
             payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-            return mark_cached_prefix(payload) if self.cache_prefix else payload
+            return _mark_before_background(mark_cached_prefix(payload)) if self.cache_prefix else payload
         payload = super()._get_request_payload(messages, stop=stop, **kwargs)
         if self.cache_prefix:
-            payload = mark_cached_prefix(payload)
+            payload = _mark_before_background(mark_cached_prefix(payload))
         system = payload.get("system")
         blocks = [{"type": "text", "text": system}] if isinstance(system, str) and system else list(system or [])
         payload["system"] = [*blocks, {"type": "text", "text": instructions}]
