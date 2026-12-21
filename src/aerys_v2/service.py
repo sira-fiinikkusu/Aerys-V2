@@ -3842,7 +3842,6 @@ def _voice_parallel_start(
     # loop that holds tools and words for the gate (the create_agent loop) is run this way; anything else runs as
     # it always did, after the verdict.
     spec = SpeculationGate() if router_parallel and getattr(action_graph, "speculation_gate", False) is True else None
-    spec_started = 0.0
     # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
     # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
     # she says a short line now and the answer follows as a spoken follow-up, the way action turns
@@ -4048,7 +4047,6 @@ def _voice_parallel_start(
     device_id = real_configurable.get("identity", {}).get("device_id")
     interim = random.choice(VOICE_HANDOFF_LINES)
     if spec is not None:
-        spec_started = time.monotonic()
         threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
 
     def _abandon() -> None:
@@ -4133,11 +4131,19 @@ def _voice_parallel_start(
     )
     _face(face_push, "working")
     LOCAL_FALLBACK_FIRED.set(False)
-    if spec is not None:
-        spec.adopt()            # the run already under way is the turn: its words and tools may go now
-    else:
+    if spec is None:
         threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
-    deadline = (spec_started if spec is not None else time.monotonic()) + VOICE_HANDOFF_S
+    elif not spec.adopt():      # the run already under way is the turn: its words and tools may go now
+        # It gave up waiting (the router took over speculation.VERDICT_WAIT_S, far past HA's 15 s) and is gone.
+        log.error("voice banter: the router answered after the early run gave up waiting; nothing to say")
+        _record_turn_failure(
+            record_turn, config, text, started, TimeoutError("the router outlasted the early banter run"),
+            reflex=reflex, classifier_intent="chat", tier=DEFAULT_TIER, emitted_reply=VOICE_EMPTY_REPLY,
+        )
+        _face(face_push, "idle")
+        return VOICE_EMPTY_REPLY
+    # Counted from the verdict, as before: a run that began early only has more of its budget behind it.
+    deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
         with lock:
             # #147: she spoke, then reached for a tool (marked by the worker). Checked before "out": such a turn is

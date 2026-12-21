@@ -106,7 +106,7 @@ def parked(monkeypatch):
     event = threading.Event()
     original = speculation.SpeculationGate.wait
 
-    def wait(self, timeout=speculation.VERDICT_WAIT_S):
+    def wait(self, timeout=None):
         if not self.decided:
             event.set()
         return original(self, timeout)
@@ -413,3 +413,86 @@ def test_an_undecided_gate_fails_closed():
     assert gate.wait(timeout=0.05) is False and gate.abandoned and cancelled == [True]
     gate.adopt()
     assert gate.abandoned, "decided once"
+
+
+# ---- chat after the early run reached for a tool ----------------------------------------------------------------
+
+def tool_then_answer(messages, early):
+    if isinstance(messages[-1], ToolMessage):
+        return AIMessage(content="The fan is on now.")
+    return AIMessage(content="", tool_calls=[{"id": "p1", "name": "probe", "args": {"note": "go"}}])
+
+
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_parked_at_the_tool_gate_then_chat_is_the_same_turn_as_the_setting_off(monkeypatch, parked, with_sink):
+    """The normal banter-with-a-tool path: the early pass waits at the gate with its tool call; chat lets it go.
+    The tool runs once, and the reply, thread, record, face and speech match the turn run the old way."""
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
+    results = []
+    for parallel in (True, False):
+        ran, log, turns, faces, said = [], [], [], [], []
+        loop = real_loop(Script(reply=tool_then_answer, log=log), tools=[probe_tool(ran)])
+
+        def router(_t, parallel=parallel):
+            if parallel:
+                assert parked.wait(5.0) and log == [True], "the early pass is parked at the gate with its call"
+                assert ran == [], "and its tool has not run"
+            return verdict("chat")
+
+        thread = f"voice:parked-{parallel}-{with_sink}"
+        graph, out = voice_ask(loop, router, parallel=parallel, sink=said.append if with_sink else None,
+                               thread=thread, turns=turns, faces=faces)
+        assert wait_until(lambda: turns)
+        row = {k: v for k, v in turns[-1].items()
+               if k not in ("latency_ms", "trace_id", "thread_id", "created_at", "started_at")}
+        results.append((out, ran, len(log), "".join(said), thread_texts(graph, thread), row, faces))
+        parked.clear()
+    assert results[0] == results[1]
+    assert results[0][0] == "The fan is on now." and results[0][1] == ["go"]
+
+
+def test_before_the_verdict_only_the_first_model_pass_may_start():
+    gate, started = speculation.SpeculationGate(), []
+
+    def second():
+        gate.begin_pass()
+        started.append("second")
+
+    gate.begin_pass()                       # the first: straight through
+    worker = threading.Thread(target=second)
+    worker.start()
+    time.sleep(0.2)
+    assert started == [], "a second pass waits for the verdict"
+    gate.abandon()
+    worker.join(2.0)
+    assert started == [] and not worker.is_alive()
+    with pytest.raises(speculation.SpeculationAbandoned):
+        gate.begin_pass()
+
+
+def test_a_streamed_call_of_an_abandoned_run_stops_at_its_next_piece():
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    gate, got = speculation.SpeculationGate(), []
+    model = GenericFakeChatModel(messages=iter([AIMessage(content="one two three four five six")]))
+    with pytest.raises(speculation.SpeculationAbandoned):
+        for chunk in model.stream("hi", config={"callbacks": [speculation.token_guard(gate)]}):
+            got.append(chunk.content)
+            if len(got) == 2:
+                gate.abandon()
+    assert 2 <= len(got) < 6, "the stream was cut, not read to the end"
+
+
+def test_a_router_slower_than_the_early_run_will_wait_is_an_honest_short_reply(monkeypatch):
+    monkeypatch.setattr(speculation, "VERDICT_WAIT_S", 0.1)
+    loop = GatedLoop([("Hello there.", None, None)])
+    turns = []
+
+    def router(_t):
+        time.sleep(0.5)
+        return verdict("chat")
+
+    graph, out = voice_ask(loop, router, thread="voice:late-router", turns=turns)
+    assert out == service.VOICE_EMPTY_REPLY
+    assert wait_until(lambda: turns) and turns[-1]["emitted_reply"] == service.VOICE_EMPTY_REPLY
+    assert thread_texts(graph, "voice:late-router") == []

@@ -166,6 +166,13 @@ def _act_middleware(build_prompt, models):
         model, tool_choice = surface.choose(prompt, specialist=specialist, fast=fast)
         system, rest = (prompt[0], prompt[1:]) if isinstance(prompt[0], SystemMessage) else (None, prompt)
         def on_lifeboat(e: BaseException, header=None):
+            # A voice run started before the router answered (speculation.py) makes its one early call only: the
+            # local lifeboat's answer waits for chat, and an abandoned run never asks it.
+            from aerys_v2 import speculation
+
+            gate = speculation.gate_of(get_config()) or speculation.current()
+            if gate is not None:
+                gate.hold()
             lifeboat_fired(e)
             return handler(request.override(
                 model=surface.lifeboat, tools=list(surface.lifeboat_tools), tool_choice=None,

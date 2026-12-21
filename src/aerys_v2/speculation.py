@@ -28,8 +28,9 @@ log = logging.getLogger(__name__)
 CONFIG_KEY = "speculation_gate"
 #: The gate of the run this context belongs to (set in the speculative worker; copied into the loop's threads).
 CURRENT: contextvars.ContextVar["SpeculationGate | None"] = contextvars.ContextVar("speculation_gate", default=None)
-#: How long a held run waits for a verdict before it gives up (the router's own budget is far below this).
-VERDICT_WAIT_S = 30.0
+#: How long a held run waits for a verdict before it gives up. The router's own worst case is about 21 s (the 0.6 s
+#: reflex, then a 10 s Haiku call with one retry); HA itself stops listening at 15 s.
+VERDICT_WAIT_S = 60.0
 
 
 class SpeculationAbandoned(BaseException):
@@ -47,6 +48,7 @@ class SpeculationGate:
         self.adopted = False
         self._pending: list[Callable[[], None]] = []     # writes held until chat
         self._on_abandon: list[Callable[[], None]] = []  # cancels for calls in flight
+        self._passes = 0                                 # model passes begun by the run
 
     @property
     def decided(self) -> bool:
@@ -56,16 +58,18 @@ class SpeculationGate:
     def abandoned(self) -> bool:
         return self._decided.is_set() and not self.adopted
 
-    def adopt(self) -> None:
-        """Chat: the run is the turn. Its held writes land now, in order."""
+    def adopt(self) -> bool:
+        """Chat: the run is the turn. Its held writes land now, in order. False: the run had already given up
+        waiting (VERDICT_WAIT_S) and is gone."""
         with self._lock:
             if self._decided.is_set():
-                return
+                return self.adopted
             self.adopted = True
             pending, self._pending, self._on_abandon = self._pending, [], []
             for write in pending:
                 write()
             self._decided.set()
+            return True
 
     def abandon(self) -> None:
         """Not chat (or the turn ended without a verdict): stop the run, drop its held writes. A no-op once adopted."""
@@ -80,11 +84,22 @@ class SpeculationGate:
             except Exception:   # noqa: BLE001 - a cancel that fails leaves that call to finish on its own
                 log.warning("speculation: a cancel failed", exc_info=True)
 
-    def wait(self, timeout: float = VERDICT_WAIT_S) -> bool:
+    def wait(self, timeout: float | None = None) -> bool:
         """Block until the verdict; True on chat. No verdict in time counts as abandoned (fail closed)."""
-        if not self._decided.wait(timeout):
+        if not self._decided.wait(VERDICT_WAIT_S if timeout is None else timeout):
             self.abandon()
         return self.adopted
+
+    def begin_pass(self) -> None:
+        """A model pass is about to start. Before the verdict only the first one may: any other (a repair loop, a
+        second try) waits for chat, so an abandoned run costs at most its one first call."""
+        with self._lock:
+            self._passes += 1
+            first = self._passes == 1
+        if self.abandoned:
+            raise SpeculationAbandoned()
+        if not first:
+            self.hold()
 
     def hold(self) -> None:
         """Wait for the verdict and stop the run unless it was chat."""
@@ -216,7 +231,7 @@ def token_guard(gate: SpeculationGate):
 def middleware():
     """A layer of her action loop mounted before the outside guard (only the owner fence, a pure refusal, sits
     outside it): no tool call of a speculative run gets past it (to the guard's approval card, a home job or the
-    tool itself) before the verdict is chat, and an abandoned run makes no further model pass. Ordinary runs carry
+    tool itself) before the verdict is chat, and before it only the run's first model pass may start. Ordinary runs carry
     no gate and pass straight through. (The model node already holds a tool-calling pass at the verdict, before
     the panel line; this is the second lock on the same door.)"""
     import asyncio
@@ -242,14 +257,14 @@ def middleware():
     class SpeculationGateMiddleware(AgentMiddleware):
         def wrap_model_call(self, request, handler):
             gate = _gate(request)
-            if gate is not None and gate.abandoned:
-                raise SpeculationAbandoned()
+            if gate is not None:
+                gate.begin_pass()
             return handler(request)
 
         async def awrap_model_call(self, request, handler):
             gate = _gate(request)
-            if gate is not None and gate.abandoned:
-                raise SpeculationAbandoned()
+            if gate is not None:
+                await asyncio.to_thread(gate.begin_pass)
             return await handler(request)
 
         def wrap_tool_call(self, request, handler):
