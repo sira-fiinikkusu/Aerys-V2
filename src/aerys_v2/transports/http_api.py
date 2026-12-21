@@ -472,6 +472,18 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     guest_sessions: dict[str, tuple[float, str]] = {}
     guest_lock = threading.Lock()
     owner_heard: dict[str, float] = {}         # D43: when each device last heard HIM (never a carried clip)
+    # #343 the house room (VOICE_HOUSE_ROOM, default off): the satellites in ha_satellite_map are places in one room.
+    # Off, or no satellite map: no ledger, no mark on any turn, and the door below runs exactly as before.
+    house_devices: set[str] = set()
+    if settings is not None and getattr(settings, "voice_house_room", False):
+        from aerys_v2.factory import satellite_map_from
+
+        house_devices = set(satellite_map_from(settings.ha_satellite_map))
+    house_ledger = None
+    if house_devices:
+        from aerys_v2.house_room import PlaceLedger
+
+        house_ledger = PlaceLedger(clock=lambda: clock())
 
     def heard_owner(device_id) -> None:
         if not device_id:
@@ -814,6 +826,30 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 thread_id = f"duplex-test:{tag}"
                 identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))
+        # #343: a line in the house room (a mapped satellite, voice, not his glasses). Voice ID placed it as a person
+        # only on a scored, named match at or above the floor that the door kept as theirs; anything else (carried,
+        # unsure, leaning, untagged, demoted, a guest, the household tier) is a voice nobody placed.
+        house_line = (house_ledger is not None and is_voice and not is_lens_surface(identity)
+                      and str(body.device_id or "") in house_devices)
+        house_his = house_placed = False
+        house_noted: list[bool] = []
+        if house_line and body.speaker is not None:
+            _hs = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            _named = speaker_persons.get((body.speaker.id or "").strip().lower())
+            house_placed = (_named is not None and _named == identity.get("user_id")
+                            and body.speaker.confidence >= settings.voice_speaker_min_confidence
+                            and not identity.get(VOICE_OWNER_ASSUMED_KEY)
+                            and not any(_hs.get(k) for k in ("carried", "unsure", "demoted", "household")))
+            house_his = house_placed and bool(owner_person_id) and identity.get("user_id") == http_user_id
+
+        def house_heard() -> None:
+            """#343: this clip was heard near its satellite (who, never what). Once per clip; never for her echo or
+            a noise the door already dropped (those return before any call here)."""
+            if house_line and not house_noted:
+                from aerys_v2.house_room import HIS, OTHER
+
+                house_ledger.note(body.device_id, HIS if house_his else OTHER)
+                house_noted.append(True)
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
@@ -876,6 +912,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 # Nor an unsure clip that only leans him: a man on a call or in a video can lean him too (Neon r2).
                 log.info("voice: ambient on %s skipped (not surely an approved voice; only those he approved)",
                          body.device_id)
+                house_heard()           # #343: skipped, but someone else was heard near this satellite
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             verdict = (ambient_gate.judge(body.device_id, body.text, strict=True) if guest_strict
                        else ambient_gate.judge(body.device_id, body.text))
@@ -883,6 +920,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                      "answered" if verdict.answer else "skipped", verdict.why,
                      "n/a" if verdict.p is None else f"{verdict.p:.2f}", len(body.text.split()))
             if not verdict.answer:
+                house_heard()           # #343: not for her, but heard near this satellite
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             from aerys_v2.speaker_redirect import turn_started
 
@@ -936,6 +974,22 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 heard_cue_fn(body.device_id)
             except Exception as exc:
                 log.info("voice: heard cue on %s not started (%s)", body.device_id, type(exc).__name__)
+        if house_line:
+            # #343, before she answers on this satellite: who was heard near it lately decides the posture. Only his
+            # verified voice: private, as before. Anyone else, or a voice nobody placed: shared, with the guild's
+            # fence (privacy_context 'public'). A line his by default only is answered on this satellite's own
+            # unplaced thread, never written into his as his words; the house room keeps the conversation in view.
+            from aerys_v2.house_room import (HOUSE_PLACE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE, UNPLACED_VOICE_ID)
+
+            house_heard()
+            identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, settings.voice_house_shared_minutes * 60)
+            if not house_placed:
+                identity[HOUSE_UNPLACED_KEY] = True
+            if identity[HOUSE_PLACE_KEY] == SHARED_PLACE:
+                identity["privacy_context"] = "public"
+            if (owner_person_id and identity.get("user_id") == http_user_id
+                    and identity.get(VOICE_OWNER_ASSUMED_KEY)):
+                thread_id = guest_thread(body.device_id, UNPLACED_VOICE_ID)
         reply = ask_fn(body.text, identity, thread_id)
         if ambient and not str(reply or "").strip():
             # #330: nothing to say (she stayed quiet, or the turn was a cancel or a silent command). No follow-up

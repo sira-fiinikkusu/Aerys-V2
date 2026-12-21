@@ -349,6 +349,15 @@ class Settings(BaseSettings):
     # still in front of her on his next one. 0 turns = off.
     voice_room_context_turns: int = Field(default=8, ge=0, le=40)
     voice_room_context_minutes: int = Field(default=45, ge=1, le=1440)
+    # #343 (Chris 12/21, "can voice be treated like a room?"): the house is one room, each satellite in
+    # ha_satellite_map a place in it (house_room.py). On: every voice line is a place- and speaker-labelled room line;
+    # a line voice ID did not place as him never goes into his thread as his words; and before she answers on a
+    # satellite, who was heard near it in the last voice_house_shared_minutes decides private (only his verified
+    # voice) or shared (the guild fence). Off (the default): everything exactly as before.
+    voice_house_room: bool = False
+    voice_house_room_turns: int = Field(default=12, ge=1, le=40)
+    voice_house_room_minutes: int = Field(default=45, ge=1, le=1440)
+    voice_house_shared_minutes: int = Field(default=10, ge=1, le=240)
 
     # 2026-09-24: contact sensors whose hardware is gone read PERMANENTLY OPEN. Home
     # Assistant holds the one authoritative list (group.adt_retired_contacts) and the

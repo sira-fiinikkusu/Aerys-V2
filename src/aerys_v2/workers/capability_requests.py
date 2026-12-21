@@ -94,7 +94,9 @@ BY_DESIGN_MARKERS = frozenset({"chat_handoff", "escalated_from_chat", "dropped_u
                                # #330 (12/20): with no wake word she may judge a sentence wasn't for her and stay
                                # quiet (ambient.AMBIENT_QUIET_MARKER). That is her choice working, not a broken
                                # subsystem (mined as her gap #244 on 12/21). model_refusal stays a gap.
-                               "ambient_quiet"})
+                               "ambient_quiet",
+                               # #343: the house room marks a voice line voice ID placed as nobody (house_room.py).
+                               "voice_unplaced"})
 
 # These channels are test rigs whose failures describe the harness, not a
 # missing capability. The skip lives in Python, NOT in the miner's SQL: an

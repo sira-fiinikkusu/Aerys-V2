@@ -557,8 +557,10 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             "fact": text,
             "key_label": label,
             # A sealed room is private by membership: its facts land private, as the extractor's seal_rows does.
+            # #343: a fact kept in a shared place in the house is still house voice, never public-by-origin.
             "privacy_level": "private" if (identity.get("privacy_context") == "private"
-                                           or identity.get("sealed_room")) else "public",
+                                           or identity.get("sealed_room")
+                                           or identity.get("house_place") == "shared") else "public",
             "trust": _judged(trust_for(text, said, names=(identity.get("display_name"),)),
                              their_words, text, said, identity.get("display_name")),
             "read": sorted({str(n) for n in [*(((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)

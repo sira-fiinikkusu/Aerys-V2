@@ -543,6 +543,10 @@ def build_turn_row(
     if identity.get(VOICE_OWNER_ASSUMED_KEY):
         # D2: the extractor reads this marker and leaves the turn out of his memory.
         extra_degraded = [*(extra_degraded or []), VOICE_OWNER_ASSUMED_MARKER]
+    if identity.get("house_unplaced"):
+        # #343 (house_room.HOUSE_UNPLACED_KEY, set only with VOICE_HOUSE_ROOM on): voice ID placed this line as nobody,
+        # so the house room labels it "unknown voice" whoever answered it.
+        extra_degraded = [*(extra_degraded or []), "voice_unplaced"]
     user_id = str(identity.get("user_id") or "").strip()
     is_uuid = _is_uuid(user_id)
     person_id = user_id if is_uuid else None

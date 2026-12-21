@@ -4085,7 +4085,18 @@ def voice_room_fn_for(settings: Settings):
 
     Same fenced, read-only, fail-open posture as room_context_fn_for: a dead NAS costs
     the block, never the turn.
+
+    #343: with VOICE_HOUSE_ROOM on, the reader is the house room's instead (house_room_fn_for); voice_room_block
+    then renders the house-room block in this block's place, so nothing else in the prompt moves. A voice turn from a
+    device outside the satellite map (his glasses, the desk) still gets this reader, carried on it as .legacy.
     """
+    legacy = _voice_room_reader_for(settings)
+    if getattr(settings, "voice_house_room", False):
+        return house_room_fn_for(settings, legacy) or legacy
+    return legacy
+
+
+def _voice_room_reader_for(settings: Settings):
     if settings.database_url is None or settings.voice_room_context_turns <= 0:
         return None
     import psycopg
@@ -4110,6 +4121,45 @@ def voice_room_fn_for(settings: Settings):
     return voice_room
 
 
+def house_room_fn_for(settings: Settings, legacy=None):
+    """#343: (device_id, whole_house) -> the house room's recent lines, place- and speaker-labelled; None when there
+    is no database or no satellite map. whole_house: every satellite's lines (his verified voice in a private place);
+    otherwise only this satellite's, and only within voice_house_shared_minutes. Read-only and fail-open."""
+    if settings.database_url is None:
+        return None
+    devices = sorted(satellite_map_from(settings.ha_satellite_map))
+    if not devices:
+        return None
+    import psycopg
+
+    from aerys_v2.config import speaker_person_map
+    from aerys_v2.house_room import HOUSE_ROOM_TURNS_SQL, format_house_room, place_label_fn
+
+    names = {pid: name.capitalize() for name, pid in speaker_person_map(settings).items()}
+    place_of = place_label_fn(devices, satellite_room_fn_for(settings))
+
+    def house_room(device_id: str, whole_house: bool) -> str:
+        device_id = str(device_id or "")
+        if device_id not in devices:
+            return ""
+        params = ({"devices": devices, "minutes": settings.voice_house_room_minutes,
+                   "limit": settings.voice_house_room_turns} if whole_house else
+                  {"devices": [device_id], "minutes": settings.voice_house_shared_minutes,
+                   "limit": settings.voice_house_room_turns})
+        try:
+            with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
+                conn.read_only = True
+                rows = conn.execute(HOUSE_ROOM_TURNS_SQL, params).fetchall()
+            return format_house_room(rows, place_of, names)
+        except Exception:
+            log.warning("house room read failed; continuing without", exc_info=True)
+            return ""
+
+    house_room.house_room = True
+    house_room.legacy = legacy
+    return house_room
+
+
 def voice_room_block(identity: dict, voice_room_fn) -> str:
     """What this satellite has heard lately — the OWNER's voice turns only.
 
@@ -4121,7 +4171,18 @@ def voice_room_block(identity: dict, voice_room_fn) -> str:
     THE GATE LIVES HERE, like presence_block: he asked for this explicitly and asked
     just as explicitly that guests not get it, so a caller who is not the owner — or a
     turn that is not voice — sees nothing, whatever the call site does.
+
+    #343: a turn the voice door gave a place (VOICE_HOUSE_ROOM on) gets the house-room block here instead, with its
+    own gate (house_room.house_room_block). Without that mark, everything below runs exactly as before.
     """
+    from aerys_v2.house_room import HOUSE_PLACE_KEY
+
+    if HOUSE_PLACE_KEY in identity:
+        from aerys_v2.house_room import house_room_block
+
+        return house_room_block(identity, voice_room_fn, _OWNER_ID)
+    if getattr(voice_room_fn, "house_room", False):
+        voice_room_fn = voice_room_fn.legacy       # a device outside the house: this satellite's reader, as before
     if voice_room_fn is None or not identity.get("voice"):
         return ""
     if not _OWNER_ID or identity.get("user_id") != _OWNER_ID:

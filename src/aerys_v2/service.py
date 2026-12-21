@@ -148,6 +148,11 @@ def _origin_privacy(identity: Identity | dict | None) -> str:
     """The ingest-time tag. A public channel is public-by-origin (no classification);
     a DM / the owner's private channels start fail-closed 'private' and only ever get
     relaxed to 'public' by a judge that has read the actual content."""
+    if (identity or {}).get("house_place") == "shared":
+        # #343 (VOICE_HOUSE_ROOM on): a satellite turn in a shared place is answered with the guild's fence, but what
+        # was said aloud in the house is still voice: it starts private like every voice line, never public-by-origin
+        # (which would let it surface in a Discord channel). The judge may still relax it, as for any voice line.
+        return PRIVATE
     return PUBLIC if (identity or {}).get("privacy_context") == "public" else PRIVATE
 
 
