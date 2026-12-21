@@ -655,3 +655,13 @@ def test_an_answer_left_unsaid_by_rule_or_by_his_hush_is_not_a_gap_and_a_dead_sp
     assert classify_turn(turn(degraded=["followup_unsaid_silent", "followup_unsaid_hushed"])) == []
     sigs = classify_turn(turn(degraded=["followup_unsaid_failed"]))
     assert [s.fingerprint for s in sigs] == ["degraded::followup_unsaid_failed"]
+
+
+def test_her_choosing_to_stay_quiet_is_not_a_gap_but_a_refusal_still_is():
+    """#330 12/20: with no wake word she may judge a sentence wasn't for her and stay quiet; its receipt marker was
+    mined as 'degraded subsystem' gap #244 on 12/21. That is her choice working. A model refusal stays a gap."""
+    from aerys_v2.ambient import AMBIENT_QUIET_MARKER
+    from aerys_v2.service import MODEL_REFUSAL_MARKER
+    assert classify_turn(turn(degraded=[AMBIENT_QUIET_MARKER])) == []
+    sigs = classify_turn(turn(degraded=[AMBIENT_QUIET_MARKER, MODEL_REFUSAL_MARKER]))
+    assert [s.fingerprint for s in sigs] == [f"degraded::{MODEL_REFUSAL_MARKER}"]
