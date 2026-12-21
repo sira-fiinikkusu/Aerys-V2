@@ -1687,6 +1687,7 @@ def portable_context_fn_for(settings: Settings) -> PortableContextFn | None:
     from aerys_v2.test_bodies import patterns_for
 
     limit = settings.portable_context_limit
+    max_age_days = int(getattr(settings, "portable_context_max_age_days", 0) or 0)
     test_bodies = patterns_for(settings)
 
     def portable(person_id: str) -> str:
@@ -1699,7 +1700,8 @@ def portable_context_fn_for(settings: Settings) -> PortableContextFn | None:
                 conn.read_only = True
                 rows = conn.execute(
                     PORTABLE_TURNS_SQL,
-                    {"person_id": person_id, "limit": limit, "test_bodies": test_bodies},
+                    {"person_id": person_id, "limit": limit, "test_bodies": test_bodies,
+                     "max_age_days": max_age_days},
                 ).fetchall()
             return format_portable_context(rows)
         except Exception:
