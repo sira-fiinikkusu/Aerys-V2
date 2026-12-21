@@ -60,7 +60,9 @@ def names_her(text: str) -> bool:
 
 #: 12/20 (Chris, after two living-room wakes): the speech-to-text's name hint can turn a noise into a transcript that is
 #: ONLY her name. Such a transcript, with no other word, is treated as noise at the door unless she spoke moments ago.
-_ONLY_NAME = re.compile(r"^\W*(?:hey\W+)?" + _NAME.pattern.replace("\\b", "") + r"\W*$", re.I)
+# 12/20 21:21: it also came out as "Aerys.  Aerys.  Aerys.  Aerys.  Aerys." (the hint word repeated): any number of names
+# and nothing else is the same noise.
+_ONLY_NAME = re.compile(r"^\W*(?:(?:hey\W+)?" + _NAME.pattern.replace("\\b", "") + r"\W*)+$", re.I)
 
 
 def only_her_name(text: str) -> bool:

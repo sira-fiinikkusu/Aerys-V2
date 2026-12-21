@@ -634,7 +634,7 @@ def test_a_guest_at_0_45_is_still_not_answered():
 
 
 # ── 12/20: a transcript that is only her name is the speech-to-text's hint answering a noise ─────────────────────
-@pytest.mark.parametrize("heard", ["Aerys.", "Aeris?", "hey Aerys", " aerys "])
+@pytest.mark.parametrize("heard", ["Aerys.", "Aeris?", "hey Aerys", " aerys ", "Aerys.  Aerys.  Aerys.  Aerys.  Aerys.", "Aerys, Aeris"])
 def test_only_her_name_with_nothing_else_is_noise_at_the_door(heard):
     d = Door(p=0.99)
     r = d.say(heard)
