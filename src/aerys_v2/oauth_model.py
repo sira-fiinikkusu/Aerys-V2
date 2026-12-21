@@ -315,11 +315,17 @@ class _WarmClient:
 
     # ---- plumbing -------------------------------------------------------------
     def _run(self, coro, timeout: float | None = None):
+        from aerys_v2 import speculation
+
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
-            return fut.result(timeout=timeout or self.turn_timeout_s)
+            # voice_router_parallel: a voice run the router did not keep is cancelled right here: the turn's task
+            # gets CancelledError and _turn's finally discards its process.
+            with speculation.cancel_on_abandon(fut.cancel):
+                return fut.result(timeout=timeout or self.turn_timeout_s)
         except BaseException:
             fut.cancel()  # Codex #2: never leave a reader alive past its deadline
+            speculation.check()     # cancelled because the run was abandoned: say so, never retry
             raise
 
     def _options(self, cwd: str):
@@ -385,10 +391,16 @@ class _WarmClient:
         self.spawns += 1
         return client, cwd
 
-    async def _discard(self, entry) -> None:
+    async def _discard(self, entry, *, interrupt: bool = False) -> None:
         import shutil
 
         client, cwd = entry
+        if interrupt:
+            # A turn cancelled mid-call (its deadline, or a voice run the router did not keep): stop the model's
+            # generation now, before the process is let go. A disconnect alone closes stdin and waits up to 5 s for
+            # the CLI to finish the call it is in.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.interrupt(), timeout=2)
         try:
             await asyncio.wait_for(client.disconnect(), timeout=10)
         except Exception:
@@ -453,6 +465,7 @@ class _WarmClient:
         meta: dict = {"model": self.model}
         handed: list[str] = []          # what on_text has been given
         tool_begun = False              # a tool call has started in the stream: later text is not her answer
+        cancelled = False
         try:
             await client.query(prompt if isinstance(prompt, str) else _one_message(prompt, session),
                                session_id=session)
@@ -498,9 +511,12 @@ class _WarmClient:
                             f"permission_denials={getattr(message, 'permission_denials', None)!r}"
                         )
                     result_text = message.result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            # Used once, gone: the conversation dies with the process.
-            asyncio.ensure_future(self._discard(entry))
+            # Used once, gone: the conversation dies with the process (interrupted first when cancelled mid-call).
+            asyncio.ensure_future(self._discard(entry, interrupt=cancelled))
         final = "".join(assistant_text) if tool_calls else (result_text or "".join(assistant_text) or "")
         if on_text is not None:
             said = "".join(handed)
@@ -527,6 +543,9 @@ class _WarmClient:
             except CacheMarkRefused:
                 raise              # deterministic: a fresh process would be refused the same way
             except Exception as first:
+                from aerys_v2 import speculation
+
+                speculation.check()     # an abandoned voice run is never asked again
                 # A dead spare (idle timeout, OOM, upgrade) — one retry on a fresh process.
                 try:
                     return self._run(self._turn(prompt))
@@ -541,16 +560,22 @@ class _WarmClient:
         nothing was handed over yet: words already out are never said twice."""
         import queue
 
+        from aerys_v2 import speculation
+
         if not getattr(self, "partial", False):
             raise OAuthBackendError("ask_stream needs a partial pool")
         with self._lock:
             for attempt in (1, 2):
+                speculation.check()     # an abandoned voice run is never asked (again)
                 pieces: queue.SimpleQueue = queue.SimpleQueue()
                 said = False
                 fut = asyncio.run_coroutine_threadsafe(self._turn(prompt, on_text=pieces.put), self._loop)
+                unregister = (speculation.current().on_abandon(fut.cancel) if speculation.current() is not None
+                              else (lambda: None))
                 deadline = time.monotonic() + self.turn_timeout_s
                 try:
                     while True:
+                        speculation.check()     # the router did not keep this voice run: stop (finally cancels)
                         if time.monotonic() >= deadline:        # checked every time round, words flowing or not
                             raise OAuthBackendError(f"turn exceeded {self.turn_timeout_s:.0f}s; client dropped")
                         try:
@@ -568,12 +593,19 @@ class _WarmClient:
                 except (CacheMarkRefused, OAuthBackendError):
                     raise
                 except Exception as first:
+                    speculation.check()
                     if said or attempt == 2:
                         raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]}"
                                                 + (" (after words were out; not retried)" if said else " / retry failed")
                                                 ) from first
                     continue
+                except GeneratorExit:
+                    raise
+                except BaseException:
+                    speculation.check()     # a cancel from an abandoned voice run reads as that, not as a crash
+                    raise
                 finally:
+                    unregister()
                     # However this try is left (the listener gone, an error, anything): never leave a reader alive.
                     if not fut.done():
                         fut.cancel()

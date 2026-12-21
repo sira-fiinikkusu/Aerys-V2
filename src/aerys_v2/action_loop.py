@@ -214,6 +214,13 @@ def _act_middleware(build_prompt, models):
             last = response.result[-1] if response.result else None
             calls = getattr(last, "tool_calls", None)
             if calls:
+                # A voice run started before the router answered (speculation.py): nothing about a tool call
+                # leaves this pass, not even the panel line below, until the router says chat.
+                from aerys_v2 import speculation
+
+                gate = speculation.gate_of(get_config()) or speculation.current()
+                if gate is not None:
+                    gate.hold()
                 # her panel status line names what she is about to do (tool names only)
                 from aerys_v2.panel_corner import report_activity
 
@@ -257,6 +264,7 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # with an error string would be a lie, so it has nothing to say.
         default = FakeListChatModel(responses=[])
     from aerys_v2.outside_guard import outside_middleware, prepare_origin
+    from aerys_v2.speculation import middleware as speculation_middleware
     original_prompt = build_prompt
 
     def build_prompt(history, config):
@@ -271,13 +279,18 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # jobs (home_jobs.py, s3-02). The honesty retry must rebuild the prompt.
         # outer_middleware: mounted OUTSIDE the outside-action guard, so what it refuses never raises
         # an approval card first (owner_only.py).
-        middleware=[*kw.get("outer_middleware", ()),
+        # speculation.middleware: before the outside guard and everything inside it, so a voice run started before
+        # the router answered reaches no tool path (approval card, home job, the tool) until the router says chat.
+        # Only the owner fence sits outside it (its refusal is a pure receipt; it stays first, owner_only.py).
+        middleware=[*kw.get("outer_middleware", ()), speculation_middleware(),
                     outside_middleware(kw.get("outside_gate")), _honesty_middleware(), _act_middleware(build_prompt, models),
                     *kw.get("extra_middleware", ())],
         checkpointer=kw.get("checkpointer"),
     )
     compiled.presence_fn = presence_fn
     compiled.action_loop = "agent"
+    #: voice_router_parallel: this loop holds tools and words for a speculation gate (speculation.py)
+    compiled.speculation_gate = True
 
     def reply_only(messages: list, config: dict):
         """D79 (Codex 11/20 #1): words only, for a one-loop correction after something was already done.

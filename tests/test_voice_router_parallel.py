@@ -1,0 +1,415 @@
+"""voice_router_parallel: a voice banter turn starts beside the router, and only the router's chat keeps it.
+
+What these prove: on chat the reply was already under way when the router answered, and nothing was said before
+it did; on action / cancel / drop the early run runs no tool, says nothing, writes nothing and records nothing,
+and its model call in flight is cancelled (the call sees CancelledError, the oauth CLI is interrupted and let go,
+nothing is retried); with the setting off the turn runs exactly as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from typing import Any
+
+import pytest
+
+pytest.importorskip("langchain.agents")   # the create_agent loop
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import tool
+from pydantic import ConfigDict
+
+import aerys_v2.oauth_model as oauth_model
+import aerys_v2.panel_corner as panel_corner
+import aerys_v2.service as service
+from aerys_v2 import speculation
+from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+from aerys_v2.factory import build_graph, note_refusal
+from aerys_v2.router import RouteDecision
+from aerys_v2.service import VOICE_STREAM_SINK, ask
+from aerys_v2.services.context import note_recalled
+from test_action_orchestration import CHRIS, fake_model, wait_until
+from test_voice_stream import ScriptedLoop
+
+EARLY_WORDS = "Sure thing. Turning the fan on now."
+
+
+# ---- fakes -------------------------------------------------------------------------------------------------------
+
+class Script(BaseChatModel):
+    """A chat model whose answer is reply(messages, early): early = this call belongs to a run started before the
+    router answered. Every call is logged with that flag."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    reply: Any
+    log: Any
+
+    @property
+    def _llm_type(self) -> str:
+        return "script"
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        early = speculation.current() is not None
+        self.log.append(early)
+        return ChatResult(generations=[ChatGeneration(message=self.reply(messages, early))])
+
+
+def probe_tool(ran: list):
+    @tool
+    def probe(note: str) -> str:
+        """Turn the fan on."""
+        ran.append(note)
+        return "fan on"
+
+    return probe
+
+
+@tool
+def echo(text: str) -> str:
+    """Say it back."""
+    return f"echo: {text}"
+
+
+def real_loop(conversational, standard=None, tools=()):
+    return build_agent_action_graph(AgentToolModels(conversational, (standard or conversational, False)), "soul",
+                                    list(tools))
+
+
+def early_tool_call(messages, early):
+    """The early run reaches for the probe; the real action run (no gate) uses echo, then answers."""
+    if early:
+        return AIMessage(content=EARLY_WORDS, tool_calls=[{"id": "p1", "name": "probe", "args": {"note": "early"}}])
+    if isinstance(messages[-1], ToolMessage):
+        return AIMessage(content="The fan is on.")
+    return AIMessage(content="", tool_calls=[{"id": "e1", "name": "echo", "args": {"text": "fan"}}])
+
+
+def verdict(kind: str) -> RouteDecision:
+    if kind == "action":
+        return RouteDecision(route="action", ack="On it.")
+    if kind == "cancelled":
+        return RouteDecision(route="chat", ack="", cancelled=True)
+    if kind == "unaddressed":
+        return RouteDecision(route="chat", ack="", unaddressed=True, unaddressed_strong=True)
+    return RouteDecision(route="chat", ack="")
+
+
+@pytest.fixture
+def parked(monkeypatch):
+    """Set the moment the early run stops at the gate (a tool call or a word waiting for the verdict)."""
+    event = threading.Event()
+    original = speculation.SpeculationGate.wait
+
+    def wait(self, timeout=speculation.VERDICT_WAIT_S):
+        if not self.decided:
+            event.set()
+        return original(self, timeout)
+
+    monkeypatch.setattr(speculation.SpeculationGate, "wait", wait)
+    return event
+
+
+def voice_ask(loop, router, *, parallel=True, sink=None, thread="voice:spec", turns=None, faces=None, graph=None):
+    graph = graph or build_graph(fake_model("never spoken"), soul="s")
+    token = VOICE_STREAM_SINK.set(sink) if sink is not None else None
+    try:
+        out = ask(graph, "is the fan on?", identity={**CHRIS, "device_id": "dev-office", "voice": True},
+                  thread_id=thread, router=router, action_graph=loop, drop_unaddressed=True,
+                  record_turn=(turns if turns is not None else []).append,
+                  face_push=(lambda phase, text: faces.append((phase, text))) if faces is not None else None,
+                  voice_router_parallel=parallel)
+    finally:
+        if token is not None:
+            VOICE_STREAM_SINK.reset(token)
+    return graph, out
+
+
+def thread_texts(graph, thread):
+    return [m.content for m in graph.get_state({"configurable": {"thread_id": thread}}).values.get("messages", [])]
+
+
+# ---- chat: the reply is under way before the router answers -----------------------------------------------------
+
+class GatedLoop(ScriptedLoop):
+    """A scripted loop that declares the gate, and says when its first pass is written."""
+
+    speculation_gate = True
+
+    def __init__(self, *runs, **kw):
+        super().__init__(*runs, **kw)
+        self.written = threading.Event()
+
+    def _play(self, messages):
+        for kind, value in super()._play(messages):
+            if kind == "pass":
+                self.written.set()      # the pass is written; with a sink its words now wait for the verdict
+            yield kind, value
+
+
+@pytest.mark.parametrize("parallel", [True, False])
+def test_on_chat_the_reply_was_written_while_the_router_was_still_deciding(monkeypatch, parallel):
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
+    text = "Not until six. You have the afternoon."
+    loop = GatedLoop([(text, None, None)])
+    seen, said, decided_at = [], [], []
+
+    def router(_t):
+        # The timing fake: the router answers only after the reply's first pass is written, or gives up waiting.
+        seen.append(loop.written.wait(2.0 if parallel else 0.3))
+        decided_at.append(time.monotonic())
+        return verdict("chat")
+
+    _graph, out = voice_ask(loop, router, parallel=parallel, sink=lambda piece: said.append((time.monotonic(), piece)))
+    assert out == text
+    assert seen == [parallel], "the reply starts before the verdict only with the setting on"
+    assert "".join(p for _, p in said) == text
+    assert all(at >= decided_at[0] for at, _ in said), "not one word went out before the router said chat"
+
+
+def test_the_setting_off_is_the_old_order_and_the_same_turn(monkeypatch):
+    """Differential: the same chat turn, on and off: the same words, thread, record and face."""
+    monkeypatch.setattr(service, "VOICE_HANDOFF_S", 5.0)
+    text = "[warmly] Not until six. You have the afternoon."
+    results = []
+    for parallel in (True, False):
+        turns, faces, said = [], [], []
+        graph, out = voice_ask(GatedLoop([(text, None, None)]), lambda _t: verdict("chat"), parallel=parallel,
+                               sink=said.append, thread=f"voice:same-{parallel}", turns=turns, faces=faces)
+        row = {k: v for k, v in turns[-1].items() if k not in ("latency_ms", "trace_id", "thread_id", "created_at", "started_at")}
+        results.append((out, said, thread_texts(graph, f"voice:same-{parallel}"), row, faces))
+    assert results[0] == results[1]
+
+
+def test_with_the_setting_off_the_loop_is_not_touched_before_the_router(parked):
+    ran, log = [], []
+    loop = real_loop(Script(reply=early_tool_call, log=log), tools=[probe_tool(ran), echo])
+    called_before = []
+
+    def router(_t):
+        called_before.append(bool(log) or parked.wait(0.3))
+        return verdict("cancelled")
+
+    voice_ask(loop, router, parallel=False, thread="voice:off")
+    assert called_before == [False] and log == [] and ran == []
+
+
+def test_a_loop_without_the_gate_is_never_run_early():
+    """Only a loop that holds tools and words for the gate runs before the verdict; anything else waits as before."""
+    loop = ScriptedLoop([("Hello there.", None, None)])
+    started = []
+
+    def router(_t):
+        started.append(len(loop.inputs))
+        return verdict("chat")
+
+    _graph, out = voice_ask(loop, router, parallel=True, thread="voice:nogate")
+    assert started == [0] and out == "Hello there."
+
+
+# ---- action / cancel / drop: the early run leaves nothing behind -------------------------------------------------
+
+@pytest.mark.parametrize("with_sink", [False, True])
+@pytest.mark.parametrize("kind", ["action", "cancelled", "unaddressed"])
+def test_a_verdict_other_than_chat_never_lets_the_early_run_act_speak_write_or_record(monkeypatch, parked, kind,
+                                                                                     with_sink):
+    ran, log, activity, said, turns, faces = [], [], [], [], [], []
+    monkeypatch.setattr(panel_corner, "report_activity", activity.append)
+    loop = real_loop(Script(reply=early_tool_call, log=log), tools=[probe_tool(ran), echo])
+
+    def router(_t):
+        assert parked.wait(5.0), "the early run never reached the gate"
+        assert log == [True], "the early run made its first model pass while the router decided"
+        return verdict(kind)
+
+    thread = f"voice:{kind}:{with_sink}"
+    graph, out = voice_ask(loop, router, sink=said.append if with_sink else None, thread=thread, turns=turns,
+                           faces=faces)
+    if kind == "action":
+        assert out == "On it."
+        assert wait_until(lambda: len(thread_texts(graph, thread)) >= 2 and len(turns) >= 1)
+        assert thread_texts(graph, thread)[-1] == "The fan is on."
+    else:
+        assert out == ""
+        assert wait_until(lambda: turns)
+    time.sleep(0.3)                     # room for anything late the early run might still try
+    assert ran == [], "no tool of the early run ever ran"
+    assert ["probe"] not in activity, "not even the panel line named its tool"
+    assert said == [], "nothing of the early run was said"
+    assert log.count(True) == 1, "one early model call, never retried, no second pass"
+    assert EARLY_WORDS not in repr(thread_texts(graph, thread))
+    assert EARLY_WORDS not in repr(turns) and "probe" not in repr(turns) and EARLY_WORDS not in repr(faces)
+    assert len(turns) == 1
+
+
+def test_what_the_early_run_noted_reaches_the_record_only_on_chat(monkeypatch, parked):
+    """The memories shown to her and a refusal flag are the turn's only when the router keeps the run."""
+    monkeypatch.setattr(service, "_keeps_seen", lambda identity, thread: True)    # the row carries recalled ids
+
+    def reply(messages, early):
+        note_recalled(["mem-early"])
+        note_refusal("action", her_reply=False)
+        return AIMessage(content="Nothing new on the fan.")
+
+    rows = {}
+    for kind in ("cancelled", "chat"):
+        turns = []
+        voice_ask(real_loop(Script(reply=reply, log=[])),
+                  lambda _t: (parked.wait(5.0), verdict(kind))[1], thread=f"voice:held-{kind}", turns=turns)
+        assert wait_until(lambda: turns)
+        rows[kind] = repr(turns)
+    assert "mem-early" not in rows["cancelled"] and service.MODEL_REFUSAL_MARKER not in rows["cancelled"]
+    assert "mem-early" in rows["chat"] and service.MODEL_REFUSAL_MARKER in rows["chat"]
+
+
+# ---- the model call in flight is cancelled for real -------------------------------------------------------------
+
+class ParkedPool(oauth_model._WarmClient):
+    """The oauth pool with its one turn replaced by a call that never answers on its own: it awaits an event and
+    records the CancelledError it gets."""
+
+    def __init__(self, partial: bool = False):
+        super().__init__("m", [], turn_timeout_s=20.0, partial=partial)
+        self.started = threading.Event()
+        self.saw_cancel = threading.Event()
+        self.calls = 0
+
+    async def _turn(self, prompt, on_text=None):
+        self.calls += 1
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.saw_cancel.set()
+            raise
+        return "", [], {}
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_an_abandoned_call_on_the_oauth_pool_is_cancelled_not_awaited_and_not_retried(streamed):
+    pool = ParkedPool(partial=streamed)
+    gate, result = speculation.SpeculationGate(), {}
+
+    def call():
+        speculation.CURRENT.set(gate)
+        try:
+            result["out"] = list(pool.ask_stream("hi")) if streamed else pool.ask("hi")
+        except BaseException as e:      # noqa: BLE001
+            result["err"] = e
+
+    worker = threading.Thread(target=lambda: __import__("contextvars").copy_context().run(call))
+    worker.start()
+    assert pool.started.wait(5.0)
+    gate.abandon()
+    worker.join(5.0)
+    assert not worker.is_alive(), "the caller is not left waiting on the call"
+    assert pool.saw_cancel.wait(5.0), "the call in flight saw CancelledError"
+    assert isinstance(result.get("err"), speculation.SpeculationAbandoned)
+    assert pool.calls == 1, "an abandoned call is never asked again"
+    assert pool._lock.acquire(timeout=1.0), "the pool is free for the turn that follows"
+    pool._lock.release()
+
+
+def test_a_cancelled_oauth_turn_interrupts_the_cli_and_lets_its_process_go(monkeypatch):
+    events = []
+
+    class FakeClient:
+        async def query(self, prompt, session_id=None):
+            events.append("query")
+
+        async def receive_response(self):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+            yield None
+
+        async def interrupt(self):
+            events.append("interrupt")
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+    pool = oauth_model._WarmClient("m", [], turn_timeout_s=20.0)
+
+    async def take():
+        return FakeClient(), "/nonexistent-aerys-test-dir"
+
+    monkeypatch.setattr(pool, "_take", take)
+    monkeypatch.setattr(pool, "_prewarm", lambda: None)
+    gate = speculation.SpeculationGate()
+
+    def call():
+        speculation.CURRENT.set(gate)
+        with pytest.raises(speculation.SpeculationAbandoned):
+            pool.ask("hi")
+
+    worker = threading.Thread(target=lambda: __import__("contextvars").copy_context().run(call))
+    worker.start()
+    assert wait_until(lambda: "query" in events)
+    gate.abandon()
+    worker.join(5.0)
+    assert wait_until(lambda: "disconnect" in events)
+    assert events == ["query", "cancelled", "interrupt", "disconnect"]
+
+
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_on_an_action_verdict_the_early_oauth_call_is_cancelled_and_the_action_still_runs(monkeypatch, with_sink):
+    pools = {}
+
+    def warm_client_for(model, schemas, turn_timeout_s=60.0, *, partial=False):
+        return pools.setdefault(partial, ParkedPool(partial=partial))
+
+    monkeypatch.setattr(oauth_model, "warm_client_for", warm_client_for)
+    ran, log = [], []
+    conversational = oauth_model.ClaudeOAuthChatModel(model="m")
+    standard = Script(reply=early_tool_call, log=log)
+    loop = real_loop(conversational, standard, tools=[probe_tool(ran), echo])
+
+    def router(_t):
+        assert wait_until(lambda: any(p.started.is_set() for p in pools.values()), 5.0)
+        return verdict("action")
+
+    said, turns = [], []
+    thread = f"voice:oauth:{with_sink}"
+    graph, out = voice_ask(loop, router, sink=said.append if with_sink else None, thread=thread, turns=turns)
+    assert out == "On it."
+    pool = pools[with_sink]
+    assert pool.saw_cancel.wait(5.0), "the early model call was cancelled, not left to finish"
+    assert pool.calls == 1
+    assert wait_until(lambda: len(thread_texts(graph, thread)) >= 2)
+    assert thread_texts(graph, thread)[-1] == "The fan is on." and ran == [] and said == []
+
+
+# ---- the gate itself ---------------------------------------------------------------------------------------------
+
+def test_held_writes_land_in_order_on_chat_and_never_otherwise():
+    for adopt in (True, False):
+        gate = speculation.SpeculationGate()
+        flags, recalled, holder = {"before"}, ["m0"], {"k": 1}
+        hs, hl, hd = (speculation.HeldSet(flags, gate), speculation.HeldList(recalled, gate),
+                      speculation.HeldDict(holder, gate))
+        hs.add("f1"), hl.append("m1"), hd.__setitem__("origin", ["x"])
+        assert "f1" in hs and "m1" in hl and hd["origin"] == ["x"] and hd.setdefault("k") == 1
+        assert flags == {"before"} and recalled == ["m0"] and holder == {"k": 1}
+        gate.adopt() if adopt else gate.abandon()
+        hs.add("f2"), hl.append("m2")
+        if adopt:
+            assert flags == {"before", "f1", "f2"} and recalled == ["m0", "m1", "m2"] and holder["origin"] == ["x"]
+        else:
+            assert flags == {"before"} and recalled == ["m0"] and holder == {"k": 1}
+
+
+def test_an_undecided_gate_fails_closed():
+    gate = speculation.SpeculationGate()
+    cancelled = []
+    gate.on_abandon(lambda: cancelled.append(True))
+    assert gate.wait(timeout=0.05) is False and gate.abandoned and cancelled == [True]
+    gate.adopt()
+    assert gate.abandoned, "decided once"
