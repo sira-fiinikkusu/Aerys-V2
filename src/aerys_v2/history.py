@@ -150,12 +150,12 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
     The minute clock ahead of history caused cache writes every turn (2026-09-19).
     Keep the system prefix stable, including on later passes through a tool loop.
 
-    The background rides ahead of his PREVIOUS exchange (the last earlier human message she replied to), so
-    the most recent exchange, and any note that came in since, reads unbroken right before his new words
-    (12/20 A/B: between a Kael note and his line, the background made her drop the update the note
-    carried). No earlier exchange in view: it rides ahead of his words. This turn's instructions ride on his
-    message, his words after them, last. The oauth renderer lifts both out into their own sections; the API
-    path sends the background as a block of that earlier turn and the instructions as a system block.
+    Order: head ... history ... [mark] background, this turn's instructions, his PREVIOUS exchange (the last
+    earlier human message she replied to) and any note since, his words, last. So the most recent exchange
+    reads unbroken right before his new words (12/20 A/B: anything between a Kael note and his line made her
+    drop the update the note carried). No earlier exchange in view: both ride ahead of his words. The oauth
+    renderer lifts them out into their own section; the API path sends the background as a block of that
+    earlier turn and the instructions as a system block.
 
     anchor: which human message is HIS (default: the last). The honesty bounce appends a system
     correction as a human message after her first answer; the background must sit before his words,
@@ -177,11 +177,11 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
                       TURN_BLOCK_KEY: "instructions"}] if instructions.strip() else [])
             previous = next((j for j in range(i - 1, -1, -1) if isinstance(prompt[j], HumanMessage)
                              and isinstance(prompt[j + 1], AIMessage)), None)
-            if previous is None:
-                ours.insert(0, background)
-            else:
-                prompt[previous] = _prepend(prompt[previous], [background])
-            prompt[i] = _prepend(current, ours) if ours else current
+            # Background, then this turn's instructions, both ahead of his previous exchange (12/20 A/B: the
+            # styling block between a Kael note and his words made her drop the update; right after the
+            # background she relayed it 5/6 and kept her tags 6/6).
+            at = i if previous is None else previous
+            prompt[at] = _prepend(prompt[at], [background, *ours])
             return [SystemMessage(content=static), *prompt]
     # Defensive: even malformed/no-human inputs must retain their live context.
     return [SystemMessage(content=f"{static}\n{instructions}{dynamic}"), *prompt]

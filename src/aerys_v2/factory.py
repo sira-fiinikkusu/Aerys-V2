@@ -724,10 +724,14 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, s
     # PROMPT_CONTEXT_TRAILING: the turn's background and instructions leave his message (the cut below keeps
     # the start of each message, and an 18K background ahead of his words cut them off: "turn off the oven
     # now" was lost). A trimmed copy rides the system header; his own words are never cut for it.
-    prompt, said, his_at = lift_turn_blocks(without_images(messages), ("instructions",))
+    prompt, said, _ = lift_turn_blocks(without_images(messages), ("instructions",))
     prompt, known, at = lift_turn_blocks(prompt, ("background",))
-    his_at = his_at if his_at is not None else at
-    his = prompt[his_at] if his_at is not None else None
+    from aerys_v2.turns import ACTION_NO_TOOL_CORRECTION
+
+    # His words: the last human message that is not the honesty gate's correction (the sections ride on an
+    # earlier message now, history.prompt_with_context).
+    his = (next((m for m in reversed(prompt) if isinstance(m, HumanMessage)
+                 and m.content != ACTION_NO_TOOL_CORRECTION), None) if at is not None else None)
     parts = [p for p in (said, known) if p]
     turn = "\n".join(_trim_section(p, LIFEBOAT_TURN_MAX_CHARS // len(parts)) for p in parts)
 

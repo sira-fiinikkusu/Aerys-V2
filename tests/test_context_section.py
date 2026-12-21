@@ -72,8 +72,26 @@ def test_the_latest_exchange_and_a_note_since_read_unbroken_before_his_words():
     thread = [*_long()[:4], HumanMessage(content="thanks"), AIMessage(content="anytime"),
               HumanMessage(content=note), HumanMessage(content="do you know what I just realized?")]
     text = _flatten(prompt_with_context("SOUL", thread, "CLOCK", instructions="STYLE"))
-    assert text.endswith(f"{BACKGROUND_CLOSE}\nUser: thanks\nAerys: anytime\nUser: {note}\n"
-                         f"{TURN_INSTRUCTIONS_OPEN}\nSTYLE\nUser: do you know what I just realized?\nAerys:")
+    assert text.endswith(f"{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\nSTYLE\nUser: thanks\nAerys: anytime\n"
+                         f"User: {note}\nUser: do you know what I just realized?\nAerys:")
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+def test_the_order_is_pinned(earlier):
+    """head [mark] ... history ... [mark] background, this turn's instructions, his previous exchange and any
+    note since, his words. No previous exchange in view: background, instructions, his words."""
+    thread = (_long() if earlier else [HumanMessage(content="I set up the new thing")])
+    blocks = _prompt_blocks(prompt_with_context("SOUL", thread, "CLOCK", instructions="STYLE"))
+    texts = [b["text"].lstrip("\n") for b in blocks]
+    section = next(i for i, t in enumerate(texts) if t.startswith(BACKGROUND_OPEN))
+    assert texts[section] == f"{BACKGROUND_OPEN}\nCLOCK\n{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\nSTYLE"
+    marks = [i for i, b in enumerate(blocks) if "cache_control" in b]
+    assert texts[0].startswith("[System instructions]\nSOUL") and marks[0] == 0 and marks[-1] == section - 1
+    after = texts[section + 1:]
+    assert after == (["User: how are you", "Aerys: good", "User: I set up the new thing", "Aerys:"] if earlier
+                     else ["User: I set up the new thing", "Aerys:"])
+    if earlier:
+        assert texts[1:section] == ["User: hi", "Aerys: hey"] and marks == [0, section - 1]
 
 
 def _history_mark(blocks):
@@ -146,12 +164,10 @@ def test_first_turn_marks_the_head_and_needs_no_history():
 def test_spoken_ack_rides_as_labelled_instructions_after_the_background():
     prompt = prompt_with_context("SOUL", _thread(), "CLOCK", instructions="\n\nYou already said 'One second'.")
     text = _flatten(prompt)
-    assert text.endswith(f"{BACKGROUND_CLOSE}\nUser: hi\nAerys: hey\n{TURN_INSTRUCTIONS_OPEN}\n"
-                         "You already said 'One second'.\nUser: I set up the new thing\nAerys:")
-    assert prompt[1].content[0][TURN_BLOCK_KEY] == "background"
-    content = prompt[-1].content
-    assert [b[TURN_BLOCK_KEY] for b in content[:1]] == ["instructions"]
-    assert content[1] == {"type": "text", "text": "I set up the new thing"}
+    assert text.endswith(f"{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\nYou already said 'One second'.\n"
+                         "User: hi\nAerys: hey\nUser: I set up the new thing\nAerys:")
+    assert [b[TURN_BLOCK_KEY] for b in prompt[1].content[:2]] == ["background", "instructions"]
+    assert prompt[-1].content == "I set up the new thing", "his message itself is untouched"
 
 
 def test_tool_loop_keeps_the_section_before_his_line():
@@ -256,9 +272,8 @@ def test_api_path_sends_the_background_ahead_of_his_words_and_instructions_as_sy
 def test_lifeboat_gets_the_text_without_our_block_key():
     prompt = prompt_with_context("SOUL", _thread(), "CLOCK", instructions="ACK")
     plain = without_turn_keys(prompt)
-    for i in (1, -1):
-        assert all(TURN_BLOCK_KEY not in b for b in plain[i].content)
-        assert [b["text"] for b in plain[i].content] == [b["text"] for b in prompt[i].content]
+    assert all(TURN_BLOCK_KEY not in b for b in plain[1].content)
+    assert [b["text"] for b in plain[1].content] == [b["text"] for b in prompt[1].content]
     assert TURN_BLOCK_KEY in prompt[1].content[0], "a copy: the prompt itself keeps its key"
 
 
@@ -282,11 +297,11 @@ def test_action_graph_trailing_puts_context_after_history(monkeypatch, ack):
     if ack:
         assert "One second" not in system.content, "the per-turn ack leaves the cached head"
     text = _flatten(model.prompts[0])
-    assert text.index("KNOWLEDGE_SENTINEL") < text.index(BACKGROUND_CLOSE) < text.index("User: earlier") \
-        < text.index("Aerys: sure") < text.index(TURN_INSTRUCTIONS_OPEN) < text.index("User: I set up the new thing")
-    assert text.endswith("User: I set up the new thing\nAerys:")
+    assert text.index("KNOWLEDGE_SENTINEL") < text.index(BACKGROUND_CLOSE) < text.index(TURN_INSTRUCTIONS_OPEN) \
+        < text.index("User: earlier") < text.index("Aerys: sure") < text.index("User: I set up the new thing")
+    assert text.endswith("User: earlier\nAerys: sure\nUser: I set up the new thing\nAerys:")
     if ack:
-        assert text.index(TURN_INSTRUCTIONS_OPEN) < text.index("'One second'") < text.index("User: I set up")
+        assert text.index(TURN_INSTRUCTIONS_OPEN) < text.index("'One second'") < text.index("User: earlier")
     assert stored.content == "I set up the new thing"
 
 
@@ -313,10 +328,9 @@ def test_local_model_door_gets_the_text_without_our_block_key():
     model = local_model_for(Settings(_env_file=None, anthropic_api_key="sk-test", model_backend="local"))
     prompt = prompt_with_context("SOUL", _thread(), "CLOCK", instructions="ACK")
     payload = model._get_request_payload(prompt)
-    assert all(TURN_BLOCK_KEY not in b for b in payload["messages"][1]["content"])
-    last = payload["messages"][-1]["content"]
-    assert all(TURN_BLOCK_KEY not in b for b in last)
-    assert [b["text"] for b in last] == [b["text"] for b in prompt[-1].content]
+    carrier = payload["messages"][1]["content"]
+    assert all(TURN_BLOCK_KEY not in b for b in carrier)
+    assert [b["text"] for b in carrier] == [b["text"] for b in prompt[1].content]
     plain = [SystemMessage(content="SOUL"), HumanMessage(content="hi")]
     from langchain_openai import ChatOpenAI
 
@@ -361,8 +375,8 @@ def test_intro_and_shared_surface_note_ride_as_this_turns_instructions(monkeypat
                           configurable={"spoken_ack": "One second"})
     text = _flatten(model.prompts[0])
     tail = text[text.index(BACKGROUND_CLOSE):]
-    assert tail.startswith(f"{BACKGROUND_CLOSE}\nUser: earlier\nAerys: sure\n{TURN_INSTRUCTIONS_OPEN}\n"
-                           "This command arrived by voice")
+    assert tail.startswith(f"{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\nThis command arrived by voice")
+    assert tail.index("HOUSEHOLD surface") < tail.index("User: earlier\nAerys: sure\nUser: I set up")
     assert tail.index("'One second'") < tail.index("[INTRO_SENTINEL]") < tail.index("HOUSEHOLD surface") \
         < tail.index("User: I set up the new thing")
     assert tail.endswith("User: I set up the new thing\nAerys:")
@@ -443,8 +457,8 @@ def test_voice_styling_and_the_quiet_rule_are_the_last_thing_before_his_line(mon
     system = model.prompts[0][0].content
     assert VOICE_BANTER_OVERLAY not in system and AMBIENT_QUIET_OVERLAY not in system, "one head for every surface"
     text = _flatten(model.prompts[0])
-    assert text.endswith(f"Aerys: sure\n{TURN_INSTRUCTIONS_OPEN}\n{VOICE_BANTER_OVERLAY}\n\n"
-                         f"{AMBIENT_QUIET_OVERLAY}\nUser: I set up the new thing\nAerys:")
+    assert text.endswith(f"{BACKGROUND_CLOSE}\n{TURN_INSTRUCTIONS_OPEN}\n{VOICE_BANTER_OVERLAY}\n\n"
+                         f"{AMBIENT_QUIET_OVERLAY}\nUser: earlier\nAerys: sure\nUser: I set up the new thing\nAerys:")
 
 
 def test_the_label_names_it_as_her_own_knowledge():
