@@ -547,6 +547,9 @@ def build_turn_row(
         # #343 (house_room.HOUSE_UNPLACED_KEY, set only with VOICE_HOUSE_ROOM on): voice ID placed this line as nobody,
         # so the house room labels it "unknown voice" whoever answered it.
         extra_degraded = [*(extra_degraded or []), "voice_unplaced"]
+    if identity.get("house_place") == "shared":
+        # #343: answered in a shared posture; only such lines are read back into a shared place (house_room.py).
+        extra_degraded = [*(extra_degraded or []), "house_shared"]
     user_id = str(identity.get("user_id") or "").strip()
     is_uuid = _is_uuid(user_id)
     person_id = user_id if is_uuid else None

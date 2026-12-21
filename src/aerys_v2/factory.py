@@ -4124,7 +4124,8 @@ def _voice_room_reader_for(settings: Settings):
 def house_room_fn_for(settings: Settings, legacy=None):
     """#343: (device_id, whole_house) -> the house room's recent lines, place- and speaker-labelled; None when there
     is no database or no satellite map. whole_house: every satellite's lines (his verified voice in a private place);
-    otherwise only this satellite's, and only within voice_house_shared_minutes. Read-only and fail-open."""
+    otherwise only this satellite's lines said in a shared posture, within voice_house_shared_minutes. Read-only and
+    fail-open."""
     if settings.database_url is None:
         return None
     devices = sorted(satellite_map_from(settings.ha_satellite_map))
@@ -4143,9 +4144,9 @@ def house_room_fn_for(settings: Settings, legacy=None):
         if device_id not in devices:
             return ""
         params = ({"devices": devices, "minutes": settings.voice_house_room_minutes,
-                   "limit": settings.voice_house_room_turns} if whole_house else
+                   "limit": settings.voice_house_room_turns, "whole_house": True} if whole_house else
                   {"devices": [device_id], "minutes": settings.voice_house_shared_minutes,
-                   "limit": settings.voice_house_room_turns})
+                   "limit": settings.voice_house_room_turns, "whole_house": False})
         try:
             with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
                 conn.read_only = True

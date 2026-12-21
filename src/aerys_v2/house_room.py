@@ -30,6 +30,10 @@ PRIVATE_PLACE, SHARED_PLACE = "private", "shared"
 #: row then carries HOUSE_UNPLACED_MARKER, so the house room labels it "unknown voice" whatever identity answered it.
 HOUSE_UNPLACED_KEY = "house_unplaced"
 HOUSE_UNPLACED_MARKER = "voice_unplaced"
+#: Turn-row marker for a line answered in a SHARED posture. Only these lines are read back into a shared place: a line
+#: said while the place was private (him alone, answered from his private memory) never reaches a room that is shared
+#: now, even though it was said at the same satellite minutes before.
+HOUSE_SHARED_MARKER = "house_shared"
 #: The pseudo person whose per-satellite threads hold the lines that were his by default only (point 1 above).
 UNPLACED_VOICE_ID = "voice-unplaced"
 
@@ -87,6 +91,7 @@ WHERE channel = 'voice' AND channel_id = ANY(%(devices)s)
   AND NOT (COALESCE(degraded, '[]'::jsonb) @> '["dropped_unaddressed"]'::jsonb)
   AND ((input_text IS NOT NULL AND input_text <> '')
        OR COALESCE(degraded, '[]'::jsonb) @> '["ambient_quiet"]'::jsonb)
+  AND (%(whole_house)s OR COALESCE(degraded, '[]'::jsonb) @> '["house_shared"]'::jsonb)
 ORDER BY created_at DESC
 LIMIT %(limit)s
 """
@@ -182,8 +187,9 @@ def house_room_block(identity: dict, house_fn, owner_id: str | None) -> str:
     """The house-room block, or ''. THE GATE LIVES HERE, as in voice_room_block:
     - only a voice turn the door marked with a place (VOICE_HOUSE_ROOM on, a mapped satellite);
     - his verified voice in a private place reads the whole house;
-    - anyone else, or anyone in a shared place, reads only THIS place's recent lines (never "[office] Chris: ..."
-      said aloud in a kitchen someone else is standing in).
+    - anyone else, or anyone in a shared place, reads only THIS place's recent lines that were themselves said in a
+      shared posture (never "[office] Chris: ..." said aloud in a kitchen someone else is standing in, nor his
+      private exchange in this kitchen from before they walked in).
     Degrade-safe: a missing reader, a raise or an empty read contributes nothing."""
     if house_fn is None or not getattr(house_fn, "house_room", False):
         return ""

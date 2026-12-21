@@ -124,7 +124,8 @@ class House:
                 if (r["channel"] == "voice" and r["channel_id"] in devices
                         and self.now["t"] - r["created_at"] < minutes * 60
                         and "dropped_unaddressed" not in marks
-                        and (r["input_text"] or "ambient_quiet" in marks)):
+                        and (r["input_text"] or "ambient_quiet" in marks)
+                        and (whole or "house_shared" in marks)):
                     keep.append((r["channel_id"], r["display_name"], r["person_id"], r["platform_identity"],
                                  r["input_text"], r["emitted_reply"], r["degraded"], r["created_at"]))
             keep = sorted(keep, key=lambda t: t[-1], reverse=True)[: s.voice_house_room_turns]
@@ -150,7 +151,8 @@ def prompt_for(identity, house_fn, prior=(), trailing=True) -> str:
         model, "SOUL", [], overlay="OVERLAY", context_trailing=trailing, voice_room_fn=house_fn,
         context_fn=lambda pid, q, priv="public": ("PRIVATE_MEMORY_SENTINEL; " if priv == "private" else "")
         + "PUBLIC_MEMORY_SENTINEL")
-    config = {"configurable": {"thread_id": "t-prompt", "identity": identity}}
+    # The per-invoke memo live voice turns carry: the house reader reaches the block through its memo wrapper.
+    config = {"configurable": {"thread_id": "t-prompt", "identity": identity, "action_context_memo": {}}}
     # The voice action seed is gated for the room the way service._action_history_seed gates it (gate_for_room).
     from aerys_v2.services.content_privacy import gate_for_room
 
@@ -245,6 +247,46 @@ def test_private_memories_and_his_private_history_are_fenced_in_a_shared_place()
         assert "[office] Chris: my test results came back" in mine and "[kitchen] Sam: is there coffee" in mine
 
 
+def test_his_private_exchange_never_reaches_the_room_once_someone_else_walks_in():
+    """Alone in the kitchen he asks something private and she answers from his private memory; then another voice is
+    heard there. Neither line is read back into the now-shared kitchen, for him or for the other person."""
+    h = House()
+    h.reply = "your appointment is on the ninth"
+    h.say(HIM, "kitchen", "when is my appointment")
+    h.reply = "ok"
+    sam = h.say(SAM_SURE, "kitchen", "is there coffee", after=30)
+    him = h.say(HIM, "kitchen", "and the weather", after=5)
+    assert sam[0][HOUSE_PLACE_KEY] == him[0][HOUSE_PLACE_KEY] == SHARED_PLACE
+    for identity in (sam[0], him[0]):
+        text = prompt_for(identity, h.house_fn())
+        assert "when is my appointment" not in text and "ninth" not in text
+        assert "[kitchen] Sam: is there coffee" in text, "what was said with others there is the room"
+    assert "[kitchen] Chris: when is my appointment" in h.house_fn()("kitchen", True), "his own whole-house view"
+
+
+def test_the_real_voice_seed_drops_his_private_history_in_a_shared_place():
+    """Not a simulation of the gate: service._action_history_seed, banter and specialist (ACTION_CONTEXT=full)."""
+    from aerys_v2.service import _action_history_seed, _human_turn
+
+    class Graph:
+        history_window_messages, action_context = 200, "full"
+        action_context_messages = voice_action_context_messages = 12
+
+        def get_state(self, config):
+            return type("S", (), {"values": {"messages": [_human_turn("my private worry", "private", "p1"),
+                                                          AIMessage(content="noted", id="p2")]}})()
+
+    shared = {"voice": True, "user_id": OWNER, "privacy_context": "public", HOUSE_PLACE_KEY: SHARED_PLACE}
+    private = {**shared, "privacy_context": "private", HOUSE_PLACE_KEY: PRIVATE_PLACE}
+    for specialist in (False, True):
+        seen = _action_history_seed(Graph(), {"identity": shared, "thread_id": "t"}, "now", specialist=specialist,
+                                    voice=True)
+        assert "my private worry" not in " ".join(str(m.content) for m in seen)
+        mine = _action_history_seed(Graph(), {"identity": private, "thread_id": "t"}, "now", specialist=specialist,
+                                    voice=True)
+        assert "my private worry" in " ".join(str(m.content) for m in mine)
+
+
 def test_his_words_in_a_shared_place_stay_private_tagged():
     """Shared is a posture for her answer, not a publication: his kitchen line is still house voice, tagged private
     at ingest (never public-by-origin, which would let it surface in a Discord channel)."""
@@ -315,6 +357,7 @@ def test_the_house_read_is_every_mapped_satellite_and_keeps_quiet_rows():
     assert "channel = 'voice'" in HOUSE_ROOM_TURNS_SQL and "channel_id = ANY(%(devices)s)" in HOUSE_ROOM_TURNS_SQL
     assert "thread_id" not in HOUSE_ROOM_TURNS_SQL, "a room, not anyone's thread"
     assert "dropped_unaddressed" in HOUSE_ROOM_TURNS_SQL and '["ambient_quiet"]' in HOUSE_ROOM_TURNS_SQL
+    assert "%(whole_house)s OR" in HOUSE_ROOM_TURNS_SQL and '["house_shared"]' in HOUSE_ROOM_TURNS_SQL
 
 
 def test_the_reader_is_wired_only_when_on():
