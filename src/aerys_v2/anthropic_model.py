@@ -87,8 +87,22 @@ class _PrefixCached(ChatAnthropic):
     cache_prefix: bool = False
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):  # type: ignore[override]
-        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        return mark_cached_prefix(payload) if self.cache_prefix else payload
+        from aerys_v2.history import lift_turn_blocks
+
+        # PROMPT_CONTEXT_TRAILING: this turn's instructions (spoken ack, introduction, shared-surface note) are
+        # system words. They go in a second system block AFTER the cached one, never in his turn; the
+        # background stays a block of his turn, ahead of his words. Without them the request is unchanged.
+        messages, instructions, _ = lift_turn_blocks(self._convert_input(input_).to_messages(), ("instructions",))
+        if not instructions:
+            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+            return mark_cached_prefix(payload) if self.cache_prefix else payload
+        payload = super()._get_request_payload(messages, stop=stop, **kwargs)
+        if self.cache_prefix:
+            payload = mark_cached_prefix(payload)
+        system = payload.get("system")
+        blocks = [{"type": "text", "text": system}] if isinstance(system, str) and system else list(system or [])
+        payload["system"] = [*blocks, {"type": "text", "text": instructions}]
+        return payload
 
 
 class _LifeboatPrimary(_PrefixCached):

@@ -23,6 +23,11 @@ MODEL_BACKEND set to anything but oauth. The oauth backend blanks ANTHROPIC_API_
 (oauth_model._options), so a stray key cannot bill the API. It needs CLAUDE_CODE_OAUTH_TOKEN (or a CLI
 login) on the host that runs it; run it on the bench machine, never on her host.
 
+`run --backend metered --paid-api` is the one exception, for the metered (API key) path: the replies go
+through build_metered_model with cache_prefix on (anthropic_model._PrefixCached: the background as a block of
+his turn, this turn's instructions as a second system block). That BILLS THE API KEY in this host's Settings;
+it needs both flags and is never the default. The judge stays on the subscription.
+
 Case kinds:
   real      a real recent voice turn, his words as said
   shape919  the 9/19 shape: a statement from him (no question) with an unrelated vivid item placed in
@@ -278,8 +283,8 @@ def _redacted(text: str) -> list[str]:
     from aerys_v2.history import BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_INSTRUCTIONS_OPEN
 
     placeholder = "<context: caller, memories, clock, presence, voice_room, room, jobs>"
-    text = re.sub(re.escape(BACKGROUND_OPEN) + r"\n.*?\n" + re.escape(BACKGROUND_CLOSE),
-                  f"{BACKGROUND_OPEN}\n{placeholder}\n{BACKGROUND_CLOSE}", text, flags=re.S)
+    text = re.sub("(" + re.escape(BACKGROUND_OPEN) + r"\w+)\n.*?\n(" + re.escape(BACKGROUND_CLOSE) + r"\w+)",
+                  lambda m: f"{m.group(1)}\n{placeholder}\n{m.group(2)}", text, flags=re.S)
     cut = text.find(CALLER)
     if cut > 0:   # the old layout: the context sits in the head, up to the first line of the history
         text = text[:cut] + "\n" + placeholder + text[text.find("\nUser: ", cut):]
@@ -345,14 +350,26 @@ def _judge(model, said: str, background: str, a: str, b: str) -> dict:
         return {"verdict": "unparsed", "why": text[:300]}
 
 
+def _metered(model: str):
+    """The metered path, as her action mind builds it (factory: cache_prefix on). BILLS the API key."""
+    from aerys_v2.anthropic_model import build_metered_model
+    from aerys_v2.config import Settings
+
+    settings = Settings()
+    if settings.anthropic_api_key is None:
+        sys.exit("refused: --backend metered needs ANTHROPIC_API_KEY in this host's Settings")
+    return build_metered_model(settings, model=model, api_key=settings.anthropic_api_key, max_tokens=1024,
+                               timeout=60.0, max_retries=2, cache_prefix=True)
+
+
 def run(cases_path: Path, out: Path, model_name: str, judge_name: str, tools_from_settings: bool,
-        repeat: int) -> None:
-    if os.environ.get("MODEL_BACKEND", "oauth") != "oauth":
+        repeat: int, backend: str = "oauth") -> None:
+    if backend == "oauth" and os.environ.get("MODEL_BACKEND", "oauth") != "oauth":
         sys.exit("refused: MODEL_BACKEND is not oauth; this harness runs on the subscription only")
     from aerys_v2.factory import SPECIALIST_CHARTER
 
     cases = [json.loads(line) for line in cases_path.open()]
-    plain = _model(model_name)
+    plain = _metered(model_name) if backend == "metered" else _model(model_name)
     tools = _live_tools() if tools_from_settings else []
     # The live call shape: tools bound (schemas only, calls deferred), the specialist's first pass forced.
     talk = plain.bind_tools(tools) if tools else plain
@@ -436,7 +453,10 @@ def main(argv=None) -> None:
                    help="bind her live tool schemas (built from this host's Settings env); calls are deferred")
     r.add_argument("--repeat", type=int, default=1, help="calls per case and arm (a rate needs more than one)")
     r.add_argument("--subscription-only", action="store_true",
-                   help="required: acknowledges real calls on the subscription (never the API key)")
+                   help="required for the default backend: acknowledges real calls on the subscription")
+    r.add_argument("--backend", choices=("oauth", "metered"), default="oauth",
+                   help="metered: the replies bill the API key (needs --paid-api); the judge stays oauth")
+    r.add_argument("--paid-api", action="store_true", help="required with --backend metered: it costs money")
     args = p.parse_args(argv)
     if args.cmd == "fetch":
         fetch(args.days, args.out)
@@ -447,9 +467,13 @@ def main(argv=None) -> None:
     elif args.cmd == "show":
         show(args.cases, args.i, args.lines)
     else:
-        if not args.subscription_only:
+        if args.backend == "metered":
+            if not args.paid_api:
+                sys.exit("refused: --backend metered bills the API key; pass --paid-api to confirm")
+        elif not args.subscription_only:
             sys.exit("refused: `run` makes real model calls; pass --subscription-only to confirm")
-        run(args.cases, args.out, args.model, args.judge_model, args.tools_from_settings, args.repeat)
+        run(args.cases, args.out, args.model, args.judge_model, args.tools_from_settings, args.repeat,
+            args.backend)
 
 
 if __name__ == "__main__":

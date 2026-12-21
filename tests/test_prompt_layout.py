@@ -48,7 +48,9 @@ def test_static_history_dynamic_layout_preserves_state(monkeypatch, action, cont
     assert isinstance(augmented, HumanMessage)
     assert isinstance(augmented.content, list)
     context = augmented.content[0]["text"]
-    assert context.startswith(BACKGROUND_OPEN + "\n") and context.endswith("\n" + BACKGROUND_CLOSE)
+    marker = context.split("\n", 1)[0][len(BACKGROUND_OPEN):]
+    assert context.startswith(BACKGROUND_OPEN + marker + "\n") and context.endswith("\n" + BACKGROUND_CLOSE + marker)
+    assert len(marker) == 8
     assert augmented.content[0][TURN_BLOCK_KEY] == "background"
     assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
     expected = [{"type": "text", "text": content}] if isinstance(content, str) else content

@@ -104,34 +104,27 @@ def _neutralize(text: str) -> str:
     return text.replace("\n\nHuman:", "\n\n> Human:").replace("\n\nAssistant:", "\n\n> Assistant:")
 
 
-# The turn's own sections (history.prompt_with_context): untrusted text must not be able to close the
-# background early or open a section of its own. Applied only to a prompt that HAS a turn section, so a
-# prompt without one (PROMPT_CONTEXT_TRAILING off) keeps its exact bytes.
-_SECTION_RE = re.compile(r">>>(\s*end of background)|\[(\s*this turn's background)|\[(\s*system instructions for this turn)",
-                         re.I)
+def _clean_untrusted(text: str) -> str:
+    """Untrusted text in a prompt that HAS a turn section: delimiter lookalikes quoted (history.scrub_untrusted),
+    then neutralized as always. A prompt without one (PROMPT_CONTEXT_TRAILING off) keeps its exact bytes."""
+    from aerys_v2.history import scrub_untrusted
+
+    return _neutralize(scrub_untrusted(text))
 
 
-def _defang(text: str) -> str:
-    return _SECTION_RE.sub(lambda m: (f"> > >{m.group(1)}" if m.group(1) is not None
-                                      else f"[ {(m.group(2) or m.group(3)).lstrip()}"), text)
-
-
-def _turn_section(blocks: list, clean) -> str:
-    """The turn's background (and instructions) as one non-speaker section, its untrusted body cleaned."""
-    from aerys_v2.history import (BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_BLOCK_KEY, TURN_INSTRUCTIONS_OPEN,
-                                  background_text, instructions_text)
+def _turn_section(blocks: list) -> str:
+    """The turn's background (and instructions) as one non-speaker section. Their bodies were scrubbed when
+    the blocks were made (history.background_text); here the background's body is also neutralized, like
+    every untrusted line of a flattened prompt. Header and close lines (with their marker) stay as made."""
+    from aerys_v2.history import TURN_BLOCK_KEY
 
     parts = []
     for block in blocks:
-        text = str(block.get("text", ""))
-        if block.get(TURN_BLOCK_KEY) == "background":
-            if text.startswith(BACKGROUND_OPEN + "\n") and text.endswith("\n" + BACKGROUND_CLOSE):
-                text = text[len(BACKGROUND_OPEN) + 1:-(len(BACKGROUND_CLOSE) + 1)]
-            parts.append(background_text(clean(text)))
+        lines = str(block.get("text", "")).split("\n")
+        if block.get(TURN_BLOCK_KEY) == "background" and len(lines) >= 2:
+            parts.append("\n".join([lines[0], _neutralize("\n".join(lines[1:-1])), lines[-1]]))
         else:
-            if text.startswith(TURN_INSTRUCTIONS_OPEN + "\n"):
-                text = text[len(TURN_INSTRUCTIONS_OPEN) + 1:]
-            parts.append(instructions_text(_defang(text)))   # system words (the overlay): only defanged
+            parts.append("\n".join(lines))   # system words (the overlay), scrubbed when made
     return "\n".join(parts)
 
 
@@ -224,7 +217,7 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     current = next((m for m in reversed(messages) if isinstance(m, HumanMessage) and isinstance(m.content, list)
                     and any(is_turn_block(b) for b in m.content)), None)
     sectioned = current is not None
-    clean = (lambda text: _defang(_neutralize(text))) if sectioned else _neutralize
+    clean = _clean_untrusted if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
             system_parts.append(str(m.content))
@@ -233,7 +226,7 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
             content = m.content
             if sectioned and m is current:
                 turn_at = len(lines)
-                turn = _turn_section([b for b in content if is_turn_block(b)], clean)
+                turn = _turn_section([b for b in content if is_turn_block(b)])
                 content = [b for b in content if not is_turn_block(b)]
             if isinstance(content, list):
                 pictures = [b for b in content if isinstance(b, dict) and b.get("type") == "image"]
@@ -354,8 +347,10 @@ def _without_marks(blocks: list[dict]) -> list[dict]:
     return [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
 
 
-#: Set the first time the API refuses a request carrying our head mark: from then on this process sends
-#: only the history mark, so an over-the-limit count costs one refused call, not one per turn.
+#: Set when the HEAD mark is shown to be the one refused: a request with both of our marks was refused and the
+#: same request without the head mark went through. From then on this process sends only the history mark, so an
+#: over-the-limit count costs one refused call, not one per turn. A refusal the head mark did not cause (the
+#: history mark refused too) never sets it.
 _HEAD_MARK_REFUSED = threading.Event()
 
 
@@ -377,8 +372,10 @@ def _mark_ladder(blocks: list[dict]) -> list[list[dict]]:
     return steps
 
 
-def _refused(step: list[dict]) -> None:
-    if _without_head_mark(step) is not step:
+def _accepted(step: list[dict], refused: list[list[dict]]) -> None:
+    """STEP went through after the REFUSED steps: if it is the head-less step and the step with both marks
+    was refused, the head mark was the cause."""
+    if refused and refused[-1] is not step and _without_head_mark(refused[-1]) == step:
         _HEAD_MARK_REFUSED.set()
 
 
@@ -820,6 +817,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
         out = None
         said = False
         ladder = _mark_ladder(blocks)
+        refused: list[list[dict]] = []
         for step, attempt in enumerate(ladder):
             last = step == len(ladder) - 1
             try:
@@ -837,11 +835,12 @@ class ClaudeOAuthChatModel(BaseChatModel):
                     close = getattr(turn, "close", None)
                     if close is not None:
                         close()
+                _accepted(attempt, refused)
                 break
             except CacheMarkRefused:
                 if said or last:
                     raise
-                _refused(attempt)
+                refused.append(attempt)
                 log.warning("oauth: the API refused our cache breakpoint; asking again without it")
         _text_done, tool_calls, meta = out if out is not None else ("", [], {})
         tool_calls, _dropped = _valid_tool_calls(tool_calls)
@@ -863,12 +862,16 @@ class ClaudeOAuthChatModel(BaseChatModel):
         adds breakpoints of its own could push a request past the API's four), ask once
         more without ours: the same text, just uncached (Gemini review, 2026-09-28)."""
         ladder = _mark_ladder(blocks)
+        refused: list[list[dict]] = []
         for attempt in ladder[:-1]:
             try:
-                return self._query(attempt)
+                out = self._query(attempt)
             except CacheMarkRefused:
-                _refused(attempt)
+                refused.append(attempt)
                 log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+                continue
+            _accepted(attempt, refused)
+            return out
         return self._query(ladder[-1])
 
     def _query(self, prompt):

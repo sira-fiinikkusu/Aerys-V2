@@ -678,6 +678,8 @@ def local_model_for(settings: Settings, *, base_url: str | None = None) -> BaseC
 
 # 2026-10-26, gap #118: the cloud charter cannot fit the small local context.
 LIFEBOAT_MAX_CHARS = 12000
+#: How much of a trailing turn's background and instructions the lifeboat carries (in its system header).
+LIFEBOAT_TURN_MAX_CHARS = 2000
 LIFEBOAT_SYSTEM = (
     "You are Aerys, Chris's home AI. The cloud is unreachable, so you are running "
     "on a small local backup model with only the house controls. Answer warmly "
@@ -701,18 +703,46 @@ REFUSED_LIFEBOAT_SYSTEM = (
 )
 
 
+def _trim_section(text: str, limit: int) -> str:
+    """A turn section cut to LIMIT chars, keeping its header line and (for the background) its close line."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    head, close = lines[0], (lines[-1] if len(lines) > 1 and lines[-1].startswith(">>> end of background") else "")
+    body = "\n".join(lines[1:-1] if close else lines[1:])
+    room = max(0, limit - len(head) - len(close) - 4)
+    return f"{head}\n{body[:room]}\u2026" + (f"\n{close}" if close else "")
+
+
 def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, system=None):
     """Fit the local context without splitting human-led exchanges (gap #118)."""
-    from aerys_v2.history import without_turn_keys
+    from aerys_v2.history import lift_turn_blocks
     from aerys_v2.images import without_images
 
-    prompt = without_turn_keys(without_images(messages))
+    # PROMPT_CONTEXT_TRAILING: the turn's background and instructions leave his message (the cut below keeps
+    # the start of each message, and an 18K background ahead of his words cut them off: "turn off the oven
+    # now" was lost). A trimmed copy rides the system header; his own words are never cut for it.
+    prompt, said, his_at = lift_turn_blocks(without_images(messages), ("instructions",))
+    prompt, known, at = lift_turn_blocks(prompt, ("background",))
+    his_at = his_at if his_at is not None else at
+    his = prompt[his_at] if his_at is not None else None
+    parts = [p for p in (said, known) if p]
+    turn = "\n".join(_trim_section(p, LIFEBOAT_TURN_MAX_CHARS // len(parts)) for p in parts)
 
     def size(message):
         content = message.content
         return len(content) if isinstance(content, str) else len(str(content))
 
-    if sum(map(size, prompt)) <= max_chars:
+    if turn and sum(map(size, prompt)) + len(turn) + 2 <= max_chars:
+        at = max((i for i, m in enumerate(prompt) if isinstance(m, SystemMessage)), default=None)
+        if at is None:
+            prompt.insert(0, SystemMessage(content=turn))
+        else:
+            content = prompt[at].content
+            prompt[at] = prompt[at].model_copy(update={"content": (
+                f"{content}\n\n{turn}" if isinstance(content, str) else [*content, {"type": "text", "text": turn}])})
+        turn = ""
+    if not turn and sum(map(size, prompt)) <= max_chars:
         if hardening is not None:
             for i in range(len(prompt) - 1, -1, -1):
                 if isinstance(prompt[i], SystemMessage):
@@ -725,7 +755,8 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, s
                 prompt.insert(0, SystemMessage(content=hardening))
         return prompt
 
-    remaining = max(0, max_chars - len(LIFEBOAT_SYSTEM))
+    header = (system or LIFEBOAT_SYSTEM) + (hardening or "") + (f"\n\n{turn}" if turn else "")
+    remaining = max(0, max_chars - (len(header) if turn else len(LIFEBOAT_SYSTEM)))
     history = [m for m in prompt if not isinstance(m, SystemMessage)]
     starts = [i for i, m in enumerate(history) if isinstance(m, HumanMessage)]
     kept = []
@@ -739,6 +770,9 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, s
                 # cut to an even share, so a turn mid-tool-loop still sees its own tool results and
                 # never repeats an action it already took.
                 share = max(1, remaining // len(exchange))
+                if his is not None and any(m is his for m in exchange) and len(exchange) > 1:
+                    # his words whole (unless they alone overflow); the others share what is left
+                    share = max(1, (remaining - min(size(his), remaining)) // (len(exchange) - 1))
 
                 def cut(message):
                     content = message.content
@@ -748,14 +782,15 @@ def lifeboat_prompt(messages, *, hardening=None, max_chars=LIFEBOAT_MAX_CHARS, s
                             for b in content
                             if isinstance(b, str) or b.get("type") == "text"
                         )
-                    return message.model_copy(update={"content": content[:share]}) if size(message) > share else message
+                    limit = remaining if (his is not None and message is his) else share
+                    return message.model_copy(update={"content": content[:limit]}) if size(message) > limit else message
 
                 kept = [cut(m) for m in exchange]
             break
         kept = exchange + kept
         remaining -= cost
         end = start
-    return [SystemMessage(content=(system or LIFEBOAT_SYSTEM) + (hardening or "")), *kept]
+    return [SystemMessage(content=header if turn else (system or LIFEBOAT_SYSTEM) + (hardening or "")), *kept]
 
 
 class ModelRefusal(RuntimeError):

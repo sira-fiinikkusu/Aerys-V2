@@ -1,7 +1,7 @@
 """Prompt-layout cases shared by the golden test (test_context_section.py) and its generator.
 
-The golden file (tests/fixtures/prompt_layout_golden.json) was written from 8348da6, the
-live code before the trailing context became its own section. With PROMPT_CONTEXT_TRAILING
+The golden file (tests/fixtures/prompt_layout_golden.json) was written from a fresh copy of 8348da6, the
+live code before the trailing context became its own section (this file copied in, run there). With PROMPT_CONTEXT_TRAILING
 off, every case here must still produce exactly those bytes.
 
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m layout_cases > tests/fixtures/prompt_layout_golden.json
@@ -67,37 +67,69 @@ class Recorder:
         return next(self.replies)
 
 
+SENTINEL_BLOCKS = {
+    # Every per-turn block non-empty, each with its own sentinel, so a reordering or a move fails the golden.
+    # The real fences are bypassed on purpose: this pins WHERE each block lands, not who gets it.
+    "presence_block": "\n\n[House presence]\nPRESENCE_SENTINEL",
+    "voice_room_block": "\n\n[Recently in this room]\nVOICE_ROOM_SENTINEL",
+    "room_block": "\n\n[Recent activity in this channel]\nROOM_SENTINEL",
+    "portable_block": "\n\n[Recently between you on your portable bodies]\nPORTABLE_SENTINEL",
+    "_home_progress": "\n\n[Your running jobs]\nJOBS_SENTINEL",
+    "_shared_surface_note": "\n\nThis message arrived via a HOUSEHOLD surface. SHARED_SENTINEL",
+}
+INTRO = "\n\n[Your introduction is on] INTRO_SENTINEL"
+
+
 def graph_outputs(context_trailing: bool = False) -> dict:
-    """The model's prompt from both graphs' default (trailing off) branches, with fixed context."""
+    """The model's prompts from both graphs with fixed context, every block present."""
     from unittest import mock
+
+    from langchain_core.tools import tool
 
     from aerys_v2.factory import build_action_graph, build_graph
 
+    @tool
+    def read_status() -> str:
+        """Read a fake status."""
+        return "ready"
+
     out = {}
     identities = {
-        "voice_banter": {"privacy_context": "private", "voice": True, "user_id": "u1", "display_name": "Owner"},
+        "voice_banter": {"privacy_context": "private", "voice": True, "user_id": "u1", "display_name": "Owner",
+                         "device_id": "d1"},
         "voice_ambient": {"privacy_context": "private", "voice": True, "ambient": True, "user_id": "u1",
-                          "display_name": "Owner"},
+                          "display_name": "Owner", "device_id": "d1"},
         "typed": {"privacy_context": "private", "user_id": "u1", "display_name": "Owner"},
+        "public": {"privacy_context": "public", "user_id": "u1", "display_name": "Owner", "channel_id": "c1"},
     }
-    with mock.patch("aerys_v2.factory._where_when_line", lambda *_: "\nCLOCK_SENTINEL"):
+    patches = {name: (lambda text: (lambda *a, **k: text))(text) for name, text in SENTINEL_BLOCKS.items()}
+    with mock.patch("aerys_v2.factory._where_when_line", lambda *_: "\nCLOCK_SENTINEL"), \
+            mock.patch.multiple("aerys_v2.factory", **patches), \
+            mock.patch("aerys_v2.intro.intro_block", lambda *a, **k: INTRO):
         for kind in ("action", "chat"):
             for name, identity in identities.items():
                 for ack in ((None, "One second") if kind == "action" else (None,)):
-                    model = Recorder()
-                    kwargs = dict(context_fn=lambda *_: "KNOWLEDGE_SENTINEL",
-                                  family_notes_fn=lambda *_: "\n[family]\nFAMILY_SENTINEL",
-                                  context_trailing=context_trailing)
-                    graph = (build_action_graph(model, "SOUL_SENTINEL", [], overlay="OVERLAY_SENTINEL", **kwargs)
-                             if kind == "action" else build_graph(model, "SOUL_SENTINEL", **kwargs))
-                    configurable = {"thread_id": f"golden-{kind}-{name}", "identity": identity}
-                    if ack:
-                        configurable["spoken_ack"] = ack
-                    prior = [HumanMessage(content="earlier", id="e1"), AIMessage(content="earlier reply", id="e2")]
-                    graph.invoke({"messages": [*prior, HumanMessage(content="hello there", id="h1")]},
-                                 {"configurable": configurable})
-                    key = f"{kind}:{name}" + (":ack" if ack else "")
-                    out[key] = [{"type": m.type, "content": m.content} for m in model.prompts[0]]
+                    for shape in (("plain", "tool", "image") if kind == "action" and not ack else ("plain",)):
+                        replies = ([AIMessage(content="", tool_calls=[{"id": "t1", "name": "read_status", "args": {}}]),
+                                    AIMessage(content="done")] if shape == "tool" else None)
+                        model = Recorder(replies)
+                        kwargs = dict(context_fn=lambda *_: "KNOWLEDGE_SENTINEL",
+                                      family_notes_fn=lambda *_: "\n[family]\nFAMILY_SENTINEL",
+                                      context_trailing=context_trailing)
+                        if kind == "action":
+                            graph = build_action_graph(model, "SOUL_SENTINEL", [read_status] if shape == "tool" else [],
+                                                       overlay="OVERLAY_SENTINEL", **kwargs)
+                        else:
+                            graph = build_graph(model, "SOUL_SENTINEL", **kwargs)
+                        configurable = {"thread_id": f"golden-{kind}-{name}-{shape}", "identity": identity}
+                        if ack:
+                            configurable["spoken_ack"] = ack
+                        prior = [HumanMessage(content="earlier", id="e1"), AIMessage(content="earlier reply", id="e2")]
+                        current = (HumanMessage(content=[{"type": "text", "text": "look at this"}, PNG], id="h1")
+                                   if shape == "image" else HumanMessage(content="hello there", id="h1"))
+                        graph.invoke({"messages": [*prior, current]}, {"configurable": configurable})
+                        key = f"{kind}:{name}" + (":ack" if ack else "") + ("" if shape == "plain" else f":{shape}")
+                        out[key] = [[{"type": m.type, "content": m.content} for m in prompt] for prompt in model.prompts]
     return out
 
 
