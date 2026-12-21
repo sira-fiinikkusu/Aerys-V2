@@ -234,9 +234,12 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
                 no_verdict_why = "the recognizer timed out"
                 _LOGGER.warning("speaker: voice first: the recognizer timed out (%.1fs); no verdict", self._timeout)
             except Exception as exc:  # noqa: BLE001 -- voice first fails closed
-                no_verdict_why = "the recognizer failed"
-                _LOGGER.warning("speaker: voice first: the recognizer failed (%s: %s); no verdict",
-                                type(exc).__name__, exc)
+                # Review 12/20: a 400 is the recognizer's answer for a clip too short to score (a cough, "mm"):
+                # common with no wake word, and never his sentence, so it is a quiet drop, not a warning.
+                too_short = isinstance(exc, aiohttp.ClientResponseError) and exc.status == 400
+                no_verdict_why = "the clip was too short to score" if too_short else "the recognizer failed"
+                (_LOGGER.info if too_short else _LOGGER.warning)(
+                    "speaker: voice first: the recognizer failed (%s: %s); no verdict", type(exc).__name__, exc)
         finally:
             # A recognition never outlives its turn (Codex 12/05): cancelled with it, and its end awaited.
             if not recognition.done():
@@ -271,7 +274,8 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         # in Home Assistant's debug history for nothing: dropped here too. 12/20 (latency): a recognizer that failed or
         # timed out drops what may be HIS sentence, so that drop is a warning, never a quiet line (length only).
         if not verdict:
-            log = _LOGGER.warning if no_verdict_why != "none" else _LOGGER.info
+            log = (_LOGGER.warning if no_verdict_why not in ("none", "the clip was too short to score")
+                   else _LOGGER.info)
             log("speaker: voice first: no verdict (%s); a %d-char sentence was dropped", no_verdict_why, len(text))
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
@@ -300,6 +304,8 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
         # inside the same time budget. An answer it did give (400: the clip is too short) is final, and so is a timeout.
         try:
             return await self._recognize_once(audio, metadata)
+        except aiohttp.ClientConnectorError:
+            raise                      # review 12/20: refused / DNS / TLS is a recognizer that is down, not a stale one
         except STALE_CONNECTION as exc:
             _LOGGER.info("speaker: the recognizer's connection had closed (%s); sent once more", type(exc).__name__)
         return await self._recognize_once(audio, metadata)

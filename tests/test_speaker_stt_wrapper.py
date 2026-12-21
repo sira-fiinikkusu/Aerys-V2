@@ -847,6 +847,9 @@ async def _hangs():
     ((_Resp(400), OWNER_SCORED), 1, False),                               # its answer (too short) is final
     ((_hangs, OWNER_SCORED), 1, False),                                   # a timeout is not resent
     ((OWNER_SCORED,), 1, True),
+    # review 12/20: a refused connection is a recognizer that is down, not a stale pooled one: not sent again
+    ((aiohttp.ClientConnectorError(types.SimpleNamespace(host="rec", port=8099, ssl=False),
+                                   ConnectionRefusedError(111, "Connection refused")), OWNER_SCORED), 1, False),
 ])
 def test_the_recognizer_is_asked_once_more_only_when_its_connection_had_closed(monkeypatch, outcomes, calls, kept):
     stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
@@ -865,3 +868,22 @@ def test_the_wake_word_wrapper_also_resends_on_a_closed_connection(monkeypatch):
     ent = _entity(stt, hass)
     asyncio.run(ent.async_process_audio_stream(meta, _stream([b"x" * 3200])))
     assert session.calls == 2 and [n for n, _ in hass.bus.fired] == ["aerys_speaker_detected"]
+
+
+def test_a_clip_too_short_to_score_is_a_quiet_drop_but_a_failure_warns(monkeypatch, caplog):
+    """Review 12/20: with no wake word every cough gets the recognizer's 400; that is never his sentence, so it is
+    logged at INFO, while a real failure (his sentence may be lost) stays a WARNING. Lengths only either way."""
+    import logging
+
+    for outcome, level in ((_Resp(400), logging.INFO), (_Resp(500), logging.WARNING)):
+        stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+        monkeypatch.setattr(stt, "async_get_clientsession", lambda hass, s=_Session(outcome): s)
+        ent = _vf_entity(stt, _hass(_quiet(SpeechResult, State, "turn the office lights off")))
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+        assert result.text == ""
+        drops = [r for r in caplog.records if "sentence was dropped" in r.getMessage()]
+        assert len(drops) == 1 and drops[0].levelno == level
+        assert max(r.levelno for r in caplog.records) == level
+        assert all("office lights" not in r.getMessage() for r in caplog.records)
