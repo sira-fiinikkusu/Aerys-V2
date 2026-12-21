@@ -110,6 +110,24 @@ def _agent_models(settings, tools: list, *, backend: str, timeout_s: float = 60.
                            lifeboat=lifeboat, lifeboat_tools=house)
 
 
+def _hold_for_verdict(site: str) -> None:
+    """In a voice run started before the router answered (speculation.py), wait here for the verdict: go on at
+    chat, stop the run (SpeculationAbandoned) at anything else. Any other run passes straight through. SITE names
+    the caller (the tool-calling pass, the lifeboat), so each lock can be tested on its own."""
+    from langgraph.config import get_config
+
+    from aerys_v2 import speculation
+
+    gate = None
+    try:
+        gate = speculation.gate_of(get_config())
+    except Exception:   # noqa: BLE001 - outside a runnable context: the worker's own gate, if any
+        pass
+    gate = gate or speculation.current()
+    if gate is not None:
+        gate.hold()
+
+
 def _honesty_middleware():
     """Bounce once inside the model node, without spending another graph step."""
     from langchain.agents.middleware import AgentMiddleware, ModelResponse
@@ -166,6 +184,9 @@ def _act_middleware(build_prompt, models):
         model, tool_choice = surface.choose(prompt, specialist=specialist, fast=fast)
         system, rest = (prompt[0], prompt[1:]) if isinstance(prompt[0], SystemMessage) else (None, prompt)
         def on_lifeboat(e: BaseException, header=None):
+            # A voice run started before the router answered (speculation.py) makes its one early call only: the
+            # local lifeboat's answer waits for chat, and an abandoned run never asks it.
+            _hold_for_verdict("lifeboat")
             lifeboat_fired(e)
             return handler(request.override(
                 model=surface.lifeboat, tools=list(surface.lifeboat_tools), tool_choice=None,
@@ -214,6 +235,9 @@ def _act_middleware(build_prompt, models):
             last = response.result[-1] if response.result else None
             calls = getattr(last, "tool_calls", None)
             if calls:
+                # A voice run started before the router answered (speculation.py): nothing about a tool call
+                # leaves this pass, not even the panel line below, until the router says chat.
+                _hold_for_verdict("tool_pass")
                 # her panel status line names what she is about to do (tool names only)
                 from aerys_v2.panel_corner import report_activity
 
@@ -257,6 +281,7 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # with an error string would be a lie, so it has nothing to say.
         default = FakeListChatModel(responses=[])
     from aerys_v2.outside_guard import outside_middleware, prepare_origin
+    from aerys_v2.speculation import middleware as speculation_middleware
     original_prompt = build_prompt
 
     def build_prompt(history, config):
@@ -271,13 +296,18 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # jobs (home_jobs.py, s3-02). The honesty retry must rebuild the prompt.
         # outer_middleware: mounted OUTSIDE the outside-action guard, so what it refuses never raises
         # an approval card first (owner_only.py).
-        middleware=[*kw.get("outer_middleware", ()),
+        # speculation.middleware: before the outside guard and everything inside it, so a voice run started before
+        # the router answered reaches no tool path (approval card, home job, the tool) until the router says chat.
+        # Only the owner fence sits outside it (its refusal is a pure receipt; it stays first, owner_only.py).
+        middleware=[*kw.get("outer_middleware", ()), speculation_middleware(),
                     outside_middleware(kw.get("outside_gate")), _honesty_middleware(), _act_middleware(build_prompt, models),
                     *kw.get("extra_middleware", ())],
         checkpointer=kw.get("checkpointer"),
     )
     compiled.presence_fn = presence_fn
     compiled.action_loop = "agent"
+    #: voice_router_parallel: this loop holds tools and words for a speculation gate (speculation.py)
+    compiled.speculation_gate = True
 
     def reply_only(messages: list, config: dict):
         """D79 (Codex 11/20 #1): words only, for a one-loop correction after something was already done.

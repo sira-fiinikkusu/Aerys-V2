@@ -364,6 +364,7 @@ def main() -> None:
                     face_push=face_push,
                     drop_unaddressed=settings.voice_drop_unaddressed,
                     drop_conversation_window_s=settings.voice_drop_conversation_window_s,
+                    voice_router_parallel=__import__("aerys_v2.speculation", fromlist=["enabled_for"]).enabled_for(settings),
                     text_one_loop=text_one_loop_flag(settings),
                 ),
                 settings.api_token.get_secret_value(),

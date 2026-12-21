@@ -827,6 +827,12 @@ class Settings(BaseSettings):
     # gate stands down — only COLD captures (the actual false-wake case) get
     # judged. Seconds.
     voice_drop_conversation_window_s: float = 180.0
+    # Voice latency (12/20): a voice banter turn starts its reply BESIDE the router (about 1 s, up to 3 s) instead
+    # of after it. Until the router says chat, the early run may only think: its tools and its words wait, and on
+    # action / cancel / drop its model call is cancelled and it leaves nothing behind (speculation.py).
+    # Only on the streaming voice door and only with voice on the oauth pool (speculation.enabled_for): there an
+    # early call is cancelled for real. VOICE_ROUTER_PARALLEL=false: the reply starts after the router, as before.
+    voice_router_parallel: bool = True
     # #330 (Chris 12/18): a satellite listening WITHOUT a wake word (its "Listen without wake word" switch on; HA's
     # aerys_conversation sends ambient=true). ambient.py decides at the door, before the turn exists. A cold sentence
     # is answered at or above answer_at (answer_named_at when her name is in it); within follow_up_s of her last reply
