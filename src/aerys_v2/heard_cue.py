@@ -36,13 +36,12 @@ def heard_cue_for(settings, post: Callable | None = None) -> Callable[[str | Non
     def call(device_id: str, domain: str, service: str) -> None:
         started = time.monotonic()
         try:
-            send = post
-            if send is None:
-                import httpx
+            import httpx
 
-                send = httpx.post
+            send = post if post is not None else httpx.post
+            # The same bound on every phase (connect, write, read, pool), not only the read.
             r = send(f"{base}/api/services/{domain}/{service}",
-                     headers={"Authorization": f"Bearer {token}"}, json={}, timeout=TIMEOUT_S)
+                     headers={"Authorization": f"Bearer {token}"}, json={}, timeout=httpx.Timeout(TIMEOUT_S))
             r.raise_for_status()
             log.info("voice: heard cue on %s sent (%s.%s, %d ms)", device_id, domain, service,
                      (time.monotonic() - started) * 1000)

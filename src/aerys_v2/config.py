@@ -1064,8 +1064,9 @@ def speaker_person_map(settings: "Settings") -> dict[str, str]:
 
 def heard_cue_map(settings: "Settings | None") -> dict[str, tuple[str, str]]:
     """voice_heard_cue_map ('device_id=esphome.service,...') -> {device_id: (domain, service)}. Malformed entries
-    (no '=', no 'domain.service' shape) are skipped with a warning, never fatal: a bad line must not take the voice
-    door down. None or empty -> {}."""
+    (no '=', no 'domain.service' shape, or a domain other than esphome: the cue is a satellite's own api action,
+    never any other HA service) are skipped with a warning, never fatal: a bad line must not take the voice door
+    down. A device listed twice keeps its last entry, with a warning. None or empty -> {}."""
     out: dict[str, tuple[str, str]] = {}
     raw = str(getattr(settings, "voice_heard_cue_map", "") or "") if settings is not None else ""
     for item in raw.split(","):
@@ -1075,10 +1076,14 @@ def heard_cue_map(settings: "Settings | None") -> dict[str, tuple[str, str]]:
         device, sep, target = item.partition("=")
         device, target = device.strip(), target.strip()
         domain, dot, service = target.partition(".")
-        if (not sep or not device or not dot or not re.fullmatch(r"[a-z0-9_]+", domain)
-                or not re.fullmatch(r"[a-z0-9_]+", service)):
+        if not sep or not device or not dot or not re.fullmatch(r"[a-z0-9_]+", service):
             log.warning("voice_heard_cue_map: skipping malformed entry %r", item)
             continue
+        if domain != "esphome":
+            log.warning("voice_heard_cue_map: skipping %r: only esphome.* satellite actions are allowed", item)
+            continue
+        if device in out:
+            log.warning("voice_heard_cue_map: device %s is listed twice; the last entry wins", device)
         out[device] = (domain, service)
     return out
 
