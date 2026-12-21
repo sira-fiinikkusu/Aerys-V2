@@ -41,6 +41,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 #: (the brain's name catcher is looser on purpose, for his own voice: "Aris"/"Arris" would catch a guest named Harris).
 #: 12/20 office test: the local whisper writes her "Aeris" (3 of 3 of his sentences), so that spelling counts too.
 GUEST_NAME = re.compile(r"(?<![A-Za-z])ae(?:rys|ris)(?![A-Za-z])", re.IGNORECASE)
+#: A connection the recognizer had closed (a pooled one left idle): worth one immediate resend (12/20).
+STALE_CONNECTION = (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError, ConnectionError)
 
 class AerysSpeakerSttEntity(SpeechToTextEntity):
     _attr_should_poll = False
@@ -185,28 +187,22 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
 
     async def _voice_first_turn(self, metadata: SpeechMetadata, stream: AsyncIterable[bytes], source, run: dict) -> SpeechResult:
         """#330 (12/18, the peer's order, Chris "i like your planned direction"): with no wake word, the room's every
-        sentence reaches this wrapper. Score the whole clip FIRST; a listed voice is passed on to be transcribed.
+        sentence reaches this wrapper. A listed voice is passed on whole.
         12/20 (Chris, option B): anyone else (another voice, or no verdict) is transcribed too, but the text is kept
         only if it says her real name; otherwise it is dropped right here, before Home Assistant sees it, and only its
         length is logged. The brain's gate then judges a named guest sentence like any other. No audio, or a failed
-        transcription of another voice, means no transcript (Home Assistant reports no text recognized)."""
+        transcription of another voice, means no transcript (Home Assistant reports no text recognized).
+        12/20 (latency): since option B every clip is transcribed whatever its verdict, so the voice match and the
+        transcription run AT THE SAME TIME on the one buffered clip, and the decision waits for both. The turn costs
+        the slower of the two, not their sum. What is kept, dropped or logged is decided exactly as before."""
         buffer = bytearray()
         async for chunk in stream:
             buffer.extend(chunk)
-        verdict = None
-        if buffer:
-            try:
-                verdict = await asyncio.wait_for(self._recognize(bytes(buffer), metadata), timeout=self._timeout)
-            except asyncio.TimeoutError:
-                _LOGGER.warning("speaker: voice first: the recognizer timed out (%.1fs); not transcribed", self._timeout)
-            except Exception:  # noqa: BLE001 -- voice first fails closed
-                _LOGGER.warning("speaker: voice first: the recognizer failed; not transcribed", exc_info=True)
-        if verdict:
-            run["verdict"] = verdict
-            self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
-        listed = bool(verdict) and str(verdict.get("user_id") or "").strip().lower() in self._voice_first
+        clip_s = len(buffer) / (2.0 * max(int(getattr(metadata, "sample_rate", 0) or 16000), 1))   # PCM16 mono
+        timing = {"recognize": 0.0, "stt": 0.0}
         if not buffer:
             run["text"], run["done_at"] = "", time.monotonic()
+            self._log_voice_first_timing(clip_s, timing)
             return SpeechResult("", SpeechResultState.SUCCESS)
 
         async def replay() -> AsyncIterable[bytes]:
@@ -214,40 +210,101 @@ class AerysSpeakerSttEntity(SpeechToTextEntity):
             for i in range(0, len(buffer), step):
                 yield bytes(buffer[i:i + step])
 
+        started = time.monotonic()
+
+        async def recognize() -> dict | None:
+            try:
+                return await asyncio.wait_for(self._recognize(bytes(buffer), metadata), timeout=self._timeout)
+            finally:
+                timing["recognize"] = time.monotonic() - started
+
+        recognition = asyncio.get_running_loop().create_task(recognize())
+        verdict, no_verdict_why = None, "none"
+        result, transcribe_error = None, None
+        try:
+            try:
+                result = await source.async_process_audio_stream(metadata, replay())
+            except Exception as exc:  # noqa: BLE001 -- judged below, once the voice is known
+                transcribe_error = exc
+            finally:
+                timing["stt"] = time.monotonic() - started
+            try:
+                verdict = await recognition
+            except asyncio.TimeoutError:
+                no_verdict_why = "the recognizer timed out"
+                _LOGGER.warning("speaker: voice first: the recognizer timed out (%.1fs); no verdict", self._timeout)
+            except Exception as exc:  # noqa: BLE001 -- voice first fails closed
+                no_verdict_why = "the recognizer failed"
+                _LOGGER.warning("speaker: voice first: the recognizer failed (%s: %s); no verdict",
+                                type(exc).__name__, exc)
+        finally:
+            # A recognition never outlives its turn (Codex 12/05): cancelled with it, and its end awaited.
+            if not recognition.done():
+                recognition.cancel()
+            try:
+                await recognition
+            except BaseException:  # noqa: BLE001 - cancelled, or failed: either way it has ended
+                pass
+            self._log_voice_first_timing(clip_s, timing)
+
+        if verdict:
+            run["verdict"] = verdict
+            self.hass.bus.async_fire(EVENT_SPEAKER, {**verdict, "entity_id": self.entity_id})
+        listed = bool(verdict) and str(verdict.get("user_id") or "").strip().lower() in self._voice_first
         if listed:
-            _LOGGER.info("speaker: voice first: a listed voice (%.2f); transcribing", verdict["confidence"])
-            result = await source.async_process_audio_stream(metadata, replay())
+            _LOGGER.info("speaker: voice first: a listed voice (%.2f); transcribed", verdict["confidence"])
+            if transcribe_error is not None:
+                raise transcribe_error                        # his own sentence: the failure shows, as before
             run["text"] = getattr(result, "text", None)
             run["done_at"] = time.monotonic()
             return result
         # Chris 12/20 10:26 (option B, "we discard it anyways"): anyone else's sentence is transcribed HERE and kept
         # only if it calls her by her real name. Otherwise the text is dropped inside this wrapper, before Home
         # Assistant (or its pipeline debug history) ever sees it, and nothing logs it: only its length.
-        try:
-            result = await source.async_process_audio_stream(metadata, replay())
-        except Exception:  # noqa: BLE001 -- a guest's turn fails closed
+        if transcribe_error is not None:  # a guest's turn fails closed
             _LOGGER.warning("speaker: voice first: transcribing another voice failed; dropped")
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
         text = getattr(result, "text", None) or ""
-        # Review 12/20: with no verdict the brain can't place the voice and skips it anyway, so a named sentence with no
-        # verdict would only leave its text in Home Assistant's debug history for nothing: dropped here too.
-        if not verdict or not GUEST_NAME.search(text):
-            _LOGGER.info("speaker: voice first: %s, no name; transcribed and dropped (%d chars)",
-                         "another voice" if verdict else "no verdict", len(text))
+        # Review 12/20: with no verdict the brain can't place the voice and skips it anyway (http_api: an ambient clip
+        # with no speaker is skipped, her name or not), so a named sentence with no verdict would only leave its text
+        # in Home Assistant's debug history for nothing: dropped here too. 12/20 (latency): a recognizer that failed or
+        # timed out drops what may be HIS sentence, so that drop is a warning, never a quiet line (length only).
+        if not verdict:
+            log = _LOGGER.warning if no_verdict_why != "none" else _LOGGER.info
+            log("speaker: voice first: no verdict (%s); a %d-char sentence was dropped", no_verdict_why, len(text))
             run["text"], run["done_at"] = "", time.monotonic()
             return SpeechResult("", SpeechResultState.SUCCESS)
-        _LOGGER.info("speaker: voice first: %s said her name; passed on for the gate to judge",
-                     "another voice" if verdict else "no verdict")
+        if not GUEST_NAME.search(text):
+            _LOGGER.info("speaker: voice first: another voice, no name; transcribed and dropped (%d chars)", len(text))
+            run["text"], run["done_at"] = "", time.monotonic()
+            return SpeechResult("", SpeechResultState.SUCCESS)
+        _LOGGER.info("speaker: voice first: another voice said her name; passed on for the gate to judge")
         run["guest_named"] = True
         run["text"], run["done_at"] = text, time.monotonic()
         return result
+
+    @staticmethod
+    def _log_voice_first_timing(clip_s: float, timing: dict) -> None:
+        """One line per voice-first turn (12/20 latency work): lengths and timings only, never words."""
+        _LOGGER.info("speaker: voice first: clip=%.1fs recognize=%dms stt=%dms",
+                     clip_s, round(timing["recognize"] * 1000), round(timing["stt"] * 1000))
 
     async def _recognize(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         # PCM16 mono is what the satellites send; anything else is passed through untagged.
         if metadata.codec != AudioCodecs.PCM or metadata.channel != AudioChannels.CHANNEL_MONO:
             _LOGGER.warning("speaker: %s/%s audio is not scored; turn untagged", metadata.codec, metadata.channel)
             return None
+        # 12/20: 8 of the evening's 22 failed matches were a pooled connection the recognizer had already closed
+        # (ServerDisconnectedError, BrokenPipeError). Scoring a clip changes nothing, so it is sent once more, at once,
+        # inside the same time budget. An answer it did give (400: the clip is too short) is final, and so is a timeout.
+        try:
+            return await self._recognize_once(audio, metadata)
+        except STALE_CONNECTION as exc:
+            _LOGGER.info("speaker: the recognizer's connection had closed (%s); sent once more", type(exc).__name__)
+        return await self._recognize_once(audio, metadata)
+
+    async def _recognize_once(self, audio: bytes, metadata: SpeechMetadata) -> dict | None:
         session = async_get_clientsession(self.hass)
         body = {"audio": {"audio_data": base64.b64encode(audio).decode(), "sample_rate": int(metadata.sample_rate)}}
         async with session.post(f"{self._url}/recognize", json=body,

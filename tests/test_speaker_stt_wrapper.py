@@ -643,3 +643,225 @@ def test_voice_first_takes_a_list_of_voices(monkeypatch):
         ent._recognize = _says(who)
         r = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 100])))
         assert (r.text != "") is passes          # 12/20: others are transcribed too, but no name = no text
+
+
+# ---- 12/20 latency: on the voice-first wrapper the voice match and the transcription run side by side -------------
+import logging  # noqa: E402
+
+import aiohttp  # noqa: E402
+
+TIMING = r"voice first: clip=\d+\.\ds recognize=\d+ms stt=\d+ms"
+
+
+def _timing_lines(caplog):
+    import re
+    return [r for r in caplog.records if re.search(TIMING, r.getMessage())]
+
+
+def test_voice_first_scores_and_transcribes_at_the_same_time(monkeypatch):
+    """Each side waits until the other has started: done one after the other, the match times out and the listed
+    voice's sentence is lost; done together, both finish and his words pass."""
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+
+    async def go():
+        scoring, transcribing = asyncio.Event(), asyncio.Event()
+
+        async def recognize(audio, metadata):
+            scoring.set()
+            await transcribing.wait()
+            return {"user_id": "owner", "confidence": 0.9, "all_scores": {}}
+
+        class Source:
+            async def async_process_audio_stream(self, metadata, stream):
+                async for _ in stream:
+                    pass
+                transcribing.set()
+                await scoring.wait()
+                return SpeechResult("turn the office lights off", State.SUCCESS)
+
+        ent = _vf_entity(stt, _hass(Source()))
+        ent._recognize = recognize
+        return await asyncio.wait_for(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"a" * 3200])), 5)
+
+    assert asyncio.run(go()).text == "turn the office lights off"
+
+
+def _quiet(result_cls, state, text):
+    class Source:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            return result_cls(text, state.SUCCESS)
+    return Source()
+
+
+@pytest.mark.parametrize("case", ["listed", "other_no_name", "other_named", "timeout", "error", "stt_fails", "empty"])
+def test_voice_first_logs_one_timing_line_per_turn_and_never_the_words(monkeypatch, caplog, case):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    secret = "Aerys the surprise party is on friday" if case == "other_named" else "the surprise party is on friday"
+
+    async def slow(audio, metadata):
+        await asyncio.sleep(5)
+
+    async def boom(audio, metadata):
+        raise RuntimeError("recognizer down")
+
+    class Broken:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            raise RuntimeError("whisper down")
+    source = Broken() if case == "stt_fails" else _quiet(SpeechResult, State, secret)
+    ent = _vf_entity(stt, _hass(source))
+    ent._recognize = {"listed": _says("owner"), "timeout": slow, "error": boom}.get(case, _says("someone_else"))
+    chunks = [] if case == "empty" else [b"x" * 16000, b"y" * 16000]        # 1.0 s of 16 kHz PCM16
+    caplog.set_level(logging.DEBUG)
+    asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream(chunks)))
+    lines = _timing_lines(caplog)
+    assert len(lines) == 1 and lines[0].levelno == logging.INFO
+    assert ("clip=0.0s" if case == "empty" else "clip=1.0s") in lines[0].getMessage()
+    assert "surprise" not in caplog.text and "friday" not in caplog.text
+
+
+@pytest.mark.parametrize("recognize", ["timeout", "error"])
+def test_a_failed_match_drops_the_sentence_loudly_with_its_length_only(monkeypatch, caplog, recognize):
+    """The recognizer failing may lose HIS sentence (the brain skips an unscored ambient clip, name or not), so the
+    drop is a warning in Home Assistant's log, never a quiet line. Still dropped: the guest rules are unchanged."""
+    async def slow(audio, metadata):
+        await asyncio.sleep(5)
+
+    async def boom(audio, metadata):
+        raise RuntimeError("recognizer down")
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    said = "Aerys, what's on my calendar tomorrow"
+    ent = _vf_entity(stt, _hass(_quiet(SpeechResult, State, said)))
+    ent._recognize = {"timeout": slow, "error": boom}[recognize]
+    caplog.set_level(logging.DEBUG)
+    result, run = _run_record(ent, _meta(Codec, Channels), [b"x" * 3200])
+    assert result.text == "" and result.result == State.SUCCESS and run["text"] == "" and not run.get("guest_named")
+    drops = [r for r in caplog.records if "dropped" in r.getMessage()]
+    assert len(drops) == 1 and drops[0].levelno == logging.WARNING
+    assert f"a {len(said)}-char sentence was dropped" in drops[0].getMessage()
+    assert "calendar" not in caplog.text
+
+
+def test_voice_first_a_listed_voice_whose_transcription_fails_still_fails(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+
+    class Broken:
+        async def async_process_audio_stream(self, metadata, stream):
+            async for _ in stream:
+                pass
+            raise RuntimeError("whisper down")
+    ent = _vf_entity(stt, _hass(Broken()))
+    ent._recognize = _says("owner")
+    with pytest.raises(RuntimeError, match="whisper down"):
+        asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+
+
+def test_voice_first_a_cancelled_turn_leaves_no_match_running(monkeypatch):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    ended = []
+
+    async def go():
+        started = asyncio.Event()
+
+        async def recognize(audio, metadata):
+            try:
+                started.set()
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                ended.append("cancelled")
+                raise
+
+        class Hangs:
+            async def async_process_audio_stream(self, metadata, stream):
+                async for _ in stream:
+                    pass
+                await asyncio.sleep(30)
+
+        ent = _vf_entity(stt, _hass(Hangs()))
+        ent._timeout = 60
+        ent._recognize = recognize
+        turn = asyncio.ensure_future(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+        await started.wait()
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        others = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        return others
+
+    assert asyncio.run(go()) == [] and ended == ["cancelled"]
+
+
+# ---- 12/20: a connection the recognizer had closed is sent once more; its answers and timeouts are final ----------
+class _Resp:
+    def __init__(self, status, data=None):
+        self.status, self._data = status, data or {}
+
+    def raise_for_status(self):
+        if self.status >= 400:
+            raise aiohttp.ClientResponseError(
+                types.SimpleNamespace(real_url="http://rec:8099/recognize"), (), status=self.status,
+                message="Bad Request")
+
+    async def json(self):
+        return self._data
+
+
+class _Post:
+    def __init__(self, outcome):
+        self._outcome = outcome
+
+    async def __aenter__(self):
+        if isinstance(self._outcome, BaseException):
+            raise self._outcome
+        if callable(self._outcome):
+            return await self._outcome()
+        return self._outcome
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _Session:
+    def __init__(self, *outcomes):
+        self._outcomes, self.calls = list(outcomes), 0
+
+    def post(self, url, json=None, timeout=None):
+        self.calls += 1
+        return _Post(self._outcomes.pop(0))
+
+
+OWNER_SCORED = _Resp(200, {"user_id": "owner", "confidence": 0.9, "all_scores": {"owner": 0.9}})
+
+
+async def _hangs():
+    await asyncio.sleep(5)
+
+
+@pytest.mark.parametrize("outcomes, calls, kept", [
+    ((aiohttp.ServerDisconnectedError(), OWNER_SCORED), 2, True),       # a closed pooled connection: sent once more
+    ((BrokenPipeError(32, "Broken pipe"), OWNER_SCORED), 2, True),
+    ((aiohttp.ServerDisconnectedError(), aiohttp.ServerDisconnectedError()), 2, False),   # once more, not forever
+    ((_Resp(400), OWNER_SCORED), 1, False),                               # its answer (too short) is final
+    ((_hangs, OWNER_SCORED), 1, False),                                   # a timeout is not resent
+    ((OWNER_SCORED,), 1, True),
+])
+def test_the_recognizer_is_asked_once_more_only_when_its_connection_had_closed(monkeypatch, outcomes, calls, kept):
+    stt, (Codec, Channels, State, SpeechResult) = _load(monkeypatch)
+    session = _Session(*outcomes)
+    monkeypatch.setattr(stt, "async_get_clientsession", lambda hass: session)
+    ent = _vf_entity(stt, _hass(_quiet(SpeechResult, State, "turn the office lights off")))
+    result = asyncio.run(ent.async_process_audio_stream(_meta(Codec, Channels), _stream([b"x" * 3200])))
+    assert session.calls == calls
+    assert (result.text == "turn the office lights off") is kept and (result.text == "") is (not kept)
+
+
+def test_the_wake_word_wrapper_also_resends_on_a_closed_connection(monkeypatch):
+    stt, c, hass, meta = _both(monkeypatch, lambda R, S: _source(R, S))
+    session = _Session(aiohttp.ServerDisconnectedError(), OWNER_SCORED)
+    monkeypatch.setattr(stt, "async_get_clientsession", lambda h: session)
+    ent = _entity(stt, hass)
+    asyncio.run(ent.async_process_audio_stream(meta, _stream([b"x" * 3200])))
+    assert session.calls == 2 and [n for n, _ in hass.bus.fired] == ["aerys_speaker_detected"]
