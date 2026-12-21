@@ -80,8 +80,9 @@ SENTINEL_BLOCKS = {
 INTRO = "\n\n[Your introduction is on] INTRO_SENTINEL"
 
 
-def graph_outputs(context_trailing: bool = False) -> dict:
-    """The model's prompts from both graphs with fixed context, every block present."""
+def graph_outputs(context_trailing: bool = False, configure=None) -> dict:
+    """The model's prompts from both graphs with fixed context, every block present. configure: an optional
+    function of the invoke config (e.g. the speculative voice run's, service._speculative_config)."""
     from unittest import mock
 
     from langchain_core.tools import tool
@@ -127,7 +128,8 @@ def graph_outputs(context_trailing: bool = False) -> dict:
                         prior = [HumanMessage(content="earlier", id="e1"), AIMessage(content="earlier reply", id="e2")]
                         current = (HumanMessage(content=[{"type": "text", "text": "look at this"}, PNG], id="h1")
                                    if shape == "image" else HumanMessage(content="hello there", id="h1"))
-                        graph.invoke({"messages": [*prior, current]}, {"configurable": configurable})
+                        config = {"configurable": configurable}
+                        graph.invoke({"messages": [*prior, current]}, configure(config) if configure else config)
                         key = f"{kind}:{name}" + (":ack" if ack else "") + ("" if shape == "plain" else f":{shape}")
                         out[key] = [[{"type": m.type, "content": m.content} for m in prompt] for prompt in model.prompts]
     return out

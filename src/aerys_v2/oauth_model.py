@@ -98,9 +98,14 @@ _LABEL_RE = re.compile(r"^(\s*)(User|Aerys|Human|Assistant|System|\[System instr
 _MARKER_RE = re.compile(r"<\s*called tool\b", re.I)
 
 
+# A tool result (or anything quoted) could also close a tool result's delimited block early.
+_TOOL_CLOSE_RE = re.compile(r">>>(\s*end of tool result)", re.I)
+
+
 def _neutralize(text: str) -> str:
     text = _LABEL_RE.sub(lambda m: f"{m.group(1)}> {m.group(2)}{m.group(3)}", text)
     text = _MARKER_RE.sub("< called-tool", text)
+    text = _TOOL_CLOSE_RE.sub(r"> > >\1", text)
     return text.replace("\n\nHuman:", "\n\n> Human:").replace("\n\nAssistant:", "\n\n> Assistant:")
 
 

@@ -81,9 +81,11 @@ _MARKABLE = ("text", "image", "tool_use", "tool_result", "document")
 
 
 def _mark_before_background(payload: dict) -> dict:
-    """PROMPT_CONTEXT_TRAILING: the history breakpoint goes on the block right before the turn's background
-    (it rides ahead of his previous exchange, history.prompt_with_context), not on the last assistant
-    message, which now sits after the background. Without a background: unchanged."""
+    """PROMPT_CONTEXT_TRAILING: one more breakpoint, on the block right before the turn's background (it rides
+    ahead of his previous exchange, history.prompt_with_context), so the history is read across turns.
+    mark_cached_prefix's last-assistant mark stays: inside a tool loop it is what lets the next pass read
+    this one. System + before-background + last assistant: three of the API's four. Without a background:
+    unchanged."""
     from aerys_v2.history import BACKGROUND_OPEN
 
     messages = payload.get("messages") or []
@@ -92,10 +94,6 @@ def _mark_before_background(payload: dict) -> dict:
                   and str(b.get("text", "")).startswith(BACKGROUND_OPEN)), None)
     if found is None:
         return payload
-    for m in messages:   # mark_cached_prefix's last-assistant mark: the background is before it now
-        if isinstance(m.get("content"), list):
-            m["content"] = [{k: v for k, v in b.items() if k != "cache_control"} if isinstance(b, dict) else b
-                            for b in m["content"]]
     mi, bi = found
     for j in range(mi, -1, -1):
         content = messages[j].get("content")

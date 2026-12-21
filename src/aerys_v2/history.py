@@ -70,14 +70,68 @@ _LOOKALIKE = re.compile(
     re.I)
 
 
+#: outside_guard's markers (<outside_text>, </outside_text>) in a disguise (fullwidth, invisible characters):
+#: never live in what we emit, and quoted when found. The real ASCII markers the guard itself wrote are left as is.
+_OUTSIDE_LOOKALIKE = re.compile(r"<\s*/?\s*outside_text\s*>?", re.I)
+
+
+def _shadow(text: str) -> tuple[str, list[int]]:
+    """TEXT normalised for MATCHING only (NFKC per character, invisible characters dropped), with, for each
+    character of the shadow, the index of the original character it came from."""
+    chars: list[str] = []
+    index: list[int] = []
+    for i, ch in enumerate(text):
+        for c in unicodedata.normalize("NFKC", ch).translate(_INVISIBLE):
+            chars.append(c)
+            index.append(i)
+    return "".join(chars), index
+
+
 def scrub_untrusted(text: str) -> str:
-    """Untrusted text, safe to place inside or around the turn's sections: NFKC-normalised, invisible
-    characters removed, and anything shaped like one of our delimiters quoted so it reads as content."""
-    text = unicodedata.normalize("NFKC", text).translate(_INVISIBLE)
-    return _LOOKALIKE.sub(lambda m: "\u2039quoted: " + m.group(0).translate(_QUOTED) + "\u203a", text)
+    """Untrusted text, safe to place inside or around the turn's sections. Lookalikes of our delimiters (and
+    disguised outside-text markers) are FOUND on a normalised shadow (NFKC, invisible characters dropped), but
+    the ORIGINAL text is emitted, with only the matched spans quoted: his "\u00b2" and "\u2122" and a joined
+    family emoji come through as written, and nothing normalisation could revive (a fullwidth outside-text
+    marker) is ever emitted live."""
+    shadow, index = _shadow(text)
+    spans = [(index[m.start()], index[m.end() - 1] + 1) for m in _LOOKALIKE.finditer(shadow) if m.end() > m.start()]
+    for m in _OUTSIDE_LOOKALIKE.finditer(shadow):
+        a, b = index[m.start()], index[m.end() - 1] + 1
+        if text[a:b] != m.group(0):           # only a disguised marker; the guard's own ASCII ones stay
+            spans.append((a, b))
+    if not spans:
+        return text
+    merged: list[list[int]] = []
+    for a, b in sorted(spans):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out, at = [], 0
+    for a, b in merged:
+        out.append(text[at:a])
+        out.append("\u2039quoted: " + text[a:b].translate(_INVISIBLE).translate(_QUOTED) + "\u203a")
+        at = b
+    out.append(text[at:])
+    return "".join(out)
 
 
-_QUOTED = str.maketrans({"[": "(", "]": ")", "<": "\u2039", ">": "\u203a"})
+_QUOTED = str.maketrans({"[": "(", "]": ")", "<": "\u2039", ">": "\u203a",
+                         "\uff3b": "(", "\uff3d": ")", "\uff1c": "\u2039", "\uff1e": "\u203a"})
+
+
+def is_his(message: BaseMessage) -> bool:
+    """The speaker test for HIS messages among human ones: not a note on Kael's line, not the honesty gate's
+    correction (both ride the thread as human messages)."""
+    from aerys_v2.kael_line import NOTE_PREFIX
+    from aerys_v2.turns import ACTION_NO_TOOL_CORRECTION
+
+    if not isinstance(message, HumanMessage):
+        return False
+    content = message.content
+    text = content if isinstance(content, str) else "".join(
+        str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return not text.startswith(NOTE_PREFIX) and text != ACTION_NO_TOOL_CORRECTION
 
 
 _MARKER_SALT = secrets.token_bytes(16)   # per process, never written anywhere
@@ -157,17 +211,17 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
     renderer lifts them out into their own section; the API path sends the background as a block of that
     earlier turn and the instructions as a system block.
 
-    anchor: which human message is HIS (default: the last). The honesty bounce appends a system
+    anchor: the speaker test for HIS messages (default is_his); his message is the last that passes, his
+    previous exchange starts at the one before it. The honesty bounce appends a system
     correction as a human message after her first answer; the background must sit before his words,
     not between them and the correction.
 
     marker: the delimiters' secret marker (new_marker(his message) unless given, for tests).
     """
-    from langchain_core.messages import AIMessage
-
     prompt = list(messages)
     humans = [i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)]
-    chosen = [i for i in humans if anchor is None or anchor(prompt[i])] or humans
+    his = anchor or is_his
+    chosen = [i for i in humans if his(prompt[i])] or humans
     for i in chosen[-1:]:
         current = prompt[i]
         if isinstance(current, HumanMessage):
@@ -175,8 +229,9 @@ def prompt_with_context(static: str, messages: list[BaseMessage], dynamic: str,
             background = {"type": "text", "text": background_text(dynamic, marker), TURN_BLOCK_KEY: "background"}
             ours = ([{"type": "text", "text": instructions_text(instructions, marker),
                       TURN_BLOCK_KEY: "instructions"}] if instructions.strip() else [])
-            previous = next((j for j in range(i - 1, -1, -1) if isinstance(prompt[j], HumanMessage)
-                             and isinstance(prompt[j + 1], AIMessage)), None)
+            # his last earlier message (the same speaker test: a Kael note she answered is not it)
+            previous = next((j for j in range(i - 1, -1, -1) if isinstance(prompt[j], HumanMessage) and his(prompt[j])),
+                            None)
             # Background, then this turn's instructions, both ahead of his previous exchange (12/20 A/B: the
             # styling block between a Kael note and his words made her drop the update; right after the
             # background she relayed it 5/6 and kept her tags 6/6).
