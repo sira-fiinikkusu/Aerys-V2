@@ -34,7 +34,9 @@ def test_the_spoken_follow_up_loses_it_too_and_plain_text_is_returned_as_it_was(
 
 def test_her_voice_instructions_no_longer_offer_it_and_say_why():
     assert "[softly]," not in VOICE_BANTER_OVERLAY and "[warmly], [playfully], [thoughtfully]" in VOICE_BANTER_OVERLAY.replace('" "', "")
-    assert "Never [softly] or [quietly]: the engine says those as a whisper." in VOICE_BANTER_OVERLAY
+    # 12/14 trim: the banter overlay no longer names [softly] or [quietly] at all. Nothing offers them, and
+    # no_whisper strips them from every voice reply (the tests above), so the "say why" sentence went.
+    assert "[softly]" not in VOICE_BANTER_OVERLAY and "[quietly]" not in VOICE_BANTER_OVERLAY
 
 
 def test_the_chat_graph_s_voice_style_matches():
@@ -42,4 +44,6 @@ def test_the_chat_graph_s_voice_style_matches():
     import aerys_v2.factory as factory
     src = inspect.getsource(factory)
     assert "[softly], [playfully]" not in src           # neither voice passage lists it any more
-    assert src.count("Never [softly] or [quietly]") >= 1 and src.count("as a whisper") >= 2
+    # the chat graph's voice styling (the degraded boot's only one) still says why; the action graph's banter
+    # overlay leans on no_whisper instead (12/14 trim)
+    assert src.count("Never [softly] or [quietly]") >= 1 and src.count("as a whisper") >= 1

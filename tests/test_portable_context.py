@@ -216,3 +216,50 @@ def test_the_heading_carries_the_CONVERSATION_and_fences_only_the_DOING():
     # and the narrow fence that survives: the DOING stays where it happened
     assert any(w in low for w in ("ran", "wrote", "did", "performed"))
     assert "this machine" in low or "this body" in low
+
+
+# ── 12/20: an age limit (Chris 22:47: "In general im not using her sticks at home") ────────────────────────────
+
+def test_the_query_reads_only_recent_stick_turns_unless_the_limit_is_off():
+    sql = " ".join(PORTABLE_TURNS_SQL.split())
+    assert ("AND (%(max_age_days)s::int <= 0 OR created_at > now() - make_interval(days => %(max_age_days)s::int))"
+            in sql)
+    # the filter sits in the WHERE, before the newest-first order and the count cap
+    assert sql.index("max_age_days") < sql.index("ORDER BY created_at DESC") < sql.index("LIMIT %(limit)s")
+
+
+def test_the_default_age_is_two_weeks():
+    from aerys_v2.config import Settings
+
+    assert Settings.model_fields["portable_context_max_age_days"].default == 14
+
+
+def test_the_reader_passes_the_age_to_the_query(monkeypatch):
+    import sys
+    import types
+
+    from aerys_v2.factory import portable_context_fn_for
+
+    seen = {}
+
+    class _Conn:
+        read_only = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql, params):
+            seen["sql"], seen["params"] = sql, params
+            return types.SimpleNamespace(fetchall=lambda: [])
+
+    fake = types.SimpleNamespace(connect=lambda *a, **k: _Conn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+    for days in (14, 0, 3):
+        settings = types.SimpleNamespace(database_url="postgresql://x/aerys_v2", portable_context_limit=100,
+                                         portable_context_max_age_days=days, portable_test_bodies="ember")
+        fn = portable_context_fn_for(settings)
+        assert fn("p1") == ""
+        assert seen["params"]["max_age_days"] == days and seen["params"]["limit"] == 100

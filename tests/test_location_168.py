@@ -48,7 +48,9 @@ def test_city_one_call_filtered_and_home_hidden(monkeypatch):
         assert snapshot.whereabouts == ("not_home", "")
         text = factory.presence_block(PRIVATE, lambda: snapshot)
         assert "in Springfield, Illinois right now" in text
-        assert "never save" in text and "weather" in text and "local time" in text
+        # 12/14 (item 23): his city may be kept, as where he was on the day; never as where he is
+        assert "keep it as where he was on this date" in text and "never save" not in text
+        assert "weather" in text and "local time" in text
         assert "FORBIDDEN" not in text
         assert len(calls) == 1
         assert "state_attr('sensor.synthetic_geocoded', 'locality')" in calls[0]
@@ -85,7 +87,9 @@ def test_nearby_allowlist_rounding_and_home(state):
             if request.url.path.endswith("person.synthetic") else {"state": "FORBIDDEN_STATE", "attributes": ATTRS}))
     result = make_tool(handler).invoke({}, config={"configurable": {"identity": PRIVATE}})
     assert "Springfield" in result and "FORBIDDEN" not in result
-    assert "never store" in result.lower()
+    # 12/14 (item 23): no "never store" any more; never telling anyone else stays
+    assert "never store" not in result.lower() and "never tell anyone else" in result.lower()
+    assert "keep it as where he was" in result
     if state == "home":
         assert "home" in result and "39.781" not in result and "Example" not in result
     else:
@@ -110,8 +114,13 @@ def test_registration(token, sensor, guest, expected):
 
 
 def test_extraction_location_rule():
-    for phrase in ["current location", "whereabouts", "coordinates", "nearby tool", "end date", "Nov 1-6, 2026"]:
+    # 12/14 (item 23): a place he tells her in his own lines may be kept; her lookup answers never.
+    for phrase in ["A place Chris tells you in his own lines", "or where someone he mentions is",
+                   "quoted from his line", "Never keep an address or coordinates from Aerys's lines"]:
         assert phrase in EXTRACTION_SYSTEM_PROMPT
+    # the two rules that were in the prompt at a2e68ce are gone
+    for gone in ["Never save Chris's current location", "Without an end date, do not save the trip"]:
+        assert gone not in EXTRACTION_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("field", ["value_text", "context", "source_text"])
@@ -242,6 +251,7 @@ def test_location_marker_blocks_public_verdict(marked, monkeypatch):
 
 
 def test_remember_location_never_calls_writer():
+    """No owner configured, so this is not his turn: the old block stands (12/14, item 23)."""
     from aerys_v2.tools.remember import build_remember_tool
     tool = build_remember_tool(lambda _: pytest.fail('must not write'))
     result = tool.invoke({'fact': 'Chris is currently in Springfield'}, config={'configurable': {'identity': dict(PRIVATE, user_id='00000000-0000-0000-0000-000000000001')}})
@@ -491,6 +501,58 @@ def test_location_lock_expires_after_24_hours(monkeypatch):
     assert not guard.recent_location_turn(OWNER)
 
 
+def test_his_place_may_be_kept_and_the_24_hour_lock_still_holds(monkeypatch):
+    """12/14 (item 23) says the two things together: after his location turn his place MAY become a memory (her
+    memory, his call), AND his next at-home DM turn is still not relabelled public for 24 hours (who SEES where
+    he is: unchanged, Chris didn't ask for that)."""
+    from types import SimpleNamespace
+    from aerys_v2 import service
+    from aerys_v2.services import location_guard as guard
+    from aerys_v2.services.content_privacy import content_privacy_of
+    from aerys_v2.tools.remember import CURRENT_TURN_TEXT, build_remember_tool
+    owner = '00000000-0000-0000-0000-000000000001'
+    factory.set_owner_id(owner)
+    now = 100.0
+    monkeypatch.setattr(guard.time, 'monotonic', lambda: now)
+
+    class InlineThread:
+        def __init__(self, target, **kw): self.target = target
+        def start(self): self.target()
+    monkeypatch.setattr(service.threading, 'Thread', InlineThread)
+
+    def retag():
+        msg = service._human_turn('How was the drive?', 'private', 'test-id')
+
+        class Graph:
+            presence_fn = staticmethod(lambda: factory.PresenceSnapshot([], ('home', '')))
+            def get_state(self, config): return SimpleNamespace(values={'messages': [msg]})
+            def update_state(self, config, values, **kw):
+                nonlocal msg
+                msg = values['messages'][0]
+        token = guard.LOCATION_TURN.set(set())          # a NEW turn: nothing read in it
+        try:
+            service._reclassify_content_privacy(Graph(), {'configurable': {'identity': {'user_id': owner}}},
+                                                'test-id', 'How was the drive?', 'Long', lambda _: 'public')
+        finally:
+            guard.LOCATION_TURN.reset(token)
+        return content_privacy_of(msg)
+    written = []
+    tool = build_remember_tool(lambda record: written.append(record) or 'insert', owner_person_id=owner)
+    said = CURRENT_TURN_TEXT.set("I'm in Springfield this week")
+    try:
+        guard.mark_location_turn(values=['Springfield'], person_id=owner)       # his turn reads his city
+        fact = 'Was in Springfield on Dec 14, 2026'
+        assert tool.invoke({'fact': fact}, config={'configurable': {'identity': dict(PRIVATE, user_id=owner)}}) \
+            == f'Kept: {fact}'
+        assert written and written[0]['his_own'] is True
+        now += 60
+        assert retag() == 'private'               # a minute later, at home: still private (the lock)
+        now += 24 * 60 * 60
+        assert retag() == 'public'                # a day later: the lock has run out
+    finally:
+        CURRENT_TURN_TEXT.reset(said)
+        factory.set_owner_id(None)
+
 def test_nearby_marker_records_places_only():
     from aerys_v2.services import location_guard as guard
     tool = make_tool(lambda r: httpx.Response(200, json={
@@ -499,6 +561,9 @@ def test_nearby_marker_records_places_only():
     assert guard.LOCATION_TURN.get() == {'location', 'place:Springfield', 'place:Illinois',
         'place:Example Street', 'place:Example Quarter'}
     assert OWNER in guard.RECENT_LOCATION_TURNS
+    # 12/14 (item 23): what the read marked is HIS place: refused in anyone else's turn, his to keep in his own
+    assert guard.location_memory_blocked('Was in Springfield on Dec 14, 2026')
+    assert not guard.location_memory_blocked('Was in Springfield on Dec 14, 2026', his_own=True)
 
 
 def test_owner_known_when_presence_disabled():

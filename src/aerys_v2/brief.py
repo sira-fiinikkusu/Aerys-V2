@@ -38,7 +38,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
 from aerys_v2.followups import CHECK_IN_TOPICS
-from aerys_v2.reach import EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, muted_topics, told_quietly
+from aerys_v2.reach import EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, basis_of, muted_topics, told_quietly
 
 log = logging.getLogger(__name__)
 
@@ -146,8 +146,9 @@ _ABOUT_HER = re.compile(r"^aerys (?:promised|said (?:she(?:'d| would| will)|she'
 
 
 def _in_her_voice(text: str) -> str:
-    text = " ".join(str(text or "").split()).rstrip(".")
-    return _ABOUT_HER.sub("", text, count=1) or text
+    text = " ".join(str(text or "").split()).split(" -- ", 1)[0].rstrip(".")     # what it was, not how it came up
+    hers = _ABOUT_HER.sub("", text, count=1)
+    return re.sub(r"^Aerys\b", "I", hers) if hers == text else hers or text
 
 
 #: The desk took the line: an owed text is durable once queued, so these count as told.
@@ -198,8 +199,11 @@ def facts_text(facts: Facts) -> str:
     else:
         lines.append("Came in overnight: nothing (say nothing about it)")
     if facts.promises:
+        # 12/16: "I'll nudge you before it's time to head out", from one of these lines, with nothing set to do it.
         lines.append("Things you said you'd do for him (yours; mention one only if it's due today or clearly "
-                     "useful now, never list them all, and never as though he asked again):")
+                     "useful now, never list them all, and never as though he asked again). None of these happens by "
+                     "itself: if one is for later today, see whether it's already set (your wake_me and check_back "
+                     "lists), and if it isn't, set it with wake_me before you say you will. Or simply tell him now:")
         lines += [f"- {p}" for p in facts.promises]
     return "\n".join(lines)
 
@@ -228,6 +232,11 @@ def held_detail(held: list) -> str:
     return "Held for you overnight:\n" + "\n".join(items)
 
 
+#: A brief that couldn't be said this long after it was written is written again when it can be.
+REWRITE_AFTER, REWRITE_BUSY_AFTER = timedelta(minutes=10), timedelta(hours=1)
+REWRITTEN = "waited too long: written again when it can be said"
+
+
 class MorningBrief:
     """tick() -> what happened this pass (logged, never the words). Every leg is injected."""
 
@@ -253,6 +262,7 @@ class MorningBrief:
         # sets it): the hello carries the brief, so the brief doesn't race it to his room.
         self.defer: Callable[[datetime], bool] | None = None
         self.promises_told = promises_told    # D101: marks the closes the brief named
+        self.waiting: date | None = None      # today's brief is with the desk and hasn't been said yet
 
     def _up(self, reading: Reading, since: datetime) -> bool:
         if reading.woke_at is not None and reading.woke_at >= since:
@@ -269,19 +279,41 @@ class MorningBrief:
         with self.lock:
             return self._tick()
 
+    def _taken_back(self, key: str, now: datetime, start: datetime) -> bool:
+        """12/21 (her own note): written at 09:00, held through his meetings, said at 11:10 as written: "the huddle is
+        at ten". One still waiting for its moment is taken back, and she writes it again when it can be said: after
+        ten minutes when a meeting, a nap or his leaving the room holds it, an hour when the room is busy. One the speaker can't deliver is
+        left alone (writing it again wouldn't help). The desk's own take-over does it, so a brief being said, or said
+        and not yet recorded, is never pulled, and what the night held is free for whoever greets him next."""
+        rows = self.desk.store.rows_for(key)
+        if rows and rows[-1].status == "dropped" and rows[-1].reason == REWRITTEN:
+            return True                                # taken back already, and the answer to that was lost
+        waiting = [r for r in rows if r.status == "queued" and r.created_at and not r.attempts
+                   and now - r.created_at >= (REWRITE_AFTER if (r.reason or "").startswith(("meeting:", "nap:", "asleep:", "waits for him"))
+                                              else REWRITE_BUSY_AFTER)]
+        if not waiting or self.desk.take_over_brief(key, now, start, reason=REWRITTEN) != "taken":
+            return False
+        log.info("brief: waited too long to be said as written; she'll write it again")
+        return True
+
     def _tick(self) -> str:
         now = self.clock()
         local = now.astimezone(EASTERN)
         day = local.date()
         if not (self.start_hour <= local.hour < self.cutoff_hour):
             return "outside the window"
-        if self.done == day:
-            return "done"
         start, cutoff = _at(day, self.start_hour), _at(day, self.cutoff_hour)
         key = f"brief:{day.isoformat()}"
         store = self.desk.store
+        if self.waiting == day:
+            if self._taken_back(key, now, start):
+                self.waiting = self.done = None
+            elif not any(r.status == "queued" for r in store.rows_for(key)):
+                self.waiting = None                    # it was said (or let go): nothing more to look at
+        if self.done == day:
+            return "done"
         if store.recently_sent(key, start):           # given (or waiting on a busy room) before a restart
-            self.done = day
+            self.done = self.waiting = day
             return "done"
         # Carried by the welcome-home hello (welcome.py): done once that's said; while it waits
         # for its room the brief waits too; if it never goes, the brief is free to go on its own.
@@ -330,12 +362,16 @@ class MorningBrief:
             log.warning("brief: her words failed; the plain version goes", exc_info=True)
         if not text:
             text = plain_brief(facts)
-        report_house(self.desk, getattr(self.compose, "house", None), source=SOURCE, topic=TOPIC, key=key)
+        written = len(store.rows_for(key))             # what she changed while writing it again is reported too
+        report_house(self.desk, getattr(self.compose, "house", None), source=SOURCE, topic=TOPIC,
+                     key=f"{key}:{written + 1}" if written else key)
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=self.room,
-            brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff))
+            brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff,
+            basis=basis_of(facts_text, facts)))
         tell_closed_promises(self.desk, facts, self.promises_told, key=key)   # D101: never left to her words
         self.done = day        # whatever the desk said, once a day: never a model call a minute
+        self.waiting = day if outcome == "queued" else None
         log.info("brief %s: %s (%d held, %d quiet)", day, outcome, len(held), len(quiet))
         return outcome
 
@@ -474,7 +510,7 @@ class EveningHeadsUp:
                      key=key)
         outcome = self.desk.reach_out(ReachEvent(
             source=EVENING_SOURCE, topic=EVENING_TOPIC, headline=text, room=reading.room, brief=True,
-            dedupe_key=key, expires_at=cutoff))
+            dedupe_key=key, expires_at=cutoff, basis=basis_of(evening_facts_text, facts)))
         self.done = day
         log.info("evening %s: %s", day, outcome)
         return outcome

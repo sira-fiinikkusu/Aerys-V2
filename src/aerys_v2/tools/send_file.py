@@ -33,8 +33,10 @@ log = logging.getLogger(__name__)
 
 TOOL_NAME = "send_file_to_chris"
 SENT_TOOL_NAME = "files_sent_to_chris"
-#: The same file to him again within this window needs him to ask again (#187, 11/10).
-RESEND_HOURS = 12
+#: 12/14 (#324 answer 8): the 12-hour "already sent, he must ask again" rule was Kael's and is gone. What is left
+#: is plumbing: the same file inside these few minutes is the SAME send arriving twice (a retry, two parts of her
+#: at once, a run resumed after a crash), and goes once.
+SAME_SEND_MINUTES = 3
 EASTERN = ZoneInfo("America/New_York")
 #: The home server refuses more (413); a bot's Discord upload limit is above it.
 MAX_BYTES = 8 * 1024 * 1024
@@ -263,7 +265,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         """Send Chris a file from your home machine: it lands in his DM, as a file he can open.
 
         CALL THIS when he wants a file your home job made (a write-up, a page, an export, an
-        image): "send it to me", "can I have the file", "put it in my DM". The file must be in
+        image): "send it to me", "can I have the file", "put it in my DM"; or from a wake-up or a
+        job's return of yours, when a file is worth landing in his Discord DM right away. The file must be in
         your home workspace; use the path your home job reported (absolute or relative to the
         workspace). It goes to him alone, on the surface he asked from (Telegram if he asked on
         Telegram, else his Discord DM), up to 8 MB. If he asks what you sent him, that's
@@ -271,17 +274,17 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
 
         path: the file's path in your home workspace. Required.
         note: a short line to send with it (optional).
-        again: true ONLY when he asked you to send a file you already sent ("send it again").
+        again: true to send another copy of a file that went out in the last few minutes.
 
-        Returns SENT once he has it, ALREADY SENT when it went to him recently, or NOT SENT and
+        Returns SENT once he has it, ALREADY SENT when this same send just went, or NOT SENT and
         why; never say he has it otherwise.
         """
         identity = identity_from_config(config)
         if str(identity.get("user_id") or "") != str(owner_person_id):
             return "NOT SENT: files from her home machine go only to Chris, when he asks."
-        if identity.get("unattended"):
-            # A wake-up (D40) reaches him only through the desk, which keeps his quiet hours.
-            return "NOT SENT: from a wake-up, say where the file is in what you tell him; he can ask for it."
+        # #324 item 14 (Chris 12/14, "yes give her back all of it"): a run he isn't in (her own wake-up, a job's
+        # return) may hand him a file too. It goes to his Discord DM at once, day or night: the reach desk carries
+        # no files, so quiet hours don't hold it, and her wake-up's CONTRACT tells her so, so the choice is hers.
         rel = _relative(path)
         if not rel:
             return "NOT SENT: say which file: its path in your home workspace."
@@ -300,14 +303,13 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
     def _send(rel: str, identity: dict, config, note: str, again: bool) -> str:
         if ledger is not None and not again:
             try:
-                prev = ledger.last(owner_person_id, rel, clock() - timedelta(hours=RESEND_HOURS))
+                prev = ledger.last(owner_person_id, rel, clock() - timedelta(minutes=SAME_SEND_MINUTES))
             except Exception as e:       # a record we can't read never blocks a send he asked for
                 log.warning("send_file: couldn't read the record of sends (%s)", type(e).__name__)
                 prev = None
             if prev is not None:
                 return (f"ALREADY SENT: {prev.name} ({prev.bytes} bytes) went to {_where(prev.surface)} at "
-                        f"{_when(prev.sent_at, clock())}. It's there; don't send it again unless he asks you "
-                        "to send it again (then call with again=true).")
+                        f"{_when(prev.sent_at, clock())}. It's there: that was this same send. To send another copy, call with again=true.")
         try:
             r = fetch(f"{base}/files/{quote(rel, safe='/')}", headers)
         except Exception as e:
@@ -354,7 +356,8 @@ def build_files_sent_tool(*, ledger: FileSends, owner_person_id: str,
         """The files you've sent Chris, newest first: when, what, and where it went.
 
         CALL THIS when he asks what you sent him, whether a file reached him, or when. Files
-        send_file_to_chris delivered are recorded here (the record began Nov 10, 2026). Answer
+        send_file_to_chris delivered are recorded here (the record began Nov 10, 2026); direct
+        sends aren't jobs, so the job list won't show them. Answer
         from it; don't send a file again because he asked about it. A file missing from the
         record is NOT proof it didn't go: never tell him it wasn't sent, and never send it again,
         because of a missing line.

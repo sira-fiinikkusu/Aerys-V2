@@ -182,6 +182,9 @@ class Settings(BaseSettings):
     # current message (cache-friendly). Live on 2026-09-19 16:55 the trailing
     # layout made her answer the context instead of the owner ("you explained
     # Jev; she answered about the sunroom"), so it is OFF until evaluated.
+    # Since 12/20 the trailing context is its own labelled section between the
+    # history and his line (history.prompt_with_context, oauth_model._flatten_parts),
+    # never inside "User: ..."; still OFF until scripts/ab_context_layout.py says so.
     prompt_context_trailing: bool = False
     soul_file_path: Path = Path("config/soul.md")
     otlp_endpoint: str | None = None
@@ -279,11 +282,14 @@ class Settings(BaseSettings):
     # lmao". These are his own turns with her, not a whole room, so the count can be
     # generous; the door's own ceiling for the mirror direction is 100.
     portable_context_limit: int = 100
+    # 12/20 (Chris 22:47, after hearing the block was the same ~18K tokens on every private turn because he rarely
+    # uses a stick at home): only stick turns from the last N days are read back. 0 = no age limit (the old way).
+    portable_context_max_age_days: int = 14
     # PORTABLE_TEST_BODIES (test_bodies.py, 11/09): bodies whose door turns are tests,
     # never his words (Kael's gate body, the home body's test jobs). Comma list; their
     # turns stay in v2_turns but never reach her portable block, her memory, the plan
     # miner, the gap miner or "his last surface / did he reply".
-    portable_test_bodies: str = "ember,home"
+    portable_test_bodies: str = "ember,home,duplex-test"
 
     # The owner's persons.id (UUID string). HTTP callers can't prove who they
     # are beyond the Bearer token, so when this is set, voice + /ask identities
@@ -313,6 +319,11 @@ class Settings(BaseSettings):
     voice_speaker_persons: str = ""
     voice_unknown_speaker: Literal["guest", "owner"] = "guest"
     voice_speaker_min_confidence: float = Field(default=0.0, ge=0, le=1)
+    # #315 (owner 12/11 00:33, "C is fine and only loosen the office speaker"): on these voice devices (csv of
+    # HA device ids), a voice the door marked as unsure but clearly leaning him (SPEAKER_LEANS_OWNER) may message
+    # a contact he has already confirmed without his button. A first message to anyone still waits for it; every
+    # other device keeps D28 #5 (an unsure voice counts as outside text). Default: the office satellite only.
+    voice_lean_send_devices: str = "185bd720dd074d798a6094ad4f22e525"
     # 2026-09-22: an UNCERTAIN match must not demote the owner to a guest. Chris was
     # enrolled from a clean phone clip; satellite audio across a room scores far lower
     # (his live turns: 0.62 / 0.77 / 0.44 against a 0.40 cutoff), and on 9/22 08:15 a
@@ -338,6 +349,24 @@ class Settings(BaseSettings):
     # still in front of her on his next one. 0 turns = off.
     voice_room_context_turns: int = Field(default=8, ge=0, le=40)
     voice_room_context_minutes: int = Field(default=45, ge=1, le=1440)
+    # #343 (Chris 12/21, "can voice be treated like a room?"): the house is one room, each satellite in
+    # ha_satellite_map a place in it (house_room.py). On: every voice line is a place- and speaker-labelled room line;
+    # a line voice ID did not place as him never goes into his thread as his words; and before she answers on a
+    # satellite, who was heard near it in the last voice_house_shared_minutes decides private (only his verified
+    # voice) or shared (the guild fence). Off (the default): everything exactly as before.
+    voice_house_room: bool = False
+    voice_house_room_turns: int = Field(default=12, ge=1, le=40)
+    voice_house_room_minutes: int = Field(default=45, ge=1, le=1440)
+    voice_house_shared_minutes: int = Field(default=10, ge=1, le=240)
+    # #344 (Chris 12/21 12:19): the household shelf (services/household.py). A fact about the shared home or its pets
+    # (memories.scope = 'household', migration 043 on the aerys database, applied BEFORE this goes on) stays on its
+    # author and may also be read by the other verified household members, on a private turn or in a household-only
+    # room (every voice heard there lately a verified member). Never a guest, an unsure or carried voice, or a shared
+    # room. Off (the default): no reader or writer names the column and everything is exactly as before.
+    household_shelf: bool = False
+    # The household's other members' person_ids (CSV). The owner is always on the roster; this adds the rest. Their
+    # display names come from voice_speaker_persons. Empty = the owner alone (then the shelf only ever holds his rows).
+    household_person_ids: str = ""
 
     # 2026-09-24: contact sensors whose hardware is gone read PERMANENTLY OPEN. Home
     # Assistant holds the one authoritative list (group.adt_retired_contacts) and the
@@ -418,6 +447,10 @@ class Settings(BaseSettings):
     # the hallway planner's "calendar.dinner", one all-day event per day). Empty = the tool doesn't exist.
     # One entity, never a list: no other calendar can be written.
     ha_dinner_calendar: str = ""
+    # The hallway planner's photo album as a Home Assistant media folder (#292, owner 12/07 20:43: "sending them to
+    # Aerys to upload them is neat"): put_on_planner uploads a photo sent to her there, e.g.
+    # "media-source://media_source/local/hallway_photos" (the env name keeps "fridge" from before his 12/08 rename). Empty = the tool doesn't exist. One folder, never a list.
+    ha_fridge_album: str = ""
     # csv of calendar entities the calendar_events tool may read (gap #27,
     # owner-blessed 2026-08-07). Empty = the tool doesn't exist. An explicit
     # ALLOWLIST on purpose, never auto-discovery: the hub aggregates calendars
@@ -425,6 +458,11 @@ class Settings(BaseSettings):
     # and reading those into replies would leak schedules the owner never
     # asked her to know. e.g. "calendar.personal,calendar.home".
     ha_calendar_entities: str = ""
+    # csv of the calendars calendar_edit may ADD events to and change (fence audit item 4, owner 12/14:
+    # "give her add and change"; removing an event stays his). Only his own calendars, and only ones also
+    # in ha_calendar_entities (any other is left out). Home Assistant can't tell his own calendar from a
+    # shared one he can write to, so the list is named, like the read list. Empty = the tool doesn't exist.
+    ha_calendar_write_entities: str = ""
     # Optional generic `timer.*` helper entity for the timer tool's NO-DEVICE
     # fallback (text/DM/CLI turns carry no originating satellite, so there is no
     # native LED-wheel timer to start). None = no fallback: the tool honestly says
@@ -444,7 +482,8 @@ class Settings(BaseSettings):
     # ---- MUSIC (Music Assistant + Spotify, the 07-01 Play Music rebirth) -----
     # Natural track-change commentary; spoken volume defaults to the player setting.
     dj_breaks: bool = True
-    # D53 (11/14): Music Assistant's own MCP server (http://<MA host>:8095/mcp/v1) and its per-client
+    # D53 (11/14): Music Assistant's own MCP server and its per-client token. Since #334 (12/18) that is MA's
+    # BUILT-IN server, http://<MA host>:8095/mcp (not the community add-on at /mcp/v1). The token is the same
     # token, minted in MA and revocable there. Empty = no likes/library/playlists/queue reads; the
     # music tool's Home Assistant half works either way.
     ma_mcp_url: str = ""
@@ -527,7 +566,7 @@ class Settings(BaseSettings):
     # in v2_reach_prefs). reach_room_devices = 'office=<device_id>,...': the satellite to
     # speak through in each room the house can place him in (ids stay in the environment).
     # reach_follow_through_min: a spoken message he doesn't answer gets a text copy.
-    reach_daily_budget: int = 3
+    reach_daily_budget: int = 5      # his 12/14: "move to 5" (was 3, his 11/08 starting point)
     reach_room_devices: str = ""
     reach_follow_through_min: int = 5
     # The quiet surface (company mode): an HA notify service ("mobile_app_<device>"), shown on his
@@ -537,6 +576,11 @@ class Settings(BaseSettings):
     # buzzes, not out loud in the bedroom; true speaks it where he is, as by day. The
     # owner's call (board #176); off until he makes it.
     reach_safety_voice_at_night: bool = False
+    # #325 (the owner, 12/15 19:51, on her own ask): a SAFETY warning is said on every working speaker in
+    # reach_room_devices, not only in the room he is in; and one said on a speaker that is turned all the way
+    # down (its player in ha_music_players reads muted or volume 0) also buzzes his phone at once. On by his
+    # word; false puts it back to the one room. The night rule above is untouched: no voice in quiet hours.
+    reach_safety_house_wide: bool = True
     # HER MORNING BRIEF (brief.py; the owner, 2026-11-08: "her voice morning brief hits in the
     # office when she first detects me in there after waking"). Spoken once a day in brief_room
     # (it needs a speaker in reach_room_devices), between brief_start_hour and
@@ -552,6 +596,20 @@ class Settings(BaseSettings):
     # which feeds nothing until he has read the first week. her_sleep_judgements caps Jev questions a night.
     her_sleep: bool = True
     her_sleep_judgements: int = 600
+    # WorldWeave → ToneCraft, step 0 SHADOW (#302/#306/#291; his six calls 12/13 10:39). A timer runs
+    # `python -m aerys_v2.workers world-sit --sitting morning|midday|evening`: a snapshot of real signals and her own
+    # paragraph, saved to v2_world. Nothing reads that table on a turn. Off = the worker does nothing.
+    worldweave: bool = False
+    # 'label=entity_id,...': the house readings she is shown (an allowlist; kept in .env, never here: public repo).
+    worldweave_ha_entities: str = ""
+    # 'Source name=https://feed.url,...': RSS/Atom feeds; titles and short summaries only, fenced as outside text.
+    worldweave_news_feeds: str = ""
+    # #306, her free time with his vault (read-only) inside a sitting. On with WorldWeave (Chris 12/13 11:57: "i
+    # thought this was the point of #306?"); its own switch so he can turn just this off.
+    worldweave_vault: bool = True
+    # Step 1 (mood.py; Chris 12/21 19:25): her latest mood paragraph rides her chats, only when she is alone with him
+    # (his DMs, desk and lens; never voice, a room, or a turn she starts). Off until he turns it on.
+    worldweave_mood: bool = False
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8
@@ -585,7 +643,7 @@ class Settings(BaseSettings):
     wakeup_max_active: int = 10
     wakeup_min_interval_minutes: int = 5
     wakeup_default_days: int = 7
-    wakeup_max_days: int = 90
+    wakeup_max_days: int = 365
     wakeup_step_limit: int = 40
     wakeup_timeout_minutes: float = 10.0
     # HER WELCOME-HOME HELLO (welcome.py; board #178; the owner, 2026-11-09: "the 30+ minutes
@@ -639,6 +697,9 @@ class Settings(BaseSettings):
     # with her conversation, and she takes a turn of her own, all her tools in hand, to tell him and to
     # act on it. The old tool-free line stays as the fallback. Off unless set.
     home_job_her_turn: bool = False
+    # Board #335: she may put a home job on the local model on her home machine (home_jobs.HOME_LOCAL_AGENT). Needs a
+    # home server that knows where the engine is; without one it refuses the job and she says so. Off unless set.
+    home_job_local: bool = False
     home_webhook_token: SecretStr | None = None
     home_url: str = ""
     home_api_token: SecretStr | None = None
@@ -683,6 +744,10 @@ class Settings(BaseSettings):
     # remap. His desktop uses it to react when he talks to her on the office satellite and
     # to print her words. Needs panel_state_url; None = no mirror. A LAN address: env only.
     panel_mirror_url: str | None = None
+    # #270 (owner 12/08 17:11 "yes to all 6"): her key for her desktop hands, the named actions her ear on his desktop
+    # does (tools/desk_hands.py). The ear checks the same key from its own file, then his settings switch. None = the
+    # desktop tool isn't armed.
+    desk_hands_key: SecretStr | None = None
     # With the mirror, also tell it where her real voice is playing from (the short-lived
     # address Home Assistant hands the satellite), so the desktop can read her actual voice
     # level. Asked of Home Assistant on the pusher's thread, only when she speaks; needs
@@ -786,6 +851,43 @@ class Settings(BaseSettings):
     # gate stands down — only COLD captures (the actual false-wake case) get
     # judged. Seconds.
     voice_drop_conversation_window_s: float = 180.0
+    # Voice latency (12/20): a voice banter turn starts its reply BESIDE the router (about 1 s, up to 3 s) instead
+    # of after it. Until the router says chat, the early run may only think: its tools and its words wait, and on
+    # action / cancel / drop its model call is cancelled and it leaves nothing behind (speculation.py).
+    # Only on the streaming voice door and only with voice on the oauth pool (speculation.enabled_for): there an
+    # early call is cancelled for real. VOICE_ROUTER_PARALLEL=false: the reply starts after the router, as before.
+    voice_router_parallel: bool = True
+    # #330 (Chris 12/18): a satellite listening WITHOUT a wake word (its "Listen without wake word" switch on; HA's
+    # aerys_conversation sends ambient=true). ambient.py decides at the door, before the turn exists. A cold sentence
+    # is answered at or above answer_at (answer_named_at when her name is in it); within follow_up_s of her last reply
+    # on that speaker, the lenient D90 bar applies instead. Tuned from the decision log during the office trial.
+    # Chris 12/20 (the layered design): with voice ID, her name, loudness and her own choice to stay quiet behind it,
+    # Jev need not be ultra strict: 0.4 (was 0.6; the 12/20 office test caught 6/6 at 0.4 with 1/41 false).
+    voice_ambient_answer_at: float = Field(default=0.4, ge=0, le=1)
+    # A guest who got in by saying her real name keeps the strict cold bar (12/20 option B): it is not relaxed with his.
+    voice_ambient_guest_answer_at: float = Field(default=0.6, ge=0, le=1)
+    voice_ambient_answer_named_at: float = Field(default=0.35, ge=0, le=1)
+    voice_ambient_follow_up_s: float = Field(default=30.0, ge=0)   # Chris 12/18 20:23: "30s instead of 60s"
+    # Within follow_up_s of her answer, when she asked him nothing: his next sentence needs only this (Chris 12/18).
+    voice_ambient_follow_up_at: float = Field(default=0.3, ge=0, le=1)
+    # #330 item 4 (12/18): her local gate on Leviathan (aerys-gate). Set both to ask it BESIDE Jev in shadow: one log
+    # line per sentence with both scores and whether they agree. It never decides a turn yet.
+    voice_ambient_local_gate_url: str = ""
+    voice_ambient_local_gate_token: SecretStr | None = None
+    # The voice devices (HA device ids, csv) that can listen without a wake word. A turn from one of them that comes
+    # without the ambient mark at all (an older HA component, or a switch it couldn't read) counts as ambient, so a
+    # missing flag never means "answer everything". An explicit ambient=false (the switch is off) is honoured.
+    voice_ambient_devices: str = "185bd720dd074d798a6094ad4f22e525"
+    # #330 (Chris 12/19 19:13, another household voice approved; 19:17 "keep the config the same so i can tune it
+    # once"): enrolled voices (names from voice_speaker_persons) that may also use the no-wake-word office, under exactly
+    # his rules. Empty = only the owner. Their scored named voice passes; their unsure, carried or guessed clips do not.
+    voice_ambient_people: str = ""
+    # #330 heard cue (12/20): with no wake word the satellites stay quiet while they listen and think, so the 5-9 s
+    # before her answer looked the same as being ignored. csv of "device_id=domain.service" pairs (an ESPHome api
+    # action per satellite, e.g. "esphome.office_satellite_heard_cue"): the moment the door lets a no-wake-word
+    # sentence in, it calls that device's service so the ring shows she heard it. Fire-and-forget, never part of
+    # the turn. Empty = nothing is called. Needs ha_token.
+    voice_heard_cue_map: str = ""
     # The assist satellite entity that speaks follow-ups (e.g.
     # "assist_satellite.home_assistant_voice_..._assist_satellite").
     # None = no spoken follow-ups (history-only) — same arming pattern as every
@@ -858,6 +960,19 @@ class Settings(BaseSettings):
     # #255: his mailbox through Google's Gmail MCP server (gmailmcp.googleapis.com/mcp/v1self) instead of the REST API.
     # Off until the Gmail MCP API is on in his Google project and his OAuth client is marked as an AI agent.
     gmail_mcp: bool = False
+    # D84 (#293): the read-only vault search on Leviathan, used only by glasses conversation mode. Both unset = no
+    # vault in conversation mode (the tool is never built).
+    vault_query_url: str = ""
+    vault_query_token: SecretStr | None = None
+    # D84 (#293): glasses conversation mode (a read-only graph + /conversation/cue for the bridge). Off by default.
+    conversation_mode: bool = False
+    # D84 widened (owner 12/05 18:25/18:31): the surfaces where search_vault joins her MAIN graph, for him only
+    # (vault_reach.py), e.g. "discord_dm,telegram_dm,voice". Empty = off. Needs vault_query_url + token too.
+    vault_search_channels: str = ""
+    # #305 (owner 12/06 20:46-20:55): her video watching. aerys-eyes on the forge (Sea LXC 202) and its key. Both set =
+    # watch_video exists on the action path; unset = she can't watch videos and says so (images.VIDEO_NOTE).
+    eyes_url: str = ""
+    eyes_token: SecretStr | None = None
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
@@ -931,7 +1046,9 @@ class Settings(BaseSettings):
     # 003) when database_url is set — V1's aerys_model_usage 10/day opus cap,
     # minus its check-then-increment race. Cap hit -> silently costs nothing:
     # the turn downgrades to standard and the downgrade is logged.
-    deep_daily_cap: int = 10
+    # 12/14 (his #324 answer 22: "agreed remove it, this is back from n8n when we were using API"): 0 = no cap.
+    # Deep turns ride his plan. The count per day is still recorded; a positive number caps again.
+    deep_daily_cap: int = 0
 
 
 # =============================================================================
@@ -978,6 +1095,32 @@ def speaker_person_map(settings: "Settings") -> dict[str, str]:
             log.warning("voice_speaker_persons: skipping malformed entry %r", item)
             continue
         out[name] = person
+    return out
+
+
+def heard_cue_map(settings: "Settings | None") -> dict[str, tuple[str, str]]:
+    """voice_heard_cue_map ('device_id=esphome.service,...') -> {device_id: (domain, service)}. Malformed entries
+    (no '=', no 'domain.service' shape, or a domain other than esphome: the cue is a satellite's own api action,
+    never any other HA service) are skipped with a warning, never fatal: a bad line must not take the voice door
+    down. A device listed twice keeps its last entry, with a warning. None or empty -> {}."""
+    out: dict[str, tuple[str, str]] = {}
+    raw = str(getattr(settings, "voice_heard_cue_map", "") or "") if settings is not None else ""
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        device, sep, target = item.partition("=")
+        device, target = device.strip(), target.strip()
+        domain, dot, service = target.partition(".")
+        if not sep or not device or not dot or not re.fullmatch(r"[a-z0-9_]+", service):
+            log.warning("voice_heard_cue_map: skipping malformed entry %r", item)
+            continue
+        if domain != "esphome":
+            log.warning("voice_heard_cue_map: skipping %r: only esphome.* satellite actions are allowed", item)
+            continue
+        if device in out:
+            log.warning("voice_heard_cue_map: device %s is listed twice; the last entry wins", device)
+        out[device] = (domain, service)
     return out
 
 
@@ -1103,6 +1246,10 @@ def person_mapping(value: str) -> dict[str, str]:
     return result
 
 
+#: The name of her local-model home agent (home_jobs.py): no household project may take it.
+HOME_LOCAL = "home_local"
+
+
 def home_job_member_map(settings) -> dict[str, str]:
     """Explicit home-job grants; independent of house-control permissions."""
     from uuid import UUID
@@ -1115,7 +1262,7 @@ def home_job_member_map(settings) -> dict[str, str]:
         if not sep or not project.strip():
             raise ValueError("HOME_JOB_MEMBERS requires person UUID=project")
         person = str(UUID(person.strip()))
-        if person == str(getattr(settings, "owner_person_id", "")) or project.strip() == "home":
+        if person == str(getattr(settings, "owner_person_id", "")) or project.strip() in ("home", HOME_LOCAL, "hands-local"):
             raise ValueError("HOME_JOB_MEMBERS must use a separate member and project")
         members[person] = project.strip()
     return members

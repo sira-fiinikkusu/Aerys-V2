@@ -142,21 +142,32 @@ def test_router_prompt_advertises_the_distinction():
 
 def test_armed_only_with_memories_and_embeddings_and_never_for_guests():
     from aerys_v2.config import Settings
-    from aerys_v2.factory import REMEMBER_OVERLAY, _action_tools_armed, action_overlay_for, remember_writer_for
+    import re
+    from aerys_v2.factory import _action_tools_armed, action_overlay_for, remember_writer_for
+
+    # 12/14 trim: the REMEMBER_OVERLAY paragraph restated the tool's description and is gone; the tool itself
+    # carries it, so the overlay never names it, armed or not
+    def named(text):
+        return re.search(r"\bremember\b", text) is not None
 
     bare = Settings(_env_file=None, anthropic_api_key="k")
     assert remember_writer_for(bare) is None
-    assert REMEMBER_OVERLAY not in action_overlay_for(bare)
+    assert not named(action_overlay_for(bare))
     assert "remember" not in [t.name for t in _action_tools_armed(bare)]
     half = Settings(_env_file=None, anthropic_api_key="k", memories_database_url="postgresql://x/aerys")
-    assert remember_writer_for(half) is None and REMEMBER_OVERLAY not in action_overlay_for(half)
+    assert remember_writer_for(half) is None and not named(action_overlay_for(half))
     armed = Settings(_env_file=None, anthropic_api_key="k", memories_database_url="postgresql://x/aerys",
                      embeddings_api_key="e")
     assert callable(remember_writer_for(armed))
-    assert REMEMBER_OVERLAY in action_overlay_for(armed)
+    assert not named(action_overlay_for(armed))
     assert "remember" in [t.name for t in _action_tools_armed(armed)]
     assert "remember" not in [t.name for t in _action_tools_armed(armed, guest=True)]
-    assert REMEMBER_OVERLAY not in action_overlay_for(armed, guest=True)
+    assert not named(action_overlay_for(armed, guest=True))
+    # what only the paragraph said moved into the description: keep his phrasing, complete an "it" or "my"
+    tool = next(t for t in _action_tools_armed(armed) if t.name == "remember")
+    described = " ".join(tool.description.split())
+    assert 'complete an "it" or "my" from the line before, but keep their phrasing' in described
+    assert 'Say it was kept ONLY if this tool replied "Kept:"; if it did not, say so plainly.' in described
 
 
 def test_previous_human_turn_completes_the_owner_quote():

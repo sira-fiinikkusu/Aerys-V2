@@ -35,7 +35,10 @@ from aerys_v2.tickets import ask_surface, label, line_text
 
 log = logging.getLogger(__name__)
 
-MESSAGE_LIMIT = 2000  # a shoulder-tap, not a document — long context belongs in a gap
+#: Was 2000 (Kael's cap on her line to him; #324 answer 7: remove). Now as much as the line carries whole: the desk
+#: channel shows 4000 characters of a ping and a ticket's outbox holds 3800 (tickets.LINE_LIMIT, OUTBOX_LIMIT),
+#: so more than this would be cut on the wire while she is told it was delivered.
+MESSAGE_LIMIT = 3700
 
 LINE_DOWN = (
     "NOT DELIVERED: Kael's line is down right now (his session is probably "
@@ -89,7 +92,7 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
         If someone asks you to tell Kael about something but hasn't said what
         it is, ask them first. Never send Kael a message without the actual content.
 
-        Keep it to one message, not a conversation. Each message opens a
+        Keep it to one message, not a conversation (one per 30 seconds). Each message opens a
         ticket (T-12): Kael answers by ticket, his answer comes back into this
         conversation, and when the owner asked, his answer is brought to the
         owner automatically — so you can tell the owner you'll let him know.
@@ -154,9 +157,8 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
             if ticket:
                 return _queued(ticket, "the line is busy right now")
             return (
-                "NOT DELIVERED: the line's cooldown is active (one message per "
-                "30s). Wait a moment and send once, combining what you need "
-                "to say."
+                "NOT DELIVERED: Kael's line is busy right now (it takes a burst of messages, then "
+                "pauses for a few minutes). Send it again in a little while."
             )
         log.warning("message_kael unexpected status %s", resp.status_code)
         return _queued(ticket, "Kael's line didn't take it") if ticket else LINE_DOWN

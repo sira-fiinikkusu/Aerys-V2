@@ -113,12 +113,15 @@ def build_cart_link_tool(settings, *, send=None):
         """Build an Amazon or Walmart cart link from exact product URLs or IDs.
 
         Supply 1–10 items with product and quantity (default 1, maximum 20).
-        Find the exact product first; never invent a cart URL. Amazon's cart link
+        Find the exact product page with your web tools first; if you can't find the
+        exact product, ask. Never make a cart link yourself or present a web page's
+        link as a cart link. Amazon's cart link
         only adds items sold by Amazon.com itself: when the listing shows another
         seller, or you can't tell, use kind='product_page' (his tap opens the item
         and he presses Add to Cart). Walmart's cart link works as is. Verified owner
         voice and glasses turns send to his Discord automatically; on text set
-        send_to_his_discord only when asked. Nothing is bought.
+        send_to_his_discord only when asked. Nothing is bought. On text, give him the
+        returned link exactly as it came back, and relay any sending failure honestly.
         """
         raw = [item.model_dump() if isinstance(item, CartItem) else item for item in items]
         link = build_cart_link(store, raw, kind)

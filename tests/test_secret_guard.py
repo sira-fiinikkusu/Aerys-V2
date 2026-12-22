@@ -196,7 +196,7 @@ def test_the_refusal_tells_her_plainly_what_she_does_not_keep():
 def test_a_pasted_private_key_is_refused_as_a_secret_not_as_too_long():
     """TOO_LONG asks her to split it and call again per piece. Pieces of a key carry
     no header, so the secret check must come first."""
-    pem = "-----BEGIN " + "OPENSSH PRIVATE KEY-----\n" + (RANDOM + "\n") * 20
+    pem = "-----BEGIN " + "OPENSSH PRIVATE KEY-----\n" + (RANDOM + "\n") * 30
     assert len(pem) > FACT_LIMIT
     reply, writer, _ = remember(pem)
     assert reply == sg.SECRET_REFUSAL

@@ -90,7 +90,14 @@ BY_DESIGN_MARKERS = frozenset({"chat_handoff", "escalated_from_chat", "dropped_u
                                # 11/29: a voice turn's full answer stayed unsaid BY RULE (a quick clean
                                # action needs no second line) or because he stopped her on that speaker.
                                # followup_unsaid_failed stays a gap: the speaker could not be reached.
-                               "followup_unsaid_silent", "followup_unsaid_hushed"})
+                               "followup_unsaid_silent", "followup_unsaid_hushed",
+                               # #330 (12/20): with no wake word she may judge a sentence wasn't for her and stay
+                               # quiet (ambient.AMBIENT_QUIET_MARKER). That is her choice working, not a broken
+                               # subsystem (mined as her gap #244 on 12/21). model_refusal stays a gap.
+                               "ambient_quiet",
+                               # #343: the house room marks a voice line voice ID placed as nobody, and a line
+                               # answered in a shared place (house_room.py). Bookkeeping, never a broken subsystem.
+                               "voice_unplaced", "house_shared"})
 
 # These channels are test rigs whose failures describe the harness, not a
 # missing capability. The skip lives in Python, NOT in the miner's SQL: an

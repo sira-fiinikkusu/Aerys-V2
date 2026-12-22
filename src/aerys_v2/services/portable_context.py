@@ -44,6 +44,9 @@ from __future__ import annotations
 # carries — the extractor treats channel_id as opaque text — so the person filter is
 # what actually enforces the boundary, not the prefix. Both, belt and braces: a future
 # second person's stick can never appear in his block.
+# Age (Chris 12/20 22:47, "2 as well please. In general im not using her sticks at home"): only stick turns
+# newer than PORTABLE_CONTEXT_MAX_AGE_DAYS ride along; on weeks he hasn't used a stick the block is empty instead
+# of the same old 100 turns on every private turn. 0 = no age limit (the pre-12/20 behaviour).
 PORTABLE_TURNS_SQL = """\
 SELECT input_text, emitted_reply, channel_id, created_at
 FROM v2_turns
@@ -51,6 +54,7 @@ WHERE person_id = %(person_id)s
   AND channel_id LIKE 'portable:%%'
   AND NOT (COALESCE(channel_id::text, '') LIKE ANY(%(test_bodies)s::text[]))
   AND input_text IS NOT NULL AND input_text <> ''
+  AND (%(max_age_days)s::int <= 0 OR created_at > now() - make_interval(days => %(max_age_days)s::int))
 ORDER BY created_at DESC
 LIMIT %(limit)s
 """

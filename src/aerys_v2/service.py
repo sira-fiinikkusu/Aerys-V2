@@ -45,6 +45,8 @@ from langgraph.errors import GraphRecursionError
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from aerys_v2.factory import LOCAL_FALLBACK_FIRED, track_local_tool_fallback
+from aerys_v2.ambient import (AMBIENT_QUIET_MARKER, QUIET_ACTED, QUIET_ACTED_REPLY, QUIET_MARKER, chose_quiet,
+                              only_tags, without_quiet)
 from aerys_v2.history import window_messages
 from aerys_v2.services.location_guard import LOCATION_TURN
 from aerys_v2.services.presence import TRAVEL_ZONE
@@ -64,11 +66,14 @@ from aerys_v2.services.content_privacy import (
     SEALED_ROOM_KEY,
     gate_for_room,
 )
-from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
+from aerys_v2.state import HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
 )
+from aerys_v2.services.context import RECALLED
+from aerys_v2.speculation import SpeculationAbandoned, SpeculationGate
+from aerys_v2.written_calls import WRITTEN_CALL_MARKER, has_written_call, strip_written_calls
 from aerys_v2.reflex import REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE, error_result
 
 
@@ -144,6 +149,11 @@ def _origin_privacy(identity: Identity | dict | None) -> str:
     """The ingest-time tag. A public channel is public-by-origin (no classification);
     a DM / the owner's private channels start fail-closed 'private' and only ever get
     relaxed to 'public' by a judge that has read the actual content."""
+    if (identity or {}).get("house_place") == "shared":
+        # #343 (VOICE_HOUSE_ROOM on): a satellite turn in a shared place is answered with the guild's fence, but what
+        # was said aloud in the house is still voice: it starts private like every voice line, never public-by-origin
+        # (which would let it surface in a Discord channel). The judge may still relax it, as for any voice line.
+        return PRIVATE
     return PUBLIC if (identity or {}).get("privacy_context") == "public" else PRIVATE
 
 
@@ -282,6 +292,15 @@ def _fire_turn_record(
         cap["outcome"] = "the turn failed" if fields.get("error") else "answered normally"
     if record_turn is None:
         return
+    from aerys_v2.factory import REFUSAL_FLAG, TURN_FLAGS
+
+    if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
+        # #340: the primary refused THIS turn (the turn's own flags, never a message from an earlier turn).
+        fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), MODEL_REFUSAL_MARKER]))
+    last = (fields.get("messages") or [None])[-1]
+    if WRITTEN_CALL_MARKER in (TURN_FLAGS.get() or ()) or (
+            isinstance(last, AIMessage) and has_written_call(str(getattr(last, "text", "") or ""))):
+        fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), WRITTEN_CALL_MARKER]))
     if reflex is None:
         # Live mode: the decider left its record on the turn's context (see
         # reflex.live_router_for); nothing is threaded through the call sites.
@@ -302,6 +321,8 @@ def _fire_turn_record(
             # What the graph read of the room for THIS turn, via the shared holder.
             room_context=(configurable.get("room_sink") or {}).get("room"),
             reflex=reflex if isinstance(reflex, dict) else None,
+            recalled=RECALLED.get(None),
+            keep_seen=_keeps_seen(configurable.get("identity") or {}, configurable.get("thread_id")),
             **fields,  # type: ignore[arg-type]
         )
     except Exception:
@@ -341,6 +362,20 @@ def _fire_turn_record(
     except RuntimeError:  # can't start new thread — fail open, never crash the turn
         _audit_inflight.release()
         log.warning("v2_turns audit thread could not start — turn not audited", exc_info=True)
+
+
+def _his_own_turn(identity: dict) -> bool:
+    """#291 (side note 12/08 15:19): what she saw is kept only for the turns her nightly reflection reads: the
+    owner's own, never in a sealed room. another household member's, a guest's or a group chat's turns keep none of it."""
+    from aerys_v2 import factory          # imported here, as elsewhere in this module: factory imports service
+
+    owner = str(getattr(factory, "_OWNER_ID", "") or "")
+    return bool(owner) and str(identity.get("user_id") or "") == owner and not str(identity.get("sealed_room") or "").strip()
+
+
+def _keeps_seen(identity: dict, thread_id) -> bool:
+    """_his_own_turn, and not the health probe (12/08: the sentinel's heartbeat wrote one; its turns are never read)."""
+    return _his_own_turn(identity) and derive_channel(str(thread_id or "")) != "sentinel"
 
 
 def _record_turn_failure(
@@ -580,7 +615,9 @@ class TurnTimeout(RuntimeError):
 def _reply_text(message: object) -> str:
     # .text is a property in current langchain-core (calling it is deprecated)
     text_attr = getattr(message, "text", None)
-    return text_attr if isinstance(text_attr, str) else str(message.content)
+    text = text_attr if isinstance(text_attr, str) else str(message.content)
+    # Hers only: a tool call she typed out as text is not her words (12/21, one reached his Discord). His stay as sent.
+    return strip_written_calls(text) if isinstance(message, AIMessage) else text
 
 
 # ── #2 RETURN LOOP: chat→action escalation (owner design, 2026-07-18) ───────────
@@ -857,11 +894,20 @@ ONE_LOOP_READ_ONLY = frozenset({
     "analyze_image", "calendar_events", "get_weather", "messages_sent", "no_action", "read_document",
     "read_email", "read_his_email", "read_my_code", "read_web_page", "search_email", "search_entities",
     "search_his_email", "search_web", "where_is_chris_nearby", "youtube_summary", "check_async_task",
-    "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history",
+    "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history", "recap_recent",
+    "watch_video", "recall_video", "read_video_text", "find_in_video",
 })
 #: Tools that keep a record (memory, a note, a list, a draft, a link) and no other kind of act.
-ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "save_contact_email", "draft_email",
-                             "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file"})
+ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "put_on_planner", "save_contact_email", "draft_email",
+                             "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file",
+                             "grab_still"})   # #305: a still kept in her video library
+#: Reads that also keep a record of what was read (#305 step 2, Codex library r1 #6): watch_video keeps a whole look in
+#: her video library. The call still counts as a read (a repeat is harmless: the entry is upserted per person and clip,
+#: so a correction may look again), and it COMPLETES the record half only when its answer's LAST line is exactly the
+#: tool's kept line (tools/video.py KEPT_LINE; Codex library r2 #1: never a match anywhere in what was said).
+ONE_LOOP_READ_AND_KEEP = {
+    "watch_video": r"\(Kept in your video library as clip ([0-9a-f]{16}): grab_still keeps a frame, recall_video "
+                   r"brings it back later\.\)"}
 #: Tools that change something in the house, and nothing else.
 ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
@@ -873,6 +919,7 @@ ONE_LOOP_BY_OPERATION = {
               "record": {"like", "add_to_library", "new_playlist", "add_to_playlist"},
               "default": {"device"}},
     "timer": {"arg": "action", "reads": set(), "default": {"device"}},
+    "desktop": {"arg": "action", "reads": {"list"}, "default": {"device"}},     # #270: her hands on his desktop
     "control_alarm": {"arg": "action", "reads": {"status"}, "default": {"device"}},
     "kael_tickets": {"arg": "action", "reads": {"check", "list"}, "default": {"send", "record"}},
     "manage_list": {"arg": "action", "reads": {"show"}, "default": {"record"}},
@@ -882,6 +929,8 @@ ONE_LOOP_BY_OPERATION = {
     "reach_prefs": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "my_pending_requests": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "wake_me": {"arg": "action", "reads": {"list"}, "default": {"record"}},
+    "house_routines": {"arg": "action", "reads": {"list", "read"}, "default": {"record"}},   # #323: her own routines
+    "calendar_edit": {"arg": "action", "reads": set(), "default": {"record"}},   # 12/14: add and change; reads are calendar_events
     "check_back": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "promises": {"arg": "action", "reads": {"list"}, "default": {"record"}},
 }
@@ -915,10 +964,13 @@ ONE_LOOP_ACT_WORDS = {
     "send_file_to_chris": "the file", "write_file": "the file change", "edit_file": "the file change",
     "home_control": "the house change", "music": "the music change", "timer": "the timer",
     "control_alarm": "the alarm change", "remember": "the note to my memory", "sticky_note": "the Sticky note",
-    "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up",
+    "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up", "house_routines": "the change to my house routine",
+    "calendar_edit": "the change to his calendar",
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
-    "show_card": "the card on his screen",
+    "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
+    "put_on_planner": "the photo on the hallway planner", "desktop": "the change on his desktop",
+    "watch_video": "keeping the video in my library",
 }
 #: Policy outcomes, by the first line of a tool's answer (hands_gate, outside_guard, the tools' own refusals).
 _ONE_LOOP_PENDING_RE = re.compile(
@@ -934,6 +986,8 @@ _ONE_LOOP_REFUSED_RE = re.compile(
 #: every matching rule adds its kinds (a cart link can be made AND sent). Anything else is not done.
 _ONE_LOOP_DONE_WORDS = {
     "send_message": ((r"^Sent:", {"send"}),),
+    # #305: its result is text + the picture; the kept line is the record ("Kept still #12 from 0:05 ...")
+    "grab_still": ((r"Kept still #\d+ from", {"record"}),),
     "send_email": ((r"^Sent: email\b", {"send"}),),
     "message_kael": ((r"^Delivered\b", {"send"}),
                      (r"^NOT DELIVERED YET:.*\bsaved as ticket\b", {"record"})),   # kept, not delivered
@@ -941,6 +995,7 @@ _ONE_LOOP_DONE_WORDS = {
     "promises": ((r"^Marked (?:kept|dropped):", {"record"}),),
     "log_gap": ((r"^Logged\b", {"record"}),),
     "sticky_note": ((r"^Note is up\b", {"record"}),),
+    "put_on_planner": ((r"^ON THE PLANNER:", {"record"}),),
     "save_contact_email": ((r"^Saved:", {"record"}),),
     "draft_email": ((r"^DRAFT \(not sent\):", {"record"}),),
     "draft_in_his_gmail": ((r"^Drafted:", {"record"}),),
@@ -951,6 +1006,7 @@ _ONE_LOOP_DONE_WORDS = {
               (r"^Done:", {"device"}), (r"^Cancelled the background timer\b", {"device"})),
     "control_alarm": ((r"^Alarm \w+ sent\b", {"device"}),),
     "home_control": ((r"^Done:", {"device"}),),
+    "desktop": ((r"^DONE:", {"device"}),),
     "manage_list": ((r"^(?:Added to|Removed from|Checked off on) the\b", {"record"}),),
     "chores": ((r"^(?:Added to|Removed from|Checked off for today on|Unticked on) [^:\n]+'s chores\b", {"record"}),),
     "dinners": ((r"^(?:Set|Changed|Cleared) dinner for\b", {"record"}),),
@@ -961,6 +1017,9 @@ _ONE_LOOP_DONE_WORDS = {
     "reach_prefs": ((r"^(?:Changed:|Holding:|Discreet:|The nap hold is off\b|Company's gone\b)", {"record"}),),
     "my_pending_requests": ((r"^Withdrawn request #\d+", {"record"}),),
     "wake_me": ((r"^(?:Set:|Canceled:|Paused:|Resumed:|Running wake-up #|Updated:)", {"record"}),),
+    "house_routines": ((r"^Done:", {"record"}),),
+    # only what was read back off the calendar ("Accepted, not seen yet:" backs nothing)
+    "calendar_edit": ((r"^Done:", {"record"}),),
     "check_back": ((r"^(?:Set:|Canceled:)", {"record"}),),
     "start_async_task": ((r"^Launched async subagent\b", {"start"}),),
     "update_async_task": ((r"^(?:Updated async subagent|Queued follow-up to async subagent)\b", {"start"}),),
@@ -1068,6 +1127,8 @@ def text_one_loop_flag(settings) -> Callable[[], bool]:
 # judgment gets audited and tuned). By-design telemetry, skipped by the gaps
 # miner like the handoff pair.
 DROPPED_UNADDRESSED_MARKER = "dropped_unaddressed"
+#: #340: the primary model refused the turn; the local lifeboat answered instead (beside local_model_fallback).
+MODEL_REFUSAL_MARKER = "model_refusal"
 # J10 (Chris 2026-09-19, "silent on voice"): the speaker withdrew the request.
 # Voice: dropped like a false wake (no ack, no action, no history write, always
 # this receipt). Typed/lens: one word back so the withdrawal is acknowledged.
@@ -1282,12 +1343,16 @@ def action_honesty_gate(
     return GATE_MARK if already_retried else GATE_RETRY
 
 
-def _invoke_action_graph(action_graph: object, messages: list, config: dict) -> dict:
+def _invoke_action_graph(action_graph: object, messages: list, config: dict, *, spoken=None) -> dict:
     # Bring the tool-node receipt back across LangGraph's copied context, even
     # if the local model fails too. The caller resets the flag once per turn.
     config = {**config, "configurable": {**config.get("configurable", {}),
                                        "action_context_memo": {}}}
     with track_local_tool_fallback():
+        if spoken is not None:              # #147: the same run, heard as it goes (voice_stream.py)
+            from aerys_v2.voice_stream import stream_action_graph
+
+            return stream_action_graph(action_graph, messages, config, spoken)
         return action_graph.invoke({"messages": messages}, config)
 
 
@@ -1426,6 +1491,11 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
             "I ran out of steps before finishing that one. "
             "Ask me again, or narrow it down a little."
         )
+    from aerys_v2.factory import refusal_in_chain
+
+    if refusal_in_chain(exc):
+        # #340: the model declined and no backup could answer: say so plainly instead of going silent.
+        return "I can't help with that one, sorry."
     return rate_limit_reply(str(exc) or type(exc).__name__)
 
 
@@ -1438,9 +1508,24 @@ def ask(graph: object, text: str, *, thread_id: str, **kwargs):
     # Voice and the lens answer inside HA's 15 s (VOICE_HANDOFF_S): they wait only briefly behind another turn on the
     # same thread, then go on as before #209 (logged), never into an 'unreachable' (Codex review of 3ddd2ba).
     hurry = is_voice_turn(identity, thread_id) or is_lens_surface(identity)
+    from aerys_v2.images import TURN_SENT_PHOTO, TURN_SENT_PHOTOS, turn_photos
     with thread_lock(thread_id, what="a voice turn" if hurry else "a turn",
                      wait_s=VOICE_LOCK_WAIT_S if hurry else TURN_LOCK_WAIT_S):
-        return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
+        # #292: the photo links a person sent on this thread (only here, the door a person's turn comes in by), recorded
+        # as the turn enters, and the photo this turn may put up fixed now (Codex r1 of fce0ad8: a message waiting
+        # behind this turn must not swap in its photo; a turn's own context, so a turn that went on without the lock
+        # keeps its own too).
+        newest, every = turn_photos(thread_id, text)                     # one step (Codex r2 of 4c06bb0)
+        token, token_all = TURN_SENT_PHOTO.set(newest), TURN_SENT_PHOTOS.set(every)
+        from aerys_v2.factory import TURN_FLAGS
+
+        flags_token = TURN_FLAGS.set(set())      # #340: this turn's own flags (a background action shares the set)
+        try:
+            return _ask_turn(graph, text, thread_id=thread_id, **kwargs)
+        finally:
+            TURN_FLAGS.reset(flags_token)
+            TURN_SENT_PHOTOS.reset(token_all)
+            TURN_SENT_PHOTO.reset(token)
 
 def _ask_turn(
     graph: object,
@@ -1454,6 +1539,7 @@ def _ask_turn(
     action_graph: object | None = None,
     specialists: dict[str, object] | None = None,
     guest_action_graph: object | None = None,
+    household_action_graph: object | None = None,
     speak_fn: Callable[[str, str], None] | None = None,
     satellite_for: Callable[[str | None], str] | None = None,
     followup_router: Callable[[str, str | None], None] | None = None,
@@ -1469,6 +1555,7 @@ def _ask_turn(
     drop_conversation_window_s: float = 180.0,
     activity_registry: dict[str, float] | None = None,
     text_one_loop: bool | Callable[[], bool] = False,
+    voice_router_parallel: bool = False,
 ) -> str:
     """Run one conversational turn and return the reply text.
 
@@ -1509,6 +1596,10 @@ def _ask_turn(
     - guest_action_graph: the reduced action graph (media tools only) used for
       non-allowlisted callers, from factory.guest_action_graph_for. None = they get
       no tools at all (chat-only), preserving the pre-media-split behavior.
+    - household_action_graph: the household tier (owner 12/05 20:57), from
+      factory.household_action_graph_for: the graph a voice turn she could not place
+      gets (identity user_id == state.HOUSEHOLD_VOICE_ID): the house and the
+      calendars plus a guest's tools. None = that turn takes the guest graph.
     - record_turn: the v2_turns audit seam (factory.turn_recorder_for). Called
       once per completed turn on EVERY path with the fully-built row, off the hot
       path and fail-open (see _fire_turn_record). None = no auditing (dev/CI, no
@@ -1568,7 +1659,14 @@ def _ask_turn(
     # Gate the action stack BEFORE anything else can arm it. A caller outside the
     # allowlist never reaches home_control / search_entities / get_state — closing
     # both the unauthorized-actuation and the presence-disclosure (reads) risks.
-    if action_allowlist is not None and identity.get("user_id") not in action_allowlist:
+    if action_allowlist is not None and identity.get("user_id") == HOUSEHOLD_VOICE_ID \
+            and household_action_graph is not None:
+        # The household tier (owner 12/05 20:57): an unplaced voice gets its own closed graph, the house and the
+        # calendars, never his. Checked before the allowlist: the pseudo id is never on it, and without a household
+        # graph it falls to the guest swap below like any other caller outside the allowlist.
+        action_graph = household_action_graph
+        specialists = {"action": action_graph}
+    elif action_allowlist is not None and identity.get("user_id") not in action_allowlist:
         # Non-allowlisted callers lose house control + presence + web search, but
         # KEEP media (analyze_image / read_document / youtube) — reading what someone
         # shares is not sensitive. Swap to the media-only graph; if none is armed,
@@ -1603,6 +1701,7 @@ def _ask_turn(
         # any record left by an earlier turn on this context.
         REFLEX_SURFACE.set(_reflex_surface(identity, thread_id))
         LAST_REFLEX.set(None)
+        RECALLED.set([])                     # #291: the memories this turn shows her, for her nightly reflection
         recent = _recent_exchanges(graph, config["configurable"]) if router is not None else []
         REFLEX_RECENT.set(recent)
         REFLEX_LAST_REPLY.set((recent[-1].get("assistant_full") or recent[-1]["assistant"]) if recent else "")
@@ -1675,6 +1774,7 @@ def _ask_turn(
                 drop_unaddressed=drop_unaddressed,
                 drop_conversation_window_s=drop_conversation_window_s,
                 activity_registry=activity_registry,
+                router_parallel=voice_router_parallel,
             )
             if voice_reply:
                 registry = (
@@ -2215,6 +2315,11 @@ def _action_history_seed(
             exc_info=True,
         )
         prior = []
+    # A tool call she typed out as text isn't shown back to the hands or the voice either; her tags stay (the callers
+    # that drop them do it themselves).
+    from aerys_v2.factory import _untag_own_replies
+
+    prior = _untag_own_replies(prior, tags=False)
     reading = ""
     if escalated and prior and getattr(prior[-1], "type", "") == "ai":
         # Escalated text turn: the chat invoke already checkpointed BOTH this
@@ -2373,11 +2478,11 @@ def _action_reply(content, config, messages=(), *, id=None):
     the seed: each new reply would inherit, and one web read would hold her skill writes forever.
     So the hold lasts while the reply that read the page is in her context (Kael, 11/14).
     """
-    from aerys_v2.outside_guard import READERS
+    from aerys_v2.outside_guard import HOLDING_READERS
 
     outside = (config.get('configurable') or {}).get('outside_text') or {}
     marked = outside.get('outside_read') or any(
-        isinstance(m, ToolMessage) and m.name in READERS for m in messages
+        isinstance(m, ToolMessage) and m.name in HOLDING_READERS for m in messages
     )
     return AIMessage(content=content, id=id,
                      additional_kwargs={'outside_read': True} if marked else {})
@@ -2533,7 +2638,9 @@ def _human_index(seed: list) -> int | None:
 
 def _carried_sources(messages: list) -> tuple:
     """The outside readers that ran in MESSAGES (an earlier pass of this turn), for the guard on a rerun that
-    starts from his turn again (Codex review of 45ea17c #2). Names only, never what they read."""
+    starts from his turn again (Codex review of 45ea17c #2). Names only, never what they read. Every reader rides
+    along: the guard holds only for HOLDING_READERS (sources_for filters), and the video readers (UNHELD_READERS)
+    still take away the known-recipient email freedom on the rerun (fence item 18, Kael review r1)."""
     from aerys_v2.outside_guard import READERS
 
     return tuple(sorted({m.name for m in messages if isinstance(m, ToolMessage) and m.name in READERS}))
@@ -2725,7 +2832,13 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
     kinds = _one_loop_call_kinds(name, args)
     if kinds == {"read"}:
         first = next((line for line in text.splitlines() if line.strip()), "")
-        return frozenset({"read"}) if first.strip() and not _ONE_LOOP_READ_REFUSED.search(first) else frozenset()
+        if not first.strip() or _ONE_LOOP_READ_REFUSED.search(first):
+            return frozenset()
+        keep = ONE_LOOP_READ_AND_KEEP.get(name)
+        lines = [line for line in text.splitlines() if line.strip()]
+        if keep and lines and re.fullmatch(keep, lines[-1].strip()):
+            return frozenset({"read", "record"})
+        return frozenset({"read"})
     if name == "music":
         if _ONE_LOOP_MUSIC_SENT.search(text):
             return frozenset({"send"})
@@ -2735,6 +2848,19 @@ def _one_loop_done_kinds(name: str, args: dict, content: str, status: object = N
         if re.search(pattern, text.strip(), re.S):
             done |= completes
     return frozenset(done)
+
+
+def _one_loop_text(content) -> str:
+    """A tool answer as the text it said (#305: the video tools answer in blocks, text + pictures; their words are the
+    text blocks in order, one per line, and the pictures are not words)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [b if isinstance(b, str) else b.get("text", "") for b in content
+                 if isinstance(b, str) or (isinstance(b, dict) and b.get("type") == "text")]
+        if parts or content:
+            return "\n".join(p for p in parts if p)
+    return str(content)
 
 
 def _one_loop_receipts(messages: list) -> list[dict]:
@@ -2754,7 +2880,7 @@ def _one_loop_receipts(messages: list) -> list[dict]:
             continue
         asked_name, args = requested.get(getattr(m, "tool_call_id", None), (None, {}))
         name = getattr(m, "name", None) or asked_name or "unknown"
-        content = m.content if isinstance(m.content, str) else str(m.content)
+        content = _one_loop_text(m.content)
         status = getattr(m, "status", None)
         outcome = _one_loop_outcome(content, status)
         done = _one_loop_done_kinds(name, args, content, status)
@@ -2787,11 +2913,18 @@ def _one_loop_judged(action_graph: object, asked: str, reply: str, receipts: lis
 
     judge = getattr(action_graph, "honesty_judge", None)
     if judge is None:
-        return Verdict(UNAVAILABLE, reasons=["not armed"])
-    try:
-        return judge(asked, reply, receipts)
-    except Exception as exc:  # noqa: BLE001 -- the judge never blocks a reply
-        return Verdict(UNAVAILABLE, reasons=[type(exc).__name__])
+        verdict = Verdict(UNAVAILABLE, reasons=["not armed"])
+    else:
+        try:
+            verdict = judge(asked, reply, receipts)
+        except Exception as exc:  # noqa: BLE001 -- the judge never blocks a reply
+            verdict = Verdict(UNAVAILABLE, reasons=[type(exc).__name__])
+    if verdict.outcome == UNAVAILABLE:
+        # 12/07: three unchecked replies after video turns left no reason behind; say why and how long, every time
+        log.warning("honesty judge unavailable: %s after %.2fs (%d receipts: %s)", ", ".join(verdict.reasons) or "?",
+                    float(getattr(verdict, "latency_s", 0.0) or 0.0), len(receipts),
+                    ", ".join(str(r.get("name")) for r in receipts) or "none")
+    return verdict
 
 
 def _one_loop_check(verdict, reply: str, receipts: list[dict]) -> tuple[str, str, bool] | None:
@@ -3043,15 +3176,22 @@ _MUSIC_DONE = (
 )
 
 
-def _quiet_music_reply(text: str, result_messages: list) -> str:
-    """Voice-only caller: music writes get one sentence, at most 12 words, and no offer or question
-    (D52, 11/14: "a dissertation about music and playlists for the first 45 seconds")."""
+def _music_writes_only(result_messages: list) -> bool:
+    """Did this turn's tools do nothing but music writes that worked? (Then her reply is cut to one short
+    sentence, D52; #147: such a reply is never streamed, since what she writes is not what is said.)"""
     from aerys_v2.tools.home_control import WRITE_OK_PREFIX
 
     notes = [m for m in result_messages if isinstance(m, ToolMessage)]
-    if not notes or not all(m.name == "music" and isinstance(m.content, str)
-                            and m.content.startswith(WRITE_OK_PREFIX) for m in notes):
+    return bool(notes) and all(m.name == "music" and isinstance(m.content, str)
+                               and m.content.startswith(WRITE_OK_PREFIX) for m in notes)
+
+
+def _quiet_music_reply(text: str, result_messages: list) -> str:
+    """Voice-only caller: music writes get one sentence, at most 12 words, and no offer or question
+    (D52, 11/14: "a dissertation about music and playlists for the first 45 seconds")."""
+    if not _music_writes_only(result_messages):
         return text
+    notes = [m for m in result_messages if isinstance(m, ToolMessage)]
     # Song titles carry dots ("Mr. Blue Sky", "P.S. I Love You", "Vol. 2"): a sentence ends at a word
     # closing in . ! ? … that isn't an abbreviation or initials, at a ; or — clause, or at a line break.
     words: list[str] = []
@@ -3192,6 +3332,15 @@ _CLAIM_TAIL = (
     r"to \w+|your way))*"
     r"\s*(?:[.!?]|$)"
 )
+#: What may sit between "I" and the verb of a device claim: "just", "already", "now", "just now", "went ahead and".
+#: Every branch starts with a different word and the count is bounded, so there is one way to read any input
+#: (the first version could be read two ways per "just now" and backtracked without end; review 12/13).
+_CLAIM_LEAD = r"(?:(?:just|already|now|went\s+ahead\s+and|gone\s+ahead\s+and)\s+){0,3}"
+#: Right before "I", these make the clause a thought or a what-if, not a report ("if I turned off the light",
+#: "I thought I turned off the fan"). Used for the word-order lines only (12/13).
+_HYPOTHETICAL_LEAD_RE = re.compile(
+    r"(?:\bif|\bwhen|\bwhenever|\bonce|\bafter|\bbefore|\bunless|\buntil|\bwhether|\bthought|\bthink|"
+    r"\bsure|\bwish|\bsuppose|\bsay)\s+(?:that\s+)?$", re.I)
 _CLAIM_PATTERNS = (
     # "I sent it", "I've already logged that", "I just let Kael know"
     re.compile(
@@ -3202,10 +3351,33 @@ _CLAIM_PATTERNS = (
     re.compile(rf"(?:^|[.!?]\s+|[—-]\s*){_CLAIM_VERBS}{_CLAIM_TAIL}", re.I),
     # device + timer writes, first person only
     re.compile(
-        r"\b(?:i|i've|i have)\s+(?:just\s+)?(?:turned|switched|set)\s+"
+        rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|set)\s+"
         r"(?:it|them|the|a|an|your)\b",
         re.I,
     ),
+    # the same claim in its other word order (Chris 12/13 17:16 "yes widen her check"): "I've turned off the office
+    # light" slipped past, because the pattern above wants the thing right after the verb. First person and past
+    # tense only, like every line here; a hypothetical lead ("if I turned off...") is ruled out in
+    # claims_effect_done. Two shapes, kept narrow on purpose (two review passes, 12/13):
+    #   turned/switched/shut + off/on + the thing. Not "it/them" after the particle ("turned on them" is not a
+    #   device), and not a road ("I turned off the highway").
+    *(_WORD_ORDER_LINES := (
+    re.compile(
+            rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}(?:turned|switched|shut)\s+(?:back\s+)?(?:off|on)\s+"
+            r"(?:the|a|an|your|our|all|both|every|this|that|those|these)\b"
+            r"(?!\s+(?:main\s+|old\s+|dirt\s+)?(?:road|highway|street|path|trail|freeway|interstate|exit)\b)",
+            re.I,
+        ),
+        #   turned + up/down only with a thing that has a level: "turned down the offer" and "turned up an old note"
+        #   are talk.
+    re.compile(
+            rf"\b(?:i|i've|i have)\s+{_CLAIM_LEAD}turned\s+(?:back\s+)?(?:up|down)\s+"
+            r"(?:the|your|our|all|both|every|this|that|those|these)\s+(?:\w+\s+){0,3}?"
+            r"(?:thermostat|heat|heating|ac|a/c|air|temperature|volume|music|sound|tv|speakers?|lights?|lamps?|fans?|"
+            r"brightness|blinds|shades)\b",
+            re.I,
+        ),
+    )),
     # timer/alarm confirmations in either voice ("Timer set", "I set your alarm")
     re.compile(r"\b(?:timer|alarm|reminder)\s+(?:is\s+)?set\b", re.I),
     # a bare completion report
@@ -3238,6 +3410,22 @@ _STARTED_CLAIM_RE = re.compile(
 )
 
 
+#: A polite opener is not a denial: "No worries, I've turned off the light" IS a claim (Chris 12/13 17:34 "sure").
+#: Only these set phrases. A bare "no", a sentence break, a dash and "but" all stay as they were: two review passes
+#: showed that cutting the run-up at any of them turns honest denials into claims ("No, I sent nothing", "I have
+#: not - despite trying - sent it", "I'm not sure, but I think I sent it").
+_POLITE_NO_RE = re.compile(
+    r"\b(?:no\s+(?:worries|problem|prob|trouble|sweat|big\s+deal)|not\s+a\s+(?:problem|bother|big\s+deal))"
+    r"(?:\s+at\s+all)?\s*[,!.:;\u2014\u2013-]", re.I)
+#: The phrase must stand alone, closed by punctuation: "No problem, I sent it". Where the same words ARE the denial
+#: they are left in ("That's not a problem I logged", "I'm not at all sure I sent it"; final review 12/13).
+
+
+def _run_up(text: str, start: int) -> str:
+    """The 45 characters before a claim, where a "no/not/couldn't" denies it, with polite openers taken out."""
+    return _POLITE_NO_RE.sub(" ", text[max(0, start - _NEGATION_WINDOW): start])
+
+
 def claims_effect_done(text: str) -> bool:
     """Does this reply claim, in its own voice, that an effectful act happened?"""
     text = _plain_quotes(text)
@@ -3245,13 +3433,18 @@ def claims_effect_done(text: str) -> bool:
         return False
     for pattern in (*_CLAIM_PATTERNS, _STARTED_CLAIM_RE):
         for m in pattern.finditer(text):
-            window = text[max(0, m.start() - _NEGATION_WINDOW): m.start()]
-            if not _NEGATION_RE.search(window):
+            if pattern in _WORD_ORDER_LINES and _HYPOTHETICAL_LEAD_RE.search(text[max(0, m.start() - 24): m.start()]):
+                continue
+            if not _NEGATION_RE.search(_run_up(text, m.start())):
                 return True
     return False
 
 
 VOICE_EMPTY_REPLY = "Hm — I lost that thought. Ask me again?"
+#: #147 (Chris 12/13 "voice streaming is approved"): where a voice banter turn sends her words as she writes them.
+#: Set only by the streaming voice door (/ask/stream) for the turn it runs; None everywhere else, and then the turn
+#: runs exactly as it did before. A callable taking one piece of text.
+VOICE_STREAM_SINK: contextvars.ContextVar = contextvars.ContextVar("voice_stream_sink", default=None)
 #: Board #214 (11/15): HA's voice integration waits 15 s for her reply. A banter turn still working at
 #: VOICE_HANDOFF_S says one of these now and its answer follows as a spoken follow-up. A few lines, so
 #: it doesn't sound like the same cue every time (his ear for repeated cues, 11/14).
@@ -3432,6 +3625,39 @@ def _claims_effect_without_doing_it(user_text: str, reply: str) -> bool:
     return bool(asked and claims_effect_done(reply))
 
 
+def _speculative_config(config: dict, gate: SpeculationGate) -> dict:
+    """The config a speculative voice run is invoked with (voice_router_parallel): the gate rides configurable for
+    the loop's middleware, the outside-text and room holders are the run's own until chat, and a token guard stops a streamed
+    model call at its next piece once the run is abandoned."""
+    from aerys_v2.speculation import CONFIG_KEY, HeldDict, token_guard
+
+    conf = {**config.get("configurable", {}), CONFIG_KEY: gate}
+    for key in ("outside_text", "room_sink"):        # the holders the prompt build writes and the record reads
+        holder = conf.get(key)
+        if isinstance(holder, dict):
+            conf[key] = HeldDict(holder, gate)
+    out = {**config, "configurable": conf}
+    callbacks = config.get("callbacks")
+    if callbacks is None or isinstance(callbacks, list):
+        out["callbacks"] = [*(callbacks or []), token_guard(gate)]
+    return out
+
+
+def _hold_turn_writes(gate: SpeculationGate) -> None:
+    """In the speculative worker's own context: the turn's shared holders (refusal flags, the memories shown to
+    her) as the run's copies, handed to the turn only on chat; and the gate, for the model clients' cancels."""
+    from aerys_v2 import speculation
+    from aerys_v2.factory import TURN_FLAGS
+
+    speculation.CURRENT.set(gate)
+    flags = TURN_FLAGS.get()
+    if flags is not None:
+        TURN_FLAGS.set(speculation.HeldSet(flags, gate))
+    recalled = RECALLED.get()
+    if recalled is not None:
+        RECALLED.set(speculation.HeldList(recalled, gate))
+
+
 def _voice_parallel_start(
     graph: object,
     text: str,
@@ -3455,6 +3681,7 @@ def _voice_parallel_start(
     drop_conversation_window_s: float = 180.0,
     activity_registry: dict[str, float] | None = None,
     reflex: _ReflexShadow | None = None,
+    router_parallel: bool = False,
 ) -> str:
     """Voice hot path — VOICE-ALWAYS-ACTION (owner's simplification, 2026-07-25).
 
@@ -3487,6 +3714,8 @@ def _voice_parallel_start(
     sake; nothing races anymore.
     """
     real_configurable = config["configurable"]
+    # #330: the room's no-wake-word path let this turn in; only here may she stay quiet (ambient.QUIET_MARKER).
+    ambient_turn = (real_configurable.get("identity") or {}).get("ambient") is True
 
     def _launch_background_action(ack: str, *, escalated: bool) -> str:
         """The ack-then-act tail: `ack` goes to the speaker NOW, a background
@@ -3549,11 +3778,18 @@ def _voice_parallel_start(
                     action_config,
                 )
                 result_messages = result["messages"]
-                final = _strip_handoff(_reply_text(result_messages[-1]))
+                final = _strip_handoff(_reply_text(result_messages[-1]))  # #330 belt: a stray quiet marker is never said
+                if ambient_turn:
+                    final = without_quiet(final).strip()
             except Exception as e:  # honest failure into history, never silence
                 log.warning("background action turn failed", exc_info=True)
                 final = _honest_reply_for_failure(e) or f"(The action didn't complete — {e})"
                 failed = True
+            finally:
+                # The early banter run this action replaced (voice_router_parallel) may now let its pool start its
+                # next CLI: one new process at a time per turn on a host short of memory.
+                if spec is not None:
+                    spec.settle()
             # No text at all (#3): after the ack, silence would leave him waiting. Her
             # blank-reply line speaks instead; it is not 'action_failed' (nothing raised).
             blank = not failed and not final.strip()
@@ -3624,74 +3860,66 @@ def _voice_parallel_start(
         threading.Thread(target=_in_ctx(_complete_action), daemon=True).start()
         return ack
 
-    decision = router(text)
-    if reflex is not None:
-        reflex.observe_router(decision)
-    registry = _THREAD_ACTIVITY if activity_registry is None else activity_registry
-    thread_key = str(real_configurable.get("thread_id", ""))
-    if decision.cancelled:
-        # J10: "cancel" / "never mind" on voice — silence is the ruling.
-        log.info(
-            "voice route decision | thread=%s DROPPED (cancelled by the speaker)",
-            real_configurable.get("thread_id"),
-        )
-        _fire_turn_record(
-            record_turn, config, text,
-            int((time.monotonic() - started) * 1000),
-            reflex=reflex,
-            classifier_intent="cancelled",
-            raw_reply="", emitted_reply="",
-            extra_degraded=[DROPPED_CANCELLED_MARKER],
-        )
-        return ""
-    if (
-        drop_unaddressed
-        and decision.unaddressed
-        # Option A: a STRONG verdict (both judges agree) drops even inside the grace
-        # window — the second TV fragment on 2026-09-20 rode a 58 s-old reply through it.
-        and (getattr(decision, "unaddressed_strong", False) or not _conversation_in_flight(
-            registry, thread_key, drop_conversation_window_s
-        ))
-    ):
-        # False-wake grace (owner ask 2026-08-27): the router judged this
-        # capture was never directed at Aerys — a wake-word misfire during a
-        # human conversation. Drop it Alexa-style: nothing spoken, nothing run,
-        # and the human turn is NOT written into the thread history (a stray
-        # fragment must not pollute her memory of the conversation) — but the
-        # receipt row ALWAYS lands, so drop judgment is auditable and tunable.
-        log.info(
-            "voice route decision | thread=%s DROPPED (unaddressed capture)",
-            real_configurable.get("thread_id"),
-        )
-        _note_outcome(thread_key, "dropped as background speech")
-        _fire_turn_record(
-            record_turn, config, text,
-            int((time.monotonic() - started) * 1000),
-            reflex=reflex,
-            classifier_intent="unaddressed",
-            raw_reply="", emitted_reply="",
-            extra_degraded=[DROPPED_UNADDRESSED_MARKER],
-        )
-        return ""
-    if decision.route == "action":
-        log.info(
-            "voice route decision | thread=%s route=action",
-            real_configurable.get("thread_id"),
-        )
-        # J8 (2026-09-19): a plain device command the code will carry out itself
-        # speaks NO ack on voice — the light changing is the feedback, and it
-        # happens before an ack could finish playing. Refusals and failures are
-        # still spoken by the follow-up. Empty content is a valid pipeline reply.
-        ack = "" if _direct_silent_ack() else decision.ack
-        return _launch_background_action(ack, escalated=False)
+    # voice_router_parallel: the banter run starts BESIDE the router instead of after it (speculation.py). Only a
+    # loop that holds tools and words for the gate (the create_agent loop) is run this way, and only when the caller
+    # armed it (cli: voice on the oauth pool, where an early call is cancelled for real); anything else runs as it
+    # always did, after the verdict.
+    # Only on the streaming voice door (a sink is set; all satellite traffic): the plain /ask door keeps the old order.
+    spec = (SpeculationGate() if router_parallel and VOICE_STREAM_SINK.get() is not None
+            and getattr(action_graph, "speculation_gate", False) is True else None)
+    # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
+    # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
+    # she says a short line now and the answer follows as a spoken follow-up, the way action turns
+    # already work. The lock decides who owns the result: the caller (in time) or the worker (late).
+    box: dict = {"landed": threading.Event()}
+    lock = threading.Lock()
 
-    # ---- banter branch: synchronous action-graph turn, single spoken reply ----
-    log.info(
-        "voice route decision | thread=%s route=chat (action graph, synchronous)",
-        real_configurable.get("thread_id"),
-    )
-    _face(face_push, "working")
-    LOCAL_FALLBACK_FIRED.set(False)
+    # #147: with a sink, her words go out as she writes them (voice_stream.py). One owner per turn, decided under
+    # the lock above: her first sentence went out (box["streamed"]) or the short line did (box["handed_off"]).
+    sink = VOICE_STREAM_SINK.get()
+    spoken = None
+    if sink is not None:
+        from aerys_v2.voice_stream import SpokenStream
+
+        def _say(piece: str) -> bool:
+            if spec is not None and not spec.wait():
+                raise SpeculationAbandoned()    # the router did not say chat: not one word of this run is said
+            with lock:
+                if box.get("handed_off") or box.get("self_handoff"):
+                    return False
+                box["streamed"] = True
+            sink(piece)
+            return True
+
+        def _spoke_then_tool() -> None:
+            # She spoke, then reached for a tool: the stream ends there and the rest follows as her follow-up.
+            # (Marked here, handed off by the caller's loop below, under the same lock: one place hands a turn off.)
+            from aerys_v2.factory import reply_refused
+
+            with lock:
+                box["self_handoff"] = True
+                box["spoken"] = spoken.spoken()
+                box["spoken_refused"] = reply_refused()     # r3 review: only words said AFTER a refusal are dropped
+            # The caller now puts his words on the thread and her first words on the panel. The tool and the rest
+            # of her answer wait for that, so the answer can never land before the question (review 12/13).
+            box["landed"].wait(timeout=10.0)
+
+        spoken = SpokenStream(
+            _say,
+            # #330: on an ambient turn a reply that opens with the quiet marker is held like a claim, then dropped.
+            # A line of emotion tags alone is held too (review 12/20): "[softly]" then "<<QUIET>>" on the next line.
+            claims=((lambda t: claims_effect_done(t) or chose_quiet(t) or only_tags(t)) if ambient_turn
+                    else claims_effect_done),
+            clean=lambda s: without_quiet(s.replace(HANDOFF_MARKER, "")),
+            quiet=_music_writes_only, spoke_then_tool=_spoke_then_tool,
+        )
+
+    run_config = config if spec is None else _speculative_config(config, spec)
+
+    def _run(messages: list) -> dict:
+        if spoken is None:
+            return _invoke_action_graph(action_graph, messages, run_config)
+        return _invoke_action_graph(action_graph, messages, run_config, spoken=spoken)
 
     def _banter_work() -> tuple[list, str, list[str], bool]:
         """The banter turn itself: (messages, reply, gate markers, local fallback fired)."""
@@ -3699,21 +3927,25 @@ def _voice_parallel_start(
         work_degraded: list[str] = []
         # NO spoken_ack in config: that's the signal (factory.act) to style the
         # reply for voice banter instead of arming the ack-consistency overlay.
-        result = _invoke_action_graph(
-            action_graph, _action_history_seed(graph, real_configurable, text), config,
-        )
+        result = _run(_action_history_seed(graph, real_configurable, text))
         result_messages = result["messages"]
         reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
+        if (quiet := _quiet_verdict(result_messages, reply)) is not None:
+            return result_messages, quiet, [], bool(LOCAL_FALLBACK_FIRED.get())
         # Effectful-claim postcondition (the 2026-07-25 22:08 fabrication class,
         # narrowed per cross-review): a ZERO-tool reply claiming an externally
         # effectful act gets one bounce with the same correction the action gate
         # uses; still claiming tool-free -> emit but mark for the audit trail.
         if not extract_tool_calls(result_messages) and claims_effect_done(reply):
             log.info("voice banter effectful-claim gate: zero tools — bouncing once")
+            if spoken is not None:
+                spoken.drop_held()          # #147: the bounced claim was held, and is never spoken
+            if spec is not None:
+                spec.hold()                 # no second model call for a run the router may not keep
             retry_messages = [
                 *result_messages, HumanMessage(content=ACTION_NO_TOOL_CORRECTION),
             ]
-            result = _invoke_action_graph(action_graph, retry_messages, config)
+            result = _run(retry_messages)
             result_messages = result["messages"]
             reply = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
             if not extract_tool_calls(result_messages) and claims_effect_done(reply):
@@ -3722,43 +3954,102 @@ def _voice_parallel_start(
                     "tools — emitting with the %s marker", NO_TOOL_ACTION_MARKER,
                 )
                 work_degraded = [NO_TOOL_ACTION_MARKER]
+            if (quiet := _quiet_verdict(result_messages, reply)) is not None:    # review: the retry may go quiet too
+                return result_messages, quiet, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
+        if ambient_turn:
+            reply = without_quiet(reply).strip() or VOICE_EMPTY_REPLY     # a stray marker mid-reply is never said
+        if spoken is not None:
+            reply = spoken.finish(reply)    # #147: what was said is the reply; nothing said = the reply, whole
+        from aerys_v2.factory import reply_refused
+
+        if reply_refused():
+            # #340 B (Chris 12/20 "#340 is good for B"): her reply was refused mid-way and the local model answered.
+            # What she already said stands as said (the record keeps it), but her thread keeps only the honest
+            # answer, never the refused words. (r3: only HER reply's refusal, not a tool's own model call.)
+            kept = _strip_handoff(_reply_text(result_messages[-1])) or VOICE_EMPTY_REPLY
+            if ambient_turn:
+                kept = without_quiet(kept).strip() or VOICE_EMPTY_REPLY
+            if spoken is not None and spoken.said:
+                box["refused_said"] = reply
+            reply = kept
         return result_messages, reply, work_degraded, bool(LOCAL_FALLBACK_FIRED.get())
 
-    # 11/15 (board #214): HA's voice integration waits 15 s. A banter turn that runs tools can take
-    # longer ("Aerys is unreachable" while her answer still reached the panel). Past VOICE_HANDOFF_S
-    # she says a short line now and the answer follows as a spoken follow-up, the way action turns
-    # already work. The lock decides who owns the result: the caller (in time) or the worker (late).
-    box: dict = {}
-    lock = threading.Lock()
+    def _quiet_verdict(result_messages: list, reply: str) -> str | None:
+        """#330: decided ONCE, here. QUIET_MARKER: she judged the words were not for her (nothing is said or kept).
+        QUIET_ACTED: she said nothing but a tool ran, so what she did lands in her thread and the record (review
+        12/20: an effect must never go unrecorded). None: an ordinary reply. Either way nothing held is spoken."""
+        if not (ambient_turn and chose_quiet(reply)):
+            return None
+        if spoken is not None:
+            spoken.drop_held()
+        return QUIET_ACTED if extract_tool_calls(result_messages) else QUIET_MARKER
 
     def _banter_worker() -> None:
+        if spec is not None:
+            _hold_turn_writes(spec)
         try:
             out = _banter_work()
+        except SpeculationAbandoned:
+            log.info("voice banter: the router did not say chat; the early run stopped and left nothing behind")
+            return
         except Exception as e:  # noqa: BLE001 - surfaced to whichever side owns the result
             out = e
+        if spec is not None and not spec.wait():
+            return          # it finished before the verdict, and the verdict was not chat: nothing is published
         # The fallback flag lives in THIS thread's copied context: carry it out either way.
         fallback = bool(LOCAL_FALLBACK_FIRED.get())
         with lock:
             box["out"], box["fallback"] = out, fallback
-            late = box.get("handed_off", False)
+            late = box.get("handed_off", False) or box.get("self_handoff", False)
         if late:
             _finish_handed_off(out, fallback)
 
     def _finish_handed_off(out, fallback: bool) -> None:
         failed = isinstance(out, Exception)
+        acted = False
         if failed:
             log.warning("voice banter turn failed after the handoff", exc_info=out)
             final = _honest_reply_for_failure(out) or "Sorry, I couldn't finish looking that up."
             result_messages, work_degraded = [], ["action_failed"]
         else:
             result_messages, final, work_degraded, _ = out
-            final = _quiet_music_reply(final, result_messages)
-        _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
-        followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
+            if ambient_turn and final == QUIET_MARKER:
+                # #330: past the short line, she chose quiet. No follow-up is said, and the room's words that
+                # landed at the hand-off come back out of her thread (review 12/20); the row keeps no words.
+                log.info("voice banter turn (ambient): she chose to stay quiet after the short line")
+                _face(face_push, "idle")
+                _note_outcome(str(real_configurable.get("thread_id", "")), "dropped as background speech")
+                if human_id:
+                    from langchain_core.messages import RemoveMessage
+
+                    _locked_update_state(
+                        graph, {"configurable": real_configurable},
+                        {"messages": [RemoveMessage(id=human_id)]}, as_node="chat",
+                    )
+                _fire_turn_record(
+                    record_turn, config, "", int((time.monotonic() - started) * 1000),
+                    reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply=interim,
+                    extra_degraded=[AMBIENT_QUIET_MARKER, VOICE_HANDOFF_MARKER],
+                )
+                return
+            acted = ambient_turn and final == QUIET_ACTED
+            final = QUIET_ACTED_REPLY if acted else _quiet_music_reply(final, result_messages)
+        if acted:
+            # #330: she acted, then stayed quiet: no follow-up is said; the thread and the record keep what she did.
+            _face(face_push, "idle")
+            followup = FOLLOWUP_SENT
+        else:
+            _face(face_push, "speaking", final)      # words first: the announce below waits for her to finish speaking
+            followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
+        # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
+        from aerys_v2.factory import reply_refused
+
+        # #340 r3: after a refusal her thread keeps only the honest answer, not what the refused pass said first.
+        heard = f"{box['spoken']} {final}" if box.get("spoken") and not box.get("spoken_refused") else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread
             graph,
             {"configurable": real_configurable},
-            {"messages": [_action_reply(final, config, result_messages)]},
+            {"messages": [_action_reply(heard, config, result_messages)]},
             as_node="chat",
         )
         _reclassify_if_needed(
@@ -3767,11 +4058,11 @@ def _voice_parallel_start(
         )
         _fire_turn_record(
             record_turn, config, text, int((time.monotonic() - started) * 1000),
-            reflex=reflex,
+            reflex=box.get("reflex", reflex),       # the router's record, from the caller's context
             classifier_intent="chat",
             tier=DEFAULT_TIER,
             raw_reply=final,
-            emitted_reply=interim,
+            emitted_reply=box.get("spoken") or interim,
             messages=result_messages,
             extra_degraded=[*work_degraded, *(["local_model_fallback"] if fallback else []),
                             *(["wall_clock_exceeded"] if time.monotonic() - started > rails.wall_clock_s else []),
@@ -3780,14 +4071,127 @@ def _voice_parallel_start(
 
     device_id = real_configurable.get("identity", {}).get("device_id")
     interim = random.choice(VOICE_HANDOFF_LINES)
-    threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
+    try:
+        if spec is not None:
+            threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
+
+        def _abandon() -> None:
+            """Not chat: the speculative run is stopped (its model call cancelled) and leaves nothing behind."""
+            if spec is not None:
+                spec.abandon()
+
+        def _abandon_settled() -> None:
+            """Not chat and no action call follows (cancel, drop): the early run's pool may start its next CLI."""
+            _abandon()
+            if spec is not None:
+                spec.settle()
+
+        try:
+            decision = router(text)
+            # The live reflex record the router just left on THIS context, for a record written from the worker's.
+            box["reflex"] = reflex if reflex is not None else LAST_REFLEX.get(None)
+            if reflex is not None:
+                reflex.observe_router(decision)
+        except BaseException:
+            _abandon()
+            raise
+        registry = _THREAD_ACTIVITY if activity_registry is None else activity_registry
+        thread_key = str(real_configurable.get("thread_id", ""))
+        if decision.cancelled:
+            # J10: "cancel" / "never mind" on voice — silence is the ruling.
+            _abandon_settled()
+            log.info(
+                "voice route decision | thread=%s DROPPED (cancelled by the speaker)",
+                real_configurable.get("thread_id"),
+            )
+            _fire_turn_record(
+                record_turn, config, text,
+                int((time.monotonic() - started) * 1000),
+                reflex=reflex,
+                classifier_intent="cancelled",
+                raw_reply="", emitted_reply="",
+                extra_degraded=[DROPPED_CANCELLED_MARKER],
+            )
+            return ""
+        if (
+            drop_unaddressed
+            and decision.unaddressed
+            # Option A: a STRONG verdict (both judges agree) drops even inside the grace
+            # window — the second TV fragment on 2026-09-20 rode a 58 s-old reply through it.
+            and (getattr(decision, "unaddressed_strong", False) or not _conversation_in_flight(
+                registry, thread_key, drop_conversation_window_s
+            ))
+        ):
+            # False-wake grace (owner ask 2026-08-27): the router judged this
+            # capture was never directed at Aerys — a wake-word misfire during a
+            # human conversation. Drop it Alexa-style: nothing spoken, nothing run,
+            # and the human turn is NOT written into the thread history (a stray
+            # fragment must not pollute her memory of the conversation) — but the
+            # receipt row ALWAYS lands, so drop judgment is auditable and tunable.
+            _abandon_settled()
+            log.info(
+                "voice route decision | thread=%s DROPPED (unaddressed capture)",
+                real_configurable.get("thread_id"),
+            )
+            _note_outcome(thread_key, "dropped as background speech")
+            _fire_turn_record(
+                record_turn, config, text,
+                int((time.monotonic() - started) * 1000),
+                reflex=reflex,
+                classifier_intent="unaddressed",
+                raw_reply="", emitted_reply="",
+                extra_degraded=[DROPPED_UNADDRESSED_MARKER],
+            )
+            return ""
+        if decision.route == "action":
+            _abandon()
+            log.info(
+                "voice route decision | thread=%s route=action",
+                real_configurable.get("thread_id"),
+            )
+            # J8 (2026-09-19): a plain device command the code will carry out itself
+            # speaks NO ack on voice — the light changing is the feedback, and it
+            # happens before an ack could finish playing. Refusals and failures are
+            # still spoken by the follow-up. Empty content is a valid pipeline reply.
+            ack = "" if _direct_silent_ack() else decision.ack
+            return _launch_background_action(ack, escalated=False)
+
+        # ---- banter branch: synchronous action-graph turn, single spoken reply ----
+        log.info(
+            "voice route decision | thread=%s route=chat (action graph, synchronous)",
+            real_configurable.get("thread_id"),
+        )
+        _face(face_push, "working")
+        LOCAL_FALLBACK_FIRED.set(False)
+        if spec is None:
+            threading.Thread(target=_in_ctx(_banter_worker), daemon=True, name="voice-banter").start()
+        elif not spec.adopt():      # the run already under way is the turn: its words and tools may go now
+            # It gave up waiting (the router took over speculation.VERDICT_WAIT_S, far past HA's 15 s) and is gone.
+            log.error("voice banter: the router answered after the early run gave up waiting; nothing to say")
+            _record_turn_failure(
+                record_turn, config, text, started, TimeoutError("the router outlasted the early banter run"),
+                reflex=reflex, classifier_intent="chat", tier=DEFAULT_TIER, emitted_reply=VOICE_EMPTY_REPLY,
+            )
+            _face(face_push, "idle")
+            return VOICE_EMPTY_REPLY
+    finally:
+        # Whatever left this stretch (a verdict that is not chat, a raise anywhere), the early run never outlives it.
+        if spec is not None and not spec.decided:
+            spec.abandon()
+            spec.settle()
+    # Counted from the verdict, as before: a run that began early only has more of its budget behind it.
     deadline = time.monotonic() + VOICE_HANDOFF_S
     while True:
         with lock:
-            if "out" in box:
+            # #147: she spoke, then reached for a tool (marked by the worker). Checked before "out": such a turn is
+            # the worker's to finish, even when it already has. Her own first words stand in for the short line.
+            own_words = bool(box.get("self_handoff"))
+            if own_words:
+                interim = box["spoken"]
+            elif "out" in box:
                 out = box["out"]
                 break
-            if time.monotonic() >= deadline:
+            if own_words or (time.monotonic() >= deadline and not box.get("streamed")):
                 box["handed_off"] = True
                 # Her short line goes to the panel HERE, still holding the lock: the worker cannot push her answer
                 # until the lock is released, so the short line can never land after the answer and replace it.
@@ -3796,15 +4200,21 @@ def _voice_parallel_start(
                 break
         time.sleep(0.05)
     if out is None:
-        log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
+        if box.get("spoken"):
+            log.info("voice banter turn: she spoke, then reached for a tool; the rest follows as a follow-up")
+        else:
+            log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
         # His words land now (so a newer turn can't come before them); her answer appends when it lands.
-        graph.update_state(
-            {"configurable": real_configurable},
-            {"messages": [_human_turn(text, human_privacy, human_id,
-                                       sealed_room=_sealed_room({"configurable": real_configurable}),
-                                       owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
-            as_node="chat",
-        )
+        try:
+            graph.update_state(
+                {"configurable": real_configurable},
+                {"messages": [_human_turn(text, human_privacy, human_id,
+                                           sealed_room=_sealed_room({"configurable": real_configurable}),
+                                           owner_assumed=_owner_assumed({"configurable": real_configurable}))]},
+                as_node="chat",
+            )
+        finally:
+            box["landed"].set()         # #147: a self hand-off's worker goes on from here, whatever happened
         return interim
 
     gate_degraded: list[str] = []
@@ -3817,14 +4227,39 @@ def _voice_parallel_start(
         # A rate/session-limit cap gets the honest in-voice line (the 2026-07-12
         # empty-glasses fix); anything else records the failure and re-raises.
         honest = _honest_reply_for_failure(e)
+        # #147: words that were already streamed were heard. The record and the thread keep them, and an honest
+        # failure line is SAID after them (down the same stream), never only written (review 12/13).
+        already = spoken.spoken() if spoken is not None else ""
+        from aerys_v2.factory import refusal_in_chain
+
+        said_all = honest
+        if already and honest is not None:
+            sink(honest if spoken.said[-1][-1:].isspace() else " " + honest)
+            said_all = f"{already} {honest}"
+            from aerys_v2.factory import reply_refused
+
+            if not (refusal_in_chain(e) or reply_refused()):     # #340 r3: refused words never kept as hers
+                honest = said_all
         _record_turn_failure(
             record_turn, config, text, started, e,
             reflex=reflex,
             classifier_intent="chat", tier=DEFAULT_TIER,
             base_degraded=["local_model_fallback"] if LOCAL_FALLBACK_FIRED.get() else None,
-            emitted_reply=honest,
+            emitted_reply=said_all if said_all is not None else (already or None),
         )
         if honest is None:
+            from aerys_v2.factory import reply_refused
+
+            if already and not reply_refused():     # #340 r3 review: a refused prefix is never written as hers
+                graph.update_state(
+                    {"configurable": real_configurable},
+                    {"messages": [_human_turn(text, human_privacy, human_id,
+                                               sealed_room=_sealed_room({"configurable": real_configurable}),
+                                               owner_assumed=_owner_assumed({"configurable": real_configurable})),
+                                  _action_reply(already, config)]},
+                    as_node="chat",
+                )
+                _face(face_push, "speaking", already)      # she did speak: her face is not left on "working"
             raise
         # The user HEARS this line — so the thread must carry it too, exactly
         # like the background path's honest failures (cross-review finding 4:
@@ -3840,6 +4275,26 @@ def _voice_parallel_start(
         _face(face_push, "speaking", honest)
         return honest
 
+    if ambient_turn and reply == QUIET_MARKER:
+        # #330, the last layer (Chris 12/20): she judged the room's words were not for her. Nothing is spoken and
+        # nothing lands in her thread (the action graph has no checkpointer, so not writing is all it takes). The
+        # receipt row still lands, without the words: nothing kept that isn't for her (ambient.py).
+        log.info("voice route decision | thread=%s she chose to stay quiet (ambient)", real_configurable.get("thread_id"))
+        _note_outcome(thread_key, "dropped as background speech")
+        _face(face_push, "idle")
+        _fire_turn_record(
+            record_turn, config, "", int((time.monotonic() - started) * 1000),
+            # reflex={}: the live reflex record carries the router's ack, which can echo the words (review 12/20).
+            reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply="",
+            extra_degraded=[AMBIENT_QUIET_MARKER, *gate_degraded],
+        )
+        return ""
+    acted_quietly = ambient_turn and reply == QUIET_ACTED
+    if acted_quietly:
+        # #330: she went quiet after a tool ran. Nothing is said, but what she did lands in her thread and the record.
+        log.info("voice route decision | thread=%s she acted, then stayed quiet (ambient)",
+                 real_configurable.get("thread_id"))
+        reply = QUIET_ACTED_REPLY
     reply = _quiet_music_reply(reply, result_messages)
 
     # The action graph has no checkpointer — the turn lands on the REAL thread
@@ -3870,7 +4325,7 @@ def _voice_parallel_start(
         classifier_intent="chat",
         tier=DEFAULT_TIER,
         raw_reply=reply,
-        emitted_reply=reply,
+        emitted_reply=box.get("refused_said") or reply,      # #340 B: what was actually said, refused words too
         messages=result_messages,
         extra_degraded=(gate_degraded + (["wall_clock_exceeded"] if timed_out else [])) or None,
         error=timeout_msg,
@@ -3889,7 +4344,7 @@ def _voice_parallel_start(
     # display is capped at 500 bytes by upstream firmware — push the FULL
     # text through the uncapped display door (closure delays so it lands
     # after the capped write and wins the ink; non-display devices no-op).
-    if display_push is not None:
+    if display_push is not None and not acted_quietly:
         try:
             display_push(
                 reply, real_configurable.get("identity", {}).get("device_id")
@@ -3897,6 +4352,9 @@ def _voice_parallel_start(
         except Exception:
             log.warning("display push failed (spoken reply unaffected)",
                         exc_info=True)
+    if acted_quietly:
+        _face(face_push, "idle")
+        return ""                   # #330: nothing is said; the thread and the record above keep what she did
     # The pipeline TTS speaks this return value; the pusher's estimate settles
     # her back to the reply's mood-idle when the words run out.
     _face(face_push, "speaking", reply)

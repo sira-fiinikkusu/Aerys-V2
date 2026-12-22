@@ -694,7 +694,8 @@ def test_spoken_ack_flips_subgraph_prompt_to_never_ask():
     )
     system = model.prompts[0][0].content
     assert "Turning off the office light." in system
-    assert "NEVER ask a clarifying question" in system
+    # the 07/03 one-way satellite: no question back (12/14 trim: said plainly, without the capitals)
+    assert "This channel is one-way: they can't answer a question from you, so don't ask one" in system
     # the garbled text arrives as the single human turn, untouched
     assert model.prompts[0][1].content == "Can you turn off office light on?"
 
@@ -855,7 +856,8 @@ def test_no_spoken_ack_means_no_voice_overlay():
         {"configurable": {"identity": CHRIS}},
     )
     system = model.prompts[0][0].content
-    assert "NEVER ask a clarifying question" not in system
+    # 12/14: pinned on the current wording (the old capitals would pass here for free)
+    assert "This channel is one-way" not in system and "so don't ask one" not in system
 
 
 # ---- ask() ACTION AUTHORIZATION — the owner/allowlist gate (CRITICAL) -----------

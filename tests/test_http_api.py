@@ -184,9 +184,11 @@ def _ask(c, speaker):
     return c.post("/ask", json=body, headers={"Authorization": "Bearer sekrit"}).json()
 
 
-def test_untagged_voice_turn_stays_the_owners():
+def test_untagged_voice_turn_is_the_households():
+    # Owner 12/05 20:57 ("yes unscored voice gets household tier, not mine."): before, an untagged turn was his by
+    # default. Now it is nobody's in particular: the household tier, a thread of its own (tests/test_household_voice.py).
     r = _ask(_speaker_app(), None)
-    assert r["thread_id"] == "person:11111111-1111-1111-1111-111111111111" and "|Chris (Voice)|" in r["reply"]
+    assert r["thread_id"].startswith("person:voice-household:") and "|Household (Voice)|" in r["reply"]
 
 
 def test_owner_tag_is_a_no_op_and_enrolled_family_gets_their_own_person_thread():
@@ -231,10 +233,13 @@ def test_an_uncertain_match_does_not_demote_the_owner_to_a_guest():
     He was enrolled from a clean phone clip; satellite audio across a room scores far
     lower (0.62 / 0.77 / 0.44 live) while TV voices measured 0.07–0.17. That gap is
     where the uncertainty band lives: below it a voice is a stranger, inside it the
-    turn is merely unsure and stays the owner's."""
+    turn is merely unsure. Since 12/05 20:58 an unsure clip stays his only when it
+    clearly leans him; one that leans nobody is the household's, never a guest's."""
     c = _speaker_app()
-    r = _ask(c, {"id": "unknown", "confidence": 0.31})          # unsure → still his turn
+    r = _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "robin": 0.1}})   # leans him
     assert r["thread_id"] == "person:11111111-1111-1111-1111-111111111111"
+    r = _ask(c, {"id": "unknown", "confidence": 0.31})          # unsure, leans nobody → household, not a guest
+    assert r["thread_id"].startswith("person:voice-household:")
     r = _ask(c, {"id": "unknown", "confidence": 0.12})          # a TV voice → guest
     assert r["thread_id"].startswith("person:voice-guest:")
     # The setting reads literally — "demote below X" — so 1.0 demotes every unknown
@@ -260,24 +265,29 @@ def test_an_unsure_clip_that_leans_another_enrolled_voice_is_theirs():
         assert r["thread_id"] == HERS and "|Robin (Voice)|" in r["reply"], scores
 
 
-def test_an_unsure_clip_still_falls_to_him_when_it_leans_him_or_leans_nobody():
+HH = "person:voice-household:"
+
+
+def test_an_unsure_clip_falls_to_him_only_when_it_leans_him():
+    # 12/05 20:58: an unsure clip that leans nobody is the household's (before: his by default only).
     c = _speaker_app()
     assert _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.31, "robin": 0.10}})["thread_id"] == HIS
-    # a tie inside the margin leans nobody: his by default only, as before 12/05
-    assert _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.28, "robin": 0.31}})["thread_id"] == HIS
-    # no scores sent (an older caller): unchanged
-    assert _ask(c, {"id": "unknown", "confidence": 0.31})["thread_id"] == HIS
-    # malformed scores never move a turn
-    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"chris": 0.05, "robin": "x"}})["thread_id"] == HIS
+    # a tie inside the margin leans nobody
+    assert _ask(c, {"id": "unknown", "confidence": 0.31, "scores": {"chris": 0.28, "robin": 0.31}})["thread_id"].startswith(HH)
+    # no scores sent (an older caller): nothing says it leans him
+    assert _ask(c, {"id": "unknown", "confidence": 0.31})["thread_id"].startswith(HH)
+    # malformed scores never move a turn to a named person: it leans nobody
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"chris": 0.05, "robin": "x"}})["thread_id"].startswith(HH)
     # everyone down where a stranger scores: still a guest
     assert _ask(c, {"id": "unknown", "confidence": 0.12, "scores": {"chris": 0.02, "robin": 0.12}})[
         "thread_id"].startswith("person:voice-guest:")
     # Codex on 08d2df5: two prints under one name are malformed (never an overwrite, never a crash) ...
+    # (his own top print still leans him by the margin: his, as before)
     assert _ask(c, {"id": "unknown", "confidence": 0.35,
                     "scores": {"chris": 0.8, " Chris ": 0.05, "robin": 0.35}})["thread_id"] == HIS
-    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, " Robin ": 0.35}})["thread_id"] == HIS
-    # ... and a map with no score for HIS print is no evidence against him
-    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, "unmapped": 0.05}})["thread_id"] == HIS
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, " Robin ": 0.35}})["thread_id"].startswith(HH)
+    # ... and a map with no score for HIS print is no evidence for her: nobody's
+    assert _ask(c, {"id": "unknown", "confidence": 0.35, "scores": {"robin": 0.35, "unmapped": 0.05}})["thread_id"].startswith(HH)
 
 
 def test_the_gate_reads_the_doors_demotion_flag_not_the_raw_id():
@@ -330,3 +340,90 @@ def test_t17_a_guest_conversation_is_a_session_per_device_and_resets_after_quiet
     now["t"] += GUEST_SESSION_IDLE_S + 1
     later = guest("office")
     assert later != first and later.startswith("person:voice-guest:office:")
+
+
+# --- #315: one verdict line per scored clip (numbers and the door's verdict, never audio or words) ----------
+
+def test_315_speaker_verdict_line(caplog):
+    import logging
+    from types import SimpleNamespace
+    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+    from aerys_v2.transports.http_api import _log_speaker_verdict
+
+    spk = SimpleNamespace(id="unknown", confidence=0.36, scores={"chris": 0.36, "avery": 0.21})
+    cases = [
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {SPEAKER_LEANS_OWNER: True}}, None, True, None,
+         "top=0.360 margin=0.150 -> his by default (leans him)"),
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {}}, None, True, None, "-> his by default (unsure)"),
+        ({"speaker": {}}, None, True, None, "-> his (named match)"),
+        ({VOICE_OWNER_ASSUMED_KEY: True, "speaker": {"carried": True}}, None, False, 4.0,
+         "-> his by default (moments after him)"),
+        ({"speaker": {"household": True}}, ("household", "Household"), False, None, "-> household (placed nowhere)"),
+        ({"speaker": {"demoted": True}}, ("guest", "Guest"), False, None, "-> guest"),
+        ({"speaker": {"unsure": True}}, ("avery-id", "Avery"), False, None, "-> another enrolled voice (unsure)"),
+    ]
+    for identity, who, owner_turn, carried, expected in cases:
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="aerys_v2.transports.http_api"):
+            _log_speaker_verdict("office-1", spk, identity, who, owner_turn, carried)
+        line = " ".join(r.getMessage() for r in caplog.records)
+        assert "speaker on office-1" in line and expected in line, (expected, line)
+        assert "Avery" not in line and "avery" not in line           # no names: the verdict only
+
+
+def test_315_speaker_verdict_line_never_raises():
+    from aerys_v2.transports.http_api import _log_speaker_verdict
+    _log_speaker_verdict("x", object(), {"speaker": "garbage"}, None, False, None)
+
+
+# --- a live-voice test session (Chris 12/16 22:20, "A works") ------------------------------
+
+
+def _capturing_client():
+    seen = {}
+
+    def ask(text, identity, thread_id):
+        seen.update(identity=dict(identity), thread_id=thread_id)
+        return "ok"
+    return TestClient(build_app(ask, "sekrit")), seen
+
+
+def test_a_test_session_turn_is_filed_under_the_duplex_test_body_on_its_own_thread():
+    from aerys_v2.test_bodies import DEFAULT_PATTERNS
+    c, seen = _capturing_client()
+    r = c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+               json={"text": "hi", "thread_id": "duplex-test:20261217", "test_session": True})
+    assert r.status_code == 200
+    assert seen["thread_id"] == "duplex-test:20261217"
+    ch = seen["identity"]["channel_id"]
+    assert ch.startswith("portable:duplex-test:")
+    assert any(ch.startswith(p.rstrip("%").replace("\\\\", "")) for p in DEFAULT_PATTERNS)
+
+
+def test_a_test_session_never_lands_on_his_person_thread():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+           json={"text": "hi", "thread_id": "person:00000000-0000-4000-8000-000000000001", "test_session": True})
+    assert seen["thread_id"].startswith("duplex-test:") and not seen["thread_id"].startswith("person:")
+
+
+def test_an_ordinary_ask_is_unchanged():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"}, json={"text": "hi", "thread_id": "http:x"})
+    assert seen["thread_id"] == "http:x" and "channel_id" not in seen["identity"]
+
+
+def test_a_test_session_with_a_voice_turn_is_refused():
+    c, seen = _capturing_client()
+    for body in ({"text": "hi", "voice": True, "test_session": True},
+                 {"text": "hi", "thread_id": "voice:beta", "test_session": True}):
+        r = c.post("/ask", headers={"Authorization": "Bearer sekrit"}, json=body)
+        assert r.status_code == 422 and not seen
+
+
+def test_a_prefixed_tag_is_not_doubled():
+    c, seen = _capturing_client()
+    c.post("/ask", headers={"Authorization": "Bearer sekrit"},
+           json={"text": "hi", "thread_id": "duplex-test:20261217", "test_session": True})
+    assert seen["thread_id"] == "duplex-test:20261217"
+    assert seen["identity"]["channel_id"] == "portable:duplex-test:20261217"

@@ -41,9 +41,9 @@ class TestDelivery:
             return httpx.Response(202)
 
         tool = make_tool(handler)
-        tool.invoke({"message": "  a \n\n b  " + "x" * 5000})
+        tool.invoke({"message": "  a \n\n b  " + "x" * 20000})
         assert '"a b' in seen["body"]
-        assert len(seen["body"]) < 2200  # MESSAGE_LIMIT + JSON envelope
+        assert 3700 < len(seen["body"]) < 3900  # MESSAGE_LIMIT (3700: what the line carries whole) + JSON envelope
 
 
 class TestHonestFailures:
@@ -68,7 +68,7 @@ class TestHonestFailures:
         tool = make_tool(lambda req: httpx.Response(429, json={}))
         out = tool.invoke({"message": "hello"})
         assert out.startswith("NOT DELIVERED")
-        assert "cooldown" in out
+        assert "busy right now" in out and "30s" not in out
 
     def test_unexpected_status_is_line_down(self):
         tool = make_tool(lambda req: httpx.Response(404))
@@ -86,8 +86,22 @@ class TestHonestFailures:
 
 class TestFactoryWiring:
     def test_armed_only_with_both_settings(self):
-        from aerys_v2.factory import MESSAGE_KAEL_OVERLAY  # noqa: F401
+        # 12/14 trim: the MESSAGE_KAEL_OVERLAY paragraph is gone; the tool's own description teaches
+        # restraint and the log_gap split, word for word what the paragraph repeated.
+        from aerys_v2.tools.message_kael import build_message_kael_tool
 
-        # Overlay exists and teaches restraint + the log_gap split.
-        assert "message_kael" in MESSAGE_KAEL_OVERLAY
-        assert "log_gap" in MESSAGE_KAEL_OVERLAY
+        from aerys_v2.config import Settings
+        from aerys_v2.factory import action_tools_for
+
+        def armed(guest=False, **kw):     # review 12/15 (r2): the arming itself, not only the description
+            s = Settings(_env_file=None, anthropic_api_key="sk-test", **kw)
+            return "message_kael" in {t.name for t in action_tools_for(s, guest=guest)}
+
+        assert not armed()
+        assert not armed(kael_desk_url="http://desk.example")
+        assert not armed(kael_desk_token="placeholder")
+        assert armed(kael_desk_url="http://desk.example", kael_desk_token="placeholder")
+        assert not armed(guest=True, kael_desk_url="http://desk.example", kael_desk_token="placeholder")
+        described = " ".join(build_message_kael_tool("http://desk.example", "placeholder").description.split())
+        assert "use log_gap instead" in described and "tap on the shoulder" in described
+        assert "never claim he got a message that didn't send" in described

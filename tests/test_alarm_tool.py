@@ -194,3 +194,39 @@ def test_factory_arms_alarm_tool_only_when_entity_set():
     names_with = {t.name for t in with_alarm}
     assert "control_alarm" not in names_without
     assert "control_alarm" in names_with
+
+
+# ───────────────────── 12/14: after outside text, the REAL tool's read goes through and its writes wait
+# (review: the guard's own tests used stand-in tools, so they could not fail if this tool's argument name or
+# parsing ever drifted from the guard's idea of "a look".)
+
+
+def _after_outside_text(tool, args):
+    from types import SimpleNamespace
+
+    from langchain_core.messages import ToolMessage
+
+    from aerys_v2.outside_guard import outside_guard
+
+    req = SimpleNamespace(
+        state={"messages": [ToolMessage(content="page words", name="read_web_page", tool_call_id="r")]},
+        tool_call={"name": tool.name, "args": args, "id": "call"},
+        runtime=SimpleNamespace(config={"configurable": {"outside_text": {}}}))
+    return outside_guard(req, lambda r: tool.invoke(r.tool_call["args"], config=cfg(OWNER_TEXT)))
+
+
+def test_the_real_tools_status_read_runs_after_outside_text_and_only_reads():
+    for action in ("status", " STATUS "):
+        captured = []
+        out = _after_outside_text(make_tool(captured), {"action": action})
+        assert isinstance(out, str) and "disarmed" in out
+        assert [m for m, _, _ in captured] == ["GET"]           # it looked; it sent nothing
+
+
+def test_the_real_tools_writes_never_reach_the_house_after_outside_text():
+    assert set(make_tool([]).args) == {"action"}                # the one argument the guard reads
+    for action in ("disarm", "arm_home", "arm_away", "status disarm", ""):
+        captured = []
+        out = _after_outside_text(make_tool(captured), {"action": action})
+        assert not isinstance(out, str) and "Not " in out.content   # held or refused by the guard, never run
+        assert captured == []

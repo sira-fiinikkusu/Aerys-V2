@@ -24,6 +24,7 @@ import json
 import logging
 import urllib.request
 import uuid
+from contextvars import ContextVar
 from typing import Any
 
 from aerys_v2.services.memory import (
@@ -38,6 +39,22 @@ from aerys_v2.services.memory import (
 from aerys_v2.services.profile import get_profile
 
 log = logging.getLogger(__name__)
+
+
+#: #291 (owner 12/08 13:15): the ids of the memories shown to her on this turn, for her nightly reflection. service.ask
+#: sets a fresh list at the start of each turn (the turn recorder reads it at the end); on a context where no turn ever
+#: started it is None and nothing is collected. Ids only, never a copy: a memory forgotten later stays forgotten.
+RECALLED: ContextVar[list | None] = ContextVar("recalled_memory_ids", default=None)
+
+
+def note_recalled(ids) -> None:
+    """Add memory ids shown to her on this turn (deduped, in order); nothing outside a turn."""
+    sink = RECALLED.get()
+    if sink is None:
+        return
+    for i in ids:
+        if i is not None and str(i) not in sink:
+            sink.append(str(i))
 
 
 def _is_uuid(value: str) -> bool:
@@ -61,6 +78,7 @@ def build_context(
     *,
     embed: Embedder | None = None,
     privacy_context: str = "public",
+    household: tuple = (),
 ) -> str:
     """Everything the brain knows about this person, as one prompt-ready block.
 
@@ -74,6 +92,12 @@ def build_context(
     (voice / HTTP / CLI) opt IN to 'private' explicitly at the transport; anything
     that forgets to pass a value reveals LESS, never more. The P-level/visibility
     gates in the services do the filtering — the assembly logic here doesn't change.
+
+    household (#344, HOUSEHOLD_SHELF): the roster's person ids when the caller's turn opened the household shelf
+    (services/household.household_shelf, decided from the identity by the caller). Empty (the default): exactly the
+    old reads, statements and block. Given: the query is embedded once for both reads, and the shelf block (other
+    members' facts about the home and pets, each marked with who told her) is added under its own heading, after the
+    caller's own memories and read last on the connection, so a failure costs only the shelf.
     """
     if conn is None or not _is_uuid(person_id):
         return ""
@@ -97,14 +121,21 @@ def build_context(
         # profile half still stands. (retrieve_memories would raise ValueError
         # here — this guard makes the degradation intentional, not accidental.)
         if embed is not None:
-            rows = retrieve_memories(
-                conn,
-                person_id,
-                query_text=query_text,
-                embed=embed,
-                privacy_context=privacy_context,
-            )
-            memory_block, marks = format_memory_context_marked(rows)
+            vector = None
+            if household:
+                vector = embed(query_text or "")
+                rows = retrieve_memories(conn, person_id, query_embedding=vector, privacy_context=privacy_context)
+            else:
+                rows = retrieve_memories(
+                    conn,
+                    person_id,
+                    query_text=query_text,
+                    embed=embed,
+                    privacy_context=privacy_context,
+                )
+            shown: list = []
+            memory_block, marks = format_memory_context_marked(rows, shown=shown)
+            note_recalled(shown)
             if memory_block and marks:
                 # D97: her own earlier words are claims she made (a guess stays a guess). D105: and every other
                 # line that isn't their words says where it came from.
@@ -125,12 +156,35 @@ def build_context(
                     "today's date before speaking, and say the resolved day "
                     f"(e.g. 'that was Tuesday'), never the stale word:\n{memory_block}"
                 )
+            if household and vector:
+                shelf = _household_block(conn, person_id, vector, household, shown, memory_block)
+                if shelf:
+                    parts.append(shelf)
     except Exception:
         # graceful: no memories, not a dead turn — logged for the same reason
         # as the profile fence (embed HTTP failures land here too).
         log.warning("memory context failed for person %s", person_id, exc_info=True)
 
     return "\n\n".join(parts)
+
+
+def _household_block(conn: Any, person_id: str, vector, household: tuple, shown: list, memory_block: str) -> str:
+    """#344: the household shelf block, fenced on its own (a missing column or a bad row costs only the shelf)."""
+    from aerys_v2.services.household import format_household, norm_id, retrieve_household
+    from aerys_v2.services.memory import embedding_to_pgvector
+
+    try:
+        rows = retrieve_household(conn, embedding_to_pgvector(vector), household)
+        mine: list = []
+        block = format_household(rows, seen_ids=shown, seen_text=memory_block, shown=mine)
+        # #291: only the caller's OWN rows count as recalled about them; another member's fact is never filed in their
+        # reflection as something recalled about them.
+        own = {str(r.get("id")) for r in rows if norm_id(r.get("person_id")) == norm_id(person_id)}
+        note_recalled(i for i in mine if i in own)
+        return block
+    except Exception:
+        log.warning("household shelf failed for person %s", person_id, exc_info=True)
+        return ""
 
 
 def embedder_from_settings(settings: Any) -> Embedder | None:

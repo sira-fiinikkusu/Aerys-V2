@@ -9,8 +9,9 @@ Two reads, one SCOPE. The scope is decided here, from the per-call identity only
 anything the model passes), and both tools obey it:
 
   OWN scope   a private turn (privacy_context 'private') where we are sure who is talking: a DM
-              account, a voice the recognizer is sure of, his glasses. The caller's own rows on
-              every surface, private facts included. Nobody else's rows, the owner's included.
+              account, a voice the recognizer is sure of, his glasses, his own wake-up (12/14).
+              The caller's own rows on every surface, private facts included. Nobody else's rows,
+              the owner's included.
   PUBLIC view everything else (fail-closed: a turn that doesn't say 'private' is public).
               Public-level facts and turns said in shared rooms only, never a DM, a voice turn,
               a portable body or a private fact. In a shared room the view is widened to "that
@@ -53,6 +54,13 @@ SEARCHABLE_CHANNELS = frozenset({
 #: dropped-as-background captures, which were never said to her).
 BLOCKED_MARKERS = frozenset({"voice_owner_assumed", "dropped_unaddressed"})
 BLOCKED_TOOL = "where_is_chris_nearby"
+#: The glasses' conversation mode's threads (conversation.cue_thread): its own turns, on the wake identity.
+CONVERSATION_THREAD = "conversation:"
+#: #324 item 14, round 2: the scope a run nobody is in carries on its identity (wakeups.wake_identity). OWN_SCOPE only
+#: for a wake-up set plainly by him in a private place (recorded when it was set: wakeups.set_privately), and for
+#: her own turns started by code (a brief, a welcome home, a room check, a job's return). Anything else, an older
+#: wake-up with nothing recorded included, is the public view.
+WAKE_SCOPE, OWN_SCOPE = "wake_scope", "own"
 
 HISTORY_DEFAULT = 8
 HISTORY_MAX = 15
@@ -73,6 +81,9 @@ class RecallScope:
     display_name: str = ""
     #: Why a private turn got only the public view ('' when it didn't).
     unsure: str = ""
+    #: #344 (HOUSEHOLD_SHELF): the roster whose household rows this turn may also find ('' tuple = closed). Set only
+    #: by scope_for(household_ok=True), from services/household.household_shelf (the identity, never the model).
+    household: tuple = ()
 
     @property
     def in_room(self) -> bool:
@@ -97,13 +108,25 @@ def unsure_who(identity: dict, thread_id: str = "", shared_surfaces: Iterable[st
     """'' when we're sure who is talking on this private turn; else why not, in plain words.
 
     The same fence the house keeps for his private readings (rooms.his_private_read): a DM
-    account, a voice the recognizer is sure of, or his glasses are sure. Kael's line, an
-    unattended wake-up, a shared screen in the house, an unsure or merely assumed voice, or an
-    /ask line that is none of those are not."""
+    account, a voice the recognizer is sure of, his glasses, or his own wake-up are sure. Kael's
+    line, a shared screen in the house, an unsure or merely assumed voice, or an /ask line that is
+    none of those are not."""
     ident = identity or {}
     if str(thread_id or "").startswith("kael:"):
         return "this is Kael's line"
     if ident.get("unattended") or str(ident.get("platform") or "") == "wake":
+        # #324 item 14 (Chris 12/14, "yes give her back all of it"): her own run is his own line, as
+        # rooms.his_private_read already holds, but only when its identity says so (WAKE_SCOPE, set in code:
+        # wakeups.wake_identity; no door sends platform "wake"). A wake-up gets it only when it was set plainly by
+        # him in a private place (round 2 review: one set from a shared room, an unsure voice or a shared screen
+        # must not later read his private history). The glasses' conversation mode runs on this identity with
+        # another person's speech in the turn, and keeps the public view it had.
+        if str(thread_id or "").startswith(CONVERSATION_THREAD):
+            return "this is an unattended wake-up"
+        if ident.get("unattended") and str(ident.get("platform") or "") == "wake":
+            if ident.get(WAKE_SCOPE) == OWN_SCOPE:
+                return ""
+            return "this check wasn't set in one of his own private conversations"
         return "this is an unattended wake-up"
     if (str(ident.get("surface") or "") == "sticky"
             or str(ident.get("device_id") or "") in set(shared_surfaces or ())):
@@ -124,8 +147,11 @@ def unsure_who(identity: dict, thread_id: str = "", shared_surfaces: Iterable[st
 
 
 def scope_for(identity: dict | None, thread_id: str = "", *,
-              shared_surfaces: Iterable[str] = ()) -> RecallScope | None:
-    """The caller's scope from the per-call identity, or None for anyone not linked to a person."""
+              shared_surfaces: Iterable[str] = (), household_ok: bool = False) -> RecallScope | None:
+    """The caller's scope from the per-call identity, or None for anyone not linked to a person.
+
+    household_ok (#344): only her search_memory tool asks; then a turn that opens the household shelf also carries
+    the roster (with the setting off, or for any other caller, the scope is exactly as before)."""
     ident = identity if isinstance(identity, dict) else {}
     person = str(ident.get("user_id") or "").strip()
     if not _is_uuid(person):
@@ -139,7 +165,16 @@ def scope_for(identity: dict | None, thread_id: str = "", *,
         cid = str(ident.get("channel_id") or "").strip()
         if surface in PUBLIC_CHANNELS and cid:
             room_channel, room_id = surface, cid
+    extra = {}
+    if household_ok:
+        from aerys_v2.services.household import current, household_shelf
+
+        if current().enabled:
+            roster = household_shelf(ident, thread_id)
+            if roster:
+                extra["household"] = tuple(roster)
     return RecallScope(
+        **extra,
         person_id=person,
         own=own,
         levels=("public", "private") if own else ("public",),
@@ -147,7 +182,9 @@ def scope_for(identity: dict | None, thread_id: str = "", *,
         room_id=room_id,
         room_name=" ".join(str(ident.get("channel_name") or "").split())[:NAME_CAP],
         sealed_room=str(ident.get("sealed_room") or "").strip(),
-        display_name=" ".join(str(ident.get("display_name") or "").split())[:NAME_CAP],
+        # A run nobody is in is named for its card ("your own wake-up"), not for him: his own lines with no
+        # name of their own read as "them" there, never as the wake-up's (#324 item 14).
+        display_name="" if ident.get("unattended") else " ".join(str(ident.get("display_name") or "").split())[:NAME_CAP],
         unsure=unsure,
     )
 
@@ -229,6 +266,13 @@ def memory_people(scope: RecallScope, present: Iterable[str] = ()) -> list[str]:
 
 def memory_allowed(row: dict, scope: RecallScope, people: Sequence[str]) -> bool:
     """May this memory row reach this caller? The Python half of the gate."""
+    if getattr(scope, "household", ()) and row.get("scope") == "household":
+        # #344: a household row of a roster member, on a turn that opened the shelf: the read-time check decides,
+        # whatever the turn's privacy level (a household-only room is 'public', and DM facts are stored private).
+        from aerys_v2.services.household import norm_id, read_allowed
+
+        if norm_id(row.get("person_id")) in scope.household and read_allowed(row):
+            return True
     person = str(row.get("person_id") or "")
     level = str(row.get("privacy_level") or "")
     label = str(row.get("key_label") or "")
@@ -473,15 +517,28 @@ def format_memories(rows: list[dict], query: str, scope: RecallScope) -> str:
             marks.add(kind)
         return f"- {day} · {who}{mark}{_fact(row)}{src}"
     own = [line(r) for r in rows if str(r.get("person_id")) == scope.person_id]
+    household = getattr(scope, "household", ())
+    shelf_rows = [r for r in rows if household and str(r.get("person_id")) != scope.person_id
+                  and r.get("scope") == "household"]
     others = [line(r, _label(r.get("display_name"), "Someone") + ": ")
-              for r in rows if str(r.get("person_id")) != scope.person_id]
+              for r in rows if str(r.get("person_id")) != scope.person_id and not any(r is h for h in shelf_rows)]
     out = [MEMORY_HEADER]
-    if scope.unsure:
+    if scope.unsure and not household:
         out.append(PUBLIC_ONLY_NOTE.format(why=scope.unsure))
     out.extend(own)
     if others:
         out.append(ROOM_PEOPLE_HEADER)
         out.extend(others)
+    if shelf_rows:
+        # #344: another member's household fact, by its author's name from config, the fact alone (never their
+        # context line).
+        from aerys_v2.services.household import HOUSEHOLD_SEARCH_HEAD, current, shelf_text
+
+        out.append(HOUSEHOLD_SEARCH_HEAD)
+        for r in shelf_rows:
+            created = r.get("created_at")
+            day = created.date().isoformat() if isinstance(created, datetime) else "?"
+            out.append(f"- {day} · {current().name_of(r.get('person_id'))}: {shelf_text(r.get('content'))}")
     if marks:
         out.append(source_notes(marks))
     return "\n".join(out)

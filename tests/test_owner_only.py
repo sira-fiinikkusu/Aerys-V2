@@ -24,10 +24,14 @@ OPEN_TO_HER = ["calendar_events", "home_control", "message_kael", "remember", "s
 
 #: His 12/02 ruling on her cards ("whose turn can put up a card: mine and Aerys self starts"): his too.
 HIS_CARDS = ["show_card"]
+#: His 12/05 18:31 ruling on his vault ("my voice only"; vault_reach.py): his too.
+HIS_DESKTOP = ["desktop"]                            # owner 12/08 17:16: her hands on his desktop, "1. (a) only me"
+HIS_VAULT = ["search_vault", "read_vault_note"]      # owner 12/06 21:45: reading a whole note is his vault too
+HIS_CALENDAR = ["calendar_edit"]                     # owner 12/14 (item 4): writing on his calendar; reading stays open
 
 
 def test_the_nine_are_exactly_his_ruling():
-    assert OWNER_ONLY == frozenset(NINE + HIS_CARDS)
+    assert OWNER_ONLY == frozenset(NINE + HIS_CARDS + HIS_VAULT + HIS_DESKTOP + HIS_CALENDAR)
     assert not OWNER_ONLY & set(OPEN_TO_HER)
 
 
@@ -139,8 +143,13 @@ def test_the_voice_door_says_which_way_an_unsure_clip_leans(scores, leans):
     if scores is not None:
         tag["scores"] = scores
     identity, him, _ = voice_identity(tag)
-    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True      # still his turn by default
-    assert bool(identity["speaker"].get("leans_owner")) is leans
+    if leans:
+        assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True  # still his turn by default
+        assert identity["speaker"].get("leans_owner") is True
+    else:
+        # 12/05 20:58: an unsure clip that leans nobody is the household's, never his and never marked as leaning him
+        assert identity["user_id"] == "voice-household" and not identity.get("voice_owner_assumed")
+        assert not identity["speaker"].get("leans_owner") and identity["speaker"].get("household") is True
 
 
 @pytest.mark.parametrize("confidence, scores", [
@@ -186,7 +195,8 @@ def test_a_named_match_or_a_guest_is_never_marked_as_leaning():
 
 def test_an_untagged_clip_does_not_lean():
     identity, him, _ = voice_identity(None)
-    assert identity["user_id"] == him and identity.get("voice_owner_assumed") is True
+    # 12/05 20:57: untagged is the household's (before: his by default only); it never leans him either way
+    assert identity["user_id"] == "voice-household" and not identity.get("voice_owner_assumed")
     assert not (identity.get("speaker") or {}).get("leans_owner")
 
 

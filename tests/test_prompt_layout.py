@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 
 from aerys_v2.factory import build_action_graph, build_graph
+from aerys_v2.history import BACKGROUND_CLOSE, BACKGROUND_OPEN, TURN_BLOCK_KEY
 
 
 class Recorder:
@@ -42,18 +43,23 @@ def test_static_history_dynamic_layout_preserves_state(monkeypatch, action, cont
     assert ("OVERLAY_SENTINEL" if action else "Your conversation memory is durable") in system.content
     assert "CLOCK_SENTINEL" not in system.content
     assert "KNOWLEDGE_SENTINEL" not in system.content
-    assert shown[:-1] == prior
+    # the background and this turn's instructions ride ahead of his previous exchange (a copy of it);
+    # his message itself is shown as stored, his words last
+    assert shown[1] == prior[1]
+    earlier = shown[0]
+    assert earlier is not prior[0] and earlier.id == prior[0].id and prior[0].content == "earlier"
+    assert [b[TURN_BLOCK_KEY] for b in earlier.content[:2]] == ["background", "instructions"]
+    assert earlier.content[2:] == [{"type": "text", "text": "earlier"}]
+    context = earlier.content[0]["text"]
+    marker = context.split("\n", 1)[0][len(BACKGROUND_OPEN):]
+    assert context.startswith(BACKGROUND_OPEN + marker + "\n") and context.endswith("\n" + BACKGROUND_CLOSE + marker)
+    assert len(marker) == 8
+    assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
     augmented = shown[-1]
     assert isinstance(augmented, HumanMessage)
-    assert isinstance(augmented.content, list)
-    context = augmented.content[0]["text"]
-    assert context.startswith("[Context for this turn]\n")
-    assert context.index("The current caller") < context.index("KNOWLEDGE_SENTINEL") < context.index("CLOCK_SENTINEL")
-    expected = [{"type": "text", "text": content}] if isinstance(content, str) else content
-    assert augmented.content[1:] == expected
+    assert augmented.content == current.content
     assert augmented.id == current.id and augmented.name == current.name
     assert augmented.additional_kwargs == current.additional_kwargs
-    assert augmented is not current
     assert current.model_dump() == before
     assert result["messages"][-2].model_dump() == before
     if not action:
@@ -85,7 +91,7 @@ def test_action_loop_augments_current_once_each_pass(monkeypatch):
     result = graph.invoke({"messages": [current]}, {"configurable": {"identity": {"privacy_context": "private"}}})
     assert len(model.prompts) == 2
     assert model.prompts[0][1].content == model.prompts[1][1].content
-    assert len(model.prompts[1][1].content) == 2
+    assert len(model.prompts[1][1].content) == 3     # background, this turn's instructions, his words
     assert [m.type for m in model.prompts[1]] == ["system", "human", "ai", "tool"]
     assert result["messages"][0] == current
 

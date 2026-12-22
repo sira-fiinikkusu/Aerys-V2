@@ -62,13 +62,15 @@ _TURN_AT: dict[str, float] = {}
 TURN_AT_MAX = 256
 
 
-def turn_started(device_id: str | None = None) -> None:
-    """A voice turn began now: whatever it says later, on any speaker, is from this turn."""
-    now = time.time()
+def turn_started(device_id: str | None = None, at: float | None = None) -> None:
+    """A voice turn began now (or at `at`, when the turn was let in later than it arrived: #330's ambient gate):
+    whatever it says later, on any speaker, is from this turn."""
+    now = time.time() if at is None else min(float(at), time.time())
     _TURN.set(now)
     if device_id:
         with _HUSH_LOCK:
-            _TURN_AT[str(device_id)] = now
+            # never backwards: a turn let in late (dated from its arrival) must not undo a newer turn (Neon 12/18 r2)
+            _TURN_AT[str(device_id)] = max(_TURN_AT.get(str(device_id), 0.0), now)
             if len(_TURN_AT) > TURN_AT_MAX:
                 del _TURN_AT[min(_TURN_AT, key=_TURN_AT.get)]
 

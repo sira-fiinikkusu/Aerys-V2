@@ -54,7 +54,8 @@ import json
 import uuid
 from typing import Any, Callable, Sequence
 
-from aerys_v2.services.location_guard import LOCATION_REFUSAL, location_memory_blocked
+from aerys_v2.services.location_guard import (LOCATION_REFUSAL, has_place, location_memory_blocked,
+                                              place_observation_blocked)
 from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text,
                                             secret_kind)
 from aerys_v2.services.memory import embedding_to_pgvector
@@ -199,12 +200,76 @@ def recall(conn: Any, person_id: str) -> str:
     return "**What I remember about you:**\n" + "\n".join(lines)
 
 
-def forget(conn: Any, person_id: str, fact: str) -> str:
+# --- #344 the household shelf (HOUSEHOLD_SHELF only; with the setting off none of these run) -----------------------
+#: The caller's own first match, with its scope.
+FIND_SCOPED_SQL = """\
+SELECT id, content, scope, person_id::text
+FROM memories
+WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL
+  AND content ILIKE %(pattern)s
+LIMIT 1
+"""
+#: Chris only: another household member's household row (ruling 5: only he may make her forget one).
+FIND_HOUSEHOLD_SQL = """\
+SELECT id, key_label, scope, person_id::text
+FROM memories
+WHERE scope = 'household' AND person_id = ANY(%(roster)s::uuid[]) AND person_id <> %(person_id)s::uuid
+  AND deleted_at IS NULL AND content ILIKE %(pattern)s
+LIMIT 1
+"""
+FORGET_HOUSEHOLD_SQL = """\
+UPDATE memories SET deleted_at = now()
+WHERE id = %(id)s AND person_id = %(author)s::uuid AND scope = 'household' AND deleted_at IS NULL
+"""
+SCOPE_OF_SQL = "SELECT scope FROM memories WHERE id = %(id)s"
+SCOPE_HOUSEHOLD_SQL = "UPDATE memories SET scope = 'household' WHERE id = %(id)s"
+#: What a member who is not Chris hears when she asks to change a household row (only he may change or forget one).
+CORRECT_REFUSAL = ("That one is on the household shelf, the facts the whole household shares, so only Chris can "
+                   "change it. I've left it as it is.")
+
+
+def _forget_with_shelf(conn: Any, person_id: str, fact: str, household: Any) -> str:
+    from aerys_v2.services.household import FORGET_REFUSAL, HOUSEHOLD_SCOPE, may_forget, norm_id
+
+    pattern = "%" + fact + "%"
+    row = conn.execute(FIND_SCOPED_SQL, {"person_id": person_id, "pattern": pattern}).fetchone()
+    if row is not None:
+        memory_id, content, scope = row[0], row[1], row[2]
+        if not may_forget(scope, person_id, household):
+            return FORGET_REFUSAL
+        conn.execute(FORGET_SQL, {"id": memory_id, "person_id": person_id})
+        _audit(conn, "memory.forget", {"person_id": person_id, "memory_id": str(memory_id), "content": content,
+                                       "scope": scope or "person"})
+        return f"Done — I've forgotten: **{content}**"
+    if household.owner_id and norm_id(person_id) == household.owner_id:
+        others = [p for p in household.roster if p != household.owner_id]
+        row = conn.execute(FIND_HOUSEHOLD_SQL, {"person_id": person_id, "roster": others,
+                                                "pattern": pattern}).fetchone() if others else None
+        if row is not None:
+            # Someone else's words: neither the reply nor the audit row repeats them (or their context), only the
+            # row's key.
+            memory_id, key_label, author = row[0], str(row[1] or "a household fact"), row[3]
+            conn.execute(FORGET_HOUSEHOLD_SQL, {"id": memory_id, "author": author})
+            _audit(conn, "memory.forget", {"person_id": author, "memory_id": str(memory_id), "key_label": key_label,
+                                           "scope": HOUSEHOLD_SCOPE, "forgotten_by": person_id})
+            return f"Done — I've forgotten the household fact filed under **{key_label}**."
+    return _not_found(fact)
+
+
+def forget(conn: Any, person_id: str, fact: str, *, household: Any = None) -> str:
     """/aerys-forget — n8n "Forget Search" -> Override API 'retract'.
 
     Soft-deletes the first live match and audits it. The V1 locked-row refusal
     is gone with the locked column.
+
+    household (#344, HOUSEHOLD_SHELF only): a household row is forgotten only on Chris's own turn (his Discord
+    account, resolved to him); anyone else gets a polite no and the row stays. He may also forget another member's
+    household row. Absent: exactly as before.
     """
+    if household is not None and getattr(household, "enabled", False):
+        if not fact or not fact.strip():
+            return "Tell me what to forget — I need something to search for."
+        return _forget_with_shelf(conn, person_id, fact, household)
     if not fact or not fact.strip():
         return "Tell me what to forget — I need something to search for."
     row = _find_memory(conn, person_id, fact)
@@ -221,7 +286,8 @@ def forget(conn: Any, person_id: str, fact: str) -> str:
 
 
 def correct(
-    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False
+    conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False,
+    household: Any = None,
 ) -> str:
     """/aerys-correct — n8n "Correct Search" -> Override API 'correct'.
 
@@ -233,7 +299,10 @@ def correct(
     owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
     owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
     """
-    if location_memory_blocked(value) or location_memory_blocked(fact):
+    # 12/14 (item 23): a place may be kept when he is the one typing (owner: his own Discord account). Anyone
+    # else's turn keeps the old block, plus the street-address check every other writer runs (it was missing here).
+    if (location_memory_blocked(value, his_own=owner) or location_memory_blocked(fact, his_own=owner)
+            or place_observation_blocked((value,), his_own=owner)):
         return LOCATION_REFUSAL
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
@@ -246,8 +315,20 @@ def correct(
     if row is None:
         return _not_found(fact)
     old_id, old_content, key_label, context, privacy_level, created_at = row
-    if any(location_memory_blocked(v) for v in (old_content, key_label, context)):
+    old_scope = None
+    if household is not None and getattr(household, "enabled", False):
+        # #344: only Chris may change a household row; anyone else's correction of one is refused, nothing written.
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, norm_id
+
+        scoped = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
+        old_scope = scoped[0] if scoped else None
+        if old_scope == HOUSEHOLD_SCOPE and not (household.owner_id and norm_id(person_id) == household.owner_id):
+            return CORRECT_REFUSAL
+    if (any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context))
+            or place_observation_blocked((key_label, context), his_own=owner)):   # copied into the new row
         return LOCATION_REFUSAL
+    if has_place((value, key_label, context)):
+        privacy_level = "private"     # 12/14: a memory holding a place never lands public, whatever the old row was
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
     # into the replacement, so refuse; its content is what this correction removes, so go on, but
     # neither the reply nor the audit repeats it.
@@ -264,19 +345,28 @@ def correct(
         embedding = embedding_to_pgvector(embedder(value))
     except Exception:
         return _EMBED_DOWN
-    conn.execute(
-        CORRECT_REPLACE_SQL,
-        {
-            "old_id": old_id,
-            "person_id": person_id,
-            "content": value,
-            "key_label": key_label,
-            "context": context,
-            "embedding": embedding,
-            "privacy_level": privacy_level,
-            "created_at": created_at,
-        },
-    )
+    replace_params = {
+        "old_id": old_id,
+        "person_id": person_id,
+        "content": value,
+        "key_label": key_label,
+        "context": context,
+        "embedding": embedding,
+        "privacy_level": privacy_level,
+        "created_at": created_at,
+    }
+    if household is not None and getattr(household, "enabled", False):
+        # #344: Chris's correction of a household row keeps it on the shelf when the new words pass the household
+        # checks (a value that reads as personal lands as his own). Anyone else's correction lands 'person' (the
+        # default): a household row of theirs was refused above. The replacement is one statement, as below.
+        from aerys_v2.services.household import HOUSEHOLD_SCOPE, norm_id, restatement_allowed
+
+        new_row = conn.execute(CORRECT_REPLACE_SQL.rstrip() + "\nRETURNING id", replace_params).fetchone()
+        if (old_scope == HOUSEHOLD_SCOPE and new_row is not None and household.owner_id
+                and norm_id(person_id) == household.owner_id and restatement_allowed(value, context)):
+            conn.execute(SCOPE_HOUSEHOLD_SQL, {"id": new_row[0]})
+    else:
+        conn.execute(CORRECT_REPLACE_SQL, replace_params)
     _audit(
         conn,
         "memory.correct",
@@ -304,8 +394,12 @@ def tell(
     room-not-person rule as resolver._privacy_for. Embeds before writing:
     a raising embedder means no row and an honest reply.
     """
-    if location_memory_blocked(fact):
+    # 12/14 (item 23): a place may be kept when he is the one typing; anyone else's turn keeps the old block plus
+    # the street-address check every other writer runs. A place he keeps lands private, whatever the room.
+    if location_memory_blocked(fact, his_own=owner) or place_observation_blocked((fact,), his_own=owner):
         return LOCATION_REFUSAL
+    if has_place((fact,)):
+        privacy_level = "private"
     # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)
     kind = memory_secret_kind(fact, owner_asked=owner)
     if kind:

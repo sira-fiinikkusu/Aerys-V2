@@ -1,4 +1,10 @@
-"""Shared, conservative location fence for durable memory and turn disclosure."""
+"""Shared location fence for durable memory and turn disclosure.
+
+Chris, 12/14 (item 23 of the limits list): "remove it, this wasnt my call, she is family". In Chris's own turn
+(verified: tools.remember.is_his_own_turn) a place may become her memory, kept private. Every other turn keeps the
+old block, unchanged. Who may ASK where he is (rooms/whereabouts) and the 24-hour lock on carrying his DM turns
+into shared rooms are untouched. Every caller says whose turn it is (`his_own`); the default is the old block.
+"""
 import contextvars
 import re
 import time
@@ -6,9 +12,11 @@ from collections.abc import Iterable
 
 # A fresh mutable marker per ask; copied execution contexts share this object,
 # including graph/tool workers. Place strings live only in this request-local marker.
+# Every caller of mark_location_turn sits behind an owner gate, so the places it holds are HIS.
 LOCATION_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
     "aerys_location_turn", default=None)
-LOCATION_REFUSAL = "Nothing was kept: current whereabouts and coordinates cannot be saved."
+LOCATION_REFUSAL = ("Nothing was kept: a place (where someone is, an address, coordinates) is kept only "
+                    "when Chris himself tells me, in his own turn.")
 
 
 # Only timestamps survive a request; no place data is stored in this process map.
@@ -83,8 +91,29 @@ def address_shaped(text: str | None) -> bool:
     return isinstance(text, str) and bool(_ADDRESS.search(text))
 
 
-def location_memory_blocked(text: str | None) -> bool:
-    """Shape checks always apply; dated trips exempt only place provenance."""
+def location_memory_blocked(text: str | None, *, his_own: bool = False) -> bool:
+    """May this text NOT become a memory because of a place in it?
+
+    his_own=False (any turn that isn't Chris's own, verified: the default): shape checks always apply, and so does
+    place provenance from this turn's marker; a dated trip exempts only the provenance. Unchanged since a2e68ce.
+    his_own=True (Chris's own turn, decided by the caller: tools.remember.is_his_own_turn): never blocked. What he
+    tells her in his own turn, his places or where someone else is, is his telling to family (Kael 12/14)."""
+    return False if his_own else _place_in(text)
+
+
+def has_place(values: Iterable) -> bool:
+    """A location or street-address shape in any of these strings (the memory writers' place check)."""
+    return any(location_shaped(v) or address_shaped(v) for v in values if isinstance(v, str))
+
+
+def place_observation_blocked(values: Iterable, *, his_own: bool = False) -> bool:
+    """The memory writers' place check (the extractor's parse and triage_memory): a location or street-address
+    shape in any field refuses the memory, unless it is Chris's own turn (his_own, set by code only)."""
+    return not his_own and has_place(values)
+
+
+def _place_in(text: str | None) -> bool:
+    """The old rule, unchanged: a location shape, or a place this turn read from his phone."""
     if location_shaped(text):
         return True
     if not isinstance(text, str):

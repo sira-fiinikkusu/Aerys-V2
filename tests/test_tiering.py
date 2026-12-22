@@ -144,9 +144,25 @@ def test_media_overlay_names_the_real_tools_and_url_sanctity():
     # name-mismatch bug: prompt says "media", engine registers garbage, model
     # hallucinates having called it)
     assert "analyze_image" in lowered
-    assert "read_document" in lowered
-    assert "youtube_summary" in lowered
-    assert "query parameter" in lowered  # signed-CDN-URL sanctity rule
+    # 12/14 trim: when to call read_document and youtube_summary, and the whole-link rule, are their own
+    # descriptions now (the overlay no longer names them, so it can't name them wrong)
+    assert "read_document" not in lowered and "youtube_summary" not in lowered
+    from aerys_v2.tools.media import build_analyze_image_tool, build_read_document_tool, build_youtube_summary_tool
+    analyze = " ".join(build_analyze_image_tool(api_key="or-key").description.split()).lower()
+    document = " ".join(build_read_document_tool().description.split()).lower()
+    youtube = " ".join(build_youtube_summary_tool(api_key="or-key").description.split()).lower()
+    assert ".pdf" in document and "query parameter" in document       # a link she can read is passed whole
+    assert "youtu.be" in youtube
+    assert "every query parameter kept" in analyze
+    # #311: a sent photo is never a link she can see: the overlay names the markers she does see, and the
+    # tool's description says to leave the url empty for one
+    from aerys_v2.images import ATTACHED, EARLIER
+    assert ATTACHED.lower() in lowered and EARLIER.lower() in lowered
+    assert ATTACHED.lower() in analyze and "leave url empty" in analyze
+    # his 12/09 12:37 "its worth updating the prompt to be honest about what she has": photos in the current message
+    # are attached to her turn (since 9/28), so the overlay never claims she can't see; the honesty core stays
+    assert "zero ability" not in lowered and "you see them yourself" in lowered
+    assert "never describe media you did not actually see, read or watch" in lowered
 
 
 # ---- ask() tier plumbing: the chat node answers on the tier's model ---------------
@@ -333,7 +349,7 @@ def test_media_half_arms_from_embeddings_key_alone():
 def test_home_half_arms_from_ha_token_alone():
     tools = action_tools_for(settings_with(ha_token="ha-token"))
     # the timer tool rides the same HA door as home_control/search_entities
-    assert tool_names(tools) == {"no_action", "home_control", "search_entities", "timer", "keep_listening", "get_weather", "get_weather"}
+    assert tool_names(tools) == {"no_action", "home_control", "house_routines", "search_entities", "timer", "keep_listening", "get_weather", "get_weather"}
 
 
 def test_both_halves_arm_together():
@@ -341,7 +357,7 @@ def test_both_halves_arm_together():
         settings_with(ha_token="ha-token", embeddings_api_key="or-key")
     )
     assert tool_names(tools) == {"no_action", 
-        "home_control", "search_entities", "timer", "keep_listening", "get_weather",
+        "home_control", "house_routines", "search_entities", "timer", "keep_listening", "get_weather",
         "analyze_image", "read_document", "youtube_summary",
     }
 
@@ -364,10 +380,16 @@ def test_overlay_only_mentions_armed_tools():
     # the prompt must never tell the model to use a tool that doesn't exist
     media_only = action_overlay_for(settings_with(embeddings_api_key="or-key"))
     assert "analyze_image" in media_only and "home_control" not in media_only
-    assert "timer tool" not in media_only  # timer rides the HA half, not media
+    assert "timer" not in media_only  # timer rides the HA half, not media
     home_only = action_overlay_for(settings_with(ha_token="ha-token"))
     assert "home_control" in home_only and "analyze_image" not in home_only
-    assert "timer tool" in home_only  # armed with ha_token alongside home_control
+    # 12/14 trim: the timer teaches itself (its own description, which keeps "NEVER ask which device" for the
+    # one-way satellite); the overlay no longer names it, and the timer is still armed with ha_token
+    assert "timer" not in home_only
+    armed = {t.name: t for t in action_tools_for(settings_with(ha_token="ha-token"))}
+    assert "timer" in armed
+    # the rule the overlay used to carry now has to be in the tool she reads (a one-way satellite can't answer)
+    assert "ask which device" in " ".join(armed["timer"].description.split())
     both = action_overlay_for(
         settings_with(ha_token="ha-token", embeddings_api_key="or-key")
     )
@@ -398,7 +420,7 @@ def test_all_three_halves_arm_together():
         )
     )
     assert tool_names(tools) == {"no_action", 
-        "home_control", "search_entities", "timer", "keep_listening", "get_weather",
+        "home_control", "house_routines", "search_entities", "timer", "keep_listening", "get_weather",
         "analyze_image", "read_document", "youtube_summary",
         "search_web", "add_to_cart_link",
     }
@@ -420,16 +442,21 @@ def test_search_overlay_names_search_web_and_only_when_armed():
     # concrete triggers (specificity beats generality)
     lowered = SEARCH_OVERLAY.lower()
     assert "search_web" in lowered
-    assert "current events" in lowered
-    assert "search for" in lowered
-    assert "never fabricate" in lowered
+    assert "not memory" in lowered and "if it fails or finds nothing, say so plainly" in lowered
+    # review 12/15: the two halves the 12/14 trim dropped are back
+    assert "rather than inventing an answer" in lowered and "only the provider's own app has the live number" in lowered
     # gap #11 (2026-07-22): a sourced ballpark beats refusing an estimate ask
     assert "clearly-labeled estimate" in lowered
-    assert "do not refuse" in lowered
+    assert "rather than a refusal" in lowered
+    # 12/14 trim: the triggers, "never fabricate" and the link rule live in search_web's own description
+    from aerys_v2.tools.web_search import build_web_search_tool
+    described = " ".join(build_web_search_tool(api_key="tvly-test").description.split()).lower()
+    assert "current events" in described and "search for" in described
+    assert "never fabricate" in described
     # board #51 (2026-10-06): asked for a Newegg link in the guild, she named the
     # card and said "just search Newegg" -- the URL was in her results
-    assert "give the exact url from the results" in lowered
-    assert "never tell them to go search for it themselves" in lowered
+    assert "give the exact url from these results" in described
+    assert "never tell them to go search for it themselves" in described
 
     # armed -> the search clause appears; unarmed -> it must not
     search_only = action_overlay_for(settings_with(tavily_api_key="tvly-key"))
@@ -475,3 +502,35 @@ def test_a_telegram_photo_goes_to_chat_like_a_discord_image():
 
     assert build_router(Boom(), "soul")(PHOTO_MARKER).route == "chat"
     assert not plausibly_references_media(f"{PHOTO_MARKER} haha look")
+
+
+# 12/14 (his #324 answer 22): no deep cap. 0 = count only; a count that can't be written never costs her the turn.
+def test_no_deep_cap_counts_and_always_allows_even_when_the_count_cannot_be_written(monkeypatch):
+    from types import SimpleNamespace
+
+    import psycopg
+
+    from aerys_v2 import factory
+
+    ran = []
+
+    class Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None): ran.append((" ".join(sql.split()), params))
+        def fetchone(self): return None           # what "the cap held" looks like on the capped path
+
+    class Conn(Cur):
+        def cursor(self): return Cur()
+
+    monkeypatch.setattr(psycopg, "connect", lambda url: Conn())
+    allow = factory.deep_gate_for(SimpleNamespace(database_url="postgresql://x/y", deep_daily_cap=0))
+    assert allow() is True and "call_count <" not in ran[-1][0] and ran[-1][1] is None
+    capped = factory.deep_gate_for(SimpleNamespace(database_url="postgresql://x/y", deep_daily_cap=10))
+    assert capped() is False and "call_count < %s" in ran[-1][0] and ran[-1][1] == (10,)
+
+    def down(url):
+        raise OSError("db down")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    assert allow() is True and capped() is False

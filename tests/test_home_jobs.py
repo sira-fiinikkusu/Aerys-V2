@@ -189,7 +189,7 @@ def echo(text: str) -> str:
 class Box:
     """Her home jobs wired as production wires them, over in-memory stores."""
 
-    def __init__(self, members=None):
+    def __init__(self, members=None, local=False, discord_id=None, read_only=()):
         self.approval_store = MemoryApprovalStore()
         self.pinged = []
         self.approvals = Approvals(self.approval_store, notify=lambda t, m: self.pinged.append((t, m)),
@@ -199,10 +199,11 @@ class Box:
 
         def gate_factory(executors):
             return HandsGate(self.approvals, self.actions, owner_person_id=OWNER, people=None,
-                             executors=executors, read_only_agents=(), clock=lambda: NOW, members=members)
+                             executors=executors, read_only_agents=read_only, clock=lambda: NOW, members=members,
+                             discord_id=discord_id)
 
         self.jobs = build_home_jobs(url=HOME_URL, token=TOKEN, ledger=self.ledger, owner_person_id=OWNER,
-                                    gate_factory=gate_factory, projects=sorted(set((members or {}).values())))
+                                    gate_factory=gate_factory, projects=sorted(set((members or {}).values())), local=local)
         self.notes = []
         self.jobs.watcher.note = lambda thread, text: self.notes.append((thread, text))
 
@@ -1027,3 +1028,96 @@ def test_her_check_on_a_running_job_goes_through_the_ledger_with_its_live_accoun
         body = _json.loads(out.update['messages'][0].content)
         assert ('live' in body) is want, name
     assert asked == ['th-1']                                    # asked once, for the check only
+
+
+# --- #335: a home job on the local model -------------------------------------------------------------
+
+LOCAL_START = {"description": "Refactor the parser; run its tests", "subagent_type": "home_local"}
+
+
+def test_a_local_job_is_her_home_machine_on_the_local_engine(home):
+    from aerys_v2.home_jobs import HOME_LOCAL_AGENT, HOME_LOCAL_OVERLAY
+
+    b = Box(local=True)
+    out, log = b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Started.")], TEXT)
+    assert any("Launched async subagent" in t for t in tool_texts(out))
+    (run_call,), (thread_call,) = home.created("run"), home.created("thread")
+    assert run_call[2]["assistant_id"] == "hands-local"
+    assert thread_call[2]["metadata"]["subagent_name"] == HOME_LOCAL_AGENT
+    (task_id,) = b.ledger.load(OWNER)
+    b.turn([call("update_async_task", {"task_id": task_id, "message": "Keep the old names."}), AIMessage(content="ok")], TEXT)
+    assert [r[2]["assistant_id"] for r in home.created("run")] == ["hands-local"] * 2, "a change stays on its engine"
+    assert b.jobs.overlay.endswith(HOME_LOCAL_OVERLAY)
+    b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
+    assert home.created("run")[-1][2]["assistant_id"] == HOME_GRAPH_ID, "an ordinary job is as before"
+
+
+def test_off_she_isnt_offered_it_and_nothing_starts(home):
+    b = Box()
+    assert "home_local" not in b.jobs.overlay
+    assert "home_local" not in str([t.description for t in b.jobs.middleware[2].tools])
+    out, _ = b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Hm.")], TEXT)
+    assert home.created("run") == [] and "Launched" not in str(tool_texts(out))
+
+
+def test_switched_off_a_local_job_already_going_stays_in_her_reach(home):
+    b = Box(local=True)
+    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Started.")], TEXT)
+    (task_id,) = b.ledger.load(OWNER)
+    off = Box()
+    off.ledger.save(OWNER, b.ledger.load(OWNER))
+    out, _ = off.turn([call("update_async_task", {"task_id": task_id, "message": "Keep the names."}), AIMessage(content="ok")], TEXT)
+    assert any("Updated async subagent" in t for t in tool_texts(out))
+    assert home.created("run")[-1][2]["assistant_id"] == "hands-local"
+    home.finish()
+    out, _ = off.turn([call("check_async_task", {"task_id": task_id}), AIMessage(content="Done.")], TEXT)
+    assert '"status": "success"' in tool_texts(out)[0]
+    runs = len(home.created("run"))
+    off.turn([call("start_async_task", LOCAL_START), AIMessage(content="Hm.")], TEXT)
+    assert len(home.created("run")) == runs, "but no new one starts"
+
+
+def test_the_setting_reaches_the_tools_and_no_project_is_her_own_agent():
+    from aerys_v2.home_jobs import home_jobs_for, home_subagent_middleware
+
+    def start_tool(jobs):
+        return next(t for m in jobs.middleware for t in getattr(m, "tools", []) or [] if t.name == "start_async_task")
+    on, off = (home_jobs_for(_settings(home_job_local=v), environ={}) for v in (True, False))
+    assert "home_local" in start_tool(on).description and "home_local" in on.overlay
+    assert "home_local" not in start_tool(off).description and "home_local" not in off.overlay
+    names = home_subagent_middleware(HOME_URL, TOKEN, ["home_local", "hands-local", "garden"], local=True).tools[0].description
+    assert names.count("home_local:") == 1 and "hands-local" not in names and "garden" in names
+
+
+def test_by_voice_it_waits_for_his_button_like_any_home_job(home):
+    b = Box(local=True, read_only=("home_local", "home"))
+    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+    assert home.created("run") == [], "it can write, so it's never the read-only exception"
+    (row,) = b.actions.waiting()
+    assert "on the local model" in str(b.approval_store.__dict__), "the button says which engine"
+    b.tap(row.approval_id)
+    assert b.jobs.watcher.tick()["done"] == 1
+    assert home.created("run")[0][2]["assistant_id"] == "hands-local"
+
+
+def test_his_tap_on_an_unsure_voices_local_job_never_moves_it_to_his_plan(home):
+    b = Box(members={MEMBER: "home-member"}, local=True, discord_id={OWNER: 1, MEMBER: 2}.get)
+    unsure = {**STRONG, "speaker": {"band": "unsure"}, "voice_owner_assumed": True}
+    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Asked.")], unsure, thread=VOICE_THREAD)
+    (row,) = b.actions.waiting()
+    assert row.args["_start_candidates"]["1"]["project"] == "home_local"
+    assert row.args["_start_candidates"]["2"]["project"] == "home-member"
+    b.tap(row.approval_id)
+    b.jobs.watcher.tick()
+    assert home.created("run")[0][2]["assistant_id"] == "hands-local"
+
+
+def test_a_household_member_cant_start_his_or_take_the_name(home):
+    from aerys_v2.config import home_job_member_map
+
+    b = Box(members={MEMBER: "home-member"}, local=True)
+    out, _ = b.turn([call("start_async_task", LOCAL_START), AIMessage(content="No.")], MEMBER_TEXT, thread=f"person:{MEMBER}")
+    assert home.created("run") == [] and "your own home project" in str(tool_texts(out))
+    for taken in ("home_local", "hands-local"):
+        with pytest.raises(ValueError):
+            home_job_member_map(SimpleNamespace(home_job_members=f"{MEMBER}={taken}", owner_person_id=OWNER))

@@ -90,6 +90,15 @@ def stated_check(settings):
     return jev_stated_check(key.get_secret_value())
 
 
+def _household_args(settings: Settings) -> dict:
+    """#344: the household shelf's roster for the live writer, only when HOUSEHOLD_SHELF is on ({} = as before)."""
+    if not getattr(settings, "household_shelf", False):
+        return {}
+    from aerys_v2.services.household import configure
+
+    return {"household": configure(settings)}
+
+
 def _run_once(settings: Settings, *, live: bool = False) -> dict:
     """One pass: shadow staging by default, or prod triage when --live."""
     import psycopg
@@ -123,6 +132,8 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
                         sealed_rooms=sealed_rooms,
                         test_bodies=test_body_patterns(settings),
                         stated=stated_check(settings),
+                        owner_person_id=settings.owner_person_id,
+                        **_household_args(settings),
                     )
             else:
                 summary = run_extraction(
@@ -135,6 +146,7 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
                     sealed_rooms=sealed_rooms,
                     test_bodies=test_body_patterns(settings),
                     stated=stated_check(settings),
+                    owner_person_id=settings.owner_person_id,
                 )
     log.info("extraction pass (%s): %s", "live" if live else "shadow", json.dumps(summary))
     _check_stalled(summary)
@@ -299,6 +311,10 @@ def _extraction_main(settings: Settings, args: argparse.Namespace) -> int:
     except BootConfigError as e:
         print(f"extraction worker refusing to start: {e}", file=sys.stderr)
         return 2
+    if not getattr(settings, "owner_person_id", None):
+        # 12/14 (item 23): no behaviour change, just said out loud once.
+        log.warning("extraction worker: no owner configured (OWNER_PERSON_ID): nobody's turn counts as his, "
+                    "so places stay blocked")
 
     if args.once:
         summary = _run_once(settings, live=args.live)
@@ -760,6 +776,12 @@ def main(argv: list[str] | None = None) -> int:
     sleep_run.add_argument("--dry-run", action="store_true",
                            help="print what Tidy would propose and the note she would write; save nothing")
 
+    world_sit = sub.add_parser(
+        "world-sit", help="WorldWeave shadow (#302): gather a snapshot and let her write her paragraph (saved, used by nothing)")
+    world_sit.add_argument("--sitting", required=True, choices=("morning", "midday", "evening", "notes"),
+                           help="'notes' is her own time with his vault (#306), its own event")
+    world_sit.add_argument("--dry-run", action="store_true", help="print the snapshot and her paragraph; save nothing")
+
     args = parser.parse_args(argv)
     settings = Settings()
     from ..services.secret_guard import install_said_check
@@ -768,6 +790,18 @@ def main(argv: list[str] | None = None) -> int:
     from ..thread_lock import set_lock_database      # #209
     set_lock_database(getattr(settings, "database_url", None))
 
+    if args.worker == "world-sit":
+        from ..worldweave import render, run_sitting
+
+        out = run_sitting(settings, args.sitting, dry_run=args.dry_run)
+        if out.get("status") == "dry":
+            print(render(out["snapshot"]), "\n\n--- her paragraph ---\n" + out["paragraph"],
+                  "\n--- would tell him ---\n" + (out["would_tell"] or "(nothing)"),
+                  "\n--- looked at ---\n" + json.dumps(out["reads"]),
+                  "\n--- what she said at each step ---\n" + "\n---\n".join(out.get("steps") or ["(one step)"]), sep="\n")
+        else:
+            print(json.dumps(out))
+        return 0
     if args.worker == "extraction":
         global _stall_alarm
         _stall_alarm = kael_desk_alarm_for(settings)

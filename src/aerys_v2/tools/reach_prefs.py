@@ -37,7 +37,7 @@ ROOMS_HINT = ('(unmute email); "stop telling me about the rooms" or "I don\'t ne
               'its own. For good: "the sunroom gets hot, stop telling me" is mute rooms:sunroom.')
 
 
-def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None, rooms=False):
+def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=False):
     """rooms: False/() = the room notes are off (the tool reads exactly as before); True or the room names = the
     'rooms' topic, plus 'rooms:<room>' for each named room (#296 follow-up, Chris 12/04 16:04 "individual rooms")."""
     from langchain_core.tools import tool
@@ -83,7 +83,8 @@ def build_reach_prefs_tool(store, *, default_budget: int = 3, clock=None, rooms=
           warnings, answers he asked for and check-backs he said yes to are never muted.
         his_words: what he said, briefly, for the record.
 
-        Returns what changed, or what's set now. Tell him plainly what you changed.
+        Returns what changed, or what's set now. Tell him plainly what you changed, and never claim a
+        change this didn't confirm.
         """
         act = (action or "").strip().lower()
         words = " ".join((his_words or "").split())[:300]

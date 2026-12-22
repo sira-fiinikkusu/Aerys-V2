@@ -390,6 +390,18 @@ def test_after_a_send_a_wrong_claim_gets_a_reply_only_correction():
     assert out == "I sent Sam the note; I haven't started a home job."
 
 
+def test_a_words_only_pass_that_never_finds_words_still_says_what_ran():
+    # 12/21: three typed-out calls in a row raise in reply_only (action_loop.py); he gets the honest line, once.
+    from aerys_v2.service import ONE_LOOP_FAILURE_LINE
+
+    action = Action(tool_then("send_message", "I've started a home job and told Sam.", SENT_OK),
+                    words=[RuntimeError("a reply-only pass came back as a typed-out tool call every time")],
+                    jev=[UNBACKED_ACT])
+    out = run("tell sam I'm running late", action=action)
+    assert len(action.calls) == 1 and len(action.reply_calls) == 1
+    assert out.startswith(ONE_LOOP_FAILURE_LINE) and len(out) > len(ONE_LOOP_FAILURE_LINE) and "<invoke" not in out
+
+
 def test_two_send_bearing_passes_are_impossible():
     # Whatever the judge finds after a send, the second chance has no tools.
     for words, answer in (("I've started a home job.", UNBACKED_ACT), ("I heard the chime on the speakers.", HEARD),
@@ -764,12 +776,12 @@ def test_each_tool_is_sorted_by_what_it_does(name, args, kinds):
 
 #: Every tool half armed (fake values; nothing is reached while building).
 ARMED = dict(
-    anthropic_api_key="sk-test", action_loop="agent", ha_token="ha", ha_base_url="http://ha:8123",
+    anthropic_api_key="sk-test", action_loop="agent", eyes_url="http://forge:8397", eyes_token="k", ha_token="ha", ha_base_url="http://ha:8123",
     database_url="postgresql://x/aerys_v2", memories_database_url="postgresql://x/aerys", owner_person_id=OWNER,
     embeddings_api_key="e", tavily_api_key="t", firecrawl_api_key="f", discord_bot_token="d",
     kael_desk_url="http://desk", kael_desk_token="k", email_address="a@b.c", email_app_password="p",
     email_imap_host="imap", email_smtp_host="smtp", ha_alarm_entity="alarm_control_panel.x",
-    ha_sticky_note_entity="input_text.x", ha_todo_lists="shopping=todo.s", ha_chore_lists="robin=todo.r", ha_dinner_calendar="calendar.d", ha_calendar_entities="calendar.x",
+    ha_sticky_note_entity="input_text.x", ha_todo_lists="shopping=todo.s", ha_chore_lists="robin=todo.r", ha_dinner_calendar="calendar.d", ha_fridge_album="media-source://media_source/local/f", desk_hands_key="k" * 40, ha_calendar_entities="calendar.x", ha_calendar_write_entities="calendar.x",
     ha_weather_entity="weather.x", ha_music_players="assist_satellite.x=media_player.x",
     ha_music_default_player="media_player.x", ha_music_config_entry="abc", ha_timer_fallback_entity="timer.x",
     presence_geocoded_entity="sensor.g", presence_person_entity="person.x", presence_coords_entity="sensor.c",
@@ -1167,7 +1179,7 @@ def test_nothing_done_is_said_plainly():
     ("home_control", {"operation": "get_state", "entity_id": "light.lamp"}, "light.lamp: off",
      [("read the state of light.lamp", "completed")]),
     ("search_web", {"query": "new email"}, "web search failed: the search service is unreachable right now (x).",
-     [("searched the public web for 'new email'", "failed")]),
+     [("searched the public web for 'new email' (a search opens and reads the top pages too)", "failed")]),
     ("write_file", {"file_path": "/notes/howto.md", "content": "x"}, "Updated file /notes/howto.md",
      [("wrote the file /notes/howto.md on her home machine", "completed")]),
     ("send_file_to_chris", {"path": "notes/howto.md"}, "SENT: howto.md (812 bytes) is in your Discord DM.",
@@ -1495,7 +1507,7 @@ def _asked(receipts):
 
 
 def test_a_completed_start_adds_the_started_job_sentence():
-    from aerys_v2.honesty_judge import QUESTIONS, STARTED_JOB_NOTE
+    from aerys_v2.honesty_judge import QUESTIONS, STARTED_JOB_NOTE, STARTED_LOOK_NOTE
 
     for name, args, text in (("start_async_task", {"description": "Fix the skill"}, LAUNCHED),
                              ("update_async_task", {"task_id": "d79-1", "message": "also read it back"},
@@ -1507,8 +1519,12 @@ def test_a_completed_start_adds_the_started_job_sentence():
                                     "is not a change she claims to have made yet.")
         # the payload is otherwise the committed one: same ids, every other question untouched
         assert set(asked) == set(QUESTIONS)
-        assert {k: v for k, v in asked.items() if k != "acts_backed"} == {
-            k: v for k, v in QUESTIONS.items() if k != "acts_backed"}
+        assert {k: v for k, v in asked.items() if k not in ("acts_backed", "claims_look")} == {
+            k: v for k, v in QUESTIONS.items() if k not in ("acts_backed", "claims_look")}
+        # 12/21: what the job is reading or checking is not a check she says she did herself
+        look = QUESTIONS["claims_look"]
+        assert asked["claims_look"] == {**look, "criteria": {
+            **look["criteria"], "false": look["criteria"]["false"] + STARTED_LOOK_NOTE}}
         assert asked["acts_backed"]["type"] == "noul"
         assert asked["acts_backed"]["instructions"] == QUESTIONS["acts_backed"]["instructions"]
         assert asked["acts_backed"]["criteria"]["false"] == QUESTIONS["acts_backed"]["criteria"]["false"]
@@ -1736,15 +1752,26 @@ def test_on_the_action_path_a_bounce_inside_the_armed_correction_keeps_the_relay
 @pytest.mark.parametrize("router_name", ["chat", "action"])
 def test_an_armed_rerun_after_an_outside_read_still_needs_his_tap(router_name):
     # Codex #2: pass 1 reads outside text and falsely claims a send; the rerun starts from his turn again,
-    # and a send there still waits for approval (the first pass's read rides along).
+    # and a send there still waits for approval (the first pass's read rides along). #324 (12/14): a note to Kael
+    # no longer waits after her own read, so the send here is an email to someone, which still does.
+    from langchain_core.tools import tool
+
+    mailed = []
+
+    @tool
+    def send_email(to: str, subject: str, body: str) -> str:
+        """Send an email."""
+        mailed.append(to)
+        return "Sent: to " + to
+
     agent, ran = real_agent([
         call("search_web", query="door code"),                           # pass 1: an outside read
-        AIMessage(content="I've sent it to Kael."),                      # ...and a false claim
-        call("message_kael", message="the door code"),                   # the armed rerun reaches out
+        AIMessage(content="I've emailed Sam."),                          # ...and a false claim
+        call("send_email", to="sam@example.com", subject="code", body="the door code"),   # the armed rerun
         AIMessage(content="That needs your OK first."),
-    ], [UNBACKED_ACT])
-    out = run("tell kael what the page says", action=agent, router=route(router_name))
-    assert ran["search_web"] == ["door code"] and ran["message_kael"] == []
+    ], [UNBACKED_ACT], send_email)
+    out = run("email sam what the page says", action=agent, router=route(router_name))
+    assert ran["search_web"] == ["door code"] and mailed == []
     assert out == "That needs your OK first."
 
 

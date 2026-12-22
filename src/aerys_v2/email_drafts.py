@@ -41,8 +41,10 @@ _AFTER = ("please", "thanks", "thank you", "now", "thx", "ty")
 
 
 def digest(to: str, subject: str, body: str) -> str:
-    """The mail exactly as send_email sends it: recipients (lowercased, in order), collapsed subject, trimmed body."""
-    addrs = ",".join(a.strip().lower() for a in str(to or "").split(",") if a.strip())
+    """The mail as send_email sends it: the set of recipients (lowercased, trimmed, sorted, without duplicates: the
+    same people in another order is the same mail, fence 18 review 2), collapsed subject, trimmed body. Also the
+    send-once key (email_sent.mail_key)."""
+    addrs = ",".join(sorted({a.strip().lower() for a in str(to or "").split(",") if a.strip()}))
     subj = " ".join(str(subject or "").split())
     text = str(body or "").strip()
     return hashlib.sha256("\x1f".join((addrs, subj, text)).encode()).hexdigest()
@@ -100,13 +102,15 @@ class EmailDrafts:
                       (str(thread_id), mail_digest, str(human_id or "")))
 
     def newest(self, thread_id: str):
-        """(id, digest, human_id, state, fresh) of the newest draft in the thread, or None. A stale claim (a crash
-        between claim and finish) is marked failed first."""
+        """(id, digest, human_id, state, fresh, recent) of the newest draft in the thread, or None. A stale claim (a
+        crash between claim and finish) is marked failed first. recent: its state changed within STALE (fence 18: a
+        draft sent that recently is never sent again; an older sent one may be, to a known recipient)."""
         with self.connect(self.url, connect_timeout=5) as c:
             c.execute("UPDATE v2_email_drafts SET state = 'failed', state_at = now() "
                       "WHERE thread_id = %s AND state = 'sending' AND state_at < now() - %s", (str(thread_id), STALE))
-            row = c.execute("SELECT id, digest, human_id, state, created_at > now() - %s FROM v2_email_drafts "
-                            "WHERE thread_id = %s ORDER BY id DESC LIMIT 1", (FRESH, str(thread_id))).fetchone()
+            row = c.execute("SELECT id, digest, human_id, state, created_at > now() - %s, state_at > now() - %s "
+                            "FROM v2_email_drafts WHERE thread_id = %s ORDER BY id DESC LIMIT 1",
+                            (FRESH, STALE, str(thread_id))).fetchone()
         return tuple(row) if row else None
 
     def claim(self, draft_id: int, thread_id: str) -> bool:

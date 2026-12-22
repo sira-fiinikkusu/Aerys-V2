@@ -65,13 +65,60 @@ OUTLOOK_IMAGE_URL = "https://www.nhc.noaa.gov/xgtwo/two_atl_7d0.png"
 #: "Hurricane Force Wind Warning" or "Tropical Storm Watch" should alarm
 #: without enumerating every variant) plus two exact single-event names.
 DEFAULT_EVENT_FAMILIES = ("Hurricane", "Tropical Storm", "Storm Surge", "Tornado")
-DEFAULT_EVENT_EXACT = ("Extreme Wind Warning", "Flash Flood Warning")
+#: "Severe Thunderstorm Warning" (Chris 12/13, her ticket T-36: he asked her for spoken storm warnings and she built
+#: a text-only check of her own, not knowing this watch already speaks through the desk; this one event was the
+#: only thing missing). The WARNING only: a Severe Thunderstorm WATCH is common in Florida and stays out.
+DEFAULT_EVENT_EXACT = ("Extreme Wind Warning", "Flash Flood Warning", "Severe Thunderstorm Warning")
 
 #: Outlook nudge bands: first crossing of each band gets one nudge. Reset to
 #: quiet only after the basin calms below this floor, so a re-brewing system
 #: re-alerts instead of hiding under an old high-water mark.
 OUTLOOK_BANDS = (50, 70, 90)
 OUTLOOK_RESET_BELOW = 40
+
+_VTEC_RE = re.compile(r"/[OTEX]\.([A-Z]{3})\.([A-Z]{4})\.([A-Z]{2})\.([A-Z])\.(\d{4})\.")
+#: VTEC actions that end a warning; a message carrying only these announces nothing.
+_VTEC_OVER = ("CAN", "EXP", "UPG")
+#: The weather service raises a warning already in force to its gravest form IN PLACE (same tracking number): a
+#: tornado emergency, a destructive thunderstorm. That is news, so it is one more key, spoken once more.
+_GRAVE = ("CATASTROPHIC", "DESTRUCTIVE")
+
+
+def _vtec(props: dict) -> list[tuple[str, str]]:
+    """[(action, 'office.phenomenon.significance.number')] for every VTEC line on the message."""
+    vtec = ((props.get("parameters") or {}).get("VTEC") or [])
+    out = []
+    for line in vtec if isinstance(vtec, list) else [vtec]:
+        for m in _VTEC_RE.finditer(str(line)):
+            out.append((m.group(1), ".".join(m.groups()[1:])))
+    return out
+
+
+def warning_over(props: dict) -> bool:
+    """Is this message only the end of a warning (a cancellation or an expiry)?"""
+    lines = _vtec(props)
+    return (str(props.get("messageType") or "").strip().lower() == "cancel"
+            or (bool(lines) and all(action in _VTEC_OVER for action, _ in lines)))
+
+
+def warning_key(props: dict, message_id: str) -> str:
+    """What stays the same across every message about one warning: its VTEC tracking number (the line still in
+    force, where a message carries several); else the oldest message it refers back to; else its own id."""
+    lines = _vtec(props)
+    # the line still in force; a brand-new one first, where a message carries more than one
+    live = ([track for action, track in lines if action == "NEW"]
+            + [track for action, track in lines if action not in _VTEC_OVER and action != "NEW"]
+            or [track for _, track in lines])
+    if live:
+        params = props.get("parameters") or {}
+        threats = " ".join(str(v) for k, v in params.items() if "threat" in str(k).lower()).upper()
+        grave = any(word in threats for word in _GRAVE) or "emergency" in str(props.get("headline") or "").lower()
+        return "vtec:" + live[0] + (":grave" if grave else "")
+    refs = [r for r in (props.get("references") or []) if isinstance(r, dict) and r.get("sent") and r.get("identifier")]
+    if refs:
+        return str(min(refs, key=lambda r: str(r["sent"]))["identifier"])
+    return message_id
+
 
 ALERT_EVERY_TICKS = 10     # 10 min at the 60s base tick
 OUTLOOK_EVERY_TICKS = 360  # 6 h — NHC issues four outlooks a day
@@ -221,10 +268,22 @@ class StormWatcher:
         current: set[str] = set()
         for feature in data.get("features", []):
             props = feature.get("properties", {}) or {}
-            alert_id = str(props.get("id") or feature.get("id") or "")
             event = str(props.get("event") or "")
+            # ONE warning, however many messages: the weather service re-issues an active warning every ten or
+            # fifteen minutes (a new id each time, messageType "Update"), and cancels it with another. Keyed on
+            # the message id, one storm spoke two to four times and broke through the night each time (review
+            # 12/13). The key is the warning's own tracking number (VTEC), or the first message it refers back to.
+            alert_id = warning_key(props, str(props.get("id") or feature.get("id") or ""))
             if not alert_id or not event_matches(event, self._families, self._exact):
                 continue
+            if warning_over(props):
+                continue                                  # a cancellation or expiry is never announced as a warning
+            # A warning in its gravest form also counts as the plain warning having been said: when the weather
+            # service later lowers it again, that is not news and must not speak (or page) a third time.
+            base = alert_id[:-len(":grave")] if alert_id.endswith(":grave") else alert_id
+            if alert_id in current:
+                continue                                  # two messages about one warning in the same poll: once
+            current.add(base)
             current.add(alert_id)
             if alert_id in self._seen_alerts:
                 continue

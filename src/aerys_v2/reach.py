@@ -27,7 +27,8 @@ within a few minutes gets a text copy. Never over a satellite that's mid-convers
 
 The record (v2_reachouts, migration 016) holds every decision with its reason, so "why
 did she go quiet?" has an answer. Everything she queues is delivered by the watcher when
-its window opens; an answer he asked for is never dropped, only delayed.
+its window opens; an answer he asked for is never dropped, only delayed (unless she told him it
+herself while it waited, #341).
 
 A brief (migration 018) is the one thing the desk treats differently: her morning brief
 (brief.py) only exists once he's up and in the room it's for, so the night doesn't hold it and
@@ -114,6 +115,17 @@ class ReachEvent:
     folds: tuple = ()                 # ids of held items it carries (marked 'folded' when it goes)
     text_only: bool = False           # never spoken, wherever he is (email)
     text_to: str | None = None        # a text_only message's surface (discord | telegram); None = the desk's default
+    basis: str = ""                   # #291: the facts it was built from, for her nightly reflection (kept 14 days)
+
+
+def basis_of(text_of, facts) -> str:
+    """#291: the facts a message was built from, as text, for her nightly reflection; "" if that fails (it must never
+    cost the message)."""
+    try:
+        return str(text_of(facts) or "")
+    except Exception:  # noqa: BLE001
+        log.warning("reach: the facts behind a message couldn't be kept", exc_info=True)
+        return ""
 
 
 #: T-7 (the owner, 11/11): "she can say 'Kael got back to you on that; the full answer is on Discord.' outloud
@@ -137,8 +149,10 @@ def text_copy(headline: str, detail: str) -> str:
 
 def told_quietly(rows: Iterable) -> list:
     """What went as quiet text that a spoken brief may mention: never a text_only message (email
-    stays out of the room), except her overnight note (D74), which only says how many came in."""
-    return [r for r in rows if not r.text_only or r.source == OVERNIGHT_SOURCE]
+    stays out of the room), except her overnight note (D74), which only says how many came in; and never
+    an answer she had already told him herself (#341)."""
+    return [r for r in rows if (not r.text_only or r.source == OVERNIGHT_SOURCE)
+            and getattr(r, "reason", "") != TOLD_IN_PART]
 
 
 def overnight_lines(held: list) -> str:
@@ -189,7 +203,7 @@ class Reach:
 
 @dataclass
 class Prefs:
-    budget: int = 3
+    budget: int = 5
     muted: list = field(default_factory=list)
     hold_since: datetime | None = None   # a nap: he said so at hold_since...
     hold_until: datetime | None = None   # ...and it lasts until he talks to her again, or this
@@ -540,11 +554,11 @@ class PostgresReachStore:
         with self._connect() as conn:
             row = conn.execute(
                 "INSERT INTO v2_reachouts (created_at, updated_at, source, topic, urgency, owed, headline, detail, "
-                "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to) VALUES "
-                f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
+                "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to, basis) VALUES "
+                f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
                 (now, now, event.source, event.topic, event.urgency, event.owed, event.headline, event.detail,
                  event.dedupe_key, status, not_before, event.expires_at, reason, event.room, event.brief,
-                 list(event.folds), event.text_only, event.text_to)).fetchone()
+                 list(event.folds), event.text_only, event.text_to, getattr(event, "basis", "") or None)).fetchone()
         return self._row(row)
 
     def enqueue_relay(self, event, now):
@@ -770,8 +784,103 @@ class Deliverer:
         # just before anything is sent (Codex 11/19: an expiry checked against an older reading lets
         # a note out after its items were freed).
         self.expired: Callable[[Reach], bool] = lambda row: False
+        # #325 (Chris 12/15 19:51, on her own ask): a SAFETY warning is said on every working speaker in the
+        # house, not only in the room he is in. house() -> the device ids of all of them (empty: off); muted(id)
+        # -> that speaker is turned all the way down or muted, so a warning there would be silent.
+        self.house: Callable[[], list] = lambda: []
+        self.muted: Callable[[str | None], bool] = lambda device_id: False
+        from collections import deque
+        import threading as _threading
+
+        self._house_said: deque = deque(maxlen=200)      # messages already said house-wide (never twice)
+        self._house_lock = _threading.Lock()
+        # One house-wide warning at a time (review 2): two warnings in one poll must not talk over each other on a
+        # speaker, nor the second be skipped because the speaker is "busy" saying the first.
+        self._house_speak_lock = _threading.Lock()
+        self._house_threads: deque = deque(maxlen=20)    # the newest house-wide threads (tests wait on them)
+
+    def _house_wide(self, row: Reach, his_device: str | None) -> None:
+        """Once per message, off his path: the muted-speaker buzz for his own room, then every other speaker."""
+        key = getattr(row, "id", None)
+        key = id(row) if key is None else key
+        with self._house_lock:
+            if key in self._house_said:
+                return                       # a retry of his text or notification never re-speaks the house
+            self._house_said.append(key)
+
+        def run():
+            if not self._everywhere(row, skip=his_device):
+                # Nobody else heard it (every speaker down, or the house list empty): if the desk tries his own
+                # delivery again, the house gets another chance (review 2: at least once matters here).
+                with self._house_lock:
+                    try:
+                        self._house_said.remove(key)
+                    except ValueError:
+                        pass
+
+        self._beside(run)
+
+    def _beside(self, work) -> None:
+        """Run `work` on a thread of its own, off his delivery's path. Its failure is logged, never raised."""
+        try:
+            import contextvars
+            import threading
+
+            thread = threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True,
+                                      name="reach-house-wide")
+            self._house_threads.append(thread)
+            thread.start()
+        except Exception as e:
+            log.warning("reach: couldn't start the house-wide work (%s)", type(e).__name__)
+
+    def _everywhere(self, row: Reach, skip: str | None = None) -> list:
+        """Say a safety warning on every other working speaker. Never over a conversation in progress there, never
+        when voice is not allowed at that moment (the night can begin between two speakers), and one speaker
+        failing stops nothing. Returns where it was said (for the log)."""
+        said = []
+        try:
+            devices = [d for d in dict.fromkeys(self.house() or []) if d and d != skip]
+        except Exception as e:
+            log.warning("reach: couldn't list the house's speakers (%s)", type(e).__name__)
+            return said
+        with self._house_speak_lock:
+            for device in devices:
+                try:
+                    if not self.safety_voice(row):
+                        break                    # quiet hours (or his night-voice choice): no voice anywhere
+                    if self.busy(device):
+                        continue
+                    self.speak(row.headline, device)
+                    said.append(device)
+                except AmbiguousDelivery:
+                    said.append(device)          # it went and didn't answer in time: counted as said, never repeated
+                except Exception as e:
+                    log.warning("reach: a speaker elsewhere in the house didn't take the warning (%s)", type(e).__name__)
+        if said:
+            log.info("reach: safety warning also said on %d other speaker(s)", len(said))
+        return said
+
+    def _buzz_if_silent(self, row: Reach, body: str, device_id: str | None) -> None:
+        """A safety warning on a speaker that is turned all the way down also buzzes his phone at once."""
+        try:
+            if self.notify is not None and self.muted(device_id):
+                self.notify(row.headline, body)
+        except Exception as e:
+            log.warning("reach: the muted-speaker buzz didn't confirm (%s)", type(e).__name__)
 
     def deliver(self, row: Reach, decision: Decision) -> Delivery:
+        """His own delivery first, whole (review 1: a speaker call lasts as long as the speech, and three of them
+        must never stand between a tornado warning and his own text). Then, for a SAFETY warning that may be
+        voiced right now, the rest of the house hears it on a thread of its own; nothing there can change or
+        delay what he got."""
+        told: dict = {}
+        out = self._deliver_him(row, decision, told)
+        if (decision.breaks_through and not row.text_only and decision.voice != "reroute"
+                and out.status not in ("away", "expired", "wait", "recheck")):
+            self._house_wide(row, told.get("device"))
+        return out
+
+    def _deliver_him(self, row: Reach, decision: Decision, told: dict) -> Delivery:
         try:
             # A text_only message goes to its own surface when it names one (D20: a ticket asked on
             # Telegram is answered on Telegram), else the desk's default text surface.
@@ -818,6 +927,11 @@ class Deliverer:
                     return self._text_now(body, decision)
                 if not decision.breaks_through and not self.may_speak(row):   # the night or a meeting began just now
                     return Delivery("recheck")
+                told["device"] = where.device_id            # #325: the speaker his own delivery used
+                if decision.breaks_through:
+                    # #325: a safety warning on a speaker turned all the way down also buzzes his phone AT ONCE,
+                    # so the check runs beside the speech, never after it (review 2).
+                    self._beside(lambda: self._buzz_if_silent(row, body, where.device_id))
                 try:
                     self.speak(row.headline, where.device_id)
                 except AmbiguousDelivery as e:
@@ -862,12 +976,20 @@ class Deliverer:
 # --- the desk ----------------------------------------------------------------------------
 
 
+#: Why a held item wasn't sent: she had told him herself by the time it was due (#341).
+TOLD_MEANWHILE = "she told him herself while it waited"
+#: She told him the news but not all of the answer: it goes in full in writing, never aloud again
+#: (nor listed by the morning brief as something she only told him quietly).
+TOLD_IN_PART = "she told him the gist while it waited: the whole of it in writing"
+
+
 class ReachDesk:
     """reach_out(event) -> 'sent' | 'queued' | 'dropped' | 'duplicate'. 'queued' is a promise: the watcher
     delivers it when its window opens (or retries a failure), and an answer he asked for is
-    never dropped. said(row, text) records in her thread what she actually said."""
+    never dropped (unless she told him herself meanwhile, #341). said(row, text) records in her
+    thread what she actually said."""
 
-    def __init__(self, store: ReachStore, deliverer: Deliverer, *, budget_default: int = 3,
+    def __init__(self, store: ReachStore, deliverer: Deliverer, *, budget_default: int = 5,
                  quiet: Callable[[datetime], bool] | None = None, morning_hour: int = 9,
                  meeting_hold: Callable[[], datetime | None] | None = None,
                  replied_since: Callable[[datetime], bool] | None = None,
@@ -878,8 +1000,11 @@ class ReachDesk:
                  clock: Callable[[], datetime] | None = None,
                  awake: Callable[[datetime], bool] | None = None,
                  asleep: Callable[[datetime], bool] | None = None,
-                 fixed_morning_hour: int | None = None):
+                 fixed_morning_hour: int | None = None,
+                 already_told: Callable[[Reach], str] | None = None):
         self.store, self.deliverer = store, deliverer
+        #: #341: how much of a held item she told him herself while it waited (already_told.py).
+        self.already_told = already_told
         # The fixed end of quiet hours (09:00): where the night's items go on their own when her
         # overnight note doesn't (morning_hour is the brief's cutoff when a brief is armed).
         self.fixed_morning_hour = morning_hour if fixed_morning_hour is None else fixed_morning_hour
@@ -1125,7 +1250,7 @@ class ReachDesk:
                 return "taken" if self.store.withdraw(dedupe_key, now, reason=reason) else "went"
             return "free"
 
-    def take_over_brief(self, dedupe_key: str, now: datetime, since: datetime) -> str:
+    def take_over_brief(self, dedupe_key: str, now: datetime, since: datetime, *, reason: str = TAKEN_OVER) -> str:
         """D88: the welcome-home hello carries a morning brief that is still waiting, so he's greeted
         once. In ONE step under the delivery lock, like take_back:
           'went'       a brief under this key was said (at any time: the caller checks how long ago),
@@ -1154,7 +1279,7 @@ class ReachDesk:
             if self.unrecorded:
                 return "delivering"
             held = {r.id: r for r in self.store.waiting(now - timedelta(days=2))}
-            if not self.store.withdraw(dedupe_key, now, reason=TAKEN_OVER):
+            if not self.store.withdraw(dedupe_key, now, reason=reason):
                 return "delivering"          # it moved under us: whoever moved it says it
             for brief in waiting:
                 for rid in brief.folds:
@@ -1299,6 +1424,21 @@ class ReachDesk:
                     self.store.mark(row.id, now, not_before=d.not_before, reason=d.reason)
                     out["queued"] += 1
                 else:
+                    told = self._told_meanwhile(row)
+                    if told == "all":
+                        self.store.mark(row.id, now, status="dropped", reason=TOLD_MEANWHILE)
+                        self._carrier_ended(row, now)
+                        log.info("reach %s (%s): %s", row.id, row.source, TOLD_MEANWHILE)
+                        out["dropped"] += 1
+                        continue
+                    if told:
+                        # Never said to him twice; what she left out still reaches him, and a step he has to take
+                        # also buzzes his phone. (A night or meeting decision is already quiet: it stands.)
+                        self.store.mark(row.id, now, reason=TOLD_IN_PART)
+                        log.info("reach %s (%s): %s", row.id, row.source, TOLD_IN_PART)
+                        if d.voice == "ok":
+                            d = (Decision("send", TOLD_IN_PART, voice="notify") if told == "step"
+                                 else Decision("send", TOLD_IN_PART, silent=True, voice="reroute"))
                     out[self._attempt(row, d, now)] += 1
             if self.replied_since is not None:
                 for row in self.store.awaiting_reply(now - self.follow_through_after, now - FOLLOW_THROUGH_FOR,
@@ -1340,6 +1480,16 @@ class ReachDesk:
                     self._settle(row.id, now, {"dm_at": now, **({"acked_at": now} if heard else {})})
                     out["copied"] += 1
         return out
+
+    def _told_meanwhile(self, row: Reach) -> str:
+        """"all", "part", "step" or "" (already_told.py). Not known: "", so it goes as it always did."""
+        if self.already_told is None:
+            return ""
+        try:
+            return self.already_told(row) or ""
+        except Exception:
+            log.warning("reach %s: couldn't check whether she already told him; it goes", row.id, exc_info=True)
+            return ""
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("reach-out desk up | every %d s", TICK_S)

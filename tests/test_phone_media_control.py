@@ -235,9 +235,10 @@ def test_a_speaker_that_is_called_phone_stays_a_speaker():
 
 
 def test_her_instructions_name_the_phone():
-    from aerys_v2.factory import MUSIC_OVERLAY
-
-    assert "target='phone'" in MUSIC_OVERLAY and "operation=play with target='phone'" in MUSIC_OVERLAY
+    # 12/14: the MUSIC_OVERLAY paragraph is gone; the tool's own description is where she learns the phone
+    text = " ".join(tool(HA()).description.split())
+    assert 'target="phone" with pause, resume, stop, next or previous' in text
+    assert 'play with target="phone" starts a song' in text
 
 
 def test_a_speaker_with_phone_inside_its_name_does_not_take_his_phone():

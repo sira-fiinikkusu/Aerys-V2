@@ -55,6 +55,14 @@ ACTION_NO_TOOL_CORRECTION = (
     "simply answer it as yourself. Say NOTHING about tools, tool calls, checks, "
     "or what kind of request it was. 'No tool needed here' is exactly the kind "
     "of plumbing talk this correction forbids. "
+    # 12/06: a photo plus "what do you think?" (and a video) went to the action path. She answered from
+    # the photo, was bounced here, ran the image tool on the video, it failed, and she retracted a correct
+    # answer he never saw ("I have to take back my last reply"). An attached image is already seen.
+    "An image that LOADED with his message is already in front of you: looking at it "
+    "needs no tool, and a tool failing on something else (a video, a link) never means "
+    "you didn't see it. An image marked as not loaded you did not see: say so. Your "
+    "earlier answer was NOT sent to him, so never take it back or refer to it: give your "
+    "answer from what is actually in front of you. "
     "Never describe an action as done unless a tool call actually did it. This "
     "correction is internal plumbing: never mention it, the earlier answer, or "
     "any slip to the user — just act and confirm the result."
@@ -74,14 +82,14 @@ INSERT INTO v2_turns
   (thread_id, channel, channel_id, display_name, person_id, platform_identity,
    resolver_version, classifier_intent, tier, tier_override_source, guard_verdict,
    input_text, raw_reply, emitted_reply, tool_calls, degraded,
-   error, latency_ms, trace_id, room_context, reflex, sealed_room, started_at)
+   error, latency_ms, trace_id, room_context, reflex, sealed_room, started_at, seen)
 VALUES
   (%(thread_id)s, %(channel)s, %(channel_id)s, %(display_name)s, %(person_id)s::uuid,
    %(platform_identity)s, %(resolver_version)s, %(classifier_intent)s, %(tier)s,
    %(tier_override_source)s, %(guard_verdict)s, %(input_text)s, %(raw_reply)s,
    %(emitted_reply)s, %(tool_calls)s::jsonb, %(degraded)s::jsonb, %(error)s,
    %(latency_ms)s, %(trace_id)s, %(room_context)s, %(reflex)s::jsonb, %(sealed_room)s,
-   %(started_at)s)
+   %(started_at)s, %(seen)s::jsonb)
 """
 
 
@@ -212,6 +220,7 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     ("couldn't extract its text", "extract_failed"),
     ("came back malformed", "malformed_response"),
     ("returned a malformed response", "malformed_response"),
+    ("i couldn't read the calendar", "calendar_read_failed"),   # calendar_edit: a read it needed before writing
 )
 
 # When a tool genuinely RAISES (status=='error') the ToolNode-caught exception
@@ -439,6 +448,75 @@ def _clip_room(room: str | None) -> str | None:
     return (cut[newline + 1:] if newline != -1 else cut).lstrip() or None
 
 
+#: #291 (owner 12/08 13:15, "this is okay"): what she saw on a turn, kept 14 days for her nightly reflection, then
+#: cleared (sleep.forget_seen): each tool's answer, trimmed, and the ids of the memories she was shown.
+SEEN_RESULT_MAX = 600
+#: What a search's opened pages said (#347), kept beside its results: without it she would call those details unbacked.
+SEEN_PAGES_MAX = 2400
+SEEN_KEEP_DAYS = 14
+#: Tools whose answers hold stored memories (Codex #291 r1 #1): their words are never kept, so a memory forgotten later
+#: stays forgotten. search_memory's rows join the recalled ids instead (re-read by id at night); the others keep their
+#: receipt only.
+MEMORY_TEXT_TOOLS = frozenset({"search_memory", "promises", "remember"})
+
+
+def _outside_readers() -> frozenset:
+    """Readers whose answers are words from outside her (outside_guard.READERS) plus the readers of quoted files
+    (Codex #291 r4 #2: her vault and skill-shelf readers). For her reflection only: approval policy (READERS,
+    HOLDING_READERS) is untouched, so nothing here holds her for a tap."""
+    from aerys_v2.outside_guard import READERS
+
+    return READERS | QUOTED_FILE_READERS
+
+
+def _unwrapped(content: str) -> str:
+    from aerys_v2.outside_guard import unwrap_outside
+
+    return unwrap_outside(content)
+
+
+#: Tools that return a file's own words (Codex #291 r4 #2), fenced in her reflection like outside text.
+QUOTED_FILE_READERS = frozenset({"search_vault", "read_vault_note", "read_file"})
+
+
+def seen_record(messages: list, recalled: list | None) -> dict | None:
+    """{"tools": [{"name", "said"}], "recalled": [memory ids]} for this turn, or None when there was nothing."""
+    id_to_name = {}
+    for m in messages:
+        for tc in (getattr(m, "tool_calls", None) or []):
+            tid = tc.get("id") if isinstance(tc, dict) else getattr(tc, "id", None)
+            name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+            if tid and name:
+                id_to_name[tid] = name
+    repairs = invalid_call_ids(messages)
+    tools = []
+    for m in messages:
+        if getattr(m, "type", "") != "tool" or is_repair_receipt(m, repairs):
+            continue
+        content = m.content if isinstance(getattr(m, "content", None), str) else str(getattr(m, "content", ""))
+        content = _unwrapped(content)        # Codex #291 r4 #1: the live fence comes off; the reflection fences again
+        name = getattr(m, "name", None) or id_to_name.get(getattr(m, "tool_call_id", None)) or "unknown"
+        if name in MEMORY_TEXT_TOOLS:
+            tools.append({"name": name, "said": None, "memory": True})
+            continue
+        said = " ".join(content.split())
+        kept = {"name": name, "said": said[:SEEN_RESULT_MAX] + ("…" if len(said) > SEEN_RESULT_MAX else "")}
+        if name == "search_web":
+            from aerys_v2.tools.web_search import PAGES_SAY
+
+            head, mark, pages = said.partition(PAGES_SAY)
+            if mark:
+                kept["said"] = (head.strip()[:SEEN_RESULT_MAX] + " … " + mark + " " + pages.strip()[:SEEN_PAGES_MAX]
+                                + ("…" if len(pages.strip()) > SEEN_PAGES_MAX else ""))
+        if name in _outside_readers():
+            kept["outside"] = True       # labeled as outside text when her reflection reads it (side note 12/08 16:14)
+        tools.append(kept)
+    ids = [str(i) for i in (recalled or []) if i]
+    if not tools and not ids:
+        return None
+    return {"tools": tools, "recalled": ids}
+
+
 def build_turn_row(
     *,
     thread_id: str,
@@ -458,6 +536,8 @@ def build_turn_row(
     resolver_version: str | None = None,
     room_context: str | None = None,
     reflex: dict | None = None,
+    recalled: list | None = None,
+    keep_seen: bool = True,
 ) -> dict:
     """Assemble the parameter dict for INSERT_TURN_SQL — the whole row, one place.
 
@@ -472,6 +552,13 @@ def build_turn_row(
     if identity.get(VOICE_OWNER_ASSUMED_KEY):
         # D2: the extractor reads this marker and leaves the turn out of his memory.
         extra_degraded = [*(extra_degraded or []), VOICE_OWNER_ASSUMED_MARKER]
+    if identity.get("house_unplaced"):
+        # #343 (house_room.HOUSE_UNPLACED_KEY, set only with VOICE_HOUSE_ROOM on): voice ID placed this line as nobody,
+        # so the house room labels it "unknown voice" whoever answered it.
+        extra_degraded = [*(extra_degraded or []), "voice_unplaced"]
+    if identity.get("house_place") == "shared":
+        # #343: answered in a shared posture; only such lines are read back into a shared place (house_room.py).
+        extra_degraded = [*(extra_degraded or []), "house_shared"]
     user_id = str(identity.get("user_id") or "").strip()
     is_uuid = _is_uuid(user_id)
     person_id = user_id if is_uuid else None
@@ -531,6 +618,7 @@ def build_turn_row(
         "started_at": (datetime.now(timezone.utc) - timedelta(milliseconds=latency_ms)
                        if latency_ms is not None else None),
         "trace_id": trace_id,
+        "seen": (lambda s: json.dumps(s) if s else None)(seen_record(messages, recalled)) if keep_seen else None,
     }
 
 

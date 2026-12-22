@@ -9,6 +9,9 @@ from __future__ import annotations
 
 from typing import Literal
 
+import asyncio
+import json
+import logging
 import time
 
 import aiohttp
@@ -28,14 +31,28 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import CONF_API_TOKEN, CONF_BASE_URL
+from .stream import StreamedReply
+
+_LOGGER = logging.getLogger(__name__)
 
 # Speaker ID (2026-09-20): the aerys_speaker_stt wrapper leaves its verdict in
 # hass.data; a fresh one rides the /ask body as `speaker` so the Brain can key the
 # turn to the person who spoke. Absent/stale = untagged (the Brain treats that as
 # the owner, exactly as before speaker ID existed).
 SPEAKER_DOMAIN = "aerys_speaker_stt"
-SPEAKER_LAST_KEY = "last_result"
-SPEAKER_TTL_S = 15.0
+# #298 (12/05): the speaker of THIS voice run. The wrapper sets a fresh run record on a ContextVar
+# (hass.data[SPEAKER_DOMAIN][SPEAKER_TURN_VAR_KEY]) at the start of every run; Home Assistant awaits STT and then this
+# agent inline in the same task, handing over the transcript unchanged. The record is taken once, only for the exact
+# words that run heard, within SPEAKER_RUN_WINDOW_S of the transcript. Anything else = untagged.
+SPEAKER_TURN_VAR_KEY = "turn_var"
+SPEAKER_RUN_WINDOW_S = 30.0
+# A voice turn from a speaker (it carries a device_id; a typed question does not) that arrives without its run means
+# that speaker's voice assistant doesn't run the Aerys speaker step, or Home Assistant changed how it runs voice
+# turns. Either way nobody on it can be told apart, so it is said where he will see it: once per speaker
+# per Home Assistant start. Side-agent note 12/05: a NEW speaker set up with plain cloud speech-to-text must announce
+# itself, not hide.
+EVENT_UNMATCHED = "aerys_speaker_unmatched"
+WARNED_KEY = "unmatched_devices"
 
 # One shared voice thread for the beta pipeline (owner decision: voice rides the
 # owner thread) — matches the thread_id the OpenAI shim used, so history is
@@ -43,6 +60,18 @@ SPEAKER_TTL_S = 15.0
 THREAD_ID = "voice:beta"
 DISPLAY_NAME = "Chris (Voice)"
 REQUEST_TIMEOUT_S = 15
+# #147 (Chris 12/13: "voice streaming is approved"): the streaming agent's waits. No total: her reply lasts as long
+# as she talks. The Brain sends its first line within its own hand-off window (a short line at 9 s at the latest);
+# after that a gap this long between lines means the stream is dead.
+STREAM_CONNECT_S = 5
+STREAM_GAP_S = 20       # also the wait for her first line: the Brain answers only once it has one
+# #330 (Chris 12/18): a satellite's "Listen without wake word" switch (its firmware's ambient_listen). When it is on,
+# the turn rides to the Brain as ambient, and the Brain decides at its door whether the words were for her.
+AMBIENT_SWITCH_SUFFIX = "_listen_without_wake_word"
+AMBIENT_SWITCH_NAME = "Listen without wake word"
+# A capture can still be transcribing when the switch goes off: for this long after it goes off, a turn still counts
+# as ambient (Neon 12/18).
+AMBIENT_OFF_GRACE_S = 30
 
 
 async def async_setup_entry(
@@ -51,7 +80,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Aerys conversation agent from a config entry."""
-    async_add_entities([AerysConversationAgent(config_entry)])
+    # The second agent streams her reply as she writes it (#147). It is a separate choice in a voice assistant's
+    # settings, so a speaker changes only when its assistant is pointed at "Aerys (streaming)".
+    async_add_entities([AerysConversationAgent(config_entry), AerysStreamingAgent(config_entry)])
 
 
 class AerysConversationAgent(ConversationEntity, conversation.AbstractConversationAgent):
@@ -74,17 +105,86 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
     def supported_languages(self) -> list[str] | Literal["*"]:
         return MATCH_ALL
 
-    def _fresh_speaker(self) -> dict | None:
-        last = (self.hass.data.get(SPEAKER_DOMAIN) or {}).get(SPEAKER_LAST_KEY)
-        if not last or time.monotonic() - float(last.get("at", 0)) > SPEAKER_TTL_S:
+    def _ambient(self, device_id: str | None) -> bool:
+        """#330: True when the satellite that heard this is listening without a wake word, read from its switch now
+        (never cached). Fails closed: if the device's entities can't be read, the turn counts as ambient, so the
+        Brain's gate judges it rather than answering a sentence that may not have been for her."""
+        if not device_id:
+            return False
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            from homeassistant.util import dt as dt_util
+
+            for entry in er.async_entries_for_device(er.async_get(self.hass), device_id):
+                # Matched by what the firmware names it, not by an entity id a rename could change (Neon 12/18).
+                if entry.domain == "switch" and (
+                        str(entry.unique_id or "").endswith("/switch/" + AMBIENT_SWITCH_NAME)
+                        or (entry.original_name or "") == AMBIENT_SWITCH_NAME
+                        or entry.entity_id.endswith(AMBIENT_SWITCH_SUFFIX)):
+                    state = self.hass.states.get(entry.entity_id)
+                    if state is None or state.state != "off":
+                        return True
+                    return (dt_util.utcnow() - state.last_changed).total_seconds() < AMBIENT_OFF_GRACE_S
+            return False
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning("ambient: couldn't read %s's wake-word switch; the turn counts as ambient", device_id)
+            return True
+
+    @staticmethod
+    def _words(text: str | None) -> str:
+        return " ".join((text or "").split()).casefold()
+
+    def _turn_speaker(self, text: str | None, device_id: str | None) -> dict | None:
+        """This voice run's own speaker verdict (#298, 12/05), taken once. None = untagged."""
+        d = self.hass.data.get(SPEAKER_DOMAIN) or {}
+        var = d.get(SPEAKER_TURN_VAR_KEY)
+        run = var.get() if var is not None else None
+        ok = (isinstance(run, dict) and not run.get("used") and run.get("done_at") is not None
+              and time.monotonic() - float(run["done_at"]) <= SPEAKER_RUN_WINDOW_S
+              and run.get("text") is not None and self._words(run["text"]) == self._words(text))
+        if not ok:
+            if device_id:
+                self._unmatched(device_id)
             return None
-        return {"id": last.get("user_id"), "confidence": last.get("confidence")}
+        run["used"] = True
+        mine = run.get("verdict")
+        if not mine:
+            return None                     # the run was heard; recognition gave no verdict (fail-open)
+        return {"id": mine.get("user_id"), "confidence": mine.get("confidence"), "scores": mine.get("all_scores") or None}
+
+    def _unmatched(self, device_id: str) -> None:
+        warned = self.hass.data.setdefault(SPEAKER_DOMAIN, {}).setdefault(WARNED_KEY, set())
+        if device_id in warned:
+            return
+        warned.add(device_id)
+        name = device_id
+        try:
+            from homeassistant.helpers import device_registry as dr
+            dev = dr.async_get(self.hass).async_get(device_id)
+            name = (dev.name_by_user or dev.name or device_id) if dev else device_id
+        except Exception:  # noqa: BLE001 - the name is a nicety; the warning is not
+            pass
+        _LOGGER.error("speaker: a voice turn from %s reached Aerys without its speaker match; turns from it are "
+                      "untagged (Aerys can't tell who is speaking)", name)
+        self.hass.bus.async_fire(EVENT_UNMATCHED, {"device_id": device_id, "name": name})
+        self.hass.async_create_task(self.hass.services.async_call(
+            "persistent_notification", "create",
+            {"title": "Aerys speaker ID",
+             "message": f"A voice turn from {name} reached Aerys without her voice matching, so she can't tell who "
+                        "is speaking there. Set that speaker's voice assistant to the Aerys one (with the Aerys "
+                        "speaker step), or tell Kael if it already is.",
+             "notification_id": f"aerys_speaker_unmatched_{device_id}"}))
 
     async def _async_handle_message(
         self, user_input: ConversationInput, chat_log
     ) -> ConversationResult:
         session = async_get_clientsession(self.hass)
         intent_response = intent.IntentResponse(language=user_input.language)
+        # Keep listening (11/11): the Brain says when to leave the mic open (the owner's
+        # input_boolean.aerys_keep_listening is on and her reply asks him something). An
+        # empty reply (a bare "never mind" right after she opened the mic) stays silent.
+        keep_listening = False
         try:
             resp = await session.post(
                 f"{self._base_url}/ask",
@@ -100,19 +200,140 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     "display_name": DISPLAY_NAME,
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
-                    "speaker": self._fresh_speaker(),
+                    "speaker": self._turn_speaker(user_input.text, user_input.device_id),
+                    "ambient": self._ambient(user_input.device_id),
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),
             )
             resp.raise_for_status()
             data = await resp.json()
-            intent_response.async_set_speech(data["reply"])
+            reply = data.get("reply") or ""
+            if reply:
+                intent_response.async_set_speech(reply)
+            keep_listening = data.get("keep_listening") is True
         except Exception as err:  # never crash the pipeline — speak the failure
             intent_response.async_set_error(
                 intent.IntentResponseErrorCode.UNKNOWN,
                 f"Aerys is unreachable: {err}",
             )
         return ConversationResult(
-            response=intent_response, conversation_id=user_input.conversation_id
+            response=intent_response,
+            conversation_id=user_input.conversation_id,
+            continue_conversation=keep_listening,
+        )
+
+
+class AerysStreamingAgent(AerysConversationAgent):
+    """The same forwarder, speaking her reply as she writes it (#147).
+
+    It posts to the Brain's /ask/stream and hands each piece to Home Assistant's chat log as it arrives, so a
+    text-to-speech engine that streams starts on her first sentence. Everything the Brain decides stays the Brain's:
+    who spoke, what is held back, whether the mic stays open. A Brain without the streaming door (404/405: the turn
+    never started) is asked the old way, once, with the same body.
+    """
+
+    _attr_name = "Aerys (streaming)"
+    _attr_supports_streaming = True
+
+    def __init__(self, entry: ConfigEntry) -> None:
+        super().__init__(entry)
+        self._attr_unique_id = f"{entry.entry_id}_stream"
+
+    async def _async_handle_message(
+        self, user_input: ConversationInput, chat_log
+    ) -> ConversationResult:
+        session = async_get_clientsession(self.hass)
+        intent_response = intent.IntentResponse(language=user_input.language)
+        headers = {"Authorization": f"Bearer {self._api_token}"}
+        body = {
+            "text": user_input.text,
+            "voice": True,
+            "thread_id": THREAD_ID,
+            "display_name": DISPLAY_NAME,
+            "device_id": user_input.device_id,
+            # taken once: the same verdict rides the old-way retry below
+            "speaker": self._turn_speaker(user_input.text, user_input.device_id),
+            "ambient": self._ambient(user_input.device_id),
+        }
+        got = StreamedReply()
+        problem: str | None = None
+        first: str | None = None        # her first words, read BEFORE anything is handed to the speech engine
+        resp = None
+
+        def failed(why: str) -> ConversationResult:
+            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, f"Aerys is unreachable: {why}")
+            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
+                                      continue_conversation=False)
+
+        async def next_piece(wait_s: float) -> str | None:
+            """Her next piece of text, or None when the stream is over."""
+            while not got.ended:
+                raw = await asyncio.wait_for(resp.content.readline(), wait_s)
+                if not raw:
+                    return None                  # the Brain closed the stream
+                piece = got.feed(raw)
+                if piece:
+                    return piece
+            return None
+
+        try:
+            resp = await session.post(
+                f"{self._base_url}/ask/stream", json=body, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=STREAM_CONNECT_S, sock_read=STREAM_GAP_S),
+            )
+            if resp.status in (404, 405):
+                # An older Brain: the streaming door isn't there, so no turn began. Ask the old way.
+                resp.release()
+                resp = None
+                _LOGGER.warning("Aerys (streaming): the Brain has no /ask/stream; asked the usual way")
+                async with session.post(f"{self._base_url}/ask", json=body, headers=headers,
+                                        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S)) as whole:
+                    whole.raise_for_status()
+                    data = await whole.json()
+                first = got.feed(json.dumps({"end": True, "streamed": False, "reply": data.get("reply") or "",
+                                             "keep_listening": data.get("keep_listening") is True}))
+            else:
+                resp.raise_for_status()
+                first = await next_piece(STREAM_GAP_S)
+        except Exception as err:  # never crash the pipeline: speak the failure (nothing was handed on yet)
+            if resp is not None:
+                resp.release()
+            return failed(str(err) or type(err).__name__)
+        if first is None:
+            if resp is not None:
+                resp.release()
+            if not got.ended or got.failed:
+                return failed("the reply stopped before it began")
+            # Nothing to say (a dropped capture, a bare "never mind"): silent, exactly as the usual agent is.
+            return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
+                                      continue_conversation=got.keep_listening)
+
+        async def pieces():
+            nonlocal problem
+            yield {"role": "assistant"}
+            yield {"content": first}
+            if resp is None:
+                return
+            try:
+                while (piece := await next_piece(STREAM_GAP_S)) is not None:
+                    yield {"content": piece}
+            except Exception as err:  # noqa: BLE001 - what was said stays said; the rest is reported below
+                problem = type(err).__name__
+
+        try:
+            async for _ in chat_log.async_add_delta_content_stream(self.entity_id, pieces()):
+                pass
+        finally:
+            if resp is not None:
+                resp.release()
+        if problem or not got.ended or got.failed:
+            _LOGGER.warning("Aerys (streaming): her reply stopped early (%s); what she had said was spoken",
+                            problem or ("the Brain reported a failure" if got.failed else "the stream closed"))
+        if got.said:
+            intent_response.async_set_speech(got.said)
+        return ConversationResult(
+            response=intent_response,
+            conversation_id=user_input.conversation_id,
+            continue_conversation=got.keep_listening and got.ended and not got.failed,
         )

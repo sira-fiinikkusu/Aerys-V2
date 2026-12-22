@@ -32,13 +32,14 @@ import hashlib
 import json
 import re
 import threading
+import time
 import uuid
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 
@@ -91,16 +92,46 @@ def _text(content: Any) -> str:
 # that came from a user, a tool or a web page could open a line with "User:", "Aerys:"
 # or "[System instructions]" and impersonate the transcript. Every such line inside
 # untrusted text gets a visible quote mark so it reads as content, never as a speaker.
-_LABEL_RE = re.compile(r"^(\s*)(User|Aerys|Human|Assistant|System|\[System instructions\]|\[Tool result[^\]]*\])(\s*:?)", re.M | re.I)
+_LABEL_RE = re.compile(r"^([^\S\n]*+)(User|Aerys|Human|Assistant|System|\[System instructions\]|\[Tool result[^\]]*\])(\s*:?)", re.M | re.I)
 # Gemini 2nd pass: untrusted text could also forge "<called tool X with {...}>" — the marker
 # the model reads as ITS OWN past action — or the API's own role boundaries.
 _MARKER_RE = re.compile(r"<\s*called tool\b", re.I)
 
 
+# A tool result (or anything quoted) could also close a tool result's delimited block early.
+# Linear: possessive, tried only from the first ">" of a run. A Python prompt (">>> import os") is left alone.
+_TOOL_CLOSE_RE = re.compile(r"(?<!>)>{3,}+(\s*+end\s++of\s++tool\s++result)", re.I)
+
+
 def _neutralize(text: str) -> str:
     text = _LABEL_RE.sub(lambda m: f"{m.group(1)}> {m.group(2)}{m.group(3)}", text)
     text = _MARKER_RE.sub("< called-tool", text)
+    text = _TOOL_CLOSE_RE.sub(r"> > >\1", text)
     return text.replace("\n\nHuman:", "\n\n> Human:").replace("\n\nAssistant:", "\n\n> Assistant:")
+
+
+def _clean_untrusted(text: str) -> str:
+    """Untrusted text in a prompt that HAS a turn section: delimiter lookalikes quoted (history.scrub_untrusted),
+    then neutralized as always. A prompt without one (PROMPT_CONTEXT_TRAILING off) keeps its exact bytes."""
+    from aerys_v2.history import scrub_untrusted
+
+    return _neutralize(scrub_untrusted(text))
+
+
+def _turn_section(blocks: list) -> str:
+    """The turn's background (and instructions) as one non-speaker section. Their bodies were scrubbed when
+    the blocks were made (history.background_text); here the background's body is also neutralized, like
+    every untrusted line of a flattened prompt. Header and close lines (with their marker) stay as made."""
+    from aerys_v2.history import TURN_BLOCK_KEY
+
+    parts = []
+    for block in blocks:
+        lines = str(block.get("text", "")).split("\n")
+        if block.get(TURN_BLOCK_KEY) == "background" and len(lines) >= 2:
+            parts.append("\n".join([lines[0], _neutralize("\n".join(lines[1:-1])), lines[-1]]))
+        else:
+            parts.append("\n".join(lines))   # system words (the overlay), scrubbed when made
+    return "\n".join(parts)
 
 
 def _valid_tool_calls(calls: list[dict]) -> tuple[list[dict], int]:
@@ -157,11 +188,19 @@ def _rate_limit(event: Any) -> dict:
     }
 
 
+#: Pictures one request may carry (Anthropic vision docs, 200k-context models). See _flatten_parts.
+MODEL_MAX_PICTURES = 100
+
+
 def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
-    """_flatten's pieces: (head, lines, tail, last_human, images), last_human being the
-    index in `lines` of the last user line (None without one) and images the image blocks
+    """_flatten's pieces: (head, lines, tail, last_human, images, turn), last_human being the
+    index in `lines` of the last user line (None without one), images the image blocks
     of each user line ({line index: [blocks]}: images.inline_current_images puts them on
-    the current turn so she sees them; only _prompt_blocks can carry them).
+    the current turn so she sees them; only _prompt_blocks can carry them) and turn this
+    turn's sections, [(line index, text)], each placed right BEFORE that line (_with_turn), never
+    inside anyone's line: the background before his previous exchange, this turn's instructions
+    before his words, which come last. With a background, last_human is the background's line: the
+    history mark goes on the block before it.
 
     Serialize LangChain messages into one speaker-labeled prompt.
 
@@ -172,47 +211,107 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     closes with the results-are-final line; force_tool adds the must-call line
     (the forced first specialist pass, tool_choice="any").
     """
+    from aerys_v2.history import TURN_BLOCK_KEY, is_turn_block
+
     system_parts: list[str] = []
     lines: list[str] = []
     names: dict[str, str] = {}
     last_human = None
     images: dict[int, list[dict]] = {}
+    turn: list[tuple[int, str]] = []
+    background_at = None
+    # The turn's sections ride on human messages (history.prompt_with_context): the background on his
+    # previous exchange (or his message), this turn's instructions on his message. Each goes right before
+    # the line of the message that carries it.
+    carriers = [m for m in messages if isinstance(m, HumanMessage) and isinstance(m.content, list)
+                and any(is_turn_block(b) for b in m.content)]
+    sectioned = bool(carriers)
+    clean = _clean_untrusted if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
             system_parts.append(str(m.content))
         elif isinstance(m, HumanMessage):
             last_human = len(lines)
+            content = m.content
+            if sectioned and any(m is c for c in carriers):
+                ours = [b for b in content if is_turn_block(b)]
+                if any(b.get(TURN_BLOCK_KEY) == "background" for b in ours):
+                    background_at = len(lines)
+                turn.append((len(lines), _turn_section(ours)))
+                content = [b for b in content if not is_turn_block(b)]
+            if isinstance(content, list):
+                pictures = [b for b in content if isinstance(b, dict) and b.get("type") == "image"]
+                if pictures:
+                    images[len(lines)] = pictures
+            lines.append(f"User: {clean(_text(content))}")
+        elif isinstance(m, ToolMessage):
+            name = names.get(m.tool_call_id, "tool")
+            # A tool may hand back pictures (watch_video's frames, #305): they ride right after its result line,
+            # like a user's images after theirs. Only image blocks; the text stays quoted and neutralized.
             if isinstance(m.content, list):
                 pictures = [b for b in m.content if isinstance(b, dict) and b.get("type") == "image"]
                 if pictures:
                     images[len(lines)] = pictures
-            lines.append(f"User: {_neutralize(_text(m.content))}")
-        elif isinstance(m, ToolMessage):
-            name = names.get(m.tool_call_id, "tool")
             # Delimited AND neutralized: the model sees a quoted block, not a speaker.
-            lines.append(f"[Tool result {name}] <<<\n{_neutralize(_text(m.content))}\n>>> end of tool result {name}")
+            lines.append(f"[Tool result {name}] <<<\n{clean(_text(m.content))}\n>>> end of tool result {name}")
         elif isinstance(m, AIMessage):
             parts = []
             text = _text(m.content)
             if text:
-                parts.append(_neutralize(text))   # her own free text is neutralized like any text…
+                parts.append(clean(text))   # her own free text is neutralized like any text…
             for tc in m.tool_calls:
                 names[tc.get("id", "")] = tc["name"]
                 # …the marker is OURS (built from the structured tool_calls), never neutralized
                 parts.append(f"<called tool {tc['name']} with {json.dumps(tc.get('args', {}), sort_keys=True)}>")
             lines.append("Aerys: " + " ".join(parts))
+    # The model takes at most MODEL_MAX_PICTURES pictures in one request (Anthropic vision docs; Codex 12/06: count
+    # across the whole request, not per look). Over it, the EARLIEST tool pictures (an earlier look's frames) give way
+    # first, then the earliest of his own; every line that lost pictures says exactly which, so nothing that remains in
+    # the text claims a picture she no longer has.
+    total = sum(len(v) for v in images.values())
+    order = sorted(i for i in images if lines[i].startswith("[Tool result ")) + sorted(
+        i for i in images if not lines[i].startswith("[Tool result "))
+    for i in order:
+        if total <= MODEL_MAX_PICTURES:
+            break
+        drop = min(len(images[i]), total - MODEL_MAX_PICTURES)
+        kept = len(images[i]) - drop
+        images[i] = images[i][drop:]
+        total -= drop
+        which = (f"pictures 1-{drop} of this result" if lines[i].startswith("[Tool result ") else f"{drop} of his pictures here")
+        lines[i] += (f"\n[{which} were left out of this request (the model takes at most {MODEL_MAX_PICTURES} pictures at "
+                     f"once): you have NOT seen them"
+                     + (f"; the {kept} picture(s) that follow are the last {kept} of them]" if kept else "]"))
+        if not images[i]:
+            del images[i]
     head = ("[System instructions]\n" + "\n\n".join(system_parts) + "\n\n") if system_parts else ""
     tail = ""
     if messages and isinstance(messages[-1], ToolMessage):
         tail += "\n" + _RESULTS_FINAL_LINE
     if force_tool:
         tail += "\n" + _FORCE_TOOL_LINE
-    return head, lines, tail + "\nAerys:", last_human, images
+    if background_at is not None:
+        last_human = background_at   # the history mark goes on the block right before the background
+    return head, lines, tail + "\nAerys:", last_human, images, turn
+
+
+def _with_turn(lines: list[str], last_human, images: dict, turn: list) -> tuple[list[str], dict, object]:
+    """lines with the turn's sections placed (each right before the line of its message), images re-indexed
+    to match, and last_human moved the same way (where the mark's block now is)."""
+    if not turn:
+        return lines, images, last_human
+    out = list(lines)
+    for at, text in sorted(turn, reverse=True):
+        out.insert(at, text)
+    before = lambda i: sum(1 for at, _ in turn if at < i)       # sections placed ahead of line i
+    return (out, {i + sum(1 for at, _ in turn if at <= i): v for i, v in images.items()},
+            None if last_human is None else last_human + before(last_human))
 
 
 def _flatten(messages: list[BaseMessage], *, force_tool: bool = False) -> str:
     """The whole prompt as one string (what _prompt_blocks sends, joined)."""
-    head, lines, tail, _, _ = _flatten_parts(messages, force_tool=force_tool)
+    head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
+    lines, _, _ = _with_turn(lines, last_human, images, turn)
     return head + "\n".join(lines) + tail
 
 
@@ -229,14 +328,27 @@ def _prompt_blocks(messages: list[BaseMessage], *, force_tool: bool = False, ext
     Portable, 2026-09-28: 0 read / 11,083 written; as blocks 10,848 read / 236 written).
     The mark sits before the last user line because prompt_with_context puts this
     turn's context on THAT line's copy only; the stored thread keeps it plain, so
-    everything before it is exactly the start of the next turn's prompt."""
-    head, lines, tail, last_human, images = _flatten_parts(messages, force_tool=force_tool)
+    everything before it is exactly the start of the next turn's prompt.
+
+    With PROMPT_CONTEXT_TRAILING on, that context is its own section (see _flatten_parts) between the
+    history and his line; the mark stays on the last history block, BEFORE the section, so the head and
+    the history are what gets cached."""
+    head, lines, tail, last_human, images, turn = _flatten_parts(messages, force_tool=force_tool)
+    lines, images, last_human = _with_turn(lines, last_human, images, turn)
     offset = 1 if head else 0
     texts = ([head] if head else []) + [("\n" if i else "") + line for i, line in enumerate(lines)]
     blocks = [{"type": "text", "text": text} for text in texts]
     mark = offset + last_human - 1 if last_human is not None else len(blocks) - 1
     if 0 <= mark < len(blocks):
         blocks[mark]["cache_control"] = dict(_CACHE_MARK)
+    if turn and head and mark != 0:
+        # A second mark at the end of the head (persona, overlays, and the byte-stable portable and family
+        # blocks): a voice command's 12-message seed slides every turn, so the history mark alone never
+        # matches the next turn and the whole head would be rewritten. With the CLI's own marks (one on its
+        # system prompt, one on the last block) this is four, the API's limit; a refusal drops this one
+        # first, for the life of the process (_query_blocks). Only with a turn section: trailing off keeps
+        # its single mark.
+        blocks[0]["cache_control"] = dict(_CACHE_MARK)
     # Her images ride right after the line they came with (the current turn's, after
     # the mark, so they never enter the cached prefix).
     for index in sorted(images, reverse=True):
@@ -251,6 +363,38 @@ def _without_marks(blocks: list[dict]) -> list[dict]:
     return [{k: v for k, v in block.items() if k != "cache_control"} for block in blocks]
 
 
+#: Set when the HEAD mark is shown to be the one refused: a request with both of our marks was refused and the
+#: same request without the head mark went through. From then on this process sends only the history mark, so an
+#: over-the-limit count costs one refused call, not one per turn. A refusal the head mark did not cause (the
+#: history mark refused too) never sets it.
+_HEAD_MARK_REFUSED = threading.Event()
+
+
+def _without_head_mark(blocks: list[dict]) -> list[dict]:
+    """The blocks without the head mark when it is one of two of ours (else unchanged, same object)."""
+    if len([b for b in blocks if "cache_control" in b]) < 2 or "cache_control" not in blocks[0]:
+        return blocks
+    return [{k: v for k, v in blocks[0].items() if k != "cache_control"}, *blocks[1:]]
+
+
+def _mark_ladder(blocks: list[dict]) -> list[list[dict]]:
+    """What to send, in order, if the API refuses a cache_control: ours as built, then without the head
+    mark, then unmarked. With one mark (trailing off) that is exactly the old two steps."""
+    lean = _without_head_mark(blocks)
+    steps = ([] if lean is not blocks and _HEAD_MARK_REFUSED.is_set() else [blocks])
+    if lean is not blocks:
+        steps.append(lean)
+    steps.append(_without_marks(blocks))
+    return steps
+
+
+def _accepted(step: list[dict], refused: list[list[dict]]) -> None:
+    """STEP went through after the REFUSED steps: if it is the head-less step and the step with both marks
+    was refused, the head mark was the cause."""
+    if refused and refused[-1] is not step and _without_head_mark(refused[-1]) == step:
+        _HEAD_MARK_REFUSED.set()
+
+
 def _prompt_text(prompt) -> str:
     """A prompt's text, whether a string or blocks."""
     return prompt if isinstance(prompt, str) else "".join(block.get("text", "") for block in prompt)
@@ -262,13 +406,23 @@ async def _one_message(blocks: list[dict], session_id: str):
            "parent_tool_use_id": None, "session_id": session_id}
 
 
+def cli_process(client):
+    """The CLI subprocess behind a ClaudeSDKClient (its transport's process), or None. These are the SDK's private
+    names; a test checks them against the real SDK classes, so a rename fails there instead of going quiet here."""
+    return getattr(getattr(client, "_transport", None), "_process", None)
+
+
 class _WarmClient:
     """Owns the event-loop thread and a SPARE connected ClaudeSDKClient (one pool per model + tool set)."""
 
-    def __init__(self, model: str, tool_schemas: list[dict] | None = None, turn_timeout_s: float = 60.0) -> None:
+    def __init__(self, model: str, tool_schemas: list[dict] | None = None, turn_timeout_s: float = 60.0,
+                 partial: bool = False) -> None:
         self.model = model
         self.tool_schemas = list(tool_schemas or [])
         self.turn_timeout_s = turn_timeout_s
+        #: #147: a pool whose processes also report her words as they are written (StreamEvent). Its own pool, so a
+        #: call that does not stream runs on exactly the process options it always had.
+        self.partial = partial
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="oauth-model")
         self._thread.start()
@@ -280,11 +434,17 @@ class _WarmClient:
 
     # ---- plumbing -------------------------------------------------------------
     def _run(self, coro, timeout: float | None = None):
+        from aerys_v2 import speculation
+
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
-            return fut.result(timeout=timeout or self.turn_timeout_s)
+            # voice_router_parallel: a voice run the router did not keep is cancelled right here: the turn's task
+            # gets CancelledError and _turn's finally discards its process.
+            with speculation.cancel_on_abandon(fut.cancel):
+                return fut.result(timeout=timeout or self.turn_timeout_s)
         except BaseException:
             fut.cancel()  # Codex #2: never leave a reader alive past its deadline
+            speculation.check()     # cancelled because the run was abandoned: say so, never retry
             raise
 
     def _options(self, cwd: str):
@@ -325,6 +485,8 @@ class _WarmClient:
             options.mcp_servers = {MCP_SERVER: create_sdk_mcp_server(name=MCP_SERVER, version="1.0.0", tools=sdk_tools)}
             options.allowed_tools = [f"{MCP_PREFIX}{t['name']}" for t in self.tool_schemas]
             options.hooks = {"PreToolUse": [HookMatcher(matcher=f"{MCP_PREFIX}.*", hooks=[_defer])]}
+        if getattr(self, "partial", False):      # getattr: a pool built without __init__ (tests) is a plain one
+            options.include_partial_messages = True
         return options
 
     async def _connect(self):
@@ -348,14 +510,35 @@ class _WarmClient:
         self.spawns += 1
         return client, cwd
 
-    async def _discard(self, entry) -> None:
+    async def _discard(self, entry, *, interrupt: bool = False) -> None:
         import shutil
 
         client, cwd = entry
+        # The CLI process itself, held before disconnect drops the transport (SDK private names, pinned by a test
+        # against the real SDK classes).
+        process = cli_process(client)
+        if interrupt:
+            # A turn cancelled mid-call (its deadline, or a voice run the router did not keep): stop the model's
+            # generation now, then end the process at once. A disconnect alone closes stdin and waits up to 5 s for
+            # the CLI to finish the call it is in, then 5 s more after SIGTERM: on a host short of memory a
+            # cancelled CLI (about 200 MB) must not linger. Its session is thrown away with its private cwd, so
+            # nothing is lost by not letting it flush.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(client.interrupt(), timeout=1)
+            if process is not None and getattr(process, "returncode", 0) is None:
+                with contextlib.suppress(Exception):
+                    process.terminate()
         try:
             await asyncio.wait_for(client.disconnect(), timeout=10)
         except Exception:
             pass
+        if process is not None and getattr(process, "returncode", 0) is None:
+            # Still alive past its disconnect (slow to obey SIGTERM under heavy swap, say): it must not survive.
+            log.warning("oauth: a discarded CLI process outlived its disconnect; killing it")
+            with contextlib.suppress(Exception):
+                process.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=5)
         shutil.rmtree(cwd, ignore_errors=True)
 
     def close(self) -> None:
@@ -398,25 +581,48 @@ class _WarmClient:
         return entry
 
     # ---- one turn -------------------------------------------------------------
-    async def _turn(self, prompt) -> tuple[str, list[dict], dict]:
+    async def _turn(self, prompt, on_text=None) -> tuple[str, list[dict], dict]:
+        """One turn. on_text (#147, a partial pool only): called with each piece of her answer as it is written,
+        and never with text that follows a tool call (the rule below). What it was given, joined, is the text
+        this returns; where the finished text says more, the rest is handed over at the end."""
         from claude_agent_sdk import AssistantMessage, ResultMessage
         from claude_agent_sdk.types import TextBlock, ToolUseBlock
 
         entry = await self._take()
         client, _cwd = entry
-        # The next turn's process starts connecting NOW, behind this reply.
-        self._prewarm()
+        gate = getattr(self, "_turn_gate", None)
+        if gate is not None and not gate.decided:
+            # A voice run started before the router answered (speculation.py). If the router keeps it, the next
+            # process connects at once, as below. If not, it connects only once the turn has settled (its action
+            # call done, or a few seconds on): on a host short of memory one new CLI spawns at a time per turn.
+            loop = self._loop
+            gate.when_settled(lambda: loop.call_soon_threadsafe(self._prewarm))
+        else:
+            # The next turn's process starts connecting NOW, behind this reply.
+            self._prewarm()
         session = uuid.uuid4().hex
         result_text: str | None = None
         assistant_text: list[str] = []
         tool_calls: list[dict] = []
         meta: dict = {"model": self.model}
+        handed: list[str] = []          # what on_text has been given
+        tool_begun = False              # a tool call has started in the stream: later text is not her answer
+        cancelled = False
         try:
             await client.query(prompt if isinstance(prompt, str) else _one_message(prompt, session),
                                session_id=session)
             async for message in client.receive_response():
                 if type(message).__name__ == "RateLimitEvent":
                     meta["rate_limit"] = _rate_limit(message)
+                if on_text is not None and type(message).__name__ == "StreamEvent":
+                    if getattr(message, "parent_tool_use_id", None) is None:
+                        kind, piece = _stream_piece(getattr(message, "event", None))
+                        if kind == "tool":
+                            tool_begun = True
+                        elif kind == "text" and piece and not tool_begun:
+                            handed.append(piece)
+                            on_text(piece)
+                    continue
                 if isinstance(message, AssistantMessage):
                     for block in message.content:
                         if isinstance(block, TextBlock):
@@ -432,7 +638,9 @@ class _WarmClient:
                     meta["usage"] = getattr(message, "usage", None)
                     meta["total_cost_usd"] = getattr(message, "total_cost_usd", None)
                     meta["session_id"] = getattr(message, "session_id", None)  # the CLI's, not ours
-                    if getattr(message, "is_error", False):
+                    # #340 (review): a refusal is a stop reason, not a backend error: never retried, never raised as
+                    # one; it reaches the caller in response_metadata, where the failover wrappers answer it.
+                    if getattr(message, "is_error", False) and meta["stop_reason"] != "refusal":
                         refusal = str(getattr(message, "result", "") or "")
                         if "API Error: 400" in refusal and "cache_control" in refusal:
                             raise CacheMarkRefused(f"the API refused a cache breakpoint: {refusal[:300]}")
@@ -445,18 +653,36 @@ class _WarmClient:
                             f"permission_denials={getattr(message, 'permission_denials', None)!r}"
                         )
                     result_text = message.result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            # Used once, gone: the conversation dies with the process.
-            asyncio.ensure_future(self._discard(entry))
-        if tool_calls:
-            return "".join(assistant_text), tool_calls, meta
-        return result_text or "".join(assistant_text) or "", [], meta
+            # Used once, gone: the conversation dies with the process (interrupted first when cancelled mid-call).
+            asyncio.ensure_future(self._discard(entry, interrupt=cancelled))
+        final = "".join(assistant_text) if tool_calls else (result_text or "".join(assistant_text) or "")
+        if on_text is not None:
+            said = "".join(handed)
+            if final.startswith(said):
+                if final[len(said):]:
+                    on_text(final[len(said):])
+            else:
+                # What was handed over is already out and cannot be taken back: the turn's text is what was said.
+                log.warning("oauth stream: the finished text differs from what was streamed (%d vs %d chars); "
+                            "keeping what was streamed", len(final), len(said))
+                final = said
+        return final, tool_calls, meta
 
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
         import concurrent.futures
 
+        from aerys_v2 import speculation
+
         with self._lock:
+            # The turn's speculation gate, read by _turn on the pool's loop (its own context there is the loop's).
+            # One turn at a time per pool (this lock), so the attribute is this turn's.
+            self._turn_gate = speculation.current()
             try:
+                speculation.check()             # an abandoned voice run is never asked
                 return self._run(self._turn(prompt))
             except concurrent.futures.TimeoutError as hung:
                 # Cancelled by _run; the process is discarded by _turn's finally when the
@@ -465,12 +691,91 @@ class _WarmClient:
             except CacheMarkRefused:
                 raise              # deterministic: a fresh process would be refused the same way
             except Exception as first:
+                speculation.hold_current()      # a voice run the router has not kept yet asks again only at chat
                 # A dead spare (idle timeout, OOM, upgrade) — one retry on a fresh process.
                 try:
                     return self._run(self._turn(prompt))
                 except Exception as second:
                     raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]} / "
                                             f"retry {type(second).__name__}: {str(second)[:160]}") from second
+
+
+    def ask_stream(self, prompt):
+        """#147: ask(), handing her words over as they are written. Yields each piece of text (str), then the
+        (text, tool_calls, meta) tuple last. A failed first try is tried again on a fresh process only when
+        nothing was handed over yet: words already out are never said twice."""
+        import queue
+
+        from aerys_v2 import speculation
+
+        if not getattr(self, "partial", False):
+            raise OAuthBackendError("ask_stream needs a partial pool")
+        with self._lock:
+            for attempt in (1, 2):
+                if attempt == 1:
+                    speculation.check()             # an abandoned voice run is never asked
+                else:
+                    speculation.hold_current()      # nor asked again before the router keeps it
+                pieces: queue.SimpleQueue = queue.SimpleQueue()
+                said = False
+                self._turn_gate = speculation.current()     # read by _turn on the loop (see ask)
+                fut = asyncio.run_coroutine_threadsafe(self._turn(prompt, on_text=pieces.put), self._loop)
+                unregister = (speculation.current().on_abandon(fut.cancel) if speculation.current() is not None
+                              else (lambda: None))
+                deadline = time.monotonic() + self.turn_timeout_s
+                try:
+                    while True:
+                        speculation.check()     # the router did not keep this voice run: stop (finally cancels)
+                        if time.monotonic() >= deadline:        # checked every time round, words flowing or not
+                            raise OAuthBackendError(f"turn exceeded {self.turn_timeout_s:.0f}s; client dropped")
+                        try:
+                            piece = pieces.get(timeout=0.05)
+                        except queue.Empty:
+                            if fut.done():
+                                break
+                            continue
+                        said = True
+                        yield piece
+                    while not pieces.empty():           # what arrived as the turn finished
+                        said = True
+                        yield pieces.get_nowait()
+                    out = fut.result()
+                except (CacheMarkRefused, OAuthBackendError):
+                    raise
+                except Exception as first:
+                    speculation.check()
+                    if said or attempt == 2:
+                        raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]}"
+                                                + (" (after words were out; not retried)" if said else " / retry failed")
+                                                ) from first
+                    continue
+                except GeneratorExit:
+                    raise
+                except BaseException:
+                    speculation.check()     # a cancel from an abandoned voice run reads as that, not as a crash
+                    raise
+                finally:
+                    unregister()
+                    # However this try is left (the listener gone, an error, anything): never leave a reader alive.
+                    if not fut.done():
+                        fut.cancel()
+                yield out
+                return
+
+
+def _stream_piece(event: Any) -> tuple[str | None, str]:
+    """One raw API stream event: ("text", piece) for a piece of her answer, ("tool", "") when a tool call
+    begins, (None, "") for everything else (thinking, starts and stops, usage)."""
+    if not isinstance(event, dict):
+        return None, ""
+    if event.get("type") == "content_block_start":
+        block = event.get("content_block") or {}
+        return ("tool", "") if block.get("type") == "tool_use" else (None, "")
+    if event.get("type") == "content_block_delta":
+        delta = event.get("delta") or {}
+        if delta.get("type") == "text_delta":
+            return "text", str(delta.get("text") or "")
+    return None, ""
 
 
 _CLIENTS: dict[str, _WarmClient] = {}
@@ -482,14 +787,27 @@ def _schema_key(model: str, schemas: list[dict]) -> str:
     return f"{model}:{digest}"
 
 
-def warm_client_for(model: str, schemas: list[dict], turn_timeout_s: float = 60.0) -> _WarmClient:
-    """One CLI subprocess per (model, tool set); every ChatModel copy shares it."""
-    key = _schema_key(model, schemas)
+def warm_client_for(model: str, schemas: list[dict], turn_timeout_s: float = 60.0, *, partial: bool = False) -> _WarmClient:
+    """One CLI subprocess per (model, tool set); every ChatModel copy shares it. partial (#147): the pool whose
+    processes report her words as they are written, apart from the usual one."""
+    key = _schema_key(model, schemas) + (":partial" if partial else "")
     with _CLIENTS_LOCK:
         client = _CLIENTS.get(key)
         if client is None:
-            client = _CLIENTS[key] = _WarmClient(model, schemas, turn_timeout_s=turn_timeout_s)
+            client = _CLIENTS[key] = _WarmClient(model, schemas, turn_timeout_s=turn_timeout_s, partial=partial)
         return client
+
+
+def _as_chunk(content, tool_calls, usage_metadata, response_metadata) -> AIMessageChunk:
+    """A finished piece of an answer as a stream chunk: the tool calls ride as whole call chunks, so the message
+    LangChain assembles from the stream carries the same calls _generate's message would."""
+    return AIMessageChunk(
+        content=content,
+        tool_call_chunks=[{"name": c["name"], "args": json.dumps(c.get("args") or {}), "id": c["id"], "index": i,
+                           "type": "tool_call_chunk"} for i, c in enumerate(tool_calls or [])],
+        usage_metadata=usage_metadata,
+        response_metadata=dict(response_metadata or {}),
+    )
 
 
 class ClaudeOAuthChatModel(BaseChatModel):
@@ -508,6 +826,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
     turn_timeout_s: float = 60.0
 
     _warm: Any = None  # lazily created _WarmClient (pydantic private-ish)
+    _warm_partial: Any = None  # #147: the same, for the pool that reports her words as they are written
 
     @property
     def _llm_type(self) -> str:
@@ -521,6 +840,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                             "parameters": fn.get("parameters") or {"type": "object", "properties": {}}})
         bound = self.model_copy(update={"bound_tools": schemas, "force_tool": tool_choice in ("any", "required")})
         object.__setattr__(bound, "_warm", None)
+        object.__setattr__(bound, "_warm_partial", None)
         return bound
 
     def _generate(
@@ -543,6 +863,9 @@ class ClaudeOAuthChatModel(BaseChatModel):
             # would read as a fabricated success ("the light is off" with nothing run).
             # One more try, then a deterministic honest line the gate can mark. A pass
             # whose calls were all MALFORMED says so instead (Gemini 2nd pass).
+            from aerys_v2 import speculation
+
+            speculation.hold_current()      # a second call of an early voice run waits for the router's chat
             out = self._query_blocks(_prompt_blocks(messages, force_tool=True, extra="\n" + _FORCE_TOOL_LINE))
             text, tool_calls, meta = (out, [], {}) if isinstance(out, str) else out
             metas.append(meta)
@@ -562,15 +885,88 @@ class ClaudeOAuthChatModel(BaseChatModel):
                         response_metadata={k: v for k, v in (meta or {}).items() if k != "usage"})
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ):
+        """#147: the same answer as _generate, with her words handed over as they are written. LangChain calls
+        this only when the caller asked for a stream (a streaming listener on the run); every other call still
+        goes through _generate, unchanged. A forced-tool pass is never streamed: nothing it writes is spoken, and
+        its retry and honest-refusal lines live in _generate."""
+        if self.force_tool and self.bound_tools:
+            whole = self._generate(messages, stop=stop, run_manager=run_manager, **kwargs).generations[0].message
+            yield ChatGenerationChunk(message=_as_chunk(whole.content, whole.tool_calls, whole.usage_metadata,
+                                                        whole.response_metadata))
+            return
+        blocks = _prompt_blocks(messages)
+        out = None
+        said = False
+        ladder = _mark_ladder(blocks)
+        refused: list[list[dict]] = []
+        for step, attempt in enumerate(ladder):
+            last = step == len(ladder) - 1
+            try:
+                turn = self._query_stream(attempt)
+                try:
+                    for item in turn:
+                        if isinstance(item, str):
+                            if item:
+                                said = True
+                                yield ChatGenerationChunk(message=AIMessageChunk(content=item))
+                        else:
+                            out = item
+                finally:
+                    # If our own listener stops early, the pool's lock is let go now, not at garbage collection.
+                    close = getattr(turn, "close", None)
+                    if close is not None:
+                        close()
+                _accepted(attempt, refused)
+                break
+            except CacheMarkRefused:
+                if said or last:
+                    raise
+                refused.append(attempt)
+                log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+                from aerys_v2 import speculation
+
+                speculation.hold_current()      # a second call of an early voice run waits for the router's chat
+        _text_done, tool_calls, meta = out if out is not None else ("", [], {})
+        tool_calls, _dropped = _valid_tool_calls(tool_calls)
+        total = _sum_usage(meta)
+        usage_metadata = None
+        if total:
+            usage_metadata = {**total, "total_tokens": total["input_tokens"] + total["output_tokens"]}
+        yield ChatGenerationChunk(message=_as_chunk("", tool_calls, usage_metadata,
+                                                    {k: v for k, v in (meta or {}).items() if k != "usage"}))
+
+    def _query_stream(self, prompt):
+        if self._warm_partial is None:
+            object.__setattr__(self, "_warm_partial",
+                               warm_client_for(self.model, self.bound_tools, self.turn_timeout_s, partial=True))
+        return self._warm_partial.ask_stream(prompt)
+
     def _query_blocks(self, blocks: list[dict]):
         """Ask with our cache breakpoint. If the API refuses a cache_control (a CLI that
         adds breakpoints of its own could push a request past the API's four), ask once
         more without ours: the same text, just uncached (Gemini review, 2026-09-28)."""
-        try:
-            return self._query(blocks)
-        except CacheMarkRefused:
-            log.warning("oauth: the API refused our cache breakpoint; asking again without it")
-            return self._query(_without_marks(blocks))
+        ladder = _mark_ladder(blocks)
+        refused: list[list[dict]] = []
+        for attempt in ladder[:-1]:
+            try:
+                out = self._query(attempt)
+            except CacheMarkRefused:
+                refused.append(attempt)
+                log.warning("oauth: the API refused our cache breakpoint; asking again without it")
+                from aerys_v2 import speculation
+
+                speculation.hold_current()      # a second call of an early voice run waits for the router's chat
+                continue
+            _accepted(attempt, refused)
+            return out
+        return self._query(ladder[-1])
 
     def _query(self, prompt):
         if self._warm is None:

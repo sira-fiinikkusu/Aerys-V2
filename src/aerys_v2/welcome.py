@@ -54,7 +54,7 @@ from aerys_v2.followups import (CHECK_IN_TOPICS, CHECKIN_FOR, CHECKIN_LOCK, DATA
 from aerys_v2.followups import SOURCE as FOLLOWUP_SOURCE
 from aerys_v2.followups import TOPIC as FOLLOWUP_TOPIC
 from aerys_v2.places import coords, places_near_for
-from aerys_v2.reach import EASTERN, ReachEvent, local_day_start, muted_topics, next_local, told_quietly
+from aerys_v2.reach import EASTERN, ReachEvent, basis_of, local_day_start, muted_topics, next_local, told_quietly
 
 log = logging.getLogger(__name__)
 
@@ -119,7 +119,12 @@ WELCOME_PROMPT = (
     "words; the details are in his messages. If his morning brief is included, give it after the "
     "hello in two to four more short sentences: the weather, what's left on today's calendar "
     "(work meetings carry their titles: how many and when, and one by its title when it matters), anything that came in "
-    "overnight. He's been up and out, so never talk as if he just woke up. Use ONLY the facts "
+    "overnight. He's been up and out, so never talk as if he just woke up. "
+    "When the facts list where his phone stayed a while, also put one card up on his screen first (show_card): title "
+    "\"While you were out\", label \"today\", key \"welcome-trip\", importance quiet, size medium: his stops in order "
+    "(a timeline or a list), each with its times and the place it most likely was, marked \"probably\" where it's a "
+    "guess, and a street name, never a house number, where nothing is named. If he isn't in the office yet it waits "
+    "on his screen for him. Say nothing about the card aloud. Use ONLY the facts "
     "below (and what a look-up of one of his stops tells you) and never add any. Say times the way people say them (\"ten thirty\"). Nothing to read "
     "off a screen: no lists, no markdown, no emoji. Reply with ONLY what to say."
 )
@@ -130,7 +135,10 @@ LOOKUP = "an address alone may need a quick look-up before you name the place. "
 NO_LOOKUP = ("name a place only when the facts themselves say what it is (a business or park name), "
              "never from a street address alone. ")
 LOOKUP_FACTS = " (and what a look-up of one of his stops tells you)"
-WELCOME_PROMPT_TOOL_FREE = WELCOME_PROMPT.replace(LOOKUP, NO_LOOKUP).replace(LOOKUP_FACTS, "")
+#: #288 (owner 12/06 10:32 "4. a. yes b. yes"): with her own turn she puts the trip on a card; the tool-free hello can't.
+TRIP_CARD = WELCOME_PROMPT[WELCOME_PROMPT.index("When the facts list where his phone stayed a while, also put"):
+                           WELCOME_PROMPT.index("Use ONLY the facts ")]
+WELCOME_PROMPT_TOOL_FREE = WELCOME_PROMPT.replace(LOOKUP, NO_LOOKUP).replace(LOOKUP_FACTS, "").replace(TRIP_CARD, "")
 
 #: D91: the same hello, written as a Discord message because he never reached a room with her speaker.
 SPOKEN_OPENING = ("Chris just got home after being out for a while, and the house has him settled in a room "
@@ -908,7 +916,7 @@ class WelcomeHome:
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=None if by_text else room,
             brief=True, folds=folds, dedupe_key=key, expires_at=expires, text_only=by_text,
-            text_to=TEXT_SURFACE if by_text else None))
+            text_to=TEXT_SURFACE if by_text else None, basis=basis_of(welcome_facts_text, facts)))
         for v in visits:
             if v.claim is None or outcome in ("queued", "duplicate"):   # queued: settled by _reconcile
                 continue

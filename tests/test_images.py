@@ -208,3 +208,67 @@ def test_the_action_path_sees_a_telegram_photo_too():
                      {"configurable": {"thread_id": "t1"}})
     last = [m for m in seen[0] if isinstance(m, HumanMessage)][-1]
     assert any(isinstance(b, dict) and b.get("type") == "image" for b in last.content)
+
+
+# ---- 12/06: a video beside a photo (his Christmas-lights clip) --------------------
+VIDEO = "https://cdn.discordapp.com/attachments/1/3/20261206_203212.mp4?ex=6b17&is=6b16&hm=8e9d"
+
+
+def test_a_video_link_becomes_a_plain_note_and_the_photo_beside_it_is_still_seen():
+    stored = HumanMessage(content=f"What do you think?\n{URL}\n{VIDEO}")
+    out = inline_current_images([SystemMessage(content="soul"), stored], fetch=fetched)
+    text = out[-1].content[0]["text"]
+    assert images.VIDEO_NOTE in text and VIDEO not in text, "no bare video link left to 'look at'"
+    assert ATTACHED in text and out[-1].content[1]["type"] == "image", "the photo is still inlined"
+    assert stored.content == f"What do you think?\n{URL}\n{VIDEO}", "the stored message keeps the URL"
+
+
+def test_a_video_alone_is_noted_and_an_earlier_video_is_named():
+    out = inline_current_images([HumanMessage(content=f"clip {VIDEO}"), AIMessage(content="ok"),
+                                 HumanMessage(content=f"and this {VIDEO}")], fetch=fetched)
+    assert out[0].content == f"clip {images.VIDEO_EARLIER}"
+    assert out[-1].content == f"and this {images.VIDEO_NOTE}"
+
+
+def test_an_image_link_is_never_mistaken_for_a_video():
+    """Codex 12/06: the path's final extension decides, never a query string or an inner '.mp4'."""
+    assert not images.is_video_url(URL) and images.is_video_url(VIDEO)
+    assert not images.is_video_url("https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1")
+    assert not images.is_video_url("https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4")
+    assert images.is_video_url("https://media.discordapp.net/attachments/1/2/CLIP.MOV?ex=1#frag")
+
+
+def test_an_image_whose_name_or_query_says_mp4_is_still_inlined():
+    jpg = "https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1"
+    png = "https://cdn.discordapp.com/attachments/1/2/image.png?name=x.mp4"
+    got = lambda url: ("image/png", PNG)
+    out = inline_current_images([HumanMessage(content=f"look {jpg} {png}")], fetch=got)
+    text = out[-1].content[0]["text"]
+    assert images.VIDEO_NOTE not in text and text.count(ATTACHED) == 2
+    assert sum(b.get("type") == "image" for b in out[-1].content) == 2
+
+
+def test_a_video_link_is_replaced_whole_with_no_dangling_fragment():
+    out = inline_current_images([HumanMessage(content=f"x {VIDEO}#t=3 y")], fetch=fetched)
+    assert out[-1].content == f"x {images.VIDEO_NOTE} y"
+
+
+def test_a_photo_that_did_not_load_is_still_named_as_not_loaded_beside_a_video():
+    """Codex 12/06: the video note never certifies an image that failed to load."""
+    out = inline_current_images([HumanMessage(content=f"{URL}\n{VIDEO}")], fetch=lambda url: None)
+    text = out[-1].content if isinstance(out[-1].content, str) else out[-1].content[0]["text"]
+    assert NOT_LOADED in text and images.VIDEO_NOTE in text and "that loaded" in images.VIDEO_NOTE
+
+
+def test_a_cdn_link_that_cannot_be_parsed_is_left_as_it_is_and_logged(caplog, monkeypatch):
+    """Codex 12/06 r2: a parse failure is never a silent "not a video": the link stays and a warning is logged."""
+    import pytest
+    with pytest.raises(ValueError):
+        images.is_video_url("https://[invalid]/clip.mp4")
+    def broken(url):
+        raise ValueError("unparseable")
+    monkeypatch.setattr(images, "is_video_url", broken)
+    with caplog.at_level("WARNING"):
+        out = images._replace_videos(f"see {VIDEO}", images.VIDEO_NOTE)
+    assert out == f"see {VIDEO}"
+    assert any("could not be parsed" in r.getMessage() for r in caplog.records)

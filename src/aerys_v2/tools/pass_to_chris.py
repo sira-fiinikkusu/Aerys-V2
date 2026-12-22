@@ -13,7 +13,7 @@ from aerys_v2.reach import ReachEvent, muted_topics, EASTERN
 class ReachQueue:
     """Producer only: the serving desk owns policy and all delivery attempts."""
 
-    def __init__(self, store, *, clock=None, budget_default=3):
+    def __init__(self, store, *, clock=None, budget_default=5):
         self.store, self.budget_default = store, budget_default
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
@@ -33,7 +33,7 @@ def relay_queue_for(settings):
         return None
     from aerys_v2.reach import PostgresReachStore
     return ReachQueue(PostgresReachStore(settings.database_url),
-                      budget_default=int(getattr(settings, 'reach_daily_budget', 3)))
+                      budget_default=int(getattr(settings, 'reach_daily_budget', 5)))
 
 
 def person_name_lookup(database_url):

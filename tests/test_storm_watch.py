@@ -169,6 +169,9 @@ def test_default_event_set_families_and_exact():
     assert event_matches("Tornado Watch", fams, exact)
     assert event_matches("Extreme Wind Warning", fams, exact)
     assert event_matches("Flash Flood Warning", fams, exact)
+    # Chris 12/13 (T-36): a severe thunderstorm WARNING is spoken like the others; the WATCH stays out.
+    assert event_matches("Severe Thunderstorm Warning", fams, exact)
+    assert not event_matches("Severe Thunderstorm Watch", fams, exact)
     assert not event_matches("Rip Current Statement", fams, exact)
     assert not event_matches("Flood Advisory", fams, exact)
 
@@ -320,3 +323,101 @@ def test_no_store_keeps_todays_behavior():
     )
     w.poll_outlook()
     assert delivered == []
+
+
+def test_one_warning_speaks_once_however_many_updates_it_gets():
+    """Review 12/13: the weather service re-issues an active warning every 10-15 minutes under a NEW id; keyed on
+    the id, one storm woke him two to four times in a night."""
+    from aerys_v2.storm_watch import warning_key
+
+    def svr(msg_id, action, etn="0123", kind="Alert", refs=None, event="Severe Thunderstorm Warning"):
+        f = alert_feature(msg_id, event)
+        f["properties"].update({"messageType": kind, "sent": "2026-12-14T23:10:00-05:00",
+                                "parameters": {"VTEC": [f"/O.{action}.KTBW.SV.W.{etn}.261215T0410Z-261215T0500Z/"]},
+                                "references": refs or []})
+        return f
+
+    rec = Recorder()
+    w, calls = make_watcher(rec)
+    calls["alerts"] = {"features": [svr("urn:1", "NEW")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1 and "Severe Thunderstorm Warning" in rec.sent[0][0]
+    for n, msg in enumerate(("urn:2", "urn:3", "urn:4")):                       # three updates, three new ids
+        calls["alerts"] = {"features": [svr(msg, "CON", kind="Update", refs=[{"identifier": "urn:1", "sent": "2026-12-14T23:10:00-05:00"}])]}
+        w.poll_alerts()
+    assert len(rec.sent) == 1, "the same warning, updated, is not announced again"
+    # endings of warnings she never saw begin (a restart, a missed poll): never announced, by either marking
+    calls["alerts"] = {"features": [svr("urn:5", "CAN", etn="0998", kind="Cancel"), svr("urn:5b", "EXP", etn="0999", kind="Update")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1, "a cancellation or an expiry is never announced as a warning"
+    assert len(rec.sent) == 1
+    calls["alerts"] = {"features": [svr("urn:6", "NEW", etn="0124")]}            # a second, different storm
+    w.poll_alerts()
+    assert len(rec.sent) == 2
+
+    # no VTEC line: the oldest message it refers back to; nothing at all: its own id
+    assert warning_key({"references": [{"identifier": "urn:b", "sent": "2026-12-14T23:20"}, {"identifier": "urn:a", "sent": "2026-12-14T23:10"}]}, "urn:c") == "urn:a"
+    assert warning_key({}, "urn:z") == "urn:z"
+    assert warning_key(svr("urn:1", "NEW")["properties"], "urn:1") == warning_key(svr("urn:2", "CON")["properties"], "urn:2")
+    assert warning_key(svr("urn:1", "NEW")["properties"], "urn:1") != warning_key(svr("urn:6", "NEW", etn="0124")["properties"], "urn:6")
+
+
+def test_a_warning_that_replaces_a_watch_and_one_that_turns_grave_are_both_spoken():
+    from aerys_v2.storm_watch import warning_key, warning_over
+
+    def msg(msg_id, vtec, event, **params):
+        f = alert_feature(msg_id, event)
+        f["properties"].update({"messageType": "Alert", "parameters": {"VTEC": vtec, **params}})
+        return f
+
+    rec = Recorder()
+    w, calls = make_watcher(rec)
+    watch = msg("urn:w", ["/O.NEW.KTBW.TO.A.0044.261215T0000Z-261215T0600Z/"], "Tornado Watch")
+    calls["alerts"] = {"features": [watch]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1
+    # the watch is upgraded: one message carries the watch's ending AND the new warning
+    upgrade = msg("urn:x", ["/O.UPG.KTBW.TO.A.0044.000000T0000Z-261215T0600Z/", "/O.NEW.KTBW.TO.W.0012.261215T0410Z-261215T0445Z/"], "Tornado Warning")
+    calls["alerts"] = {"features": [upgrade]}
+    w.poll_alerts()
+    assert len(rec.sent) == 2 and "Tornado Warning" in rec.sent[1][0], "the new warning is not hidden behind the old watch's number"
+    # the same warning, twice in one poll, then raised in place to its gravest form
+    calls["alerts"] = {"features": [upgrade, msg("urn:y", ["/O.CON.KTBW.TO.W.0012.000000T0000Z-261215T0445Z/"], "Tornado Warning")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 2
+    grave = msg("urn:z", ["/O.CON.KTBW.TO.W.0012.000000T0000Z-261215T0445Z/"], "Tornado Warning", tornadoDamageThreat=["CATASTROPHIC"])
+    calls["alerts"] = {"features": [grave]}
+    w.poll_alerts()
+    w.poll_alerts()
+    assert len(rec.sent) == 3, "a tornado emergency on a warning already spoken is spoken once more, and only once"
+    # lowered again while still in force: not news
+    calls["alerts"] = {"features": [msg("urn:zz", ["/O.CON.KTBW.TO.W.0012.000000T0000Z-261215T0445Z/"], "Tornado Warning")]}
+    w.poll_alerts()
+    assert len(rec.sent) == 3, "a warning lowered from its gravest form is not announced again"
+    # first seen already grave, then lowered: once
+    rec2 = Recorder(); w2, calls2 = make_watcher(rec2)
+    calls2["alerts"] = {"features": [msg("urn:g", ["/O.NEW.KTBW.TO.W.0077.x/"], "Tornado Warning", tornadoDamageThreat=["CATASTROPHIC"])]}
+    w2.poll_alerts()
+    calls2["alerts"] = {"features": [msg("urn:h", ["/O.CON.KTBW.TO.W.0077.x/"], "Tornado Warning")]}
+    w2.poll_alerts()
+    assert len(rec2.sent) == 1
+    # an "upgraded" ending on its own (she never saw it begin) announces nothing
+    assert warning_over({"messageType": "Update", "parameters": {"VTEC": ["/O.UPG.KTBW.TR.W.1001.x/"]}})
+    # a message with a continuing line first and a brand-new warning second is keyed on the new one
+    assert warning_key({"parameters": {"VTEC": ["/O.CON.KTBW.SV.W.0300.x/", "/O.NEW.KTBW.TO.W.0013.x/"]}}, "m") == "vtec:KTBW.TO.W.0013"
+    assert warning_over({"messageType": "Update", "parameters": {"VTEC": ["/O.EXP.KTBW.SV.W.0123.000000T0000Z-261215T0500Z/"]}})
+    assert not warning_over(upgrade["properties"]) and not warning_over({})
+    # the same number on New Year's Eve and New Year's Day is one warning
+    assert warning_key({"sent": "2026-12-31T23:50", "parameters": {"VTEC": ["/O.NEW.KTBW.SV.W.0200.x/"]}}, "a") == \
+           warning_key({"sent": "2027-01-01T00:05", "parameters": {"VTEC": ["/O.CON.KTBW.SV.W.0200.x/"]}}, "b")
+
+
+def test_two_messages_for_one_new_warning_in_the_same_poll_send_once():
+    rec = Recorder()
+    w, calls = make_watcher(rec)
+    one = alert_feature("urn:1", "Severe Thunderstorm Warning"); two = alert_feature("urn:2", "Severe Thunderstorm Warning")
+    for f, action in ((one, "NEW"), (two, "CON")):
+        f["properties"]["parameters"] = {"VTEC": [f"/O.{action}.KTBW.SV.W.0300.261215T0410Z-261215T0500Z/"]}
+    calls["alerts"] = {"features": [one, two]}
+    w.poll_alerts()
+    assert len(rec.sent) == 1

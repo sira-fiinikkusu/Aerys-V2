@@ -56,7 +56,7 @@ CURRENT_TURN_TEXT: contextvars.ContextVar[str] = contextvars.ContextVar("aerys_c
 #: the same mid-thought cut back, one layer down and invisible, inside the
 #: vector rather than the text — which is worse, because nothing would show it.
 #: If it ever needs to rise, raise the portable embedder first.
-FACT_LIMIT = 500
+FACT_LIMIT = 900   # was 500. 12/14 (#324 answer 6: raise it): about 225 tokens, still inside the portable embedder's 256
 KEY_LABEL_TIMEOUT_S = 2.0
 #: D105 r9 (Codex): there is no overlap ratio any more. A fact is his words only when EVERY content word in it is
 #: in what he said (filler, pronouns, contraction endings and his own name excepted): a 20% allowance was where a
@@ -280,14 +280,40 @@ def _bounded_label(labeler, fact):
 #: code-owned names of what she read before asking to keep this (a web page, an email...). Recorded on the fact
 #: so recall can say where it came from; it never changes whose words it is.
 KEPT_AFTER_READING = "kept_after_reading"
+#: #324: the same names when no card was raised (Chris 12/14: after her own reads she keeps a fact herself). Set ONLY by
+#: outside_guard, around the one remember call it let through after those reads (never by a turn, never from her
+#: arguments). Recorded on the fact exactly as a card's are; it never changes whose words it is.
+READ_THIS_TURN: contextvars.ContextVar[tuple] = contextvars.ContextVar("aerys_read_before_keeping", default=())
 _SOURCE_NAME = re.compile(r"[a-z_]{1,40}")
 
 
-def refusal_for(text: str, *, owner_ask=None) -> str | None:
+class read_this_turn:
+    """outside_guard's: READ_THIS_TURN holds READS for the call inside the with block, and is put back after."""
+
+    def __init__(self, reads):
+        self.reads, self.token = tuple(str(n) for n in reads), None
+
+    def __enter__(self):
+        self.token = READ_THIS_TURN.set(self.reads)
+
+    def __exit__(self, *exc):
+        READ_THIS_TURN.reset(self.token)
+        return False
+
+
+def nobody_spoke(identity) -> bool:
+    """#324 item 14: a run nobody is in (her own wake-up, a brief, a job's return) holds no words of his, whatever a
+    context variable says, so nothing kept there can be his words or his ask."""
+    return bool((identity or {}).get("unattended")) if isinstance(identity, dict) else False
+
+
+def refusal_for(text: str, *, owner_ask=None, his_own: bool = False) -> str | None:
     """The refusals remember gives before it knows who is asking (the card checks these first, so a fact that
     can't be kept never reaches his button, and a secret never reaches a card). owner_ask (12/04): a no-argument
-    check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes."""
-    if location_memory_blocked(text):
+    check, called only when Jev's said-code question is what refuses (owner_keep_ask); never the shapes.
+    his_own (12/14, item 23): the card's turn is his own (is_his_own_turn), so a place may be kept; the default
+    is the old location block."""
+    if location_memory_blocked(text, his_own=his_own):
         return LOCATION_REFUSAL
     kind = _secret_refusal(text, owner_ask)[0]
     if kind:
@@ -409,8 +435,8 @@ def owner_asked_to_keep(text: str, identity: dict, owner_person_id: str | None) 
     caller IS the owner (owner_person_id, not a voice that was only assumed to be him) and his own words this turn
     ask to keep exactly this (owner_keep_ask). Then the write skips Jev's said-code question; the shapes (cards,
     keys, tokens...) still refuse."""
-    if identity.get(VOICE_OWNER_ASSUMED_KEY):
-        return False
+    if identity.get(VOICE_OWNER_ASSUMED_KEY) or nobody_spoke(identity):
+        return False                      # nobody asked on a run he isn't in (#324 item 14)
     return owner_keep_ask(text, identity, owner_person_id, CURRENT_TURN_TEXT.get())
 
 
@@ -424,11 +450,55 @@ def owner_keep_ask(text: str, identity: dict, owner_person_id, turn: str) -> boo
     return owner_asked_to_keep_this(identity.get("display_name") or "the owner", turn, text)
 
 
+def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str = "",
+                    said: str | None = None) -> bool:
+    """12/14 (item 23): Chris himself, verified and present, for keeping a place. Not defined afresh: the door's own
+    verdict (hands_gate.asker) must say his typing (OWNER_TEXT: his Discord or Telegram account, his desk), a voice
+    matched to him by name (OWNER_VOICE: an untagged, unsure or assumed voice is VOICE_UNSURE), or his /ask line ON
+    HIS FACE (OWNER_ASK from his glasses or desk only: a plain /ask, the panel, a scheduled ASK_ONCE turn and Kael's
+    line all arrive as the same OWNER_ASK identity, and nothing in it tells them apart). Never: an unattended run or
+    a wake-up (platform "wake"), a job's return, a kael: thread (any case), or a turn whose words (said, when the
+    caller knows them) hold none of his."""
+    from aerys_v2.hands_gate import OWNER_ASK, OWNER_TEXT, OWNER_VOICE, asker
+    from aerys_v2.rooms import on_his_face
+
+    if not owner_person_id or not isinstance(identity, dict):
+        return False
+    if (identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake"
+            or identity.get("home_job_return")):
+        return False
+    if str(thread or "").strip().lower().startswith("kael:") or (said is not None and not str(said).strip()):
+        return False
+    who = asker(identity, thread, owner_person_id)
+    return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
+
+
+#: #344 (Chris 12/21 12:19, HOUSEHOLD_SHELF only): what the flag-on tool adds to its description. With the setting off
+#: the tool, its arguments and its description are exactly as before.
+HOUSEHOLD_HELP = """
+
+        Household: pass household=true when the fact is about the shared home
+        or its pets (the cats' names, the thermostat schedule, a plan the whole
+        household shares) and everyone living there should be able to hear it
+        from you too. Never for health, money, work, feelings or anything one
+        person told you for themselves. It only goes on the household shelf on a
+        household member's own turn, when you're sure who is talking; otherwise
+        it is kept as theirs alone, and the reply says so."""
+HOUSEHOLD_NOT_OPEN = "(kept as theirs only: the household shelf isn't open on this turn)"
+HOUSEHOLD_REFUSED = "(kept as theirs only: it reads as personal, so it stays off the household shelf)"
+HOUSEHOLD_KEPT = "(on the household shelf: everyone in the household may hear it from you)"
+
+
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
-                        owner_person_id: str | None = None):
+                        owner_person_id: str | None = None, household_shelf: bool = False,
+                        privacy_judge: Callable[[str], str] | None = None):
     """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
     words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
-    owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep)."""
+    owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep).
+    household_shelf (#344): arm the household argument (off: the tool exactly as before).
+    privacy_judge (#344, privacy review of cb0c636): the content-privacy judge (factory.content_privacy_fn_for, the
+    keyword pass plus the model). A fact goes on the household shelf only on its 'public' verdict; no judge, a
+    'private' verdict or a judge that fails keeps it the author's own."""
     @tool
     def remember(fact: str, config: RunnableConfig = None) -> str:
         """KEEP a fact for the future, on purpose, in your long-term memory.
@@ -437,21 +507,41 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         or not forget something — "remember that…", "keep in mind…", "make a note
         that…", "for next time…", "don't forget…" — and when you yourself decide a
         fact is worth keeping. Pass the fact in plain words; when the user stated
-        it, pass it as they said it (that is what makes it THEIR word on record).
-        Say it was kept ONLY if this tool replied "Kept:". Recalling what you
+        it, pass it as they said it (that is what makes it THEIR word on record):
+        complete an "it" or "my" from the line before, but keep their phrasing,
+        and don't rewrite it into a report about them.
+        Say it was kept ONLY if this tool replied "Kept:"; if it did not, say so
+        plainly. Recalling what you
         already know needs no tool.
 
-        ONE fact per call, and keep it under 500 characters. If there are several
+        Errands are not facts: an item added to the shopping list, a timer, a
+        reminder set, a light switched off is done the moment it's done, so
+        don't keep it. Keep the lasting taste behind it instead, if one was
+        said ("always buys oat creamer").
+
+        Places: when Chris himself is the one talking to you, a place he tells
+        you may be kept (write where he was as where he was, with the date). It
+        is kept private. In anyone else's turn a place is not kept.
+
+        ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
         separately, so a paragraph holding four facts is four calls, not one. A
         longer one is refused rather than trimmed; nothing is ever half-kept.
         """
+        return keep(fact, config, None)
+
+    def keep(fact: str, config: RunnableConfig, household_wish: bool | None) -> str:
         text = (fact or "").strip()
-        if location_memory_blocked(text):
+        caller = identity_from_config(config) if config else {}
+        # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): in his own turn (is_his_own_turn)
+        # a place may be kept, private; anyone else's turn keeps the old block.
+        his_own = is_his_own_turn(caller, owner_person_id,
+                                  thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
+                                  said=CURRENT_TURN_TEXT.get())
+        if location_memory_blocked(text, his_own=his_own):
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
         # loses the shape that marks it) and before the key labeler (a model call).
-        caller = identity_from_config(config) if config else {}
         kind, owner_asked = _secret_refusal(text, lambda: owner_asked_to_keep(text, caller, owner_person_id))
         if kind:
             log.warning("remember refused: secret-shaped fact (%s)", kind)
@@ -489,15 +579,21 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
             # the stable hash key, which carries no words, so his ask is still kept (Codex on b52ed4a).
             log.warning("remember: generated key label carried a secret; using stable hash key")
             label = key_label_for(text)
+        # On a run nobody is in (her own wake-up) no words of his are in the turn: what she keeps is hers.
+        said = "" if nobody_spoke(identity) else CURRENT_TURN_TEXT.get()
         record = {
             "person_id": person_id,
             "fact": text,
             "key_label": label,
-            "privacy_level": "private" if identity.get("privacy_context") == "private" else "public",
-            "trust": _judged(trust_for(text, CURRENT_TURN_TEXT.get(), names=(identity.get("display_name"),)),
-                             their_words, text, CURRENT_TURN_TEXT.get(), identity.get("display_name")),
-            "read": sorted({str(n) for n in (((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
-                                            or ()) if _SOURCE_NAME.fullmatch(str(n))}),
+            # A sealed room is private by membership: its facts land private, as the extractor's seal_rows does.
+            # #343: a fact kept in a shared place in the house is still house voice, never public-by-origin.
+            "privacy_level": "private" if (identity.get("privacy_context") == "private"
+                                           or identity.get("sealed_room")
+                                           or identity.get("house_place") == "shared") else "public",
+            "trust": _judged(trust_for(text, said, names=(identity.get("display_name"),)),
+                             their_words, text, said, identity.get("display_name")),
+            "read": sorted({str(n) for n in [*(((config or {}).get("configurable") or {}).get(KEPT_AFTER_READING)
+                                              or ()), *READ_THIS_TURN.get()] if _SOURCE_NAME.fullmatch(str(n))}),
             # a fact kept from his desk window is marked as from the desk (it has no platform), not "unknown"
             "source_platform": str(identity.get("platform") or ("desk" if is_desk_surface(identity) else "unknown")),
             "channel": identity.get("channel_id"),
@@ -505,6 +601,33 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         # Jev's keep-ask yes above (his own words asking to keep exactly this); not tied to the word-match trust,
         # which an unrelated negation in his turn can lower (Codex on cd7d32d, finding 2).
         record["owner_asked"] = owner_asked is True
+        # 12/14: set by code from the verified identity, read by the writer and triage_memory (his place may land).
+        record["his_own"] = his_own is True
+        note = ""
+        if household_wish is not None:
+            # #344: the shelf only from a turn that opened it (a verified member, private or household-only, sure who
+            # is talking), and only for a fact the household checks pass; otherwise it is kept as theirs alone.
+            from aerys_v2.services.household import HOUSEHOLD_SCOPE, PERSON_SCOPE, household_allowed
+            from aerys_v2.services.household import household_shelf as shelf_for
+
+            open_ = bool(shelf_for(identity, str(((config or {}).get("configurable") or {}).get("thread_id")
+                                                       or "")))
+            checks = bool(household_wish and open_ and household_allowed(label, text))
+            verdict, judged = "private", False
+            if checks and privacy_judge is not None:
+                judged = True
+                try:
+                    verdict = str(privacy_judge(text) or "").strip().lower()
+                except Exception:
+                    log.warning("remember: the privacy judge failed; kept as theirs only")
+                    verdict = "private"
+            on_shelf = checks and verdict == "public"
+            record["scope"] = HOUSEHOLD_SCOPE if on_shelf else PERSON_SCOPE
+            record["scope_explicit"] = bool(on_shelf)
+            # the judge's own private call (a restatement it calls private leaves the shelf); unjudged = no verdict
+            record["scope_private"] = judged and verdict != "public"
+            if household_wish:
+                note = (HOUSEHOLD_KEPT if on_shelf else HOUSEHOLD_NOT_OPEN if not open_ else HOUSEHOLD_REFUSED)
         try:
             action = writer(record)
         except Exception:
@@ -519,8 +642,16 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         if action == "skipped":
             return "Nothing was kept: the fact did not pass memory checks. State a specific fact."
         if action in ("insert", "update", "replace"):
-            return f"{KEPT_PREFIX} {text}"
+            return f"{KEPT_PREFIX} {text} {note}" if note else f"{KEPT_PREFIX} {text}"
         log.warning("remember: writer returned an unknown action %r", action)
         return NOT_KEPT
 
-    return remember
+    if not household_shelf:
+        return remember
+
+    def remember_household(fact: str, household: bool = False, config: RunnableConfig = None) -> str:
+        return keep(fact, config, household is True)
+
+    remember_household.__name__ = "remember"
+    remember_household.__doc__ = remember.func.__doc__.rstrip() + HOUSEHOLD_HELP
+    return tool(remember_household)

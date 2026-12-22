@@ -16,6 +16,9 @@ from langchain_core.messages import SystemMessage
 
 log = logging.getLogger(__name__)
 
+#: How often a words-only pass is asked when it answers with nothing but a typed-out tool call.
+REPLY_ONLY_TRIES = 3
+
 
 @dataclass
 class AgentToolModels:
@@ -110,6 +113,24 @@ def _agent_models(settings, tools: list, *, backend: str, timeout_s: float = 60.
                            lifeboat=lifeboat, lifeboat_tools=house)
 
 
+def _hold_for_verdict(site: str) -> None:
+    """In a voice run started before the router answered (speculation.py), wait here for the verdict: go on at
+    chat, stop the run (SpeculationAbandoned) at anything else. Any other run passes straight through. SITE names
+    the caller (the tool-calling pass, the lifeboat), so each lock can be tested on its own."""
+    from langgraph.config import get_config
+
+    from aerys_v2 import speculation
+
+    gate = None
+    try:
+        gate = speculation.gate_of(get_config())
+    except Exception:   # noqa: BLE001 - outside a runnable context: the worker's own gate, if any
+        pass
+    gate = gate or speculation.current()
+    if gate is not None:
+        gate.hold()
+
+
 def _honesty_middleware():
     """Bounce once inside the model node, without spending another graph step."""
     from langchain.agents.middleware import AgentMiddleware, ModelResponse
@@ -143,12 +164,18 @@ def _act_middleware(build_prompt, models):
     from langchain.agents.middleware import AgentMiddleware, ModelResponse
     from langgraph.config import get_config
 
+    from langchain_core.messages import AIMessage
+
     from aerys_v2.factory import (
         LOCAL_ACTION_HARDENING,
+        REFUSED_LIFEBOAT_SYSTEM,
+        ModelRefusal,
         ToolModelPair,
         is_lifeboat_failure,
         lifeboat_fired,
         lifeboat_prompt,
+        note_refusal,
+        refused,
     )
 
     from aerys_v2.turns import invalid_call_ids, is_repair_receipt
@@ -159,17 +186,37 @@ def _act_middleware(build_prompt, models):
         surface = models.current() if isinstance(models, SurfaceSplitAgentModels) else models
         model, tool_choice = surface.choose(prompt, specialist=specialist, fast=fast)
         system, rest = (prompt[0], prompt[1:]) if isinstance(prompt[0], SystemMessage) else (None, prompt)
-        try:
-            return handler(request.override(model=model, system_message=system, messages=list(rest),
-                                             tool_choice=tool_choice))
-        except Exception as e:
-            if surface.lifeboat is None or not is_lifeboat_failure(e):
-                raise
+        def on_lifeboat(e: BaseException, header=None):
+            # A voice run started before the router answered (speculation.py) makes its one early call only: the
+            # local lifeboat's answer waits for chat, and an abandoned run never asks it.
+            _hold_for_verdict("lifeboat")
             lifeboat_fired(e)
             return handler(request.override(
                 model=surface.lifeboat, tools=list(surface.lifeboat_tools), tool_choice=None,
-                system_message=None, messages=list(lifeboat_prompt(prompt, hardening=LOCAL_ACTION_HARDENING)),
+                system_message=None,
+                messages=list(lifeboat_prompt(prompt, hardening=LOCAL_ACTION_HARDENING, system=header)),
             ))
+
+        try:
+            response = handler(request.override(model=model, system_message=system, messages=list(rest),
+                                                tool_choice=tool_choice))
+        except Exception as e:
+            if surface.lifeboat is None or not is_lifeboat_failure(e):
+                raise
+            return on_lifeboat(e)
+        # #340 (review of 7c0099d): the rack's own engine. A refusal comes back as an ordinary message, so it is
+        # checked here, after the call: answered on the lifeboat like an outage, never kept as her words.
+        last = next((m for m in reversed(response.result) if isinstance(m, AIMessage)), None)
+        if last is not None and refused(last):
+            note_refusal("action", her_reply=True)
+            refusal = ModelRefusal("the primary model refused this turn")
+            if surface.lifeboat is None:
+                raise refusal
+            try:
+                return on_lifeboat(refusal, REFUSED_LIFEBOAT_SYSTEM)
+            except Exception as boat:   # #340 r3: the refusal stays the reason when the lifeboat is down too
+                raise ModelRefusal("the model refused and the local lifeboat failed") from boat
+        return response
 
     def _direct(prompt: list, specialist: bool, fast: bool):
         if isinstance(models, ToolModelPair):
@@ -191,6 +238,9 @@ def _act_middleware(build_prompt, models):
             last = response.result[-1] if response.result else None
             calls = getattr(last, "tool_calls", None)
             if calls:
+                # A voice run started before the router answered (speculation.py): nothing about a tool call
+                # leaves this pass, not even the panel line below, until the router says chat.
+                _hold_for_verdict("tool_pass")
                 # her panel status line names what she is about to do (tool names only)
                 from aerys_v2.panel_corner import report_activity
 
@@ -222,6 +272,9 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         context_trailing=kw.get("context_trailing", False),
         conversational_context_fn=kw.get("conversational_context_fn"),
         home_progress_fn=kw.get("home_progress_fn"),
+        mood_fn=kw.get("mood_fn"),
+        # #305: the video note points her at watch_video only when that tool is really in her hands
+        watch_video=any(getattr(t, "name", "") == "watch_video" for t in tools),
     )
     if isinstance(models, SurfaceSplitAgentModels):
         default = models.text.conversational
@@ -232,6 +285,7 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # with an error string would be a lie, so it has nothing to say.
         default = FakeListChatModel(responses=[])
     from aerys_v2.outside_guard import outside_middleware, prepare_origin
+    from aerys_v2.speculation import middleware as speculation_middleware
     original_prompt = build_prompt
 
     def build_prompt(history, config):
@@ -246,13 +300,18 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         # jobs (home_jobs.py, s3-02). The honesty retry must rebuild the prompt.
         # outer_middleware: mounted OUTSIDE the outside-action guard, so what it refuses never raises
         # an approval card first (owner_only.py).
-        middleware=[*kw.get("outer_middleware", ()),
+        # speculation.middleware: before the outside guard and everything inside it, so a voice run started before
+        # the router answered reaches no tool path (approval card, home job, the tool) until the router says chat.
+        # Only the owner fence sits outside it (its refusal is a pure receipt; it stays first, owner_only.py).
+        middleware=[*kw.get("outer_middleware", ()), speculation_middleware(),
                     outside_middleware(kw.get("outside_gate")), _honesty_middleware(), _act_middleware(build_prompt, models),
                     *kw.get("extra_middleware", ())],
         checkpointer=kw.get("checkpointer"),
     )
     compiled.presence_fn = presence_fn
     compiled.action_loop = "agent"
+    #: voice_router_parallel: this loop holds tools and words for a speculation gate (speculation.py)
+    compiled.speculation_gate = True
 
     def reply_only(messages: list, config: dict):
         """D79 (Codex 11/20 #1): words only, for a one-loop correction after something was already done.
@@ -268,12 +327,50 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         else:
             raise RuntimeError("no conversational model for a reply-only pass")
         prompt, _specialist, _fast = build_prompt(list(messages), config)
-        out = model.invoke(prompt)
-        content = out.content
-        if not isinstance(content, str):
-            content = "".join(p.get("text", "") for p in content
-                              if isinstance(p, dict) and p.get("type") == "text")
-        return AIMessage(content=content)
+        from aerys_v2.factory import TURN_FLAGS, ModelRefusal, note_refusal, refused
+        from aerys_v2.written_calls import WRITTEN_CALL_MARKER, has_written_call, strip_written_calls
+
+        def words(message) -> str:
+            content = message.content
+            return content if isinstance(content, str) else "".join(
+                p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+        # 12/21 20:15: with no tools to call she typed the call out as her answer, and it was sent. Such a reply is
+        # asked for again (the same prompt; nothing is put in her mouth). Still only a call: the caller's honest line.
+        for left in reversed(range(REPLY_ONLY_TRIES)):
+            out = model.invoke(prompt)
+            if refused(out):
+                break                                                # the lifeboat below answers
+            said = words(out)
+            if has_written_call(said) and TURN_FLAGS.get() is not None:
+                TURN_FLAGS.get().add(WRITTEN_CALL_MARKER)            # the turn's row says so
+            if strip_written_calls(said) or not said.strip():
+                break
+            log.warning("reply-only pass: she typed a tool call out instead of answering (%d tries left)", left)
+        else:
+            raise RuntimeError("a reply-only pass came back as a typed-out tool call every time")
+        if refused(out):
+            # #340: the correction pass answers on the lifeboat when there is one (no tools: words only), else the
+            # turn's honest failure line answers instead.
+            note_refusal("reply_only", her_reply=True)
+            surface = models.current() if isinstance(models, SurfaceSplitAgentModels) else models
+            boat = getattr(surface, "lifeboat", None)
+            if boat is None:
+                raise ModelRefusal("the primary model refused a reply-only pass")
+            from aerys_v2.factory import REFUSED_LIFEBOAT_SYSTEM, lifeboat_fired, lifeboat_prompt, one_loop_note
+
+            lifeboat_fired(ModelRefusal("reply_only"))
+            # r3 review: the correction and what already ran this turn ride the system prompt (one_loop_note), so the
+            # lifeboat's header carries them too, never a bare "can't help" after a send went through.
+            header = REFUSED_LIFEBOAT_SYSTEM + one_loop_note((config or {}).get("configurable") or {})
+            try:
+                out = boat.invoke(lifeboat_prompt(prompt, system=header))
+            except Exception as e:
+                raise ModelRefusal("the model refused and the local lifeboat failed") from e
+        said = words(out)
+        if said.strip() and not strip_written_calls(said):
+            raise RuntimeError("the lifeboat's reply-only pass came back as a typed-out tool call")
+        return AIMessage(content=strip_written_calls(said))
 
     compiled.reply_only = reply_only
     return compiled

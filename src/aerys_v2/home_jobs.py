@@ -62,6 +62,7 @@ from aerys_v2.hands_gate import (
     hands_gate_for,
     home_job_middleware,
 )
+from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import identity_from_config, is_voice_turn
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,10 @@ log = logging.getLogger(__name__)
 HOME_AGENT = "home"
 #: The assistant id her home server runs (home/server.py takes any; 'hands' is its default).
 HOME_GRAPH_ID = "hands"
+#: #335 (Chris 12/19: "we already have Aerys, would just need to get her coding side more available on the home side"):
+#: the same home machine, folder and rails, with that one job on a local model. Off unless home_job_local.
+HOME_LOCAL_AGENT = HOME_LOCAL
+HOME_LOCAL_GRAPH_ID = "hands-local"
 #: Environment keys the LangGraph SDK would send to her home machine as x-api-key.
 SDK_KEY_ENV = ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
 #: What a turn loads: EVERY unfinished job (so none can become unreachable), and up to MAX_TASKS
@@ -93,6 +98,12 @@ HOME_DESCRIPTION = (
     "organizing files. A job can run up to 24 hours; then it checks in with Chris and waits for his word. Deleting, "
     "money, messaging people and reaching outside the machine still stop for him there."
 )
+HOME_LOCAL_DESCRIPTION = (
+    "Your own home machine, the same as home (your folder, your tools, your rails), with this one job run on a local "
+    "model on Chris's own hardware: free, private and in no hurry. Good for long, well-described work with a clear way to "
+    "check it (code with tests, sorting files, a big mechanical change). It is slower and less sharp than home, so spell "
+    "the job out. If the local model isn't running, the job stops and says so; it never moves to your usual one by itself."
+)
 #: A household member's own project (D19 slice 4): the same home machine, her own folder there.
 MEMBER_DESCRIPTION = (
     "A household member's own project on your home machine ({project}): you there, the same as "
@@ -100,23 +111,30 @@ MEMBER_DESCRIPTION = (
     "Chris's jobs always go to home, and nothing here touches his work."
 )
 
-HOME_JOBS_OVERLAY = (
-    "LONG JOBS AT HOME: for work that takes more than a few minutes (building, deep research, "
-    "organizing files), start it on your home machine with start_async_task, subagent_type \"home\", "
-    "and a full description of the job. It runs in the background; you don't wait for it, and you "
-    "don't check on it right after starting. When it finishes, Chris is told (\"I'm done\"), so "
-    "don't promise to report back yourself. If he changes his mind mid-job, send the change with "
-    "update_async_task: the job adjusts in flight. check_async_task and list_async_tasks say how his "
-    "jobs are going when he asks; while one runs, check_async_task also shows what it is doing right now "
-    "(its plan, its last step, the page it's on, its own last words), so you can answer \"how's it going?\" "
-    "from that; cancel_async_task stops one. If a tool says it's waiting for "
-    "Chris's tap, tell him it's waiting on his button and never say it started. To hand him a file "
-    "your home job made, send_file_to_chris with its path: it lands in his DM. When he asks what you "
-    "sent him, files_sent_to_chris is the record (direct sends aren't jobs, so the job list won't "
-    "show them); answer from it and don't send the file again unless he asks you to. "
-    "When a job checks in, tell him plainly what it's done and what's left, and ask keep going or stop. "
-    "Call continue_home_job only on his clear keep-going; on stop, cancel it the usual way. "
-    "Never continue one on your own."
+# 12/14 trim: the file sender and its record teach themselves (send_file_to_chris and files_sent_to_chris,
+# tools/send_file.py: "a file your home job made", "don't send a file again because he asked about it").
+# Split in two so a wake turn is told only what it can do: the wake fence refuses continue_home_job and
+# cancel_async_task (wakeups.WAKE_FENCE).
+HOME_JOBS_WAKE_OVERLAY = (
+    "Long jobs (building something, deep research, organizing files) go to your home machine: "
+    "start_async_task with subagent_type \"home\" and a full description of the job. It runs in the "
+    "background: you don't wait for it or check on it right after starting, and Chris is told when it's "
+    "done (\"I'm done\"), so don't promise to report back yourself. "
+    "update_async_task changes a running job; check_async_task and list_async_tasks say how his jobs are "
+    "going, including what one is doing right now. If a tool says it's waiting for Chris's tap, tell him "
+    "it's waiting on his button, not that it started."
+)
+HOME_JOBS_OVERLAY = HOME_JOBS_WAKE_OVERLAY + (
+    " cancel_async_task stops one. When a job checks in, tell him plainly what it's done and what's left "
+    "and ask whether to keep going or stop; call continue_home_job only on his clear keep-going, never on "
+    "your own, and on his stop, cancel it with cancel_async_task."
+)
+
+
+#: Said only while the local agent is there to be named.
+HOME_LOCAL_OVERLAY = (
+    " A long job that isn't urgent and can check its own work, or one he asks to run locally, can go to subagent_type "
+    "\"home_local\" instead: the same machine on a free local model."
 )
 
 
@@ -370,7 +388,7 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
 # --- the middleware ----------------------------------------------------------------------------
 
 
-def home_subagent_middleware(url: str, token: str, projects=()):
+def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool = False):
     """The official AsyncSubAgentMiddleware with her home subagent, minus its hook nodes. Each
     household member's project (D19) is a subagent of its own, on the same home machine: its name
     is the assistant her home server runs it as, and so the folder it works in there."""
@@ -401,8 +419,17 @@ def home_subagent_middleware(url: str, token: str, projects=()):
         "update_strategy": "interrupt",      # D11: a change adjusts the running job in flight
     }
     members = [{**home, "name": p, "description": MEMBER_DESCRIPTION.format(project=p), "graph_id": p}
-               for p in sorted({str(p).strip() for p in projects if str(p).strip()} - {HOME_AGENT, HOME_GRAPH_ID})]
-    return HomeSubAgents(async_subagents=[home, *members])
+               for p in sorted({str(p).strip() for p in projects if str(p).strip()} - {HOME_AGENT, HOME_GRAPH_ID,
+                                                                              HOME_LOCAL_AGENT, HOME_LOCAL_GRAPH_ID})]
+    on_local = {**home, "name": HOME_LOCAL_AGENT, "description": HOME_LOCAL_DESCRIPTION, "graph_id": HOME_LOCAL_GRAPH_ID}
+    known = HomeSubAgents(async_subagents=[home, on_local, *members])
+    if local:
+        return known
+    # Off, she isn't offered it and can't start one; a local job already going can still be checked, changed, stopped
+    # and listed (review 12/22: switching it off left those jobs "running" for good, out of her reach).
+    offered = HomeSubAgents(async_subagents=[home, *members])
+    offered.tools = [t if t.name == START else next(k for k in known.tools if k.name == t.name) for t in offered.tools]
+    return offered
 
 
 #: T-25 (11/18): what of a running job's own account she sees when she checks on it. Bounded: it
@@ -692,17 +719,20 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
         if (str(thread or "").startswith("kael:") or
                 asker(identity, thread, owner_person_id, members) not in (OWNER_TEXT, OWNER_VOICE, OWNER_ASK)):
             return "NOT DONE: only the verified owner can continue a home job."
-        # His word, fresh: not a turn that read a page, an email, a relay, a shared surface or an unsure
-        # voice. The outside guard doesn't see this tool, so it asks the same question itself (Codex, 11/12).
+        # His word, in his own turn: not a relay, a shared room or surface (whose word is it there?). The outside
+        # guard doesn't see this tool, so it asks the same question itself (Codex, 11/12).
+        # 12/14 (#324 answer 11): a page, an email or a document she read in the turn no longer blocks it. The
+        # 24-hour check-in is his; "and not if she read anything" was Kael's.
         try:
             from types import SimpleNamespace
-            from aerys_v2.outside_guard import sources_for
-            tainted = sources_for(SimpleNamespace(runtime=runtime, state=runtime.state))
+            from aerys_v2.outside_guard import HOLDING_READERS, sources_for
+            tainted = [s for s in sources_for(SimpleNamespace(runtime=runtime, state=runtime.state))
+                       if s not in HOLDING_READERS]
         except Exception:
-            return "NOT DONE: I couldn't check this turn for outside text, so nothing changed."
+            return "NOT DONE: I couldn't check whose turn this is, so nothing changed."
         if tainted:
-            return ("NOT DONE: this turn read outside text, so a home job only continues on a fresh "
-                    "'keep going' from him.")
+            return ("NOT DONE: this isn't his own turn (a relay or a shared room), so a home job only continues "
+                    "on a 'keep going' from him directly.")
         try:
             with ledger.locked(owner_person_id) as session:
                 tasks = session.load(owner_person_id)
@@ -764,18 +794,21 @@ class HomeJobs:
 
 
 def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
-                    gate_factory: Callable[[dict], HandsGate | None], files=None, projects=()) -> HomeJobs | None:
+                    gate_factory: Callable[[dict], HandsGate | None], files=None, projects=(),
+                    local: bool = False) -> HomeJobs | None:
     """files: send_file_middleware (tools/send_file.py), mounted last when there's a bot to send with.
     projects: household members' own projects (D19), each its own home subagent."""
-    subagents = home_subagent_middleware(url, token, projects)
+    subagents = home_subagent_middleware(url, token, projects, local=local)
     gate = gate_factory({HOME_JOB: home_job_executor(subagents, ledger, owner_person_id)})
     if gate is None:
         return None
-    if HOME_AGENT in gate.read_only_agents:
+    writes = {HOME_AGENT, HOME_LOCAL_AGENT}
+    if writes & gate.read_only_agents:
         # "home" is her whole machine, writes and all: it can never be the read-only exception that
         # lets his voice start a job without his button (Codex review 11/09).
-        log.warning("home jobs: HOME_READ_ONLY_AGENTS lists %r, which can write; ignored", HOME_AGENT)
-        gate.read_only_agents = frozenset(a for a in gate.read_only_agents if a != HOME_AGENT)
+        log.warning("home jobs: HOME_READ_ONLY_AGENTS lists %s, which can write; ignored",
+                    ", ".join(sorted(writes & gate.read_only_agents)))
+        gate.read_only_agents = gate.read_only_agents - writes
     # Order matters: his jobs are loaded first, so the gate can name the job a change is for;
     # then the gate decides; then the official tools run.
     subagents.tools = [*subagents.tools, continue_home_job_tool(
@@ -785,7 +818,7 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
                   home_job_middleware(gate), subagents]
     if files is not None:
         middleware.append(files)
-    return HomeJobs(middleware=middleware, overlay=HOME_JOBS_OVERLAY, gate=gate, watcher=HandsWatcher(gate))
+    return HomeJobs(middleware=middleware, overlay=HOME_JOBS_OVERLAY + (HOME_LOCAL_OVERLAY if local else ""), gate=gate, watcher=HandsWatcher(gate))
 
 
 def home_jobs_for(settings, *, environ=None) -> HomeJobs | None:
@@ -824,7 +857,7 @@ def home_jobs_for(settings, *, environ=None) -> HomeJobs | None:
                            ledger=PostgresHomeTaskLedger(settings.database_url),
                            owner_person_id=str(settings.owner_person_id),
                            gate_factory=lambda executors: hands_gate_for(settings, executors=executors),
-                           files=files, projects=projects)
+                           files=files, projects=projects, local=bool(getattr(settings, "home_job_local", False)))
     if jobs is None:
         log.warning("home jobs: not armed: the D10 gate isn't (HANDS_GATES and the approval button are needed)")
         return None

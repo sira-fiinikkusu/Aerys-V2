@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from aerys_v2.services.memory import format_memory_context, format_memory_context_marked, source_notes
+from aerys_v2.services.context import note_recalled
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ WHERE deleted_at IS NULL AND display_name IS NOT NULL
 """
 
 _NAMED_MEMORIES = """\
-SELECT content, source_platform, created_at, key_label, context, category FROM memories
+SELECT content, source_platform, created_at, key_label, context, category, id FROM memories
 WHERE person_id = %(person_id)s::uuid
   AND deleted_at IS NULL
   AND privacy_level = ANY(%(levels)s)
@@ -101,10 +102,13 @@ def person_section(conn: Any, speaker_id: str, name: str, privacy_context: str) 
     blocks, marks = [], set()
     for sql, limit in ((WHO_SQL, WHO_PER_PERSON), (RECENT_SQL, RECENT_PER_PERSON)):
         rows = conn.execute(sql, {**params, "limit": limit}).fetchall()
+        shown: list = []
         block, kinds = format_memory_context_marked(
             [dict(content=r[0], source_platform=r[1], created_at=r[2],
-                  **(dict(key_label=r[3], context=r[4], category=r[5]) if len(r) > 5 else {}))
-             for r in rows])
+                  **(dict(key_label=r[3], context=r[4], category=r[5]) if len(r) > 5 else {}),
+                  **(dict(id=r[6]) if len(r) > 6 else {}))
+             for r in rows], shown=shown)
+        note_recalled(shown)                  # #291 (Codex r1 #3): her people block counts as recalled too
         if block:
             blocks.append(block)
             marks |= kinds

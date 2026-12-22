@@ -77,6 +77,39 @@ def mark_cached_prefix(payload: dict) -> dict:
     return payload
 
 
+_MARKABLE = ("text", "image", "tool_use", "tool_result", "document")
+
+
+def _mark_before_background(payload: dict) -> dict:
+    """PROMPT_CONTEXT_TRAILING: one more breakpoint, on the block right before the turn's background (it rides
+    ahead of his previous exchange, history.prompt_with_context), so the history is read across turns.
+    mark_cached_prefix's last-assistant mark stays: inside a tool loop it is what lets the next pass read
+    this one. System + before-background + last assistant: three of the API's four. Without a background:
+    unchanged."""
+    from aerys_v2.history import BACKGROUND_OPEN
+
+    messages = payload.get("messages") or []
+    found = next(((mi, bi) for mi, m in enumerate(messages) if isinstance(m.get("content"), list)
+                  for bi, b in enumerate(m["content"]) if isinstance(b, dict) and b.get("type") == "text"
+                  and str(b.get("text", "")).startswith(BACKGROUND_OPEN)), None)
+    if found is None:
+        return payload
+    mi, bi = found
+    for j in range(mi, -1, -1):
+        content = messages[j].get("content")
+        if isinstance(content, str):
+            if content and j < mi:
+                messages[j]["content"] = [{"type": "text", "text": content, "cache_control": EPHEMERAL}]
+                break
+            continue
+        for k in range((bi if j == mi else len(content)) - 1, -1, -1):
+            block = content[k]
+            if isinstance(block, dict) and block.get("type") in _MARKABLE:
+                block["cache_control"] = EPHEMERAL
+                return payload
+    return payload
+
+
 class _PrefixCached(ChatAnthropic):
     """ChatAnthropic with system and last-assistant prompt-cache breakpoints.
 
@@ -87,8 +120,22 @@ class _PrefixCached(ChatAnthropic):
     cache_prefix: bool = False
 
     def _get_request_payload(self, input_, *, stop=None, **kwargs):  # type: ignore[override]
-        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
-        return mark_cached_prefix(payload) if self.cache_prefix else payload
+        from aerys_v2.history import lift_turn_blocks
+
+        # PROMPT_CONTEXT_TRAILING: this turn's instructions (spoken ack, introduction, shared-surface note) are
+        # system words. They go in a second system block AFTER the cached one, never in his turn; the
+        # background stays a block of his turn, ahead of his words. Without them the request is unchanged.
+        messages, instructions, _ = lift_turn_blocks(self._convert_input(input_).to_messages(), ("instructions",))
+        if not instructions:
+            payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+            return _mark_before_background(mark_cached_prefix(payload)) if self.cache_prefix else payload
+        payload = super()._get_request_payload(messages, stop=stop, **kwargs)
+        if self.cache_prefix:
+            payload = _mark_before_background(mark_cached_prefix(payload))
+        system = payload.get("system")
+        blocks = [{"type": "text", "text": system}] if isinstance(system, str) and system else list(system or [])
+        payload["system"] = [*blocks, {"type": "text", "text": instructions}]
+        return payload
 
 
 class _LifeboatPrimary(_PrefixCached):

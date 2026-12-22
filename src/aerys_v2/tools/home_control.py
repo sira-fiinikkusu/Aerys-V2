@@ -964,7 +964,8 @@ def build_home_control_tool(
         For him, get_state/history on his phone's location entities returns where he is
         and where he's been: history is his stops through the day, with times.
         An address can be looked up with search_web to see what's there.
-        These readings are live only, never save whereabouts to memory.
+        Where he's been may become a memory, kept private, when he is the one
+        talking to you; in anyone else's turn, never.
 
         get_state works on any entity. Writes only work on lights and switches
         on the beta allowlist — if the tool refuses, tell the user honestly and
@@ -1250,6 +1251,9 @@ def build_search_entities_tool(
         a car name ("jolteon"), a sensor ("office temperature"), a person's phone,
         his watch or phone health readings ("heart rate", "steps", "sleep"),
         a nickname. NEVER guess an entity id — guesses 404; searching works.
+        Nothing found? Try one other word or the device's brand before giving up
+        (solar: "envoy" or "production"; the car: its name; a room's climate:
+        "temperature").
 
         query: one or more words to match, e.g. "jolteon battery" or
         "office lamp". Matches entity ids and friendly names, case-insensitive,

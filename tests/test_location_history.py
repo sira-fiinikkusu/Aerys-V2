@@ -60,7 +60,9 @@ def test_owner_live_and_history(identity, thread, entity, prefix):
     assert not any(k in url.params for k in ("minimal_response", "no_attributes", "significant_changes_only"))
     assert "location" in LOCATION_TURN.get()
     assert OWNER in RECENT_LOCATION_TURNS
+    # 12/14 (item 23): the place he read is his: blocked in anyone else's turn, his to keep in his own
     assert location_memory_blocked(f"Owner was at {ADDRESS} today")
+    assert not location_memory_blocked(f"Was at {ADDRESS} today", his_own=True)
 
 
 @pytest.mark.parametrize("identity,thread,reason", [

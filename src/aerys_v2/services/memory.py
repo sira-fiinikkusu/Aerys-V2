@@ -62,12 +62,24 @@ KAEL_TALK_LABEL = "(her talk with Kael)"
 HER_PHRASING_LABEL = "(saved in her words)"
 #: Codex D105 r1: reading something before saving a fact isn't proof the fact came from it.
 READ_LABEL = "(saved after she read: {what})"
+#: #317 step 2 (Chris 12/13 "Go"): rows whose source chat is no longer kept carry the stored tag 'source:untraced'.
+UNTRACED_LABEL = "(older note; the chat it came from wasn't kept)"
+UNTRACED_TAG = "source:untraced"
 #: The contexts her own writers stamp (the home body's gap reports, run notes and skill reviews).
 _OWN_NOTE_CONTEXTS = ("portable gap report", "note to self from unattended run", "skill review mark", "skill:")
 #: Code-owned outside-source names (outside_guard) in plain words.
 _READ_WHAT = {"read_web_page": "a web page", "web_search": "a web search", "read_email": "an email",
               "search_email": "an email", "room": "a group chat", "relay": "a relayed message",
-              "read_file": "a file", "browse": "a web page"}
+              "read_file": "a file", "browse": "a web page",
+              # Round 2 (12/14): her own home jobs' reports, read back or reported back on a job's return.
+              "home_job_return": "her home job's report", "check_async_task": "her home job's report",
+              "list_async_tasks": "her home jobs' reports",
+              # #324 item 14 round 2 (review 1): the readers that still showed as "an outside source", a video she
+              # watched on a run nobody is in, and a run that started from outside text.
+              "search_web": "a web search", "read_document": "a document", "analyze_image": "an image",
+              "read_his_email": "an email", "search_his_email": "an email", "youtube_summary": "a video",
+              "watch_video": "a video", "grab_still": "a video", "recall_video": "a video",
+              "read_video_text": "a video", "find_in_video": "a video", "outside_seed": "outside text it started from"}
 #: What each mark means, said once under the lines (only for the marks shown).
 SOURCE_NOTES = {
     "hers": (f"Lines marked {HER_WORDS_LABEL} are what you (Aerys) said at the time, not verified facts and not "
@@ -84,6 +96,9 @@ SOURCE_NOTES = {
     "read": ("Lines marked (saved after she read: ...) were saved right after you read that: the fact may come "
              "from it or from them. Don't present one as their words, and don't deny they said it either; if it "
              "matters, say where you think it came from."),
+    "untraced": (f"Lines marked {UNTRACED_LABEL} are older notes whose conversation is no longer kept, so they "
+                 "can't be checked. Most are right: use them normally, and if one is the heart of what you're "
+                 "saying, say you're going from an older note."),
 }
 
 
@@ -109,6 +124,9 @@ def source_mark(row: dict, key: str = "") -> tuple[str, str]:
         return "kael", KAEL_NOTES_LABEL
     if "trust:assistant" in category:
         return "her_phrasing", HER_PHRASING_LABEL
+    # #317 (Gemini 12/13): the last resort, only for a row nothing else marks; every other mark says more.
+    if UNTRACED_TAG in category:
+        return "untraced", UNTRACED_LABEL
     return "", ""
 
 
@@ -275,6 +293,21 @@ ORDER BY h.held DESC, m.created_at DESC
 LIMIT %(limit)s
 """
 
+# #344 (HOUSEHOLD_SHELF only): the same two reads, also finding the roster's household rows on a turn that opened the
+# shelf. Never used with the setting off (the column may not exist then); the Python re-check (recall_search
+# .memory_allowed) still decides every row.
+_SEARCH_WHERE_HOUSEHOLD = """\
+WHERE ((m.person_id = ANY(%(person_ids)s::uuid[]) AND m.privacy_level = ANY(%(levels)s))
+       OR (m.scope = 'household' AND m.person_id = ANY(%(household)s::uuid[])))
+  AND m.deleted_at IS NULL
+  AND (m.key_label IS NULL OR (m.key_label NOT LIKE 'a2a\\_%%' AND m.key_label NOT LIKE 'skill.%%'))
+  AND m.source_platform IS DISTINCT FROM 'kael_line'"""
+_SEARCH_COLUMNS_HOUSEHOLD = (*_SEARCH_COLUMNS, "scope")
+SEARCH_SEMANTIC_HOUSEHOLD_SQL = (SEARCH_SEMANTIC_SQL.replace(_SEARCH_WHERE, _SEARCH_WHERE_HOUSEHOLD)
+                                 .replace("m.context, m.category\n", "m.context, m.category, m.scope\n", 1))
+SEARCH_KEYWORD_HOUSEHOLD_SQL = (SEARCH_KEYWORD_SQL.replace(_SEARCH_WHERE, _SEARCH_WHERE_HOUSEHOLD)
+                                .replace("m.context, m.category\n", "m.context, m.category, m.scope\n", 1))
+
 _SEARCH_STOP = frozenset(
     "the and for with what who where when which about tell know does did you your have has "
     "from that this are was were any some said say told ever".split())
@@ -299,6 +332,7 @@ def search_memories(
     embed: Embedder | None = None,
     query_embedding: Sequence[float] | None = None,
     limit: int = SEARCH_LIMIT,
+    household: Sequence[str] = (),
 ) -> list[dict]:
     """Rows holding EVERY query word first, then the vector ranking, then rows holding some
     of the words (the stick's order, so both bodies search alike). Deduplicated by id.
@@ -312,14 +346,19 @@ def search_memories(
         return []
     base = {"person_ids": list(person_ids), "levels": list(levels), "caller": caller,
             "limit": SEARCH_POOL}
+    keyword_sql, semantic_sql, columns = SEARCH_KEYWORD_SQL, SEARCH_SEMANTIC_SQL, _SEARCH_COLUMNS
+    if household:
+        base["household"] = list(household)
+        keyword_sql, semantic_sql, columns = (SEARCH_KEYWORD_HOUSEHOLD_SQL, SEARCH_SEMANTIC_HOUSEHOLD_SQL,
+                                              _SEARCH_COLUMNS_HOUSEHOLD)
     words = search_words(query)
     keyword: list[dict] = []
     if words:
         from aerys_v2.services.people_memory import postgres_word
 
-        rows = conn.execute(SEARCH_KEYWORD_SQL,
+        rows = conn.execute(keyword_sql,
                             {**base, "patterns": [postgres_word(w) for w in words]}).fetchall()
-        keyword = [dict(zip(_SEARCH_COLUMNS, row)) for row in rows]
+        keyword = [dict(zip(columns, row)) for row in rows]
     ranked: list[dict] = []
     vector = query_embedding
     if vector is None and embed is not None:
@@ -328,9 +367,9 @@ def search_memories(
         except Exception:
             vector = None
     if vector:
-        rows = conn.execute(SEARCH_SEMANTIC_SQL,
+        rows = conn.execute(semantic_sql,
                             {**base, "embedding": embedding_to_pgvector(vector)}).fetchall()
-        ranked = [dict(zip(_SEARCH_COLUMNS, row)) for row in rows]
+        ranked = [dict(zip(columns, row)) for row in rows]
     complete = [r for r in keyword if words and int(r.get("score") or 0) >= len(words)]
     out: list[dict] = []
     seen: set[str] = set()
@@ -356,7 +395,8 @@ def format_memory_context_flagged(rows: list[dict], *, now: datetime | None = No
     return block, "hers" in marks
 
 
-def format_memory_context_marked(rows: list[dict], *, now: datetime | None = None) -> tuple[str, frozenset]:
+def format_memory_context_marked(rows: list[dict], *, now: datetime | None = None,
+                                  shown: list | None = None) -> tuple[str, frozenset]:
     """Build the prompt-ready memory block — the "Format Memory Context" Code node.
 
     Pipeline preserved exactly:
@@ -414,6 +454,8 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
         created = row["created_at"]
         parts.append(f"({created.date().isoformat()}, {_age_days(created, now)}d ago)")
         lines.append(" ".join(parts))
+        if shown is not None and row.get("id") is not None:
+            shown.append(str(row["id"]))         # #291: which memories this block showed, by id (never a copy)
 
         if len(lines) >= CONTEXT_CAP:
             break

@@ -269,11 +269,17 @@ def test_read_txt_decodes_plain_text():
     assert "line two — with unicode" in out
 
 
-def test_read_document_truncates_long_text():
-    cdn = FakeCDN(b"x" * (DOC_MAX_CHARS + 500))
-    out = make_reader(cdn).invoke({"url": "https://example.com/big.txt"})
-    assert f"[truncated at {DOC_MAX_CHARS} characters" in out
-    assert "x" * (DOC_MAX_CHARS + 1) not in out
+def test_a_long_document_comes_a_part_at_a_time_and_she_can_read_on():
+    # 12/14 (his #324 answer 1): it used to stop at the first part with no way to the rest.
+    text = ("q" * DOC_MAX_CHARS + "z" * 500).encode()
+    out = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt"})
+    assert f"[the document continues: 500 more characters. To read on, call again with start={DOC_MAX_CHARS}]" in out
+    assert "q" * DOC_MAX_CHARS in out and "z" not in out
+    rest = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt", "start": DOC_MAX_CHARS})
+    assert "z" * 500 in rest and "q" not in rest and "continues" not in rest
+    assert f"from character {DOC_MAX_CHARS} of {DOC_MAX_CHARS + 500}" in rest
+    past = make_reader(FakeCDN(text)).invoke({"url": "https://example.com/big.txt", "start": 999999})
+    assert "nothing at start=999999" in past
 
 
 def test_extension_beats_image_catchall():
@@ -382,8 +388,11 @@ def test_build_media_tools_names_match_what_prompts_call():
     # V1's hidden toolWorkflow `name` property caused hallucinated tool calls.
     tools = build_media_tools(api_key="or-key")
     assert [t.name for t in tools] == ["analyze_image", "read_document", "youtube_summary"]
-    # descriptions keep the concrete CDN trigger string (load-bearing for invocation)
-    assert "cdn.discordapp.com/attachments" in tools[0].description
+    # descriptions keep the concrete trigger she actually SEES (load-bearing for invocation). Until 12/09 this was
+    # the CDN link string, but her prompt replaces every sent photo's link with a marker (images.ATTACHED /
+    # images.EARLIER), so the markers are what she can match (#311).
+    from aerys_v2.images import ATTACHED, EARLIER
+    assert ATTACHED in tools[0].description and EARLIER in tools[0].description
 
 
 
@@ -397,3 +406,101 @@ def test_the_image_tool_never_tells_her_she_cannot_see():
     text = tool.description
     assert 'ZERO visual capability' not in text and 'cannot see images' not in text
     assert 'already attached to your turn' in text and "never say you can't see an image" in text
+
+
+def test_analyze_image_on_a_video_says_so_without_a_vision_call():
+    """12/06: the vision call refused his .mp4 and she took the failure for 'I never saw your lights'."""
+    openrouter = FakeOpenRouter()
+    out = make_vision(openrouter).invoke({"url": "https://cdn.discordapp.com/attachments/1/3/clip.mp4?ex=1&is=2&hm=3"})
+    assert openrouter.requests == [], "no vision call for a video"
+    assert "video, not an image" in out and "images that loaded" in out
+    assert make_vision(FakeOpenRouter()).invoke({"url": "https://example.com/a.MOV"}).startswith("That link is a video")
+
+
+def test_an_image_url_with_mp4_in_its_name_or_query_is_still_an_image():
+    """Codex 12/06: only the path's FINAL extension decides."""
+    for url in ("https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4",
+                "https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1",
+                "https://cdn.discordapp.com/attachments/1/2/photo.png?name=x.mp4z"):
+        openrouter = FakeOpenRouter()
+        make_vision(openrouter).invoke({"url": url})
+        assert len(openrouter.requests) == 1, url
+
+
+def test_analyze_image_refuses_a_link_it_cannot_parse_without_a_vision_call():
+    """Codex 12/06 r2: a malformed URL is said so, never treated as an ordinary image."""
+    openrouter = FakeOpenRouter()
+    out = make_vision(openrouter).invoke({"url": "https://[invalid]/clip.mp4"})
+    assert openrouter.requests == [] and "can't be read as a URL" in out
+
+
+# ---- #311 (his 12/09 11:25 "your pick"): a photo sent to her, picked by the tool, newest first ---------------------
+
+def _sent(*links_and_times):
+    """As ask() fixes it when the turn enters: every photo sent on the thread, (link, when), newest first."""
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    return TURN_SENT_PHOTOS.set(tuple(links_and_times))
+
+
+def test_a_sent_photo_needs_no_link_from_her_newest_first_then_by_order():
+    """Her prompt shows a sent photo as "[image attached]" / "[an image shared earlier]", never its link (the 12/08 root
+    cause: all 4 analyze_image calls since 10/05 failed). With url empty the tool picks it: 0 = newest, 1 = before it."""
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    newest = SIGNED_IMAGE_URL.replace("png", "jpg")
+    older = SIGNED_IMAGE_URL
+    token = _sent((newest, 1765230000.0), (older, 1765229000.0))
+    try:
+        router = FakeOpenRouter(reply="a cat in a garland")
+        out = make_vision(router).invoke({"question": "who is this?"})
+        assert out.startswith("(The photo sent at ") and "the newest sent here" in out and out.endswith("a cat in a garland")
+        out1 = make_vision(router).invoke({"photos_back": 1})
+        assert "1 before the newest" in out1
+        sent_urls = [router.sent_json(i)["messages"][0]["content"][0]["image_url"]["url"] for i in range(len(router.requests))]
+        assert sent_urls == [newest, older], "the link exactly as sent, signature kept"
+        far = make_vision(FakeOpenRouter()).invoke({"photos_back": 2})
+        assert far.startswith("There are 2 photos sent here") and "0 (the newest) to 1" in far
+    finally:
+        TURN_SENT_PHOTOS.reset(token)
+
+
+def test_no_photo_sent_says_so_without_a_vision_call():
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    assert TURN_SENT_PHOTOS.get() == ()
+    router = FakeOpenRouter()
+    out = make_vision(router).invoke({})
+    assert out.startswith("No photo has been sent to you") and "nothing to look at" in out and router.requests == []
+
+
+def test_a_web_image_link_she_can_read_still_works_as_before():
+    router = FakeOpenRouter(reply="a sunset")
+    out = make_vision(router).invoke({"url": "https://example.com/sunset.png"})
+    assert out == "a sunset", "no 'which photo' line for a web image"
+
+
+def test_the_tool_takes_no_required_link():
+    assert make_vision(FakeOpenRouter()).args["url"].get("default") == ""
+    assert "photos_back" in make_vision(FakeOpenRouter()).args
+
+
+def test_photos_back_true_or_false_is_refused_and_a_number_as_text_is_that_number():
+    """#311 Codex r1: pydantic would turn True into 1 (a photo she didn't mean). Refused with a reason; "1" and 1.0
+    are the count she meant."""
+    import pydantic
+    from aerys_v2.images import TURN_SENT_PHOTOS
+    newest, older = SIGNED_IMAGE_URL.replace("png", "jpg"), SIGNED_IMAGE_URL
+    token = _sent((newest, 1765230000.0), (older, 1765229000.0))
+    try:
+        for bad in (True, False):
+            router = FakeOpenRouter()
+            try:
+                make_vision(router).invoke({"photos_back": bad})
+                raised = False
+            except (pydantic.ValidationError, ValueError) as e:
+                raised = "not true/false" in str(e)
+            assert raised and router.requests == [], bad
+        for good in ("1", 1.0):
+            router = FakeOpenRouter(reply="ok")
+            out = make_vision(router).invoke({"photos_back": good})
+            assert "1 before the newest" in out and router.sent_json()["messages"][0]["content"][0]["image_url"]["url"] == older
+    finally:
+        TURN_SENT_PHOTOS.reset(token)

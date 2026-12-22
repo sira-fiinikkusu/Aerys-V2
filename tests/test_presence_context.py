@@ -236,3 +236,153 @@ def test_a_voice_turn_keeps_home_and_drops_the_lagging_phone_room():
     fn = lambda: PresenceSnapshot([], whereabouts=("home", "Office"))  # noqa: E731
     text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True}, fn)
     assert "says he is home" in text and "office" not in text.lower()
+
+
+# --- 12/12: the room of the satellite he is speaking through (spoken_from was never wired from 9/21; from 10/03 a
+# voice turn knew no room at all, and she offered "the bedroom lights" while he sat in the office) ---
+
+OFFICE_SAT = "0ff1ce0000000000000000000000a001"
+BEDROOM_SAT = "bed0000000000000000000000000b002"
+
+
+def _snap(room="Bedroom"):
+    from aerys_v2.factory import PresenceSnapshot
+    return lambda: PresenceSnapshot([], whereabouts=("home", room))
+
+
+def test_a_voice_turn_names_the_room_of_the_satellite_he_speaks_through():
+    asked = []
+    room_of = lambda d: asked.append(d) or {OFFICE_SAT: "office"}.get(d)  # noqa: E731
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          _snap("Bedroom"), satellite_room_fn=room_of)
+    assert "He is speaking from the office." in text
+    assert "bedroom" not in text.lower(), "the lagging phone room never contradicts the satellite"
+    assert asked == [OFFICE_SAT]
+
+
+def test_an_unknown_satellite_room_keeps_the_old_home_away_only_answer():
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": "f" * 32},
+                          _snap("Office"), satellite_room_fn=lambda d: None)
+    assert "says he is home" in text and "office" not in text.lower() and "speaking from" not in text
+
+
+def test_a_satellite_lookup_that_raises_costs_only_the_room():
+    def boom(_):
+        raise RuntimeError("HA down")
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          _snap(), satellite_room_fn=boom)
+    assert "says he is home" in text and "speaking from" not in text
+
+
+def test_the_satellite_room_is_only_asked_on_his_private_voice_turns():
+    asked = []
+    room_of = lambda d: asked.append(d) or "office"  # noqa: E731
+    for identity in ({"user_id": "guest", "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                     {"user_id": OWNER, "privacy_context": "public", "voice": True, "device_id": OFFICE_SAT}):
+        assert presence_block(identity, _snap(), satellite_room_fn=room_of) == ""
+    typed = presence_block({"user_id": OWNER, "privacy_context": "private"}, _snap("Office"), satellite_room_fn=room_of)
+    assert "speaking from" not in typed and "most likely there" in typed, "a typed turn keeps his phone's room"
+    assert asked == [], "the fence comes first; a typed turn never asks"
+
+
+def _sat_settings(**kw):
+    return settings(ha_satellite_map=f"{OFFICE_SAT}=assist_satellite.office,{BEDROOM_SAT}=assist_satellite.bed", **kw)
+
+
+def _with_ha(handler, fn):
+    real = httpx.post
+    try:
+        httpx.post = lambda url, **kw: handler(httpx.Request("POST", url, headers=kw.get("headers"),  # type: ignore[misc]
+                                                              content=json.dumps(kw.get("json")).encode()))
+        return fn()
+    finally:
+        httpx.post = real  # type: ignore[misc]
+
+
+def test_satellite_rooms_come_from_home_assistant_once_and_only_for_mapped_satellites():
+    from aerys_v2.factory import satellite_room_fn_for
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content)["template"])
+        assert request.url.path == "/api/template" and request.headers["Authorization"] == "Bearer ha-tok"
+        return httpx.Response(200, text="Office\n")
+
+    room_of = satellite_room_fn_for(_sat_settings())
+    assert _with_ha(handler, lambda: [room_of(OFFICE_SAT), room_of(OFFICE_SAT)]) == ["office", "office"]
+    assert len(calls) == 1 and OFFICE_SAT in calls[0], "asked once, then remembered"
+    assert _with_ha(handler, lambda: [room_of("a" * 32), room_of("not-hex'}}{{"), room_of(""), room_of(None)]) == [None] * 4
+    assert len(calls) == 1, "an unmapped or malformed device id never reaches the template"
+
+
+def test_a_failed_satellite_lookup_is_retried_later_not_every_turn():
+    from aerys_v2.factory import satellite_room_fn_for
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return httpx.Response(500, text="boom")
+
+    room_of = satellite_room_fn_for(_sat_settings())
+    assert _with_ha(handler, lambda: [room_of(BEDROOM_SAT), room_of(BEDROOM_SAT)]) == [None, None]
+    assert len(calls) == 1, "a failure waits before asking again"
+
+
+def test_the_presence_reader_carries_the_satellite_lookup_to_every_graph():
+    fn = presence_fn_for(_sat_settings(presence_context=True))
+    assert fn is not None and callable(getattr(fn, "satellite_room", None))
+    assert getattr(presence_fn_for(settings(presence_context=True)), "satellite_room", "missing") is None
+
+
+def _voice_prompt(build, owner_room="Bedroom"):
+    """The system prompt a real graph builds for his private voice turn from the office satellite."""
+    from langchain_core.messages import AIMessage, HumanMessage
+    from aerys_v2.factory import PresenceSnapshot
+
+    class Recorder:
+        def __init__(self):
+            self.prompts = []
+
+        def bind_tools(self, *a, **kw):
+            return self
+
+        def invoke(self, messages, *a, **kw):
+            self.prompts.append(messages)
+            return AIMessage(content="reply")
+
+    def reader():
+        return PresenceSnapshot([], whereabouts=("home", owner_room))
+    reader.satellite_room = lambda d: {OFFICE_SAT: "office"}.get(d)
+    model = Recorder()
+    graph = build(model, reader)
+    identity = {"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT}
+    graph.invoke({"messages": [HumanMessage(content="I'm winding down", id="h")]},
+                 {"configurable": {"thread_id": "voice:room-check", "identity": identity,
+                                   "action_context_memo": {}}})   # the memoized call site (review 12/12)
+    return model.prompts[0][0].content
+
+
+def test_both_minds_hear_the_room_he_speaks_from_through_the_real_call_sites():
+    """The 9/21 line existed and was tested; nothing ever passed the room into it. This drives the CALL SITES."""
+    from aerys_v2.factory import build_action_graph, build_graph
+    chat = _voice_prompt(lambda m, r: build_graph(m, "SOUL", presence_fn=r))
+    tools = _voice_prompt(lambda m, r: build_action_graph(m, "SOUL", [], overlay="", presence_fn=r))
+    for system in (chat, tools):
+        assert "He is speaking from the office." in system
+        assert "bedroom" not in system.lower()
+
+
+def test_a_failed_house_read_stays_silent_even_with_a_remembered_satellite_room():
+    """Review 12/12: HA down = an empty snapshot; a cached room must not turn that into 'no room is showing occupancy'."""
+    from aerys_v2.factory import PresenceSnapshot
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          lambda: PresenceSnapshot([]), satellite_room_fn=lambda d: "office")
+    assert text == ""
+
+
+def test_a_house_satellite_means_he_is_home_even_while_his_phone_lags_as_away():
+    from aerys_v2.factory import PresenceSnapshot
+    text = presence_block({"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": OFFICE_SAT},
+                          lambda: PresenceSnapshot([], whereabouts=("not_home", None)),
+                          satellite_room_fn=lambda d: "office")
+    assert "He is speaking from the office." in text and "away" not in text.lower()

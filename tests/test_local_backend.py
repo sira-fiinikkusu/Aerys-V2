@@ -16,6 +16,7 @@ import time
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langchain_openai import ChatOpenAI
 
 from aerys_v2.config import Settings
 from aerys_v2.factory import (
@@ -50,7 +51,7 @@ def test_local_backend_builds_openai_client_at_configured_url():
         local_model_name="hermes3:8b",
     )
     m = build_model(s)
-    assert type(m).__name__ == "ChatOpenAI"
+    assert isinstance(m, ChatOpenAI)   # the local door subclass strips the trailing-context block key
     assert "10.0.0.5:11434" in str(m.openai_api_base or m.client._client.base_url)
     assert m.model_name == "hermes3:8b"
 
@@ -60,7 +61,7 @@ def test_local_mode_collapses_all_tiers_onto_one_local_model():
     tiers = tier_models_for(s)
     assert set(tiers) == {"fast", "standard", "deep"}
     assert tiers["fast"] is tiers["standard"] is tiers["deep"]
-    assert type(tiers["fast"]).__name__ == "ChatOpenAI"
+    assert isinstance(tiers["fast"], ChatOpenAI)
 
 
 def test_api_backend_without_fallback_url_is_unwrapped():

@@ -10,6 +10,7 @@ taught the pattern — the header check happens before ANYTHING else runs.
 """
 
 import hmac
+import re
 import threading
 import time
 import logging
@@ -20,7 +21,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from aerys_v2.state import DESK_SURFACE, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity, VOICE_OWNER_ASSUMED_KEY
+from aerys_v2.state import (DESK_SURFACE, HOUSEHOLD_VOICE_ID, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity,
+                            VOICE_OWNER_ASSUMED_KEY, is_lens_surface)
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ log = logging.getLogger(__name__)
 #: The identity an unrecognized voice lands on. Named once so the door and the
 #: engage gate cannot drift on what "a stranger spoke" means.
 GUEST_VOICE_ID = "voice-guest"
+HOUSEHOLD_DISPLAY = "Household (Voice)"
 OWNER_HEARD_MAX = 256          # D43: devices remembered for the carry window
 OWNER_CARRY_MAX_S = 300        # the setting's ceiling (config.voice_owner_carry_s)
 #: T-17 (11/13): one forever-thread for every unrecognized voice let a 2 AM stray ("Call Ryan's nearest")
@@ -138,6 +141,11 @@ class SpeakerTag(BaseModel):
 
 class AskRequest(BaseModel):
     text: str = Field(min_length=1)
+    # A live-voice TEST session (Chris 12/16 22:17: "I dont want to fill her memory of me with testing"; 22:20 "A
+    # works"): the turn runs and is kept, but on its own duplex-test thread and filed under the duplex-test test body,
+    # so her memory writer, her other-body lines and her history readers skip it, as they skip Kael's test machine.
+    # Refused (422) together with a voice turn, which would fold onto his person thread.
+    test_session: bool = False
     # Callers name their conversation; curl defaults to a shared scratch thread.
     # (Checkpointer keys, not sessions.) IGNORED when voice=True — a voice turn folds
     # into the owner's person thread regardless of what thread_id was sent.
@@ -162,6 +170,9 @@ class AskRequest(BaseModel):
     # aerys_speaker_stt wrapper's verdict — {"id": "chris"|"<another enrolled voice>"|"unknown",
     # "confidence": 0.71}. Absent = untagged = the owner (pre-speaker-ID behavior).
     speaker: SpeakerTag | None = None
+    # #330: the satellite heard this WITHOUT a wake word (its "Listen without wake word" switch was on). Set by HA's
+    # aerys_conversation from the switch at turn time. The door's ambient gate decides before the turn exists.
+    ambient: bool | None = None
 
 
 class DeskRequest(BaseModel):
@@ -196,6 +207,32 @@ class StoppedRequest(BaseModel):
 JUST_STOPPED_S = 3.0
 #: a wake-word notice older than this is stale (HA and the rack are on one LAN, both on NTP)
 STOPPED_STALE_S = 10.0
+
+
+def _log_speaker_verdict(device_id, speaker, identity, who, owner_turn, carried) -> None:
+    """#315: one INFO line per scored voice clip: the device, the top score, its margin over the runner-up,
+    and what the door made of it. Telemetry only: it never changes the turn, and a failure here is swallowed."""
+    try:
+        scores = sorted((float(v) for v in (getattr(speaker, "scores", None) or {}).values()), reverse=True)
+        top = scores[0] if scores else float(getattr(speaker, "confidence", 0.0) or 0.0)
+        margin = (scores[0] - scores[1]) if len(scores) > 1 else None
+        spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+        if spk.get("household"):
+            verdict = "household (placed nowhere)"
+        elif carried is not None:
+            verdict = "his by default (moments after him)"
+        elif who is None and owner_turn and identity.get(VOICE_OWNER_ASSUMED_KEY):
+            verdict = "his by default (leans him)" if spk.get(SPEAKER_LEANS_OWNER) else "his by default (unsure)"
+        elif who is None and owner_turn:
+            verdict = "his (named match)"
+        elif spk.get("demoted"):
+            verdict = "guest"
+        else:
+            verdict = "another enrolled voice" + (" (unsure)" if spk.get("unsure") else "")
+        log.info("voice: speaker on %s: top=%.3f margin=%s -> %s", device_id, top,
+                 "n/a" if margin is None else f"{margin:.3f}", verdict)
+    except Exception:
+        log.debug("voice: the speaker verdict line failed", exc_info=True)
 
 
 def _open_mic(settings, satellite: str) -> None:
@@ -255,7 +292,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               gaps_fn=None, health_probe=None, kael_note_fn=None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
-              guest_clock=None, desk_token: str | None = None) -> FastAPI:
+              guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None,
+              conversation_summary_fn=None, ambient_gate=None, heard_cue_fn=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -289,8 +327,26 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     from aerys_v2.keep_listening import ToggleReader, consume_dismissal, mark_opened
 
     toggle = ToggleReader(settings)
+    ambient_devices = {d.strip() for d in str(getattr(settings, "voice_ambient_devices", "") or "").split(",")
+                       if d.strip()}
+    if ambient_gate is None:
+        # #330: never None. An ambient turn must not be answered as an ordinary one just because the gate wasn't wired;
+        # without Jev, only her name answers a cold sentence.
+        from aerys_v2.ambient import AmbientGate
+
+        ambient_gate = AmbientGate()
+
+    if heard_cue_fn is None:
+        # #330 heard cue (12/20): None unless ha_token and voice_heard_cue_map are both set.
+        from aerys_v2.heard_cue import heard_cue_for
+
+        heard_cue_fn = heard_cue_for(settings)
 
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
+    # #330: whose named voice may use the no-wake-word room: the owner always, plus voice_ambient_people (Chris 12/19).
+    ambient_people = {http_user_id} | {speaker_persons[n.strip().lower()] for n in
+                                        str(getattr(settings, "voice_ambient_people", "") or "").split(",")
+                                        if n.strip().lower() in speaker_persons}
 
     members = home_job_member_map(settings) if settings is not None else {}
 
@@ -416,6 +472,20 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     guest_sessions: dict[str, tuple[float, str]] = {}
     guest_lock = threading.Lock()
     owner_heard: dict[str, float] = {}         # D43: when each device last heard HIM (never a carried clip)
+    # #343 the house room (VOICE_HOUSE_ROOM, default off): the satellites in ha_satellite_map are places in one room.
+    # Off, or no satellite map: no ledger, no mark on any turn, and the door below runs exactly as before.
+    house_devices: set[str] = set()
+    if settings is not None and getattr(settings, "voice_house_room", False):
+        from aerys_v2.factory import satellite_map_from
+
+        house_devices = set(satellite_map_from(settings.ha_satellite_map))
+    house_ledger = None
+    if house_devices:
+        from aerys_v2.house_room import PlaceLedger
+
+        # Fail closed at boot: every place is shared until his verified voice is the only one in a fresh window.
+        house_ledger = PlaceLedger(clock=lambda: clock(), devices=sorted(house_devices),
+                                   window_s=settings.voice_house_shared_minutes * 60)
 
     def heard_owner(device_id) -> None:
         if not device_id:
@@ -440,9 +510,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             age = None if seen is None else clock() - seen
         return age if age is not None and 0 <= age <= window else None
 
-    def guest_thread(device_id) -> str:
-        """The guest's thread for THIS conversation: per device, and new after GUEST_SESSION_IDLE_S of quiet."""
-        key = str(device_id or "-")
+    def guest_thread(device_id, who: str = GUEST_VOICE_ID) -> str:
+        """The guest's thread for THIS conversation: per device, and new after GUEST_SESSION_IDLE_S of quiet. The
+        household tier (who=HOUSEHOLD_VOICE_ID) keeps its own sessions the same way, never shared with a guest's."""
+        key = str(device_id or "-") if who == GUEST_VOICE_ID else f"{who}|{device_id or '-'}"
         with guest_lock:
             now = clock()
             last, session = guest_sessions.get(key, (None, ""))
@@ -452,7 +523,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if len(guest_sessions) > 256:                      # bounded: forget devices quiet a day or more
                 for k in [k for k, (seen, _) in guest_sessions.items() if now - seen >= 86400]:
                     guest_sessions.pop(k, None)
-        return f"{person_thread_key(GUEST_VOICE_ID)}:{session}"
+        return f"{person_thread_key(who)}:{session.split('|', 1)[-1]}"
 
     def voice_thread() -> str:
         """The checkpointer thread a voice turn rides. When an owner is configured (the
@@ -571,8 +642,60 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     # pass a fake). Correction to a20bc2f's message: cli.py DOES pass settings here — the
     # first office test failed on mpv's keep-open, not on missing wiring.
 
+    @app.post("/conversation/cue")
+    def conversation_cue(body: dict, _: None = Depends(require_token)) -> dict:
+        """D84 (#293): the glasses bridge sends the transcript window of a conversation Chris is having; she
+        answers with ONE short cue for his lens, or nothing. Read-only graph; 404 when the mode isn't armed."""
+        if conversation_cue_fn is None:
+            raise HTTPException(status_code=404, detail="conversation mode is off")
+        session, transcript = body.get("session"), body.get("transcript")
+        started = body.get("started") or ""
+        shown = body.get("shown") or []
+        if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session)
+                or not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 50_000
+                or not isinstance(started, str) or len(started) > 32
+                or not isinstance(shown, list) or len(shown) > 10
+                or not all(isinstance(s, str) and len(s) <= 200 for s in shown)):
+            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional), "
+                                                        "shown (up to 10 earlier cues, optional)")
+        try:
+            cue = conversation_cue_fn(session, transcript, started, shown)
+        except Exception as exc:
+            log.warning("conversation cue failed (%s)", type(exc).__name__)   # the class only, never the words
+            cue = None
+        return {"cue": cue or ""}
+
+    @app.post("/conversation/summary")
+    def conversation_summary(body: dict, _: None = Depends(require_token)) -> dict:
+        """D84 (#293, owner 12/05 18:34): the note's title and summary in her own words, when he stops a
+        conversation. Read-only graph; 404 when the mode isn't armed; no summary on failure (the bridge saves the
+        transcript anyway)."""
+        if conversation_summary_fn is None:
+            raise HTTPException(status_code=404, detail="conversation mode is off")
+        session, transcript = body.get("session"), body.get("transcript")
+        started = body.get("started") or ""
+        if (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session)
+                or not isinstance(transcript, str) or not transcript.strip() or len(transcript) > 420_000
+                or not isinstance(started, str) or len(started) > 32):
+            raise HTTPException(status_code=422, detail="want session (id), transcript (text), started (optional)")
+        try:
+            got = conversation_summary_fn(session, transcript, started)
+        except Exception as exc:
+            # The class only: an exception's text can carry the transcript or her answer (Codex 12/05).
+            log.warning("conversation summary failed (%s)", type(exc).__name__)
+            got = None
+        title, summary = got if got else ("", "")
+        return {"title": title, "summary": summary}
+
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
+        arrived = time.time()                   # #330: an ambient turn let in later still dates from here
+        # #330: heard without a wake word. A turn from a device that can listen that way, sent without the mark at all,
+        # counts as ambient (review 12/18); only voice turns are ever ambient (checked below).
+        ambient_mark = bool(body.ambient) if body.ambient is not None else str(body.device_id or "") in ambient_devices
+        if body.test_session and (body.voice or str(body.thread_id or "").startswith("voice")):
+            # A voice turn folds onto his person thread, so a test mark could not hold there (Gemini review 12/16).
+            raise HTTPException(status_code=422, detail="test_session is for non-voice asks only")
         identity: Identity = {
             "user_id": http_user_id,
             "display_name": body.display_name,
@@ -601,12 +724,32 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if body.voice or str(body.thread_id or "").startswith("voice"):
             from aerys_v2.speaker_redirect import turn_started
 
-            turn_started(body.device_id)        # what this turn says later is from a turn begun now
+            if not ambient_mark:
+                # what this turn says later is from a turn begun now. #330: an ambient sentence starts a turn only
+                # once the gate below passes it; a skipped one must not end a hush guard as "his new ask".
+                turn_started(body.device_id)
             identity["voice"] = True
             thread_id = voice_thread()
             if body.speaker is None:
-                if owner_person_id:
-                    identity[VOICE_OWNER_ASSUMED_KEY] = True    # untagged: his by default only
+                # D43 for a clip with no verdict at all (owner 12/06 10:32, "2. mine"): too short to score, moments
+                # after him on the same speaker, it is his turn by default only, as a stray unknown clip is. It does
+                # not renew the carry window (only his own turns do).
+                untagged_carried = owner_just_spoke(body.device_id) if owner_person_id else None
+                if untagged_carried is not None:
+                    identity[VOICE_OWNER_ASSUMED_KEY] = True
+                    log.info("voice: an untagged clip on %s %ds after him counts as his by default (D43)",
+                             body.device_id, int(untagged_carried))
+                elif (owner_person_id and speaker_persons and not is_lens_surface(identity)
+                        and settings is not None and settings.voice_unknown_speaker == "guest"):
+                    # The household tier (owner 12/05 20:57: "yes unscored voice gets household tier, not mine."): no
+                    # verdict at all (the recognizer down, too slow or too short a clip, or a speaker whose assistant
+                    # skips the matching step) is nobody's turn in particular. His glasses are his by device (11/27).
+                    # Only where voices are enrolled at all (a brain with no speaker ID set up has no verdicts to
+                    # miss), and not when the setting sends unknown voices to him on purpose (Codex 12/05).
+                    identity["user_id"], identity["display_name"] = HOUSEHOLD_VOICE_ID, HOUSEHOLD_DISPLAY
+                    thread_id = guest_thread(body.device_id, HOUSEHOLD_VOICE_ID)
+                elif owner_person_id:
+                    identity[VOICE_OWNER_ASSUMED_KEY] = True    # his lens, untagged: his by default only
             else:
                 # Who spoke decides WHOSE turn this is. The Bearer proved the owner's
                 # infrastructure is calling; the voice decides the person.
@@ -623,8 +766,27 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                         who = None
                         log.info("voice: an unknown clip on %s %ds after him counts as his by default (D43)",
                                  body.device_id, int(carried))
+                placed_nowhere = False
                 if who is None and owner_person_id and not owner_confirmed(body.speaker.id, body.speaker.confidence):
                     identity[VOICE_OWNER_ASSUMED_KEY] = True    # the unsure band: his by default only
+                    # The household tier, 20:58 ("yes thats fine"): a clip the recognizer heard but could not place, that
+                    # leans nobody, is not his turn either. Kept his: a clip that clearly leans him (11/30), a clip
+                    # carried from him moments before on the same speaker (D43, kept 12/05 21:03), and the setting
+                    # that sends unknown voices to him on purpose.
+                    if (carried is None and not leans_owner(body.speaker.scores)
+                            and settings is not None and speaker_persons and settings.voice_unknown_speaker == "guest"
+                            and not is_lens_surface(identity)):
+                        # D43 holds here too: an unsure clip that names no one, moments after him on the same
+                        # speaker ("ten minutes" to her "for how long?"), stays his by default only. Without
+                        # this a clearer clip lost the carry a fainter one kept (stand-in review 12/06).
+                        if (body.speaker.id or "unknown").strip().lower() == "unknown":
+                            carried = owner_just_spoke(body.device_id)
+                            if carried is not None:
+                                log.info("voice: an unsure clip on %s %ds after him counts as his by default (D43)",
+                                         body.device_id, int(carried))
+                        if carried is None:
+                            placed_nowhere = True
+                            identity.pop(VOICE_OWNER_ASSUMED_KEY, None)
                 # The DOOR decides whether a verdict demotes; the gate obeys that flag
                 # rather than re-reading the id, so the two can never disagree.
                 demoted = who is not None and who[0] == GUEST_VOICE_ID
@@ -632,10 +794,15 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                                        "demoted": demoted}
                 if identity.get(VOICE_OWNER_ASSUMED_KEY) and leans_owner(body.speaker.scores):
                     identity["speaker"][SPEAKER_LEANS_OWNER] = True     # unsure, but clearly his (owner_only.py)
+                if placed_nowhere:
+                    identity["speaker"]["household"] = True
+                    who = (HOUSEHOLD_VOICE_ID, HOUSEHOLD_DISPLAY)
                 if carried is not None:
                     identity["speaker"]["carried"] = True
                 elif who is None and owner_person_id:
-                    heard_owner(body.device_id)              # his own turn (named or the unsure band)
+                    if not ambient_mark:
+                        # #330 (Neon 12/18): an ambient sentence renews his D43 window only once it is let in.
+                        heard_owner(body.device_id)          # his own turn (named or the unsure band)
                     owner_turn = True
                 if who is not None and who[0] in members and body.speaker.confidence < settings.voice_speaker_min_confidence:
                     identity["speaker"]["unsure"] = True
@@ -645,13 +812,150 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     identity["speaker"]["unsure"] = True
                     log.info("voice: an unknown clip on %s leans %s; answered as theirs (unsure)",
                              body.device_id, who[1])
+                # #315 (owner 12/11 "C"): one line per scored clip, so how sure the recognizer was can be read
+                # back per speaker. Numbers and the door's verdict only: never the audio, never the words.
+                _log_speaker_verdict(body.device_id, body.speaker, identity, who, owner_turn, carried)
                 if who is not None:
                     identity["user_id"], identity["display_name"] = who
-                    thread_id = (guest_thread(body.device_id) if who[0] == GUEST_VOICE_ID
+                    thread_id = (guest_thread(body.device_id, who[0]) if who[0] in (GUEST_VOICE_ID, HOUSEHOLD_VOICE_ID)
                                  else person_thread_key(who[0]))
         else:
             thread_id = body.thread_id
+            if body.test_session:
+                raw = str(body.thread_id or "")
+                raw = raw[len("duplex-test:"):] if raw.startswith("duplex-test:") else raw
+                tag = re.sub(r"[^A-Za-z0-9_-]", "", raw)[-48:] or "session"
+                thread_id = f"duplex-test:{tag}"
+                identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))
+        # #343: a line in the house room (a mapped satellite, voice, not his glasses). Voice ID placed it as a person
+        # only on a scored, named match at or above the floor that the door kept as theirs; anything else (carried,
+        # unsure, leaning, untagged, demoted, a guest, the household tier) is a voice nobody placed. Of those, a clip
+        # his by default only because it was carried from him (D43) or clearly leans him (11/30) is NEUTRAL for the
+        # place (Chris 12/21 11:59): it neither makes the place shared nor counts as his verified voice.
+        house_line = (house_ledger is not None and is_voice and not is_lens_surface(identity)
+                      and str(body.device_id or "") in house_devices)
+        house_his = house_placed = False
+        house_noted: list[bool] = []
+        if house_line and body.speaker is not None:
+            _hs = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            _named = speaker_persons.get((body.speaker.id or "").strip().lower())
+            house_placed = (_named is not None and _named == identity.get("user_id")
+                            and body.speaker.confidence >= settings.voice_speaker_min_confidence
+                            and not identity.get(VOICE_OWNER_ASSUMED_KEY)
+                            and not any(_hs.get(k) for k in ("carried", "unsure", "demoted", "household")))
+            house_his = house_placed and bool(owner_person_id) and identity.get("user_id") == http_user_id
+        house_neutral = False
+        if house_line and not house_placed and owner_person_id and identity.get("user_id") == http_user_id \
+                and identity.get(VOICE_OWNER_ASSUMED_KEY):
+            _hs = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            house_neutral = (bool(_hs.get("carried") or _hs.get(SPEAKER_LEANS_OWNER)) if body.speaker is not None
+                             else owner_just_spoke(body.device_id) is not None)     # untagged, carried from him
+
+        def house_heard() -> None:
+            """#343: this clip was heard near its satellite (who, never what). Once per clip; never for her echo or
+            a noise the door already dropped (those return before any call here)."""
+            if house_line and not house_noted:
+                from aerys_v2.house_room import HIS, MEMBER, NEUTRAL, OTHER
+
+                kind = (HIS if house_his else MEMBER if house_placed else NEUTRAL if house_neutral else OTHER)
+                house_ledger.note(body.device_id, kind, house_who())
+                house_noted.append(True)
+
+        def house_who() -> str:
+            """Who this clip is in the ledger: the placed person, else 'unplaced:' + whoever answers it (so a clip
+            only his by default never borrows his verified arrival)."""
+            who = str(identity.get("user_id") or "")
+            return who if house_placed else f"unplaced:{who}"
+        ambient = ambient_mark and (is_voice or body.ambient is True)
+        if ambient and not is_voice:
+            raise HTTPException(status_code=422, detail="ambient is for voice turns only")
+        from aerys_v2.ambient import echoes_her, names_her, only_her_name, says_her_real_name
+
+        # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
+        # trial): a clip the door placed as his, scored (not unscored) and not merely carried from his last turn.
+        _spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+        # 12/19: the same for the household voices he approved for this room (voice_ambient_people), their own named voice.
+        guest_strict = False                     # 12/20: set below for a guest who got in by saying her name
+        named = (ambient and names_her(body.text) and identity.get("user_id") in ambient_people
+                 and body.speaker is not None and not _spk.get("carried")
+                 and (identity.get("user_id") == http_user_id or not _spk.get("unsure")))
+        if ambient:
+            # #330 (Chris 12/18, "nothing kept that isn't for her"): decided here, before the turn exists anywhere.
+            # A skip returns before any model call, thread write or turn record; the log keeps the decision and a
+            # score, never the words.
+            just_spoke, she_said = ambient_gate.last_reply(body.device_id)
+            if only_her_name(body.text) and not just_spoke:
+                # 12/20 (Chris chose B): a transcript that is only her name, with no other word and no conversation
+                # going, is the speech-to-text's name hint answering a noise (twice in the living room). Noise, like
+                # her own echo: dropped before it is a turn, and the log keeps no words.
+                log.info("voice: ambient on %s skipped (only her name, no other words)", body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            if (just_spoke and she_said and not _ends_with_stop(body.text, she_said)
+                    and (_is_echo(body.text, she_said) or echoes_her(body.text, she_said))):
+                log.info("voice: ambient on %s skipped (her own voice)", body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+        if ambient and named:
+            # Her name in his voice is a wake word said in a sentence: an ordinary turn with no outside judge, as
+            # "hey Aerys" was before (review 12/18; his voice only, Chris 12/18). Anyone else's falls to the gate below.
+            log.info("voice: ambient on %s answered (her name)", body.device_id)
+        elif ambient:
+            spk = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            # Chris 12/20 (option B): anyone else may reach her by calling her by her REAL name. Only a clip the
+            # recognizer scored (never an unscored or carried clip that would count as his by default), and never
+            # as him: such a turn stays the guest's or household's own. It is still JUDGED below, because talking
+            # ABOUT her ("did you ask Aerys?") is not talking TO her.
+            guest_named = (says_her_real_name(body.text) and body.speaker is not None and not spk.get("carried")
+                           and not identity.get(VOICE_OWNER_ASSUMED_KEY)
+                           and identity.get("user_id") != http_user_id)
+            # Review 12/20: an unsure, demoted or household-tier clip that only leans someone is not that person:
+            # it is answered as a guest (its own guest thread), never with another member's identity or thread.
+            guest_strict = guest_named and (identity.get("user_id") not in ambient_people or spk.get("unsure")
+                                            or spk.get("demoted") or spk.get("household"))
+            if guest_strict:
+                if identity.get("user_id") != GUEST_VOICE_ID and (spk.get("unsure") or spk.get("demoted")
+                                                                  or spk.get("household")):
+                    identity["user_id"], identity["display_name"] = GUEST_VOICE_ID, "Guest (Voice)"
+                    thread_id = guest_thread(body.device_id, GUEST_VOICE_ID)
+                log.info("voice: ambient on %s: another voice said her name; judged strictly", body.device_id)
+            if not guest_named and (
+                    identity.get("user_id") not in ambient_people or body.speaker is None or spk.get("carried")
+                    or identity.get(VOICE_OWNER_ASSUMED_KEY)
+                    or (identity.get("user_id") != http_user_id and (spk.get("unsure") or spk.get("demoted")
+                                                                   or spk.get("household")))):
+                # Only a clip the recognizer itself scored as his goes on: anyone else's words stop here, before any
+                # outside call (household consent waits on the rest of the household, his 12/16 note). Not a clip that is his only by
+                # D43's carry or with no score at all: while he talks in the room, that is anyone's (Neon 12/18).
+                # Nor an unsure clip that only leans him: a man on a call or in a video can lean him too (Neon r2).
+                log.info("voice: ambient on %s skipped (not surely an approved voice; only those he approved)",
+                         body.device_id)
+                house_heard()           # #343: skipped, but someone else was heard near this satellite
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            verdict = (ambient_gate.judge(body.device_id, body.text, strict=True) if guest_strict
+                       else ambient_gate.judge(body.device_id, body.text))
+            log.info("voice: ambient on %s %s (%s, p=%s, %d words)", body.device_id,
+                     "answered" if verdict.answer else "skipped", verdict.why,
+                     "n/a" if verdict.p is None else f"{verdict.p:.2f}", len(body.text.split()))
+            if not verdict.answer:
+                house_heard()           # #343: not for her, but heard near this satellite
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            from aerys_v2.speaker_redirect import turn_started
+
+            # For her: from here it is a turn like any other, dated from when it ARRIVED, so a hush he pressed while
+            # the gate judged still holds against it (Neon 12/18).
+            turn_started(body.device_id, at=arrived)
+            if owner_turn:
+                heard_owner(body.device_id)
+        if ambient and named:
+            from aerys_v2.speaker_redirect import turn_started
+
+            turn_started(body.device_id, at=arrived)
+            if owner_turn:
+                heard_owner(body.device_id)
+        if ambient:
+            # #330, the last layer (Chris 12/20): a turn let in with no wake word. She may judge it wasn't for her
+            # and stay quiet (ambient.QUIET_MARKER); never on a wake-word or typed turn, which never get here.
+            identity["ambient"] = True
         # Consume even when OFF, so re-enabling cannot resurrect an answered mic.
         dismissed = is_voice and consume_dismissal(body.device_id, body.text)
         # D34 barge-in, 11/13: while her voice plays on the desk speakers (or more is queued), anything
@@ -673,19 +977,83 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             speaker_redirect.stop(body.device_id, hush_at=hushed)
             if _ends_with_stop(body.text, said):
                 log.info("voice: barge-in on %s; he said stop", body.device_id)
+                house_heard()           # #343: a person spoke there (her own echo above is not one)
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
             turn_started(body.device_id)        # his new words start after the hush: their answer plays
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
         if dismissed and toggle.enabled():
+            house_heard()               # #343: a person spoke there
             return AskReply(reply="", thread_id=thread_id)
+        if ambient and heard_cue_fn is not None:
+            # #330 heard cue (12/20): a no-wake-word sentence let in (judged, or her name in his voice) and past every
+            # early return above: the satellite shows she heard it until she speaks. Fire-and-forget on its own
+            # thread; it never delays, changes or fails the turn. Wake-word turns light their own ring and never
+            # get here.
+            try:
+                heard_cue_fn(body.device_id)
+            except Exception as exc:
+                log.info("voice: heard cue on %s not started (%s)", body.device_id, type(exc).__name__)
+        if house_line:
+            # #343, before she answers on this satellite: who was heard near it lately decides the posture. Private
+            # for the caller when they are the only verified voice heard there (him, as before; or a household member
+            # alone: private for her, Chris 12/21 11:59). Anyone else, two people, or a voice nobody placed: shared,
+            # with the guild's fence (privacy_context 'public'). A line his by default only is answered on this
+            # satellite's own unplaced thread, never written into his as his words; the house room keeps it in view.
+            from aerys_v2.house_room import (CONTINUITY_S, HOUSE_CONTINUITY_KEY, HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY,
+                                             HOUSE_SINCE_KEY, HOUSE_UNPLACED_KEY, SHARED_PLACE, UNPLACED_VOICE_ID)
+
+            house_heard()
+            window_s = settings.voice_house_shared_minutes * 60
+            if getattr(settings, "household_shelf", False):
+                # #344 (Chris 12/21 12:19): a place where only verified household members were heard lately is
+                # household-only. It stays SHARED for every fence below and everywhere else; the one difference is
+                # the household shelf, opened by HOUSE_HOUSEHOLD_KEY for a caller voice ID placed as themselves.
+                from aerys_v2.house_room import HOUSE_HOUSEHOLD_KEY, HOUSEHOLD_PLACE
+                from aerys_v2.services.household import ensure as _household
+
+                posture = house_ledger.posture(body.device_id, window_s, identity.get("user_id"),
+                                               _household(settings).roster)
+                if posture == HOUSEHOLD_PLACE:
+                    posture = SHARED_PLACE
+                    if house_placed:
+                        identity[HOUSE_HOUSEHOLD_KEY] = True
+                identity[HOUSE_PLACE_KEY] = posture
+            else:
+                identity[HOUSE_PLACE_KEY] = house_ledger.posture(body.device_id, window_s, identity.get("user_id"))
+            if not house_placed:
+                identity[HOUSE_UNPLACED_KEY] = True
+            if house_neutral:
+                identity[HOUSE_NEUTRAL_KEY] = True
+                if house_ledger.his_verified_within(body.device_id, http_user_id, CONTINUITY_S):
+                    identity[HOUSE_CONTINUITY_KEY] = True
+            if not house_his:
+                # A reader who is not his verified voice reads the room only from their own first clip here.
+                since = house_ledger.heard_since(body.device_id, house_who(), window_s)
+                identity[HOUSE_SINCE_KEY] = round(since if since is not None else 0.0, 3)
+            if identity[HOUSE_PLACE_KEY] == SHARED_PLACE:
+                identity["privacy_context"] = "public"
+            if (owner_person_id and identity.get("user_id") == http_user_id
+                    and identity.get(VOICE_OWNER_ASSUMED_KEY)):
+                thread_id = guest_thread(body.device_id, UNPLACED_VOICE_ID)
         reply = ask_fn(body.text, identity, thread_id)
+        if ambient and not str(reply or "").strip():
+            # #330: nothing to say (she stayed quiet, or the turn was a cancel or a silent command). No follow-up
+            # window, no speaker, no mic, no memory: the moment passes.
+            log.info("voice: ambient on %s: nothing said back", body.device_id)
+            return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+        if is_voice:
+            from aerys_v2.service import strip_emotion_tags as _plain
+
+            ambient_gate.replied(body.device_id, _plain(reply))     # #330: her follow-up window on this speaker
         if owner_turn:
             heard_owner(body.device_id)                  # D43: the window runs from when she finished answering him
         keep_listening = False
         if is_voice:
             from aerys_v2.service import strip_emotion_tags
 
-            keep_listening = strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
+            # Review 12/20: a guest's unnamed answer would be dropped at the wrapper anyway, so no open mic for it.
+            keep_listening = (strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
+                              and not guest_strict)
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).
@@ -723,6 +1091,58 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         if keep_listening:
             mark_opened(body.device_id)
         return AskReply(reply=reply, thread_id=thread_id, keep_listening=keep_listening)
+
+    @app.post("/ask/stream")
+    def ask_stream_route(body: AskRequest, _: None = Depends(require_token)):
+        """#147 (Chris 12/13 "voice streaming is approved"): /ask, with her words sent as she writes them. The
+        same turn through the same door code (ask_route runs it, unchanged); only a voice banter turn streams, and
+        every other turn arrives as one piece at the end. One JSON object per line: {"say": text} for each piece,
+        then {"end": true, "reply", "thread_id", "keep_listening", "streamed"}. "streamed" true means the say
+        lines were the reply and "reply" repeats them for the record; false means "reply" is still to be spoken.
+        A turn refused before it starts answers with the usual HTTP error, not a stream."""
+        import contextvars
+        import json
+        import queue
+        import threading
+
+        from fastapi.responses import StreamingResponse
+
+        from aerys_v2.service import VOICE_STREAM_SINK
+
+        events: queue.Queue = queue.Queue()
+
+        def work() -> None:
+            VOICE_STREAM_SINK.set(lambda piece: events.put(("say", piece)))
+            try:
+                events.put(("end", ask_route(body, None)))
+            except BaseException as exc:  # noqa: BLE001 - carried to the caller's side below
+                events.put(("error", exc))
+
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True, name="ask-stream").start()
+        first = events.get()
+        if first[0] == "error":
+            raise first[1]                  # nothing was said yet: the same error /ask would give
+
+        def lines():
+            item, said = first, False
+            while True:
+                kind, value = item
+                if kind == "say":
+                    said = True
+                    yield json.dumps({"say": value}) + "\n"
+                elif kind == "end":
+                    yield json.dumps({"end": True, "reply": value.reply, "thread_id": value.thread_id,
+                                      "keep_listening": value.keep_listening, "streamed": said}) + "\n"
+                    return
+                else:
+                    # Words are already out, so the status is already 200: say plainly that the turn failed.
+                    log.warning("ask/stream: the turn failed after words were out (%s)", type(value).__name__)
+                    yield json.dumps({"end": True, "error": type(value).__name__, "reply": "", "thread_id": "",
+                                      "keep_listening": False, "streamed": said}) + "\n"
+                    return
+                item = events.get()
+
+        return StreamingResponse(lines(), media_type="application/x-ndjson")
 
     @app.post("/voice/hush-or-listen")
     def hush_or_listen(body: HushRequest, _: None = Depends(require_token)) -> dict:

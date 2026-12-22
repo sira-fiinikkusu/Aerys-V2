@@ -147,6 +147,7 @@ def test_a_rewrite_clears_the_old_texts_provenance_in_the_same_statement():
     writer with provenance (remember) replaces both kinds of tag, never stacking an old from: on new text."""
     from aerys_v2.workers.extraction import TRIAGE_UPDATE_SQL, triage_memory
     assert "NOT LIKE 'trust:%%'" in TRIAGE_UPDATE_SQL and "NOT LIKE 'from:%%'" in TRIAGE_UPDATE_SQL
+    assert "<> 'source:untraced'" in TRIAGE_UPDATE_SQL      # #317: new text has a source, so the tag goes too
 
     class Conn:
         def __init__(self):
@@ -165,6 +166,7 @@ def test_a_rewrite_clears_the_old_texts_provenance_in_the_same_statement():
                   created_at="2026-11-25 12:00:00+00", category=["trust:owner", "remember"])
     tagged = [s for s, p in conn.calls if s.lstrip().upper().startswith("UPDATE") and "%(category)s" in s]
     assert tagged and all("NOT LIKE 'from:%%'" in s for s in tagged)
+    assert all("<> 'source:untraced'" in s for s in tagged)
 
 
 def test_a_refresh_that_keeps_the_text_keeps_its_source_tags():
@@ -191,6 +193,8 @@ def test_a_refresh_that_keeps_the_text_keeps_its_source_tags():
     assert action == "update"
     tagged = [(s, p) for s, p in conn.calls if s.lstrip().upper().startswith("UPDATE") and "%(category)s" in s]
     assert len(tagged) == 1 and tagged[0][1]["kept_text"] is True
+    # #317: said again in a conversation that is kept, so even a refresh drops source:untraced
+    assert "WHERE tag <> 'source:untraced'" in tagged[0][0]
 
 
 def test_a_remember_request_phrased_with_dont_forget_still_counts_as_his_words():
@@ -511,3 +515,35 @@ def test_the_real_guest_graph_carries_ask_dont_fill(monkeypatch):
     assert factory.guest_action_graph_for(s, "soul") is not None
     text = seen[0]({"configurable": {"identity": {}, "thread_id": "voice:guest-check"}})
     assert text.count(factory.ASK_DONT_FILL) == 1
+
+
+# --- #317 step 2 (Chris 12/13 "Go"): rows whose source chat is no longer kept ----------------------------------------
+def test_an_untraced_row_is_marked_as_an_older_note_and_her_block_explains_it_gently():
+    from aerys_v2.services.memory import UNTRACED_LABEL
+    r = row("interest.foxes: Has a thing for foxes", category=["source:untraced"])
+    assert source_mark(r) == ("untraced", UNTRACED_LABEL)
+    block, marks = format_memory_context_marked([r], now=NOW)
+    assert UNTRACED_LABEL in block and "untraced" in marks
+    assert SOURCE_NOTES["untraced"] in source_notes(marks)     # the caller adds the note once under the lines
+    # Present not perfect: most are right, use them normally; never "don't trust these".
+    note = SOURCE_NOTES["untraced"]
+    assert "Most are right" in note and "use them normally" in note
+
+
+def test_the_untraced_tag_is_the_last_resort_and_never_hides_a_more_telling_mark():
+    """Gemini 12/13: untraced first would have hidden 'saved after she read', her own notes and Kael's notes."""
+    from aerys_v2.services.memory import UNTRACED_LABEL
+    t = ["source:untraced"]
+    assert source_mark(row("aerys.said: hi", key_label="aerys.said", category=t))[0] == "hers"
+    assert source_mark(row("basic.car: an EV6", category=["trust:owner", *t])) == ("", "")
+    assert source_mark(row("x: y", category=["trust:assistant", "from:read_web_page", *t]))[0] == "read"
+    assert source_mark(row("gap: z", context="portable gap report", category=t))[0] == "own_note"
+    assert source_mark(row("basic.pets: cats", context="from Kael's notes on Chris's records", category=t))[0] == "kael"
+    assert source_mark(row("12): Kael said: hi", source_platform="kael_line", category=t))[0] == "kael_talk"
+    assert source_mark(row("pref.x: y", category=["trust:assistant", *t]))[0] == "her_phrasing"
+    # only a row nothing else marks (the old extracted facts that read as his own words) gets the older-note mark
+    assert source_mark(row("interest.foxes: Has a thing for foxes", category=t)) == ("untraced", UNTRACED_LABEL)
+
+
+def test_an_untagged_row_is_unchanged():
+    assert source_mark(row("interest.music: likes synthwave", category=["remember"])) == ("", "")

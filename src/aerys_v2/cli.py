@@ -90,6 +90,11 @@ def main() -> None:
     from aerys_v2.services.secret_guard import install_said_check
     if install_said_check(settings):
         log.info("said-secret check armed (Jev)")
+    # 12/15: what she read is read by Jev before a home job goes without his tap (outside_guard._reads_judged).
+    from aerys_v2.outside_guard import install_page_screen
+    from aerys_v2.report_screen import page_screen_for
+    if install_page_screen(page_screen_for(settings)):
+        log.info("her reads are screened for home jobs (Jev)")
     # #209: one writer at a time per conversation thread, across her containers (the brain's own database).
     from aerys_v2.thread_lock import set_lock_database
     set_lock_database(getattr(settings, "database_url", None))
@@ -203,6 +208,8 @@ def main() -> None:
             action_allowlist_for,
             action_stack_for,
             guest_action_graph_for,
+            household_action_graph_for,
+            household_chat_overlay,
             build_graph,
             build_model,
             checkpointer_for,
@@ -212,6 +219,7 @@ def main() -> None:
             followup_router_for,
             gaps_reader_for,
             load_soul,
+            mood_fn_for,
             portable_context_fn_for,
             resolve_announce_entity,
             room_context_fn_for,
@@ -277,9 +285,12 @@ def main() -> None:
                 tier_models=tier_models,
                 room_context_fn=room_context,
                 portable_context_fn=portable_context,
+                mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
                 # Family splice (task #66): owner threads see Kael's
                 # family_visible notes; fn enforces the owner gate itself.
                 family_notes_fn=family_notes_fn_for(settings),
+                # The household tier's line on chat turns too (it is '' for everyone else).
+                guest_overlay_fn=household_chat_overlay,
             )
             # TOOLS block (Option C): arms when HA_TOKEN (home) and/or
             # EMBEDDINGS_API_KEY (media) is set (the api key the router/tool
@@ -288,7 +299,7 @@ def main() -> None:
             from aerys_v2.kael_line import reach_desk_for
 
             reach_desk = reach_desk_for(settings, graph, face_push=face_push)
-            router = action_graph = guest_action_graph = None
+            router = action_graph = guest_action_graph = household_action_graph = None
             stack = action_stack_for(
                 settings, soul, room_context_fn=room_context,
                 portable_context_fn=portable_context)
@@ -296,6 +307,9 @@ def main() -> None:
                 router, action_graph = stack
                 guest_action_graph = guest_action_graph_for(settings, soul, room_context_fn=room_context,
                                                             reach_desk=reach_desk)
+                # The household tier (owner 12/05 20:57): the graph a voice she could not place gets.
+                household_action_graph = household_action_graph_for(settings, soul, room_context_fn=room_context,
+                                                                    reach_desk=reach_desk)
                 router, reflex = _arm_live_reflex(settings, reflex, router, action_graph)
                 log.info("action stack armed | ha=%s canary=[%s] media=%s",
                          settings.ha_base_url if settings.ha_token else "(off)",
@@ -339,6 +353,7 @@ def main() -> None:
                 lambda text, identity, thread: ask(
                     graph, text, identity=identity, thread_id=thread,
                     router=router, action_graph=action_graph, guest_action_graph=guest_action_graph,
+                    household_action_graph=household_action_graph,
                     speak_fn=speak_fn, satellite_for=satellite_for,
                     followup_router=followup_router,
                     display_push=display_push,
@@ -351,6 +366,7 @@ def main() -> None:
                     face_push=face_push,
                     drop_unaddressed=settings.voice_drop_unaddressed,
                     drop_conversation_window_s=settings.voice_drop_conversation_window_s,
+                    voice_router_parallel=__import__("aerys_v2.speculation", fromlist=["enabled_for"]).enabled_for(settings),
                     text_one_loop=text_one_loop_flag(settings),
                 ),
                 settings.api_token.get_secret_value(),
@@ -373,6 +389,13 @@ def main() -> None:
                 # His typed line at his desk: its own door, its own key.
                 desk_token=(settings.desk_token.get_secret_value()
                             if settings.desk_token is not None else None),
+                # D84 (#293): glasses conversation mode's cue door (None = off, the route answers 404).
+                conversation_cue_fn=__import__("aerys_v2.conversation", fromlist=["conversation_cue_for"])
+                .conversation_cue_for(settings, action_graph),
+                conversation_summary_fn=__import__("aerys_v2.conversation", fromlist=["conversation_summary_for"])
+                .conversation_summary_for(settings, action_graph),
+                # #330: a satellite listening without a wake word; decided at the door (Jev with its key, else her name).
+                ambient_gate=__import__("aerys_v2.ambient", fromlist=["gate_for"]).gate_for(settings),
                 # Gap #37: kael:* exchanges leave a durable memory (family
                 # memory door 1 — the only door approved to build solo).
                 a2a_memory_fn=a2a_memory_writer_for(settings),
@@ -534,6 +557,7 @@ def main() -> None:
             load_soul,
             room_names_for,
             owner_room_names_for,
+            mood_fn_for,
             portable_context_fn_for,
             room_context_fn_for,
             tier_models_for,
@@ -599,6 +623,7 @@ def main() -> None:
             guest_overlay_fn=contact_overlay,
             room_context_fn=room_context,
             portable_context_fn=portable_context,
+            mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
         )
         deep_gate = deep_gate_for(settings)
         # v2_turns audit writer (migration 001) — the soak container's turns must
@@ -687,6 +712,7 @@ def main() -> None:
                 gaps_fn=gaps_reader_for(settings),
                 owner_person_id=settings.owner_person_id,
                 telegram_notify=telegram_notify_for(settings),
+                **_household_kw(settings),
             )
             log.info("slash commands attached (guild %s)", settings.discord_guild_id)
         # The owner's approval button (approvals.py): this gateway posts it to his DMs and
@@ -730,6 +756,7 @@ def main() -> None:
             context_fn_for,
             deep_gate_for,
             load_soul,
+            mood_fn_for,
             portable_context_fn_for,
             room_context_fn_for,
             tier_models_for,
@@ -772,6 +799,7 @@ def main() -> None:
             tier_models=tier_models_for(settings),
             room_context_fn=room_context,
             portable_context_fn=portable_context,
+            mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
         )
         deep_gate = deep_gate_for(settings)
         # v2_turns audit writer (migration 001) — Telegram turns are audited too,
@@ -853,3 +881,12 @@ def main() -> None:
     log.info(
         "aerys-v2 has stopped gracefully"
     )  # once we get here, we know the shutdown signal was received and we can exit cleanly
+
+
+def _household_kw(settings) -> dict:
+    """#344: the household shelf for /aerys-forget and /aerys-correct, only when HOUSEHOLD_SHELF is on."""
+    if not getattr(settings, "household_shelf", False):
+        return {}
+    from aerys_v2.services.household import ensure
+
+    return {"household": ensure(settings)}
