@@ -11,6 +11,8 @@ tells the model to say exactly that. It is never a claim of work done.
 """
 from langchain_core.tools import tool
 
+from aerys_v2.ambient import QUIET_MARKER, chose_quiet
+
 NO_ACTION_PREFIX = "No action was taken."
 
 
@@ -36,6 +38,8 @@ def build_no_action_tool():
         itself, or what you cannot do and why. Never call this AFTER another
         tool already did the work; never use it to skip a tool that applies.
         """
+        if chose_quiet(reason):         # #330: words heard in the room that were not for her
+            return f"{NO_ACTION_PREFIX} It wasn't for you. Reply with exactly {QUIET_MARKER} and nothing else."
         text = (reason or "").strip() or "Nothing to do."
         return f"{NO_ACTION_PREFIX} Tell the user exactly this, in your own voice: {text}"
 

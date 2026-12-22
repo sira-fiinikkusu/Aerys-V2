@@ -3717,6 +3717,24 @@ def _voice_parallel_start(
     # #330: the room's no-wake-word path let this turn in; only here may she stay quiet (ambient.QUIET_MARKER).
     ambient_turn = (real_configurable.get("identity") or {}).get("ambient") is True
 
+    def _drop_room_words(said: str, *marks: str) -> None:
+        """#330: she stayed quiet after SAID (a short line, or nothing) had already gone out. The room's words come back
+        out of her thread, and the row keeps none of them."""
+        _face(face_push, "idle")
+        _note_outcome(str(real_configurable.get("thread_id", "")), "dropped as background speech")
+        if human_id:
+            from langchain_core.messages import RemoveMessage
+
+            _locked_update_state(
+                graph, {"configurable": real_configurable},
+                {"messages": [RemoveMessage(id=human_id)]}, as_node="chat",
+            )
+        _fire_turn_record(
+            record_turn, config, "", int((time.monotonic() - started) * 1000),
+            reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply=said,
+            extra_degraded=[AMBIENT_QUIET_MARKER, *marks],
+        )
+
     def _launch_background_action(ack: str, *, escalated: bool) -> str:
         """The ack-then-act tail: `ack` goes to the speaker NOW, a background
         thread finishes the tool loop, lands the real outcome in the thread,
@@ -3763,7 +3781,7 @@ def _voice_parallel_start(
 
         def _complete_action() -> None:
             LOCAL_FALLBACK_FIRED.set(False)
-            failed = False
+            failed = stayed_quiet = False
             result_messages: list = []
             gate_degraded: list[str] = []
             try:
@@ -3780,6 +3798,7 @@ def _voice_parallel_start(
                 result_messages = result["messages"]
                 final = _strip_handoff(_reply_text(result_messages[-1]))  # #330 belt: a stray quiet marker is never said
                 if ambient_turn:
+                    stayed_quiet = chose_quiet(final)
                     final = without_quiet(final).strip()
             except Exception as e:  # honest failure into history, never silence
                 log.warning("background action turn failed", exc_info=True)
@@ -3790,6 +3809,15 @@ def _voice_parallel_start(
                 # next CLI: one new process at a time per turn on a host short of memory.
                 if spec is not None:
                     spec.settle()
+            did = [t for t in extract_tool_calls(result_messages) if t.get("name") != "no_action"] if stayed_quiet else []
+            if stayed_quiet and not did:
+                # #330 (12/22): the router took room talk for a command; she judged it wasn't for her. Nothing more is
+                # said, his thread gives the words back, and the row keeps none (as on the banter path).
+                log.info("background action (ambient): she chose to stay quiet")
+                _drop_room_words(ack)
+                return
+            if stayed_quiet:
+                final = QUIET_ACTED_REPLY       # she did something first: the thread and the record keep it, unspoken
             # No text at all (#3): after the ack, silence would leave him waiting. Her
             # blank-reply line speaks instead; it is not 'action_failed' (nothing raised).
             blank = not failed and not final.strip()
@@ -3808,12 +3836,15 @@ def _voice_parallel_start(
             # silent-success rule decides (fast clean write = say nothing).
             elapsed = time.monotonic() - ack_at
             device_id = real_configurable.get("identity", {}).get("device_id")
-            spoke_followup = failed or blank or _needs_spoken_followup(
+            spoke_followup = not stayed_quiet and (failed or blank or _needs_spoken_followup(
                 result_messages, elapsed, followup_skip_s, confirm_writes
-            )
+            ))
             # Her words go to the panel and her desktop BEFORE she speaks them. The announce below waits until
             # the satellite has finished talking, so pushing after it showed her reply when she was done.
-            _face(face_push, "speaking" if spoke_followup else "idle", final)
+            if stayed_quiet:
+                _face(face_push, "idle")
+            else:
+                _face(face_push, "speaking" if spoke_followup else "idle", final)
             followup = FOLLOWUP_SILENT
             if spoke_followup:
                 followup = _deliver_followup(
@@ -4017,20 +4048,7 @@ def _voice_parallel_start(
                 # #330: past the short line, she chose quiet. No follow-up is said, and the room's words that
                 # landed at the hand-off come back out of her thread (review 12/20); the row keeps no words.
                 log.info("voice banter turn (ambient): she chose to stay quiet after the short line")
-                _face(face_push, "idle")
-                _note_outcome(str(real_configurable.get("thread_id", "")), "dropped as background speech")
-                if human_id:
-                    from langchain_core.messages import RemoveMessage
-
-                    _locked_update_state(
-                        graph, {"configurable": real_configurable},
-                        {"messages": [RemoveMessage(id=human_id)]}, as_node="chat",
-                    )
-                _fire_turn_record(
-                    record_turn, config, "", int((time.monotonic() - started) * 1000),
-                    reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply=interim,
-                    extra_degraded=[AMBIENT_QUIET_MARKER, VOICE_HANDOFF_MARKER],
-                )
+                _drop_room_words(interim, VOICE_HANDOFF_MARKER)
                 return
             acted = ambient_turn and final == QUIET_ACTED
             final = QUIET_ACTED_REPLY if acted else _quiet_music_reply(final, result_messages)

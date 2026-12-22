@@ -799,20 +799,20 @@
   "action:voice_ambient:ack": [
    [
     {
-     "content": "SOUL_SENTINEL\n\nOVERLAY_SENTINEL\n\nThis command arrived by voice and you have already said, out loud: 'One second'. This channel is one-way: they can't answer a question from you, so don't ask one, except for an unknown recipient. If the wording looks slightly off or self-contradictory ('one' heard as 'on'), do the reading that fits what you already said. Their words came through speech-to-text and can be misheard: if a search on what you heard finds nothing and the words don't quite fit together ('the FAA grounding lights'), try the most likely misheard word ('flights') and say that's what you searched; if nothing fits, say you couldn't find it. Only if the command truly can't or shouldn't be done, call no_action with the problem in one plain sentence. Your answer is spoken aloud after that acknowledgment: plain speech, the answer first, never lists, headings, links or markdown. Say less rather than more: two or three sentences is usually right, and you may go longer when the answer truly needs it. Voice transcription can mishear names. If a heard name matches no one you know, ask who he meant before sending anything, even after a spoken acknowledgment. Never substitute another person or guess a recipient from a similar-sounding name. \nThe current caller is Owner.\n\n[What you know about this person]\nKNOWLEDGE_SENTINEL\nCLOCK_SENTINEL\n\n[House presence]\nPRESENCE_SENTINEL\n\n[Your introduction is on] INTRO_SENTINEL\n\n[Recently in this room]\nVOICE_ROOM_SENTINEL\n\n[Recent activity in this channel]\nROOM_SENTINEL\n\n[Recently between you on your portable bodies]\nPORTABLE_SENTINEL\n\n[Your running jobs]\nJOBS_SENTINEL\n[family]\nFAMILY_SENTINEL\n\nThis message arrived via a HOUSEHOLD surface. SHARED_SENTINEL",
-     "type": "system"
+     "type": "system",
+     "content": "SOUL_SENTINEL\n\nOVERLAY_SENTINEL\n\nThis command arrived by voice and you have already said, out loud: 'One second'. This channel is one-way: they can't answer a question from you, so don't ask one, except for an unknown recipient. If the wording looks slightly off or self-contradictory ('one' heard as 'on'), do the reading that fits what you already said. Their words came through speech-to-text and can be misheard: if a search on what you heard finds nothing and the words don't quite fit together ('the FAA grounding lights'), try the most likely misheard word ('flights') and say that's what you searched; if nothing fits, say you couldn't find it. Only if the command truly can't or shouldn't be done, call no_action with the problem in one plain sentence. Your answer is spoken aloud after that acknowledgment: plain speech, the answer first, never lists, headings, links or markdown. Say less rather than more: two or three sentences is usually right, and you may go longer when the answer truly needs it. Voice transcription can mishear names. If a heard name matches no one you know, ask who he meant before sending anything, even after a spoken acknowledgment. Never substitute another person or guess a recipient from a similar-sounding name. \n\nThis was heard in the room without a wake word: the microphone here listens all the time, and the checks before you, which took it for a request to you, can be wrong. You are the last judge. If it plainly wasn't meant for you (people talking to each other, someone on a call, a show playing, words for another assistant, or a fragment that doesn't make sense as something asked of you), do nothing: call no_action with exactly <<QUIET>> as the reason, then reply with exactly <<QUIET>> and nothing else. Nothing more is spoken and the moment passes. Don't ask what they meant when it wasn't for you. If it was for you, do it as you normally would.\nThe current caller is Owner.\n\n[What you know about this person]\nKNOWLEDGE_SENTINEL\nCLOCK_SENTINEL\n\n[House presence]\nPRESENCE_SENTINEL\n\n[Your introduction is on] INTRO_SENTINEL\n\n[Recently in this room]\nVOICE_ROOM_SENTINEL\n\n[Recent activity in this channel]\nROOM_SENTINEL\n\n[Recently between you on your portable bodies]\nPORTABLE_SENTINEL\n\n[Your running jobs]\nJOBS_SENTINEL\n[family]\nFAMILY_SENTINEL\n\nThis message arrived via a HOUSEHOLD surface. SHARED_SENTINEL"
     },
     {
-     "content": "earlier",
-     "type": "human"
+     "type": "human",
+     "content": "earlier"
     },
     {
-     "content": "earlier reply",
-     "type": "ai"
+     "type": "ai",
+     "content": "earlier reply"
     },
     {
-     "content": "hello there",
-     "type": "human"
+     "type": "human",
+     "content": "hello there"
     }
    ]
   ],
