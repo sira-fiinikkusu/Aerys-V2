@@ -74,10 +74,11 @@ def test_telegram_runner_wires_client(monkeypatch):
     monkeypatch.setenv("HISTORY_WINDOW_MESSAGES", "17")
     graph_calls = {}
 
-    def fake_build_graph(model, *, soul, checkpointer, context_fn, tier_models,
+    def fake_build_graph(model, *, soul, checkpointer, context_fn, tier_models, mood_fn="not passed",
                          room_context_fn, portable_context_fn, history_window_messages,
                          context_trailing, action_context, action_context_messages,
                          voice_action_context_messages):
+        assert mood_fn is None, "#302 is wired, and off until he turns it on"
         graph_calls.update(
             model=model, soul=soul, checkpointer=checkpointer,
             context_fn=context_fn, tier_models=tier_models,

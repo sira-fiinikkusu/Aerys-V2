@@ -269,6 +269,7 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         context_trailing=kw.get("context_trailing", False),
         conversational_context_fn=kw.get("conversational_context_fn"),
         home_progress_fn=kw.get("home_progress_fn"),
+        mood_fn=kw.get("mood_fn"),
         # #305: the video note points her at watch_video only when that tool is really in her hands
         watch_video=any(getattr(t, "name", "") == "watch_video" for t in tools),
     )

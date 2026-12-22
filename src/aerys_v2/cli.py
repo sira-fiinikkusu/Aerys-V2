@@ -219,6 +219,7 @@ def main() -> None:
             followup_router_for,
             gaps_reader_for,
             load_soul,
+            mood_fn_for,
             portable_context_fn_for,
             resolve_announce_entity,
             room_context_fn_for,
@@ -284,6 +285,7 @@ def main() -> None:
                 tier_models=tier_models,
                 room_context_fn=room_context,
                 portable_context_fn=portable_context,
+                mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
                 # Family splice (task #66): owner threads see Kael's
                 # family_visible notes; fn enforces the owner gate itself.
                 family_notes_fn=family_notes_fn_for(settings),
@@ -555,6 +557,7 @@ def main() -> None:
             load_soul,
             room_names_for,
             owner_room_names_for,
+            mood_fn_for,
             portable_context_fn_for,
             room_context_fn_for,
             tier_models_for,
@@ -620,6 +623,7 @@ def main() -> None:
             guest_overlay_fn=contact_overlay,
             room_context_fn=room_context,
             portable_context_fn=portable_context,
+            mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
         )
         deep_gate = deep_gate_for(settings)
         # v2_turns audit writer (migration 001) — the soak container's turns must
@@ -752,6 +756,7 @@ def main() -> None:
             context_fn_for,
             deep_gate_for,
             load_soul,
+            mood_fn_for,
             portable_context_fn_for,
             room_context_fn_for,
             tier_models_for,
@@ -794,6 +799,7 @@ def main() -> None:
             tier_models=tier_models_for(settings),
             room_context_fn=room_context,
             portable_context_fn=portable_context,
+            mood_fn=mood_fn_for(settings),      # #302: his DMs, desk and lens only (mood.py)
         )
         deep_gate = deep_gate_for(settings)
         # v2_turns audit writer (migration 001) — Telegram turns are audited too,

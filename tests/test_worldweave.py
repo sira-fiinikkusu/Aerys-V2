@@ -340,12 +340,14 @@ def test_off_by_default_and_the_vault_rides_with_it_unless_he_turns_that_off():
         W.run_sitting(s, "midnight")
 
 
-def test_shadow_nothing_on_her_turn_path_knows_this_module_exists():
-    """Step 0's whole promise: no prompt, service, transport or tool imports worldweave or reads v2_world."""
+def test_her_turns_reach_a_sitting_through_one_door_only():
+    """Step 0's promise was that nothing on her turn path reads v2_world. Step 1 (the owner, 12/21: only when she is
+    alone with him) opens ONE door, mood.py, which only reads; everything else still knows nothing of it."""
     src = Path(W.__file__).parent
-    hits = subprocess.run(["grep", "-rlE", "worldweave|v2_world", str(src)], capture_output=True, text=True).stdout.split()
-    allowed = {"worldweave.py", "config.py", "__main__.py"}
-    assert {Path(h).name for h in hits if "__pycache__" not in h} <= allowed, hits
+    hits = subprocess.run(["grep", "-rlE", "--include=*.py", "worldweave|v2_world", str(src)], capture_output=True, text=True).stdout.split()
+    assert {Path(h).name for h in hits} == {"worldweave.py", "config.py", "__main__.py", "mood.py"}, hits
+    door = (src / "mood.py").read_text().split('"""', 2)[2]
+    assert "conn.read_only = True" in door and not any(w in door for w in ("INSERT", "UPDATE", "DELETE", "aerys_v2.worldweave"))
     body = (src / "worldweave.py").read_text().split('"""', 2)[2]      # the code, not the module's own explanation
     for forbidden in ("from aerys_v2.service import ask", "v2_turns", "INSERT INTO memories", "reach_out", "send_message"):
         assert forbidden not in body, forbidden

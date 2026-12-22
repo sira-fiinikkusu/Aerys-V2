@@ -32,6 +32,7 @@ from aerys_v2.config import Settings
 from aerys_v2.house_names import NAMES, wife_or
 from aerys_v2.history import prompt_with_context, window_messages
 from aerys_v2.router import DEFAULT_TIER, HANDOFF_MARKER, normalize_tier
+from aerys_v2.mood import mood_fn_for, mood_for_turn
 from aerys_v2.state import ChatState, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import channel_enum
 from aerys_v2.workers.extraction import VIDEO_KEY_PREFIX
@@ -2435,6 +2436,7 @@ def _action_prompt_builder(
     conversational_context_fn: ContextFn | None = None,
     home_progress_fn=None,
     watch_video: bool = False,
+    mood_fn=None,
 ):
     """The action mind's prompt for one create_agent model pass. Returns
     fn(messages, config) -> (prompt, specialist, fast).
@@ -2579,6 +2581,8 @@ def _action_prompt_builder(
         # What this satellite has heard lately — owner's voice turns only; the helper
         # owns that fence (Chris asked for it and asked that guests not get it).
         voice_room = voice_room_block(identity, memoized(voice_room_fn, memo))
+        # Her latest mood (#302), when she is talking with him alone; never on a hands-only pass.
+        mood = "" if specialist else mood_for_turn(identity, memoized(mood_fn, memo), _OWNER_ID)
         # #304: her introduction, on his own sure turn saying "introduce yourself", for a few minutes (intro.py)
         from aerys_v2.intro import intro_block
         intro = intro_block(identity, thread, messages, _OWNER_ID)
@@ -2610,7 +2614,7 @@ def _action_prompt_builder(
             # emotion tag on 4 of 11 voice replies and answered an overheard line she had left alone.
             prompt = prompt_with_context(
                 f"{persona}\n\n{turn_overlay}{portable}{family}", inline(messages),
-                f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{jobs}",
+                f"{caller_line}{knowledge}{where_when}{presence}{mood}{voice_room}{room}{jobs}",
                 instructions=f"{ack_block}{intro}{shared}",
                 anchor=_his_message,
             )
@@ -2618,7 +2622,7 @@ def _action_prompt_builder(
             # The pre-2026-09-19 layout, byte for byte: every block in the
             # system prompt, ahead of the history.
             system = SystemMessage(
-                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}"
+                content=f"{persona}\n\n{turn_overlay}{ack_block}\n{caller_line}{knowledge}{where_when}{presence}{mood}{intro}{voice_room}{room}{portable}{jobs}{family}{shared}"
             )
             prompt = inline([system, *messages])
         return prompt, specialist, fast
@@ -2657,6 +2661,7 @@ def build_action_graph(
     outer_middleware=(),
     conversational_context_fn: ContextFn | None = None,
     home_progress_fn=None,
+    mood_fn=None,
 ) -> object:
     """Build the sole action engine, retaining the public builder's call signature."""
     from aerys_v2.action_loop import build_agent_action_graph
@@ -2666,7 +2671,7 @@ def build_action_graph(
         conversational_context_fn=conversational_context_fn,
         family_notes_fn=family_notes_fn, room_context_fn=room_context_fn,
         portable_context_fn=portable_context_fn, presence_fn=presence_fn,
-        voice_room_fn=voice_room_fn, shared_surface_ids=shared_surface_ids, home_progress_fn=home_progress_fn,
+        voice_room_fn=voice_room_fn, shared_surface_ids=shared_surface_ids, home_progress_fn=home_progress_fn, mood_fn=mood_fn,
         charter=charter, checkpointer=checkpointer, context_trailing=context_trailing,
         outside_gate=outside_gate, guard_owner=guard_owner, extra_middleware=extra_middleware,
         outer_middleware=outer_middleware,
@@ -3547,6 +3552,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         voice_room_fn=voice_room_fn_for(settings),
         portable_context_fn=portable_context_fn,
         home_progress_fn=_home_progress_fn_for(settings),     # #276 A
+        mood_fn=mood_fn_for(settings),                        # #302, his main graph only
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )
@@ -4511,6 +4517,7 @@ def build_graph(
     action_context_messages: int = 40,
     voice_action_context_messages: int = 12,
     guest_overlay_fn=None,
+    mood_fn=None,
 ) -> object:
     """START → chat → END, checkpointed.
 
@@ -4740,6 +4747,7 @@ def build_graph(
         presence = presence_block(identity, presence_fn,   # owner+private fence inside
                                   satellite_room_fn=getattr(presence_fn, "satellite_room", None))
         voice_room = voice_room_block(identity, voice_room_fn)  # owner+voice fence inside
+        mood = mood_for_turn(identity, mood_fn, _OWNER_ID)  # alone-with-him fence inside (#302)
         # Family splice (task #66, owner-designed): on the OWNER's threads only,
         # the last few family_visible notes from Kael's line — what he chose to
         # share with the household. The fn itself enforces the owner gate and
@@ -4768,13 +4776,13 @@ def build_graph(
             # The surface styling rides as this turn's instructions, last before his line (see the action prompt).
             prompt = prompt_with_context(
                 f"{soul}\n\n{guest_overlay}{capability}{portable}{family}", inline_current_images(messages),
-                f"{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}",
+                f"{caller_line}{knowledge}{where_when}{presence}{mood}{voice_room}{room}",
                 instructions=voice_style,
             )
         else:
             # The pre-2026-09-19 layout, byte for byte (see Settings.prompt_context_trailing).
             system = SystemMessage(
-                content=f"{soul}\n\n{guest_overlay}{capability}\n{caller_line}{knowledge}{where_when}{presence}{voice_room}{room}{portable}{family}{voice_style}"
+                content=f"{soul}\n\n{guest_overlay}{capability}\n{caller_line}{knowledge}{where_when}{presence}{mood}{voice_room}{room}{portable}{family}{voice_style}"
             )
             prompt = inline_current_images([system, *messages])
         # Tier -> model, resolved per turn (normalize_tier at the node too, not

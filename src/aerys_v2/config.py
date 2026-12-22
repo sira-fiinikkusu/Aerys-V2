@@ -607,6 +607,9 @@ class Settings(BaseSettings):
     # #306, her free time with his vault (read-only) inside a sitting. On with WorldWeave (Chris 12/13 11:57: "i
     # thought this was the point of #306?"); its own switch so he can turn just this off.
     worldweave_vault: bool = True
+    # Step 1 (mood.py; Chris 12/21 19:25): her latest mood paragraph rides her chats, only when she is alone with him
+    # (his DMs, desk and lens; never voice, a room, or a turn she starts). Off until he turns it on.
+    worldweave_mood: bool = False
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8
