@@ -19,3 +19,17 @@ def _g3_store_reset():
     yield
     email_drafts.install(None, required=False)
     email_sent.install(None)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    """Each test runs in its own copy of the context, as each turn does live. A test that runs a whole turn in this
+    thread sets the per-turn variables (service.ask: RECALLED, the reflex ones), and the next test used to find them."""
+    import contextvars
+    import inspect
+
+    if inspect.iscoroutinefunction(pyfuncitem.obj):
+        return None                                     # an async plugin's business
+    args = {name: pyfuncitem.funcargs[name] for name in pyfuncitem._fixtureinfo.argnames}
+    contextvars.copy_context().run(pyfuncitem.obj, **args)
+    return True
