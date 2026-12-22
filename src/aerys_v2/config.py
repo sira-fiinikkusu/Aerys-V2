@@ -697,6 +697,9 @@ class Settings(BaseSettings):
     # with her conversation, and she takes a turn of her own, all her tools in hand, to tell him and to
     # act on it. The old tool-free line stays as the fallback. Off unless set.
     home_job_her_turn: bool = False
+    # Board #335: she may put a home job on the local model on her home machine (home_jobs.HOME_LOCAL_AGENT). Needs a
+    # home server that knows where the engine is; without one it refuses the job and she says so. Off unless set.
+    home_job_local: bool = False
     home_webhook_token: SecretStr | None = None
     home_url: str = ""
     home_api_token: SecretStr | None = None
@@ -1243,6 +1246,10 @@ def person_mapping(value: str) -> dict[str, str]:
     return result
 
 
+#: The name of her local-model home agent (home_jobs.py): no household project may take it.
+HOME_LOCAL = "home_local"
+
+
 def home_job_member_map(settings) -> dict[str, str]:
     """Explicit home-job grants; independent of house-control permissions."""
     from uuid import UUID
@@ -1255,7 +1262,7 @@ def home_job_member_map(settings) -> dict[str, str]:
         if not sep or not project.strip():
             raise ValueError("HOME_JOB_MEMBERS requires person UUID=project")
         person = str(UUID(person.strip()))
-        if person == str(getattr(settings, "owner_person_id", "")) or project.strip() == "home":
+        if person == str(getattr(settings, "owner_person_id", "")) or project.strip() in ("home", HOME_LOCAL, "hands-local"):
             raise ValueError("HOME_JOB_MEMBERS must use a separate member and project")
         members[person] = project.strip()
     return members

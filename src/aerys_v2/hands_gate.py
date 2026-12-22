@@ -47,6 +47,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from aerys_v2.approvals import DEFAULT_FOR, DETAIL_CHARS, approvals_for, person_id_for
+from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 
 log = logging.getLogger(__name__)
@@ -439,12 +440,14 @@ class HandsGate:
             recipients = []  # outside text always needs the owner, never a member tap
         if recipients:
             candidates = {}
+            # His tap starts what was asked for: a job for the local model stays on it (#335), never moved to his plan.
+            own = HOME_LOCAL if args.get("subagent_type") == HOME_LOCAL else "home"
             for recipient in recipients:
                 address = self.discord_id(recipient)
                 if address is None or str(address) in candidates:
                     return Verdict(False, "Not done: approval recipients are unavailable or ambiguous.")
                 candidates[str(address)] = {"person": recipient,
-                    "project": self.members.get(recipient, "home")}
+                    "project": self.members.get(recipient, own)}
             approvers = list(candidates)
             if name == START:
                 args["_start_candidates"] = candidates
