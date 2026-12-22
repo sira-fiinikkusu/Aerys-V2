@@ -282,14 +282,14 @@ class MorningBrief:
     def _taken_back(self, key: str, now: datetime, start: datetime) -> bool:
         """12/21 (her own note): written at 09:00, held through his meetings, said at 11:10 as written: "the huddle is
         at ten". One still waiting for its moment is taken back, and she writes it again when it can be said: after
-        ten minutes when a meeting or a nap holds it, an hour when the room is busy. One the speaker can't deliver is
+        ten minutes when a meeting, a nap or his leaving the room holds it, an hour when the room is busy. One the speaker can't deliver is
         left alone (writing it again wouldn't help). The desk's own take-over does it, so a brief being said, or said
         and not yet recorded, is never pulled, and what the night held is free for whoever greets him next."""
         rows = self.desk.store.rows_for(key)
         if rows and rows[-1].status == "dropped" and rows[-1].reason == REWRITTEN:
             return True                                # taken back already, and the answer to that was lost
         waiting = [r for r in rows if r.status == "queued" and r.created_at and not r.attempts
-                   and now - r.created_at >= (REWRITE_AFTER if (r.reason or "").startswith(("meeting:", "nap:", "asleep:"))
+                   and now - r.created_at >= (REWRITE_AFTER if (r.reason or "").startswith(("meeting:", "nap:", "asleep:", "waits for him"))
                                               else REWRITE_BUSY_AFTER)]
         if not waiting or self.desk.take_over_brief(key, now, start, reason=REWRITTEN) != "taken":
             return False

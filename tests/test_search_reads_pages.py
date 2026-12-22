@@ -90,7 +90,45 @@ def test_a_long_page_brings_the_part_that_answers_with_its_heading_and_no_menus(
             + "\n\n".join("Another paragraph about nothing much at all. " * 6 for _ in range(40)))
     said = ws.best_parts(page, "What time is the boat parade?")
     assert "## Boat parade\n\nStarts at **6 pm** on Saturday at the marina." in said
-    assert len(said) <= ws.PAGE_PART_CHARS + 400 and "https://" not in said
+    assert len(said) <= ws.PAGE_PART_CHARS + 120 and "https://" not in said and "read_web_page opens the rest" in said
+
+
+@pytest.mark.parametrize("bad", ["[" * 200_000, "![" * 100_000, "[a](" * 50_000, "[a](b(" * 40_000, "x" * 1_500_000,
+                                 "|-" * 100_000, "\n \n" * 60_000, "[" + "a" * 290 + "](" + "b" * 90_000])
+def test_no_page_can_make_reading_it_slow(bad):
+    started = time.monotonic()
+    ws.best_parts(bad, "boat parade time")
+    assert time.monotonic() - started < 1.0
+
+
+def test_a_row_near_the_end_of_a_table_comes_with_its_heading():
+    rows = "\n".join(f"| Nov {i % 30 + 1} | Yoga class {i} | {i % 12 + 1}:00 PM |" for i in range(200))
+    page = "# Events\n\n| Date | What | When |\n| --- | --- | --- |\n" + rows + "\n| Dec 24 | Boat Parade | 6:15 PM |\n" + rows
+    said = ws.best_parts(page, "when is the boat parade")
+    assert "| Dec 24 | Boat Parade | 6:15 PM |" in said and "| Date | What | When |\n| --- | --- | --- |" in said
+    assert len(said) <= ws.PAGE_PART_CHARS + 120
+
+
+def test_a_line_near_the_end_of_a_long_list_or_paragraph_is_found():
+    shops = "\n".join(f"- Shop number {i}: opens 9:00 am, closes at 5:00 pm every day" for i in range(90)) + "\n- Bait Barn: opens 5:30 am"
+    assert "- Bait Barn: opens 5:30 am" in ws.best_parts(shops, "what time does bait barn open")
+    prose = "Nothing to see in this sentence. " * 300 + "The ferry leaves at 7:45 on Sundays. " + "Nor in this one either. " * 300
+    assert "The ferry leaves at 7:45 on Sundays." in ws.best_parts(prose, "ferry sunday departure")
+
+
+def test_her_nightly_note_can_see_what_the_pages_said():
+    from langchain_core.messages import ToolMessage
+    from aerys_v2 import turns
+    import inspect
+    web = Web({A: "The parade starts at 6:15 PM."}, order=[A, *[f"https://x{i}.example.com/{'long' * 30}" for i in range(6)]])
+    for r_ in web.results[1:]:
+        web.pages[r_["url"]] = 500
+    out = web.tool().invoke({"query": "parade"}, config=TYPED)
+    seen = next(f for n, f in inspect.getmembers(turns, inspect.isfunction) if "SEEN_PAGES_MAX" in inspect.getsource(f))
+    kept = seen([ToolMessage(content=out, name="search_web", tool_call_id="1")], [])
+    assert "6:15 PM" in kept["tools"][0]["said"] and kept["tools"][0]["outside"] is True
+    from aerys_v2.sleep import _tool_said
+    assert "6:15 PM" in _tool_said(kept["tools"][0])
 
 
 def test_the_live_factory_hands_it_the_reading_key(monkeypatch):

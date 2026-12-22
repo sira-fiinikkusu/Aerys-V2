@@ -755,7 +755,10 @@ def _tool_said(x: dict) -> str:
     name = str(x.get("name") or "?")
     if x.get("memory"):
         return f"{name}: {MEMORY_TOOL_SAID}"
-    said = " ".join(str(x.get("said") or "").split())[:TOOL_SAID_MAX]
+    from aerys_v2.turns import SEEN_PAGES_MAX
+
+    room = TOOL_SAID_MAX * 2 + SEEN_PAGES_MAX if name == "search_web" else TOOL_SAID_MAX     # what the pages said too (#347)
+    said = " ".join(str(x.get("said") or "").split())[:room]
     if x.get("outside") or name in _outside_readers():
         return f"{name}:" + _fence(said, "      ")
     return f"{name}: {said}"

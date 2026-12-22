@@ -451,6 +451,8 @@ def _clip_room(room: str | None) -> str | None:
 #: #291 (owner 12/08 13:15, "this is okay"): what she saw on a turn, kept 14 days for her nightly reflection, then
 #: cleared (sleep.forget_seen): each tool's answer, trimmed, and the ids of the memories she was shown.
 SEEN_RESULT_MAX = 600
+#: What a search's opened pages said (#347), kept beside its results: without it she would call those details unbacked.
+SEEN_PAGES_MAX = 2400
 SEEN_KEEP_DAYS = 14
 #: Tools whose answers hold stored memories (Codex #291 r1 #1): their words are never kept, so a memory forgotten later
 #: stays forgotten. search_memory's rows join the recalled ids instead (re-read by id at night); the others keep their
@@ -499,6 +501,13 @@ def seen_record(messages: list, recalled: list | None) -> dict | None:
             continue
         said = " ".join(content.split())
         kept = {"name": name, "said": said[:SEEN_RESULT_MAX] + ("…" if len(said) > SEEN_RESULT_MAX else "")}
+        if name == "search_web":
+            from aerys_v2.tools.web_search import PAGES_SAY
+
+            head, mark, pages = said.partition(PAGES_SAY)
+            if mark:
+                kept["said"] = (head.strip()[:SEEN_RESULT_MAX] + " … " + mark + " " + pages.strip()[:SEEN_PAGES_MAX]
+                                + ("…" if len(pages.strip()) > SEEN_PAGES_MAX else ""))
         if name in _outside_readers():
             kept["outside"] = True       # labeled as outside text when her reflection reads it (side note 12/08 16:14)
         tools.append(kept)

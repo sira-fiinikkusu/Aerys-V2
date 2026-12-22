@@ -243,7 +243,8 @@ def test_a_table_she_cant_read_costs_only_its_lines():
                                       ("Jul 4", date(2027, 7, 4)), ("Aug 15", date(2027, 8, 15)),
                                       ("from Dec 21 until Jan 5", date(2027, 1, 5)), ("Dec 20 to Dec 27", date(2026, 12, 27)),
                                       ("Dec 30 - Jan 2", date(2027, 1, 2)), ("week of Dec 21", date(2026, 12, 27)),
-                                      ("12/30/2026", date(2026, 12, 30)), ("2026-12-24T10:00", date(2026, 12, 24)),
+                                      ("12/30/2026", date(2026, 12, 30)), ("Dec 10 - Dec 26", date(2026, 12, 26)),
+                                      ("Jan 4 (booked Dec 1)", date(2027, 1, 4)), ("2026-12-24T10:00", date(2026, 12, 24)),
                                       ("Dec 12, 2026", None), ("Dec 12", None),        # before she said it: no due day
                                       ("Feb 30", None), ("null", None), ("", None), (None, None), ("soon", None)])
 def test_the_day_a_promise_is_for(text, day):

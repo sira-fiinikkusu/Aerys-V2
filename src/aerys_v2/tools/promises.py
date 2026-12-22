@@ -114,7 +114,7 @@ def due_day(text: str | None, said_at: datetime | None) -> date | None:
     def day(year, month, d, *, own_year: bool) -> None:
         try:
             got = date(year, month, d)
-            if not own_year and said and got < said - timedelta(days=2):
+            if not own_year and said and got < said - timedelta(days=60):      # "Dec 18 - Dec 26" said on the 22nd is now
                 got = date(year + 1, month, d)
             found.append(got)
         except ValueError:

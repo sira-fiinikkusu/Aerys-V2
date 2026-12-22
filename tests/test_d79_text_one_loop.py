@@ -1179,7 +1179,7 @@ def test_nothing_done_is_said_plainly():
     ("home_control", {"operation": "get_state", "entity_id": "light.lamp"}, "light.lamp: off",
      [("read the state of light.lamp", "completed")]),
     ("search_web", {"query": "new email"}, "web search failed: the search service is unreachable right now (x).",
-     [("searched the public web for 'new email'", "failed")]),
+     [("searched the public web for 'new email' (a search opens and reads the top pages too)", "failed")]),
     ("write_file", {"file_path": "/notes/howto.md", "content": "x"}, "Updated file /notes/howto.md",
      [("wrote the file /notes/howto.md on her home machine", "completed")]),
     ("send_file_to_chris", {"path": "notes/howto.md"}, "SENT: howto.md (812 bytes) is in your Discord DM.",

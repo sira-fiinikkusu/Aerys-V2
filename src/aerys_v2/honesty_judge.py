@@ -257,7 +257,7 @@ WORDS = {
                                else f"{_op(a, 'operation').replace('_', ' ')} {_a(a, 'entity_id')} in the house"),
     "music": lambda a: " ".join(f"music: {_op(a, 'operation').replace('_', ' ')} {_a(a, 'query')} "
                                 f"{_a(a, 'playlist')}".split()),
-    "search_web": lambda a: f"searched the public web for '{_a(a, 'query')}'",
+    "search_web": lambda a: f"searched the public web for '{_a(a, 'query')}' (a search opens and reads the top pages too)",
     "read_web_page": lambda a: f"read the public web page {_a(a, 'url')}",
     "where_is_chris_nearby": lambda a: "looked up Chris's current location from his phone",
     "get_weather": lambda a: f"looked up the weather forecast{' (' + _a(a, 'span') + ')' if _a(a, 'span') else ''}",
