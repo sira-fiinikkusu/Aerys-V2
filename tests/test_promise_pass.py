@@ -58,7 +58,8 @@ class Model:
         return SimpleNamespace(content=self.answer)
 
 
-WAKE = [(SAID, "check for storms every 30 minutes", "ended", 61, SAID + timedelta(days=1), SAID + timedelta(days=1))]
+WAKE = [(SAID, "check for storms every 30 minutes", "ended", 61, SAID + timedelta(days=1),
+         {"outcome": "quiet", "summary": "No warnings for the county tonight."})]
 
 
 def agrees(promise, words, line):
@@ -72,11 +73,11 @@ def look(answer, conn=None, store=None, day=DAY, told=TOLD, done=agrees):
 
 
 def test_one_the_record_shows_done_is_kept_and_one_she_cant_tell_stays_open_and_is_said():
-    note, conn, model = look('[aaaaaaaa] KEPT | watch for storms | "finished, ran 61 times"\n[bbbbbbbb] OPEN | remind you before the banding | no sign of a reminder')
+    note, conn, model = look('[aaaaaaaa] KEPT | watch for storms | "over; ran 61 times"\n[bbbbbbbb] OPEN | remind you before the banding | no sign of a reminder')
     assert conn.closed == [(STORM, "promise:kept")]
     assert note == ("My promises:\n- Kept: watch for storms.\n"
                     "- Still open: remind you before the banding (no sign of a reminder).")
-    assert "check for storms every 30 minutes -> finished, ran 61 times" in model.calls[0][1].content
+    assert "check for storms every 30 minutes -> over; ran 61 times" in model.calls[0][1].content
 
 
 def test_one_for_a_day_that_hasnt_come_isnt_even_looked_at():
@@ -117,7 +118,7 @@ def test_the_second_reader_is_wired_and_a_low_answer_is_no():
 
 
 def test_she_may_point_to_two_places_or_copy_one_bare():
-    for said in ('"check for storms every 30 minutes" -> finished, ran 61 times', '"not in it at all" ... "finished, ran 61 times"'):
+    for said in ('"check for storms every 30 minutes" -> over; ran 61 times', '"not in it at all" ... "over; ran 61 times"'):
         note, conn, _ = look(f"[aaaaaaaa] KEPT | {said}")
         assert conn.closed == [(STORM, "promise:kept")] and "- Kept: check for storms through Dec 15." in note
 
@@ -130,9 +131,62 @@ def test_one_still_open_comes_up_for_two_nights_after_its_day_then_on_sundays():
 
 
 def test_an_unreadable_answer_or_two_answers_closes_nothing():
-    for answer in ("All good tonight!", '[aaaaaaaa] KEPT | "finished, ran 61 times"\n[aaaaaaaa] OPEN | not sure'):
+    for answer in ("All good tonight!", '[aaaaaaaa] KEPT | "over; ran 61 times"\n[aaaaaaaa] OPEN | not sure'):
         note, conn, _ = look(answer)
         assert conn.closed == [] and note.count("Still open") == 2
+
+
+def test_a_wake_up_that_never_ran_or_failed_is_never_said_to_be_done():
+    at = SAID
+    lines = pp.records(Db(wakeups=[(at, "remind him", "ended", 0, None, None), (at, "check", "ended", 2, at, {"outcome": "failed (timeout)"}),
+                                   (at, "look", "ended", 1, at, {"outcome": "told", "summary": "Time to go."})]), at)
+    never, failed, told = (line.rpartition(pp.BECAME)[2] for line in lines)
+    assert never == "called off or out of time: it never ran" and "finished" not in "".join(lines)
+    assert failed.endswith("that last run failed") and told.endswith("what you wrote that time: Time to go.")
+
+
+def test_words_from_a_web_page_or_a_mail_are_never_the_proof():
+    from aerys_v2.sleep import _fence
+    page = "You told him: time to leave for the banding appointment"
+    told = "The day:\n  What the tools answered (trimmed):\n    read_web_page:" + _fence(page, "      ") + "\n15:13 He said: heading out now"
+    note, conn, model = look(f'[bbbbbbbb] KEPT | remind you | "{page}"', told=told)
+    assert page in model.calls[0][1].content and conn.closed == [] and "couldn't point to where" in note
+    assert "15:13 He said: heading out now" in pp._said_here(told) and not any("outside" in x for x in pp._said_here(told)[2:])
+
+
+def test_lapsed_is_owned_up_to_only_once_its_day_is_past():
+    note, conn, _ = look("[aaaaaaaa] LAPSED | watch for storms | I never set it\n[bbbbbbbb] LAPSED | remind you | you left on your own")
+    assert conn.closed == [(STORM, "promise:lapsed"), (BAND, "promise:lapsed")]        # 12/15 and 12/16, on the 16th's note
+    assert "- Lapsed, I didn't get to it: remind you (you left on your own)." in note
+    undated = [(BAND, "aerys.promised.x: Aerys promised to look into it", "Dec 13, 2026", SAID)]   # only the day it was said
+    note, conn, _ = look("[bbbbbbbb] LAPSED | look into it | no", conn=Db(open_rows=undated), day=date(2026, 12, 14))
+    assert conn.closed == [] and "Still open" in note
+
+
+def test_one_that_cant_be_closed_or_asked_never_costs_the_others_their_lines():
+    class Broken(Db):
+        def execute(self, sql, params=None):
+            if sql == pm.CLOSE_SQL and params["id"] == STORM:
+                raise RuntimeError("gone")
+            return super().execute(sql, params)
+
+    class NoStore(fu.MemoryFollowupStore):
+        def add(self, *a, **k):
+            raise RuntimeError("gone")
+    note, conn, _ = look('[aaaaaaaa] KEPT | storms | "over; ran 61 times"\n[bbbbbbbb] ASK | remind you | still want it',
+                         conn=Broken(wakeups=WAKE), store=NoStore())
+    assert "Still open: storms (it's done, but I couldn't mark it tonight)" in note and "one to ask him: remind you" in note
+
+
+def test_the_nights_questions_are_one_check_in_and_his_answer_is_looked_for():
+    store = fu.MemoryFollowupStore()
+    note, _, _ = look("[aaaaaaaa] ASK | watch for storms | if that was enough\n[bbbbbbbb] ASK | remind you | if you still want it", store=store)
+    (row,) = store.rows.values()
+    assert STORM in row.source_key and BAND in row.source_key and row.about.count("only he can say") == 2
+    assert note.count("I will ask him about") == 2
+    row.status, row.updated_at = "raised", datetime(2026, 12, 21, 17, 31, tzinfo=timezone.utc)         # Monday 12:31
+    monday, tuesday, wednesday = (look("", store=store, day=date(2026, 12, d))[2].calls for d in (21, 22, 23))
+    assert "(you asked him about it Dec 21 12:31)" in monday[0][1].content and tuesday and "[bbbbbbbb]" not in str(wednesday)
 
 
 def test_what_only_he_can_say_goes_to_him_once_as_one_of_her_check_ins():
@@ -140,7 +194,7 @@ def test_what_only_he_can_say_goes_to_him_once_as_one_of_her_check_ins():
     answer = "[bbbbbbbb] ASK | remind you before the banding | whether he still wants reminders for these"
     note, conn, _ = look(answer, store=store)
     (row,) = store.rows.values()
-    assert "I'll ask him about: remind you before the banding" in note and conn.closed == []
+    assert "I will ask him about: remind you before the banding" in note and conn.closed == []
     assert row.kind == "plan" and fu.her_promise(row) and "still wants reminders" in row.about
     assert row.due_at.astimezone(pp.EASTERN).strftime("%Y-%m-%d %H:%M") == "2026-12-17 12:30"
     row.status = "raised"
@@ -158,27 +212,32 @@ def test_nothing_up_for_a_look_costs_no_model_call():
 
 def test_the_record_says_what_became_of_each_thing_in_plain_words():
     at = SAID
-    conn = Db(checkins=[(at, "plan", "the tattoo", "raised", "desk: sent", "How's the tattoo?", at),
-                        (at, "asked", "the vet", "waiting", "", "", at),
-                        (at, "plan", "the lawn", "skipped", "muted", "Did you mow?", at)],
-              wakeups=[(at, "watch the radar", "active", 3, at, at)],
+    conn = Db(checkins=[(at, "the tattoo", "sent", "desk: sent", "How's the tattoo?", at),
+                        (at, "the banding", "raised", "asked in the welcome-home hello", "", at),
+                        (at, "the vet", "waiting", "", "", at),
+                        (at, "the lawn", "dropped", "muted", "Did you mow?", at)],
+              wakeups=[(at, "watch the radar", "active", 3, at, None)],
               tickets=[(at, 36, "spoken alerts", "submitted", None, None, None)])
-    tattoo, vet, lawn, radar, ticket = (line.rpartition(pp.BECAME)[2] for line in pp.records(conn, at))
+    tattoo, banding, vet, lawn, radar, ticket = (line.rpartition(pp.BECAME)[2] for line in pp.records(conn, at))
     assert tattoo.startswith("sent to him (") and tattoo.endswith("; you wrote: How's the tattoo?")
-    assert vet.startswith("still to come, not sent yet") and "muted" in lawn and "you wrote" not in lawn
-    assert radar.startswith("still going, not finished, ran 3 times") and ticket == "no answer yet"
+    assert banding.startswith("said to him inside another message") and banding.endswith("asked in the welcome-home hello")
+    assert vet.startswith("still to come, not sent yet") and lawn.startswith("never went to him") and "you wrote" not in lawn
+    assert radar.startswith("still going, not finished; ran 3 times") and ticket == "no answer yet"
 
 
 def test_a_table_she_cant_read_costs_only_its_lines():
-    note, conn, _ = look('[aaaaaaaa] KEPT | "finished, ran 61 times"', conn=Db(wakeups=WAKE, broken=(pp.TICKETS_SQL,)))
+    note, conn, _ = look('[aaaaaaaa] KEPT | "over; ran 61 times"', conn=Db(wakeups=WAKE, broken=(pp.TICKETS_SQL,)))
     assert conn.closed == [(STORM, "promise:kept")]
 
 
 @pytest.mark.parametrize("text,day", [("Dec 23, 2026", date(2026, 12, 23)), ("Dec 16", date(2026, 12, 16)),
                                       ("2026-12-20", date(2026, 12, 20)), ("Jan 4", date(2027, 1, 4)),
-                                      ("null", None), ("", None), (None, None), ("soon", None)])
+                                      ("Thu, Dec 24th", date(2026, 12, 24)), ("Dec 16-18, 2026", date(2026, 12, 18)),
+                                      ("Dec 23, 2026 at 10 AM", date(2026, 12, 23)), ("Sept 5, 2027", date(2027, 9, 5)),
+                                      ("Dec 13, 2026", None),          # the day it was said: no day was given
+                                      ("Feb 30", None), ("null", None), ("", None), (None, None), ("soon", None)])
 def test_the_day_a_promise_is_for(text, day):
-    assert pp.due_day(text, SAID) == day
+    assert pm.due_day(text, SAID) == day
 
 
 # ---- in her nightly note ---------------------------------------------------------------------------
@@ -247,8 +306,17 @@ def test_a_standing_one_is_never_kept_and_his_own_words_end_it():
     conn = ToolConn()
     assert "standing" in tool(conn)(action="kept", which="dddddddd") and conn.closed == []
     assert tool(conn)(action="dropped", which="dddddddd", their_words="stop being so plain").startswith("Not dropped")
+    assert tool(conn)(action="lapsed", which="dddddddd").startswith("Not lapsed") and conn.closed == []
     tool(conn, "honestly stop being so plain with me")(action="dropped", which="dddddddd", their_words="stop being so plain")
     assert conn.closed == [(PLAIN, "promise:dropped")]
+
+
+def test_she_can_say_one_lapsed_herself_once_its_day_is_past():
+    past = [(BAND, "aerys.promised.b: Aerys said she'll remind him", "Dec 16, 2020", datetime(2020, 12, 14, tzinfo=timezone.utc)),
+            (TATTOO, "aerys.promised.t: Aerys promised to check in", "Dec 16, 2099", SAID)]
+    conn = ToolConn(open_rows=past)
+    assert tool(conn)(action="lapsed", which="cccccccc").startswith("Not lapsed")
+    assert tool(conn)(action="lapsed", which="bbbbbbbb").startswith("Marked lapsed") and conn.closed == [(BAND, "promise:lapsed")]
 
 
 def test_every_place_that_closes_or_reports_reads_both_kinds_and_the_brief_only_the_dated():

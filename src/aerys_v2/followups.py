@@ -142,10 +142,13 @@ class MemoryFollowupStore:
     def has(self, source_key):
         return any(r.source_key == source_key for r in self.rows.values())
 
-    def reached(self, prefix):
-        """Did a check-in whose key starts so go to him, or is one on its way? (her question about a promise)"""
-        return any((r.source_key or "").startswith(prefix) and r.status in ("waiting", "handing", "raised")
-                   for r in self.rows.values())
+    def question_about(self, promise_id):
+        """(when, "sent" | "on its way") of her latest question about this promise, or None: never asked, or it never
+        reached him, so she may ask again."""
+        rows = [r for r in self.rows.values() if (r.source_key or "").startswith(PROMISE_KEY)
+                and promise_id in r.source_key and r.status in ("waiting", "handing", "raised")]
+        r = max(rows, key=lambda r: r.id, default=None)
+        return None if r is None else (r.updated_at, "sent" if r.status == "raised" else "on its way")
 
     def by_key(self, source_key):
         return next((r for r in self.rows.values() if r.source_key == source_key), None)
@@ -222,10 +225,20 @@ class PostgresFollowupStore:
         with self._connect() as conn:
             return conn.execute("SELECT 1 FROM v2_followups WHERE source_key = %s", (source_key,)).fetchone() is not None
 
-    def reached(self, prefix):
+    def question_about(self, promise_id):
+        # 'raised' only says the desk took it; the desk may have dropped it later (a nap past its time). Its own
+        # record under followup:<id> says whether he got it.
         with self._connect() as conn:
-            return conn.execute("SELECT 1 FROM v2_followups WHERE starts_with(source_key, %s) "
-                                "AND status IN ('waiting', 'handing', 'raised') LIMIT 1", (prefix,)).fetchone() is not None
+            row = conn.execute(
+                "SELECT COALESCE(d.at, f.updated_at), CASE WHEN f.status = 'raised' AND d.status = 'sent' "
+                "THEN 'sent' ELSE 'on its way' END FROM v2_followups f LEFT JOIN LATERAL ("
+                "SELECT r.status, COALESCE(r.spoken_at, r.dm_at, r.delivered_at, r.updated_at) AS at FROM v2_reachouts r "
+                "WHERE r.dedupe_key = 'followup:' || f.id ORDER BY r.id DESC LIMIT 1) d ON true "
+                "WHERE starts_with(f.source_key, %s) AND position(%s in f.source_key) > 0 "
+                "AND (f.status IN ('waiting', 'handing') OR (f.status = 'raised' AND "
+                "COALESCE(d.status, 'sent') IN ('sent', 'queued'))) ORDER BY f.id DESC LIMIT 1",
+                (PROMISE_KEY, promise_id)).fetchone()
+        return tuple(row) if row else None
 
     def by_key(self, source_key):
         with self._connect() as conn:
@@ -658,8 +671,8 @@ PLAN_PROMPT = (
 PROMISE_PROMPT = (
     "\n\n[A question about your own promise] You told Chris you'd do something, and going over it you couldn't tell "
     "whether it's settled, because that part is his. Ask him, lightly: one short sentence, warm, first person, your "
-    "own voice. Use only what's below, and never say it's done or that you did it. If it no longer makes sense to "
-    "ask, reply with exactly HOLD. Reply with ONLY the message, or HOLD."
+    "own voice. If it's more than one, ask about them together, each once. Use only what's below, and never say it's "
+    "done or that you did it. If it no longer makes sense to ask, reply with exactly HOLD. Reply with ONLY the message, or HOLD."
 )
 
 MINER_PROMPT = (

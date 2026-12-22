@@ -212,7 +212,7 @@ def test_the_judge_sees_their_words_on_a_drop():
 
 def test_the_closed_read_is_untold_tagged_rows_of_that_person():
     for clause in ("person_id = %(person_id)s::uuid", "key_label LIKE 'aerys.promised.%%'",
-                   "deleted_at IS NOT NULL", "ARRAY['promise:kept', 'promise:dropped']",
+                   "deleted_at IS NOT NULL", "ARRAY['promise:kept', 'promise:dropped', 'promise:lapsed']",
                    "NOT ('promise:told' = ANY("):
         assert clause in pm.CLOSED_SQL
     for clause in ("person_id = %(person_id)s::uuid", "deleted_at IS NOT NULL", "key_label LIKE 'aerys.promised.%%'",

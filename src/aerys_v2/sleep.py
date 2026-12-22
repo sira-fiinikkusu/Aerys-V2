@@ -155,7 +155,7 @@ QUESTIONS["promise_done"] = {
     "instructions": "Do `words`, read in `line`, show that what she promised in `promise` has already been done?",
     "criteria": {
         "true": "They report it as done or finished (\"completed; he answered on Sunday\" for passing on an answer; "
-                "\"ended, ran 40 times\" for a repeating check; \"You told him: time to leave for the dentist\" for a "
+                "\"finished, it ran 40 times\" for a repeating check; \"You told him: time to leave for the dentist\" for a "
                 "reminder before he leaves).",
         "false": "They only make the promise again, plan it, set it up, or are about something else (\"I'll remind you "
                  "at four\"; \"Wake-up set for Monday\"; \"How did the dentist go?\" for a reminder before it).",

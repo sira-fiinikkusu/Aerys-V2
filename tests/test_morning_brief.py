@@ -95,6 +95,38 @@ def test_once_a_day_even_across_a_restart():
     assert again.tick() == "done" and len(h.composed) == 1 and len(h.world.spoken) == 1
 
 
+def test_one_that_waited_through_his_meetings_is_written_again_when_it_can_be_said():
+    """12/21, from her own note: written at 09:00, said at 11:10 as written ("the huddle is at ten")."""
+    h = House()
+    held = h.desk.store.add(ReachEvent(source="mail", topic="mail", headline="A parcel is coming", dedupe_key="m1"),
+                            WOKE - timedelta(hours=3), status="queued", reason="night: waits for the morning", not_before=None)
+    h.brief.desk.voice_held = lambda now=None: None       # the meeting began while she was writing
+    h.meeting = IN_OFFICE + timedelta(hours=2)
+    assert h.brief.tick() == "queued" and h.world.spoken == []
+    del h.brief.desk.voice_held
+    assert h.at(IN_OFFICE + timedelta(minutes=5)).brief.tick() == "done"                  # still fresh
+    assert h.at(IN_OFFICE + timedelta(minutes=11)).brief.tick() == "held: meeting" and len(h.composed) == 1
+    h.desk.tick()
+    assert h.world.spoken == []                           # the old words are never said
+    h.meeting, h.words = None, "Morning! Your huddle's behind you, one meeting left."
+    assert h.at(IN_OFFICE + timedelta(hours=2)).brief.tick() == "sent"
+    assert h.world.spoken == [(h.words, "dev-office")] and [r.id for r in h.composed[1].held] == [held.id]
+    assert h.at(IN_OFFICE + timedelta(hours=2, minutes=20)).brief.tick() == "done" and len(h.composed) == 2
+
+
+def test_a_restart_while_one_waits_still_writes_it_again():
+    h = House()
+    h.brief.desk.voice_held = lambda now=None: None
+    h.meeting = IN_OFFICE + timedelta(hours=2)
+    h.brief.tick()
+    del h.brief.desk.voice_held
+    again = MorningBrief(h.desk, read=lambda: h.reading, gather=h.gather, compose=h.compose, clock=lambda: h.clock["now"])
+    h.at(IN_OFFICE + timedelta(minutes=20))
+    assert again.tick() == "done" and again.tick() == "held: meeting"
+    h.meeting = None
+    assert h.at(IN_OFFICE + timedelta(hours=2)) and again.tick() == "sent" and len(h.world.spoken) == 1
+
+
 def test_not_in_the_bedroom_and_not_on_his_phone_alone():
     h = House()
     h.reading = Reading(room="bedroom", confirmed=True, woke_at=h.reading.woke_at)

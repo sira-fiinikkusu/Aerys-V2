@@ -9,6 +9,9 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 
+[manifest]
+constraints = [{ name = "orjson", specifier = ">=3.11.5,<3.12" }]
+
 [[package]]
 name = "aerys-v2"
 version = "0.1.0"
