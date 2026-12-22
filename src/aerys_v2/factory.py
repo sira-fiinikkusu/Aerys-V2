@@ -3552,7 +3552,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         voice_room_fn=voice_room_fn_for(settings),
         portable_context_fn=portable_context_fn,
         home_progress_fn=_home_progress_fn_for(settings),     # #276 A
-        mood_fn=mood_fn_for(settings),                        # #302, his main graph only
+        mood_fn=mood_fn_for(settings),       # #302 (the return graph is built from this too; the gate refuses its turns)
         context_trailing=settings.prompt_context_trailing,
         **extra,
     )

@@ -79,6 +79,8 @@ def alone_with_owner(identity: dict | None, owner) -> bool:
         return False
     if ident.get("privacy_context") != "private" or ident.get("sealed_room"):
         return False
+    if ident.get("voice"):                 # said out loud, or shown as a caption on the office panel, lens or not
+        return False
     if ident.get("unattended") or ident.get("home_job_return") or str(ident.get("platform") or "").lower() == "wake":
         return False
     return surface_of(ident) in ALONE_SURFACES

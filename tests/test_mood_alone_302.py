@@ -1,6 +1,7 @@
 """#302 step 1: her latest mood paragraph rides her chats, ONLY when she is alone with the owner (12/21 19:25: "lets do
 A for now"). It is written with his calendar, whereabouts and notes in reach, so every test here is about who is there."""
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -18,7 +19,6 @@ ALONE = {
     "his Telegram DM": {**DM, "platform": "telegram"},
     "his desk window": DESK,
     "his lens": {"user_id": OWNER, "privacy_context": "private", "surface": "lens"},
-    "his lens, spoken into": {"user_id": OWNER, "privacy_context": "private", "surface": "lens", "voice": True},
 }
 NOT_ALONE = {
     "a guild channel": {**DM, "privacy_context": "public", "channel_kind": "guild"},
@@ -27,6 +27,8 @@ NOT_ALONE = {
     "a group chat": {**DM, "platform": "telegram", "channel_kind": "group"},
     "his voice in the house": {"user_id": OWNER, "privacy_context": "private", "voice": True, "device_id": "sat",
                                "speaker": {"id": "owner", "confidence": 0.9}},
+    "a lens turn marked as voice (its reply is captioned on the panel)":
+        {"user_id": OWNER, "privacy_context": "private", "surface": "lens", "voice": True},
     "a voice nobody placed": {"user_id": "voice-household", "privacy_context": "private", "voice": True},
     "a wall panel (shared surface)": {"user_id": OWNER, "privacy_context": "private", "surface": "panel"},
     "an /ask caller that says nothing about where it is": {"user_id": OWNER, "privacy_context": "private"},
@@ -151,5 +153,5 @@ def test_every_front_door_wires_it():
     src = Path(mood.__file__).parent
     cli = (src / "cli.py").read_text()
     assert cli.count("mood_fn=mood_fn_for(settings)") == cli.count("portable_context_fn=portable_context,\n") == 3
-    fac = (src / "factory.py").read_text()
-    assert fac.count("mood_fn=mood_fn_for(settings)") == 1, "his main tool graph, and no guest or wake graph"
+    calls = {p.name: len(re.findall(r"(?<!def )\bmood_fn_for\(", p.read_text())) for p in src.rglob("*.py")}
+    assert {k: v for k, v in calls.items() if v} == {"cli.py": 3, "factory.py": 1}, "no other graph reads a mood"
