@@ -1286,6 +1286,8 @@ def reach_desk_for(settings, graph, *, face_push=None):
     if watch is not None:
         log.info("reach desk: his mornings follow his phone (quiet ends when he's up; %02d:00 fallback)", end_h)
 
+    from aerys_v2.already_told import already_told_for
+
     deliverer = Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
                           notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None)
     if bool(getattr(settings, "reach_safety_house_wide", True)):
@@ -1304,6 +1306,7 @@ def reach_desk_for(settings, graph, *, face_push=None):
         meeting_hold=meeting_hold_fn_for(settings),
         replied_since=replied_since,
         seen_otherwise=lambda row: owner_saw_otherwise(settings, row),
+        already_told=already_told_for(settings),       # #341
         said=lambda row, body: _said_to_owner(graph, settings, body, row),
         follow_through_after=timedelta(minutes=int(getattr(settings, "reach_follow_through_min", 5))),
         safety_voice_at_night=bool(getattr(settings, "reach_safety_voice_at_night", False)),

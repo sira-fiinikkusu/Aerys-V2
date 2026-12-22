@@ -973,6 +973,10 @@ class Deliverer:
 # --- the desk ----------------------------------------------------------------------------
 
 
+#: Why a held item wasn't sent: she had told him herself by the time it was due (#341).
+TOLD_MEANWHILE = "she told him herself while it waited"
+
+
 class ReachDesk:
     """reach_out(event) -> 'sent' | 'queued' | 'dropped' | 'duplicate'. 'queued' is a promise: the watcher
     delivers it when its window opens (or retries a failure), and an answer he asked for is
@@ -989,8 +993,11 @@ class ReachDesk:
                  clock: Callable[[], datetime] | None = None,
                  awake: Callable[[datetime], bool] | None = None,
                  asleep: Callable[[datetime], bool] | None = None,
-                 fixed_morning_hour: int | None = None):
+                 fixed_morning_hour: int | None = None,
+                 already_told: Callable[[Reach], bool] | None = None):
         self.store, self.deliverer = store, deliverer
+        #: #341: she told him a held item's news herself while it waited (already_told.py): it isn't sent again.
+        self.already_told = already_told
         # The fixed end of quiet hours (09:00): where the night's items go on their own when her
         # overnight note doesn't (morning_hour is the brief's cutoff when a brief is armed).
         self.fixed_morning_hour = morning_hour if fixed_morning_hour is None else fixed_morning_hour
@@ -1409,6 +1416,11 @@ class ReachDesk:
                 elif d.action == "queue":
                     self.store.mark(row.id, now, not_before=d.not_before, reason=d.reason)
                     out["queued"] += 1
+                elif self._told_meanwhile(row):
+                    self.store.mark(row.id, now, status="dropped", reason=TOLD_MEANWHILE)
+                    self._carrier_ended(row, now)
+                    log.info("reach %s (%s): %s", row.id, row.source, TOLD_MEANWHILE)
+                    out["dropped"] += 1
                 else:
                     out[self._attempt(row, d, now)] += 1
             if self.replied_since is not None:
@@ -1451,6 +1463,15 @@ class ReachDesk:
                     self._settle(row.id, now, {"dm_at": now, **({"acked_at": now} if heard else {})})
                     out["copied"] += 1
         return out
+
+    def _told_meanwhile(self, row: Reach) -> bool:
+        if self.already_told is None:
+            return False
+        try:
+            return bool(self.already_told(row))
+        except Exception:
+            log.warning("reach %s: couldn't check whether she already told him; it goes", row.id, exc_info=True)
+            return False
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("reach-out desk up | every %d s", TICK_S)
