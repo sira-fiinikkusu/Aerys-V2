@@ -102,7 +102,9 @@ HOME_LOCAL_DESCRIPTION = (
     "Your own home machine, the same as home (your folder, your tools, your rails), with this one job run on a local "
     "model on Chris's own hardware: free, private and in no hurry. Good for long, well-described work with a clear way to "
     "check it (code with tests, sorting files, a big mechanical change). It is slower and less sharp than home, so spell "
-    "the job out. If the local model isn't running, the job stops and says so; it never moves to your usual one by itself."
+    "the job out. The model runs only at night, while nobody is using that computer. A job given to it by day waits for "
+    "the night, and one that is interrupted goes on by itself once the computer is free: tell him that when you start "
+    "one. It never moves to your usual model by itself."
 )
 #: A household member's own project (D19 slice 4): the same home machine, her own folder there.
 MEMBER_DESCRIPTION = (

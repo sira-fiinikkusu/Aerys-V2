@@ -159,26 +159,77 @@ def test_an_answer_after_a_tag_alone_on_its_line_is_still_said_whole(monkeypatch
     assert "Twelve sounds right." in out and "".join(said).strip() == out.strip()
 
 
-def test_an_action_pass_never_gets_the_quiet_instruction_even_with_no_ack():
+def action_pass_system(ack, **identity):
     from langchain_core.messages import AIMessage, HumanMessage
     from aerys_v2.factory import build_action_graph
 
     class Model:
-        def __init__(self):
-            self.systems = []
+        systems = []
 
         def invoke(self, messages, **kw):
             self.systems.append(str(messages[0].content))
             return AIMessage(content="done")
 
+    model = Model()
+    model.systems = []
+    build_action_graph(model, "SOUL", tools=[]).invoke(
+        {"messages": [HumanMessage(content="lamp off")]},
+        {"configurable": {"thread_id": "t", "spoken_ack": ack, "specialist": True,
+                          "identity": {"user_id": "owner-1", "display_name": "Chris", "voice": True, **identity}}})
+    return model.systems[0]
+
+
+def test_an_action_pass_on_a_room_line_may_stay_quiet_in_its_own_words():
+    """12/22: three times in two days a room line was taken for a command, and her only way out was to ask about it."""
     for ack in ("", "On it."):
-        model = Model()
-        build_action_graph(model, "SOUL", tools=[]).invoke(
-            {"messages": [HumanMessage(content="lamp off")]},
-            {"configurable": {"thread_id": "t", "spoken_ack": ack, "specialist": True,
-                              "identity": {"user_id": "owner-1", "display_name": "Chris", "voice": True,
-                                           "ambient": True}}})
-        assert QUIET_HEAD not in model.systems[0]
+        system = action_pass_system(ack, ambient=True)
+        assert factory.AMBIENT_QUIET_ACTION_OVERLAY in system and AMBIENT_QUIET_OVERLAY not in system
+        assert "<<QUIET>>" not in action_pass_system(ack), "a wake-word command has no such choice"
+        assert "<<QUIET>>" not in action_pass_system(ack, ambient=True, surface="lens")
+
+
+def test_the_do_nothing_tool_passes_her_choice_on():
+    from aerys_v2.tools.no_action import build_no_action_tool
+    tool = build_no_action_tool()
+    assert QUIET_MARKER in tool.invoke({"reason": "<<QUIET>>"}) and "Tell the user" not in tool.invoke({"reason": "<<quiet>>"})
+    assert "Which lamp?" in tool.invoke({"reason": "Which lamp?"})
+
+
+def action_turn(monkeypatch, *replies, ambient=True, tool="no_action", thread="voice:quiet-act"):
+    from langchain_core.messages import AIMessage, ToolMessage
+    from test_action_orchestration import action_router
+
+    class Loop:
+        def invoke(self, state, config=None, **kw):
+            return {"messages": [*state["messages"],
+                                 AIMessage(content="", tool_calls=[{"name": tool, "args": {}, "id": "t1"}]),
+                                 ToolMessage(content="ok", name=tool, tool_call_id="t1"), AIMessage(content=replies[0])]}
+
+    graph = build_graph(fake_model("never spoken"), soul="s")
+    followups, turns = [], []
+    identity = {**CHRIS, "device_id": "dev-office", "voice": True, **({"ambient": True} if ambient else {})}
+    out = ask(graph, HEARD, identity=identity, thread_id=thread, router=action_router, action_graph=Loop(),
+              followup_router=lambda text, device: followups.append((text, device)), record_turn=turns.append)
+    wait_until(lambda: turns)
+    return out, followups, turns, graph.get_state({"configurable": {"thread_id": thread}}).values.get("messages", [])
+
+
+def test_quiet_on_an_action_turn_says_nothing_more_and_keeps_no_words(monkeypatch):
+    out, followups, turns, msgs = action_turn(monkeypatch, "[softly] <<QUIET>>")
+    assert out and followups == [], "the short line had already gone out; nothing follows it"
+    assert msgs == [] and HEARD not in json.dumps(turns[-1], default=str)
+    assert AMBIENT_QUIET_MARKER in turns[-1]["degraded"] and turns[-1]["emitted_reply"] == out
+
+
+def test_quiet_after_she_did_something_keeps_the_record_and_says_nothing(monkeypatch):
+    _, followups, turns, msgs = action_turn(monkeypatch, "<<QUIET>>", tool="home_control")
+    assert followups == [] and msgs[-1].content == QUIET_ACTED_REPLY and len(msgs) == 2
+    assert turns[-1]["raw_reply"] == QUIET_ACTED_REPLY and AMBIENT_QUIET_MARKER not in (turns[-1].get("degraded") or [])
+
+
+def test_a_question_she_really_has_is_still_asked(monkeypatch):
+    _, followups, turns, msgs = action_turn(monkeypatch, "Which lamp do you mean?")
+    assert [f[0] for f in followups] == ["Which lamp do you mean?"] and len(msgs) == 2
 
 
 # ---- the door -------------------------------------------------------------------------------------------------------

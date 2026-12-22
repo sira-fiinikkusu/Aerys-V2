@@ -2039,6 +2039,18 @@ AMBIENT_QUIET_OVERLAY = (
 )
 
 
+# #330 (12/22): the same choice on the action pass. A room line the router took for a command used to leave her one way
+# out, a question asked aloud some 20 seconds later to people who were not talking to her (three times in two days).
+AMBIENT_QUIET_ACTION_OVERLAY = (
+    "This was heard in the room without a wake word: the microphone here listens all the time, and the checks "
+    "before you, which took it for a request to you, can be wrong. You are the last judge. If it plainly wasn't meant "
+    "for you (people talking to each other, someone on a call, a show playing, words for another assistant, or a "
+    "fragment that doesn't make sense as something asked of you), do nothing: call no_action with exactly <<QUIET>> "
+    "as the reason, then reply with exactly <<QUIET>> and nothing else. Nothing more is spoken and the moment passes. "
+    "Don't ask what they meant when it wasn't for you. If it was for you, do it as you normally would."
+)
+
+
 # Appended when identity.surface == 'lens' (state.is_lens_surface): the G2
 # glasses TEXT display. Rides ON TOP of the voice overlays — the words come in
 # spoken (STT), but the reply is READ on a ~350-char lens, and anything longer
@@ -2477,13 +2489,14 @@ def _action_prompt_builder(
         thread = ((config or {}).get("configurable") or {}).get("thread_id", "")
         if spoken_ack:
             ack_block = f"\n\n{VOICE_ACK_OVERLAY.format(ack=spoken_ack)}"
+            if identity.get("voice") and identity.get("ambient") is True and not is_lens_surface(identity):
+                ack_block += f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY}"
         elif identity.get("voice"):
             # Voice-always-action banter branch: no ack was spoken (synchronous
             # single-reply turn) — style the reply for voice instead.
             ack_block = f"\n\n{VOICE_BANTER_OVERLAY}"
-            # Banter only (review 12/20): an action pass (specialist, even with an empty ack) has no quiet path.
-            if identity.get("ambient") is True and not specialist and not is_lens_surface(identity):
-                ack_block += f"\n\n{AMBIENT_QUIET_OVERLAY}"
+            if identity.get("ambient") is True and not is_lens_surface(identity):
+                ack_block += f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY if specialist else AMBIENT_QUIET_OVERLAY}"
         elif not is_voice_turn(identity, thread) and not is_lens_surface(identity):
             # The typed counterpart, same reason as the chat node: this mind shares
             # the same person-keyed thread, so it inherits the same voice precedent.
