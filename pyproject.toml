@@ -45,9 +45,10 @@ dependencies = [
 aerys-v2 = "aerys_v2.cli:main"
 
 [tool.uv]
-# orjson comes in through langgraph-sdk, langsmith and discord.py. No release fixes the flaws published 12/2026
-# (CVE-2026-120506 and others), and 3.12 / 3.13 add two more: never drift past 3.11 until one does (board #346).
-constraint-dependencies = ["orjson>=3.11.5,<3.12"]
+# orjson has unpatched critical flaws and no fixed release (CVE-2026-120506 and four more, 12/2026; board #346). These
+# are the first releases of the three packages that brought it in which use meteorjson, Trail of Bits' patched fork
+# (kept until 2027-05-31), instead. orjson must stay out of the lock.
+constraint-dependencies = ["langsmith>=0.16.11", "langgraph-sdk>=0.4.16", "langgraph-checkpoint-postgres>=3.3.0"]
 
 [build-system]
 requires = ["uv_build>=0.11.23,<0.12.0"]

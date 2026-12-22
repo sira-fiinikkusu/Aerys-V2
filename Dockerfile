@@ -25,6 +25,7 @@ RUN uv sync --frozen --no-dev --no-editable
 FROM python:3.11-slim AS runtime
 
 ENV PYTHONUNBUFFERED=1 \
+    LANGSMITH_TRACING=false \
     PATH="/app/.venv/bin:$PATH"
 
 # non-root for least privilege
