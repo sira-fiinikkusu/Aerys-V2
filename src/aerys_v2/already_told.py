@@ -5,14 +5,17 @@ answer was in her thread, so two minutes later she told him in her own words; fo
 out as well. The desk asks here just before a HELD ticket answer goes: her replies to him since it was queued are read,
 and Jev judges each against the relay.
 
-The decision, in code:
-  one reply gave him the news, and the relay has no step for him, or that reply gave the step too  -> don't send it again
-  anything else: no replies, no judge, an error, an answer in between                              -> send it
-Hearing it twice is milder than never hearing it."""
+The decision, in code, from the reply that told him most:
+  ALL   it gave him the news, any step for him, and nothing else was reported   -> not sent again
+  PART  it gave him the news, but something is left over (a second matter, a step, a link, a long write-up, or the
+        judge can't tell)                                                       -> the whole answer, quietly in writing
+  ""    he hasn't had the news from her, no judge, or an error                  -> sent as always, aloud if he's near
+So nothing he's owed is lost, and nothing she already said is said to him a second time."""
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import Callable
 
 log = logging.getLogger(__name__)
@@ -24,19 +27,29 @@ YES, NO = 0.7, 0.3
 SOURCES = frozenset({"ticket"})
 #: Her latest replies to him that are read (one request).
 REPLIES_MAX = 8
-#: A longer answer always goes: her passing mention of it can't stand in for the full write-up.
+#: A longer answer is never ALL told: her passing mention of it can't stand in for the full write-up.
 MESSAGE_MAX = 600
+ALL, PART = "all", "part"
 
-#: What she said to HIM since `since`: his own turns only (never a voice that was his by default, a test body, or
-#: Kael's and the machines' channels), started after the relay was queued, with words that went out.
+#: What she said to HIM since `since`: his own turns on the surfaces where her reply reaches him at once (never a voice
+#: that was his by default, a test body, his stick, which syncs late, or the machines' channels), started after the
+#: relay was queued, whose words really went out (a turn that ran past its limit keeps its words but isn't sent: error).
 REPLIES_SQL = (
-    "SELECT input_text, emitted_reply FROM v2_turns WHERE person_id = %s::uuid "
-    "AND COALESCE(started_at, created_at - make_interval(secs => COALESCE(latency_ms, 0) / 1000.0)) > %s "
-    "AND channel NOT IN ('kael', 'sentinel', 'http') "
+    "SELECT input_text, emitted_reply, channel, channel_id, started_at FROM v2_turns WHERE person_id = %s::uuid "
+    "AND started_at > %s AND channel IN ('voice', 'discord_dm', 'telegram_dm', 'desk') AND error IS NULL "
     "AND NOT (COALESCE(channel_id::text, '') LIKE ANY(%s::text[])) "
     "AND NOT (COALESCE(degraded, '[]'::jsonb) ?| ARRAY['voice_owner_assumed', 'voice_unplaced']) "
     "AND COALESCE(emitted_reply, '') <> '' ORDER BY id DESC LIMIT %s"
 )
+#: What a passing mention can't carry: a link or a file path is his only if she sent it.
+_LINK_RE = re.compile(r"https?://\S+|(?<!\w)[~/][\w.-]+/[\w./-]+")
+
+
+def cut_off(channel, channel_id, started_at) -> bool:
+    """She was stopped on that speaker after this turn began (he talked over her, or hushed her): he may have missed it."""
+    from aerys_v2.speaker_redirect import hushed_at
+
+    return channel == "voice" and hushed_at(str(channel_id or "")) > started_at.timestamp()
 
 
 def questions(n: int) -> dict:
@@ -67,6 +80,14 @@ def questions(n: int) -> dict:
                 "false": "The reply gives the news but not the step, or it is about something else.",
             },
         }
+        out[f"more_{i}"] = {
+            "type": "noul",
+            "instructions": f"Does `message` also report on a second matter that {reply} never brings up?",
+            "criteria": {
+                "true": "There is another finding, problem or finished job in the message, and the reply is silent on it.",
+                "false": "The message is about one matter; what the reply leaves out is detail about that same matter.",
+            },
+        }
     return out
 
 
@@ -75,8 +96,9 @@ def state(message: str, replies: list[tuple[str, str]]) -> dict:
             "replies": {f"reply_{i}": {"he_said": said or "", "she_said": reply} for i, (said, reply) in enumerate(replies)}}
 
 
-def told(answers, n: int) -> bool:
-    """The rule above over Jev's answers. A score that is missing or not a probability never counts as a yes."""
+def told(answers, whole: list[bool]) -> str:
+    """The rule above over Jev's answers. whole[i]: reply i could carry all of it (no link missing, not a long write-up).
+    A score that is missing or not a probability never counts as a yes."""
     def score(key):
         try:
             v = answers[key].noul
@@ -84,18 +106,24 @@ def told(answers, n: int) -> bool:
             return None
         return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0 else None
 
-    needs_him = score("needs_him")
-    for i in range(n):
-        gave, step = score(f"told_{i}"), score(f"step_{i}")
-        if gave is None or gave < YES or needs_him is None:
+    def yes(v):
+        return v is not None and v >= YES
+
+    def no(v):
+        return v is not None and v <= NO
+
+    best = ""
+    for i, could in enumerate(whole):
+        if not yes(score(f"told_{i}")):
             continue
-        if needs_him <= NO or (step is not None and step >= YES):
-            return True
-    return False
+        if could and no(score(f"more_{i}")) and (no(score("needs_him")) or yes(score(f"step_{i}"))):
+            return ALL
+        best = PART
+    return best
 
 
-def already_told_for(settings, *, client=None, read=None) -> Callable[[object], bool] | None:
-    """fn(row) -> True only when a reply of hers since the row was queued already gave him its news. None = no judge."""
+def already_told_for(settings, *, client=None, read=None) -> Callable[[object], str] | None:
+    """fn(row) -> ALL, PART or "": how much of it her own replies since it was queued already gave him. None = no judge."""
     key = getattr(settings, "typesafe_api_key", None)
     if client is None:
         if not key or not getattr(settings, "database_url", None):
@@ -110,21 +138,22 @@ def already_told_for(settings, *, client=None, read=None) -> Callable[[object], 
 
             from aerys_v2.test_bodies import patterns_for
 
-            with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
+            with psycopg.connect(settings.database_url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
                 conn.read_only = True
                 return conn.execute(REPLIES_SQL, (settings.owner_person_id, since, patterns_for(settings),
                                                   REPLIES_MAX)).fetchall()
 
-    def already_told(row) -> bool:
+    def already_told(row) -> str:
         if row.source not in SOURCES or row.created_at is None:
-            return False
-        message = row.detail or row.headline      # with a detail, the headline is only its spoken pointer
-        if len(message) > MESSAGE_MAX:
-            return False
-        replies = [(said, reply) for said, reply in read(row.created_at)]
+            return ""
+        replies = [(said, reply) for said, reply, channel, channel_id, started in read(row.created_at)
+                   if not cut_off(channel, channel_id, started)]
         if not replies:
-            return False
+            return ""
+        message = row.detail or row.headline      # with a detail, the headline is only its spoken pointer
+        links = _LINK_RE.findall(message)
+        whole = [len(message) <= MESSAGE_MAX and all(link in reply for link in links) for _, reply in replies]
         answers = client.system_one(state=state(message, replies), questions=questions(len(replies)), model=MODEL).answers
-        return told(answers, len(replies))
+        return told(answers, whole)
 
     return already_told

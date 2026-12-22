@@ -27,7 +27,8 @@ within a few minutes gets a text copy. Never over a satellite that's mid-convers
 
 The record (v2_reachouts, migration 016) holds every decision with its reason, so "why
 did she go quiet?" has an answer. Everything she queues is delivered by the watcher when
-its window opens; an answer he asked for is never dropped, only delayed.
+its window opens; an answer he asked for is never dropped, only delayed (unless she told him it
+herself while it waited, #341).
 
 A brief (migration 018) is the one thing the desk treats differently: her morning brief
 (brief.py) only exists once he's up and in the room it's for, so the night doesn't hold it and
@@ -975,12 +976,15 @@ class Deliverer:
 
 #: Why a held item wasn't sent: she had told him herself by the time it was due (#341).
 TOLD_MEANWHILE = "she told him herself while it waited"
+#: She told him the news but not all of the answer: it goes in full as quiet text, never aloud again.
+TOLD_IN_PART = "she told him the gist while it waited: the rest as quiet text"
 
 
 class ReachDesk:
     """reach_out(event) -> 'sent' | 'queued' | 'dropped' | 'duplicate'. 'queued' is a promise: the watcher
     delivers it when its window opens (or retries a failure), and an answer he asked for is
-    never dropped. said(row, text) records in her thread what she actually said."""
+    never dropped (unless she told him herself meanwhile, #341). said(row, text) records in her
+    thread what she actually said."""
 
     def __init__(self, store: ReachStore, deliverer: Deliverer, *, budget_default: int = 5,
                  quiet: Callable[[datetime], bool] | None = None, morning_hour: int = 9,
@@ -994,9 +998,9 @@ class ReachDesk:
                  awake: Callable[[datetime], bool] | None = None,
                  asleep: Callable[[datetime], bool] | None = None,
                  fixed_morning_hour: int | None = None,
-                 already_told: Callable[[Reach], bool] | None = None):
+                 already_told: Callable[[Reach], str] | None = None):
         self.store, self.deliverer = store, deliverer
-        #: #341: she told him a held item's news herself while it waited (already_told.py): it isn't sent again.
+        #: #341: how much of a held item she told him herself while it waited (already_told.py).
         self.already_told = already_told
         # The fixed end of quiet hours (09:00): where the night's items go on their own when her
         # overnight note doesn't (morning_hour is the brief's cutoff when a brief is armed).
@@ -1416,12 +1420,17 @@ class ReachDesk:
                 elif d.action == "queue":
                     self.store.mark(row.id, now, not_before=d.not_before, reason=d.reason)
                     out["queued"] += 1
-                elif self._told_meanwhile(row):
-                    self.store.mark(row.id, now, status="dropped", reason=TOLD_MEANWHILE)
-                    self._carrier_ended(row, now)
-                    log.info("reach %s (%s): %s", row.id, row.source, TOLD_MEANWHILE)
-                    out["dropped"] += 1
                 else:
+                    told = self._told_meanwhile(row)
+                    if told == "all":
+                        self.store.mark(row.id, now, status="dropped", reason=TOLD_MEANWHILE)
+                        self._carrier_ended(row, now)
+                        log.info("reach %s (%s): %s", row.id, row.source, TOLD_MEANWHILE)
+                        out["dropped"] += 1
+                        continue
+                    if told == "part":         # never said to him twice; what she left out still reaches him
+                        d = Decision("send", TOLD_IN_PART, silent=True, voice="reroute")
+                        log.info("reach %s (%s): %s", row.id, row.source, TOLD_IN_PART)
                     out[self._attempt(row, d, now)] += 1
             if self.replied_since is not None:
                 for row in self.store.awaiting_reply(now - self.follow_through_after, now - FOLLOW_THROUGH_FOR,
@@ -1464,14 +1473,15 @@ class ReachDesk:
                     out["copied"] += 1
         return out
 
-    def _told_meanwhile(self, row: Reach) -> bool:
+    def _told_meanwhile(self, row: Reach) -> str:
+        """"all", "part" or "" (already_told.py). Not known: "", so it goes as it always did."""
         if self.already_told is None:
-            return False
+            return ""
         try:
-            return bool(self.already_told(row))
+            return self.already_told(row) or ""
         except Exception:
             log.warning("reach %s: couldn't check whether she already told him; it goes", row.id, exc_info=True)
-            return False
+            return ""
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("reach-out desk up | every %d s", TICK_S)
