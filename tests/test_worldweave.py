@@ -201,6 +201,57 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
     assert W._clean_path("home/x.md, part 3") == ("home/x.md", 3) and W._clean_path("home/x.md part 0") == ("home/x.md part 0", 1)
 
 
+@pytest.mark.parametrize("ask, path, part", [
+    # 12/21, her words: two sentences (over 80 characters) and then the line. Her time ended before one note.
+    ("I'll start with the earliest of the newest days and read in order. Monday of W51 first.\n\nread: 2026-W51/monday.md",
+     "2026-W51/monday.md", 1),
+    ("read: 2026-W51/monday.md part 4\n```", "2026-W51/monday.md", 4),                      # 12/20: a stray fence
+    ("```\nread: home/x.md\n```", "home/x.md", 1),
+    ("Two things.\nFirst the plan.\nread: home/x.md", "home/x.md", 1),
+])
+def test_a_reply_that_ends_on_a_look_line_is_a_look_and_her_time_goes_on(ask, path, part):
+    got = []
+    out = W.notes_time("now", model=Model(ask, "I read it whole."), soul="S", search=lambda q: "x",
+                       read=lambda p, part=1: got.append((p, part)) or "y")
+    assert got == [(path, part)] and out["paragraph"] == "I read it whole." and out["steps"][0] == ask
+
+
+def test_every_look_counts_when_she_talks_between_them():
+    got = []
+    out = W.notes_time("now", model=Model("read: a.md\nand then the day after\nread: b.md", "Both read."), soul="S",
+                       search=lambda q: "x", read=lambda p, part=1: got.append(p) or "y")
+    assert got == ["a.md", "b.md"] and out["paragraph"] == "Both read."
+
+
+@pytest.mark.parametrize("prose", [
+    "I went looking.\nread: home/x.md\nis the one that stayed with me.",
+    "What I'd search: nothing more today.",
+    "It was a long week for him.\n```",
+])
+def test_writing_that_does_not_end_on_a_look_line_is_still_hers(prose):
+    out = W.notes_time("now", model=Model(prose), **NOTES_KW)
+    assert out["reads"] == [] and out["paragraph"] == prose
+
+
+NOOPS = '<invoke name="noop">\n</invoke>\n\n\n' * 150
+
+
+def test_written_out_tool_code_is_never_her_paragraph():
+    """12/16 15:32: 22 looks, then 150 empty tool calls written as text and saved as her paragraph."""
+    m = Model("search: a", NOOPS, "The week was fuller than he let on.")
+    out = W.notes_time("now", model=m, **NOTES_KW)
+    assert out["paragraph"] == "The week was fuller than he let on." and out["steps"] == ["search: a", out["paragraph"]]
+    assert m.seen[1] == m.seen[2], "asked again from the same moment: nothing is put in her mouth"
+    stuck = W.notes_time("now", model=Model("search: a", *[NOOPS] * W.SAY_TRIES), **NOTES_KW)
+    assert stuck["paragraph"] == "" and "invoke" not in json.dumps(stuck) and len(stuck["reads"]) == 1
+    world = W.sit(snap(), "morning", model=Model(NOOPS, "Grey out."), soul="S")
+    assert world["paragraph"] == "Grey out."
+    mixed = W.sit(snap(), "morning", model=Model('Grey out.\n<invoke name="noop">\n</invoke>'), soul="S")
+    assert mixed["paragraph"] == "Grey out."
+    said = "He wrote <3 beside the date, and x < y > z in the margin."
+    assert W.sit(snap(), "morning", model=Model(said), soul="S")["paragraph"] == said
+
+
 def test_for_chris_counts_only_as_her_last_line_and_nothing_means_nothing():
     text = "For Chris: is a thing I keep meaning to say.\nThe house is quiet.\n\nFor Chris: close the windows."
     out = W.sit(snap(), "morning", model=Model(text), soul="S")
@@ -316,7 +367,7 @@ def test_a_sitting_saves_exactly_one_row_and_a_dry_run_saves_none(world):
 def test_a_secret_shaped_sitting_is_dropped_and_an_empty_one_saves_nothing(world):
     world[:] = ["The key is sk-ant-api03-" + "A1b2C3d4" * 6 + " and I should not have that."]
     assert W.run_sitting(_settings(), "morning", now=NOW) == {"status": "held"} and FakeConn.saved == []
-    world[:] = [""]
+    world[:] = [""] * W.SAY_TRIES
     assert W.run_sitting(_settings(), "morning", now=NOW) == {"status": "empty"} and FakeConn.saved == []
 
 

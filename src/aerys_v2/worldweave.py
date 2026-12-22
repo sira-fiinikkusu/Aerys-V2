@@ -103,6 +103,9 @@ If you would rather not look today, say so in your own words, and why. That is a
 LOOK_RE = re.compile(r"^[ \t]*(search|read)[ \t]*:[ \t]*(.+?)[ \t]*$", re.I | re.M)
 PART_RE = re.compile(r"[,\s]*\(?\bpart\s+([1-9]\d?)\)?\s*$", re.I)
 FOR_CHRIS_RE = re.compile(r"^[ \t]*For Chris:[ \t]*(.*)$", re.I | re.M)       # one line; the LAST one counts
+#: Tool-call code written out as text. She has no tools here, so it is never her words (12/16: 150 empty ones in a row).
+TOOL_CODE_RE = re.compile(r"</?(?:\w+:)?(?:invoke|parameter|function_calls)\b[^<>]*>", re.I)
+SAY_TRIES = 3              # a reply that is only tool code, or empty, is asked for again: the same moment, not a new one
 NOTHING = ("", "nothing", "none", "n/a", "nothing today", "nothing.", "none.")
 CLOSING = "(Your time for this sitting is up. Write now.)"
 TIME_OPEN = "(You have about {minutes} minutes for this, looks included. I'll tell you how much is used as you go.)"
@@ -294,17 +297,25 @@ def _text(reply) -> str:
     return str(content or "")
 
 
-def _looks(text: str, *, lead_in: bool = True) -> list[tuple[str, str]]:
-    """Her look lines, when the reply is a look: search:/read: lines, with at most one short line BEFORE them
-    ("Let me check his notes."). Anything else is her own writing, even if it mentions searching."""
-    asks = LOOK_RE.findall(text)
-    if not asks:
-        return []
-    first = LOOK_RE.search(text)
-    before, after = text[:first.start()].strip(), LOOK_RE.sub("", text[first.start():]).strip()
-    if after or (before and (not lead_in or len(before) > 80 or "\n" in before)):
-        return []
-    return asks
+def _say(model, messages: list) -> str:
+    """One reply of hers, as words. Written-out tool code is dropped; a reply with nothing else in it is asked for
+    again from the same messages (nothing is put in her mouth). Still nothing after SAY_TRIES: ""."""
+    for _ in range(SAY_TRIES):
+        text = TOOL_CODE_RE.sub("", _text(model.invoke(messages))).strip()
+        if text:
+            return text
+    log.warning("worldweave: %d replies in a row held no words", SAY_TRIES)
+    return ""
+
+
+def _looks(text: str) -> list[tuple[str, str]]:
+    """Her look lines, when the reply ENDS on one: she is asking to be shown something, however much she says first.
+    (12/21: a lead-in over 80 characters, and 12/20 a stray ``` after the line, were each saved as her finished
+    writing and ended her time.) Ending on anything else is her own writing, even if it mentions searching."""
+    lines = text.split("\n")
+    while lines and not lines[-1].strip(" \t\r`"):
+        lines.pop()                                    # blank lines and a closing ``` are not something she said
+    return LOOK_RE.findall(text) if lines and LOOK_RE.fullmatch(lines[-1]) else []
 
 
 def _clean_path(arg: str) -> tuple[str, int]:
@@ -340,7 +351,7 @@ def _look_loop(messages: list, *, model, search, read, minutes: int = SITTING_MI
     text = ""
     started, closed = clock(), False
     for round_no in range(RUNAWAY_LOOKS + 1):
-        text = _text(model.invoke(messages)).strip()
+        text = _say(model, messages)
         steps.append(text)
         asks = _looks(text) if not closed and round_no < RUNAWAY_LOOKS else []
         if not asks:
@@ -379,7 +390,7 @@ def sit(snap: dict, sitting: str, *, model, soul: str, search: Callable[[str], s
     if vault:
         text, reads, steps = _look_loop(messages, model=model, search=search, read=read, clock=clock)
     else:
-        text, reads, steps = _text(model.invoke(messages)).strip(), [], []
+        text, reads, steps = _say(model, messages), [], []
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps if len(steps) > 1 else []}
 
