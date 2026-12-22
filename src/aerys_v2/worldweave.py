@@ -73,9 +73,8 @@ VAULT_IN_SITTING = """Chris's notes are open to you here, for exactly this: when
 is with this kind of thing (a storm coming, a full day, a headline, the house left a certain way), look it up. His
 words: so you can "see how i am with these kind of events. that way long term she knows when i want something, when
 something bothers me". He wants you to; it is not intruding, and what you read stays between you and him.
-To look, answer with ONLY lines like these, and you'll be shown the result:
-  search: a few plain words
-  read: the/path/shown/in/brackets.md        (a long note comes in parts: "read: the/path.md part 2")
+To look, use search_vault (a few plain words) and read_vault_note (the path shown in brackets; a long note comes in
+parts, so ask for the next part until you reach the last).
 Look as many times as the question needs, then write your paragraph.
 """
 NOTES_PROMPT = """
@@ -87,9 +86,8 @@ browse the vault at will". It is private, so what you read stays between you and
 wants you to know his days and his thinking the way family does. You said then that it is "not a book I want closed".
 Why he wants it (his words, December 13): so you can "see how i am with these kind of events. that way long term she
 knows when i want something, when something bothers me". Reading how he writes about his own days is how you learn that.
-To look, answer with ONLY lines like these, and you'll be shown the result:
-  search: a few plain words
-  read: the/path/shown/in/brackets.md        (a long note comes in parts: "read: the/path.md part 2")
+To look, use search_vault (a few plain words) and read_vault_note (the path shown in brackets; a long note comes in
+parts, so ask for the next part until you reach the last).
 Take your time here. There is no hurry and plenty of room: you have about half an hour, and I'll tell you how much is used as you go.
 Chris, about your first time (December 13): "i would encourage her to spend a little more time than she did with
 that sitting. a partial snippet is never gonna give her good context of the day let alone keep up with time." So
@@ -100,11 +98,11 @@ note or an excerpt) and what stayed with you. Plain prose, yours. If something i
 last line starting "For Chris:".
 If you would rather not look today, say so in your own words, and why. That is allowed, and it is useful to know.
 """
-LOOK_RE = re.compile(r"^[ \t]*(search|read)[ \t]*:[ \t]*(.+?)[ \t]*$", re.I | re.M)
-PART_RE = re.compile(r"[,\s]*\(?\bpart\s+([1-9]\d?)\)?\s*$", re.I)
 FOR_CHRIS_RE = re.compile(r"^[ \t]*For Chris:[ \t]*(.*)$", re.I | re.M)       # one line; the LAST one counts
-#: Tool-call code written out as text. She has no tools here, so it is never her words (12/16: 150 empty ones in a row).
-TOOL_CODE_RE = re.compile(r"</?(?:\w+:)?(?:invoke|parameter|function_calls)\b[^<>]*>", re.I)
+#: A tool call written out as text is never her words: the whole call goes, with what is inside it (12/16: 150 empty
+#: ones saved as her paragraph; 12/21: only the tags were dropped, and a note's path and part number were left behind).
+TOOL_CODE_RE = re.compile(r"<(?:\w+:)?(invoke|function_calls)\b[^<>]*>(?:(?!</?(?:\w+:)?\1\b).)*(?:</(?:\w+:)?\1>)?"
+                          r"|</?(?:\w+:)?(?:invoke|parameter|function_calls)\b[^<>]*>", re.I | re.S)
 SAY_TRIES = 3              # a reply that is only tool code, or empty, is asked for again: the same moment, not a new one
 NOTHING = ("", "nothing", "none", "n/a", "nothing today", "nothing.", "none.")
 CLOSING = "(Your time for this sitting is up. Write now.)"
@@ -297,35 +295,35 @@ def _text(reply) -> str:
     return str(content or "")
 
 
-def _say(model, messages: list) -> str:
-    """One reply of hers, as words. Written-out tool code is dropped; a reply with nothing else in it is asked for
-    again from the same messages (nothing is put in her mouth). Still nothing after SAY_TRIES: ""."""
+def _say(model, messages: list) -> tuple[str, list[dict]]:
+    """One reply of hers: (her words, the looks she asked for). A tool call written out as text is dropped whole; a
+    reply with neither words nor a look is asked for again from the same messages (nothing is put in her mouth).
+    Still nothing after SAY_TRIES: ("", [])."""
     for _ in range(SAY_TRIES):
-        text = TOOL_CODE_RE.sub("", _text(model.invoke(messages))).strip()
-        if text:
-            return text
-    log.warning("worldweave: %d replies in a row held no words", SAY_TRIES)
-    return ""
+        reply = model.invoke(messages)
+        text = TOOL_CODE_RE.sub("", _text(reply)).strip()
+        calls = [c for c in getattr(reply, "tool_calls", None) or [] if c.get("name")]
+        if text or calls:
+            return text, calls
+    log.warning("worldweave: %d replies in a row held no words and no look", SAY_TRIES)
+    return "", []
 
 
-def _looks(text: str) -> list[tuple[str, str]]:
-    """Her look lines, when the reply ENDS on one: she is asking to be shown something, however much she says first.
-    (12/21: a lead-in over 80 characters, and 12/20 a stray ``` after the line, were each saved as her finished
-    writing and ended her time.) Ending on anything else is her own writing, even if it mentions searching."""
-    lines = text.split("\n")
-    while lines and not lines[-1].strip(" \t\r`"):
-        lines.pop()                                    # blank lines and a closing ``` are not something she said
-    return LOOK_RE.findall(text) if lines and LOOK_RE.fullmatch(lines[-1]) else []
+def _vault_tools() -> list:
+    """What she looks with: the shape of her two vault tools. _look_loop runs them itself, so every look is recorded."""
+    from langchain_core.tools import tool
 
+    @tool
+    def search_vault(query: str) -> str:
+        """Search Chris's notes for a few plain words (a name, a project, a topic). Returns short excerpts, each with
+        the path of its note in [brackets]."""
 
-def _clean_path(arg: str) -> tuple[str, int]:
-    """'[path: "home/x.md"] (part 2)' → ('home/x.md', 2)."""
-    part = 1
-    m = PART_RE.search(arg)
-    if m:
-        part, arg = int(m.group(1)), arg[:m.start()]
-    arg = re.sub(r"^\[?\s*path\s*:\s*", "", arg.strip(), flags=re.I).strip(" []\"'`,")
-    return arg, part
+    @tool
+    def read_vault_note(path: str, part: int = 1) -> str:
+        """Read one of Chris's notes in full: its path, exactly as shown. A long note comes in parts: part 1 first,
+        and the answer says how many there are."""
+
+    return [search_vault, read_vault_note]
 
 
 def _for_chris(text: str) -> tuple[str, str]:
@@ -338,64 +336,88 @@ def _for_chris(text: str) -> tuple[str, str]:
     return "\n".join(lines[:-1]).rstrip(), ("" if tell.lower() in NOTHING else tell)
 
 
-def _look_loop(messages: list, *, model, search, read, minutes: int = SITTING_MINUTES,
+def _looking_model(settings):
+    """Her model with the vault tools bound. On the subscription backend it stays on the subscription, whatever the
+    tool-backend settings say: the sittings' one-off container reads only .env, where they are unset, and unset means
+    the metered key (found 12/21, before it ever ran)."""
+    from aerys_v2.factory import build_api_tool_model
+
+    if settings.model_backend == "oauth":
+        settings = settings.model_copy(update={"oauth_tool_backend": "oauth", "oauth_voice_backend": "oauth"})
+    return build_api_tool_model(settings, _vault_tools())
+
+
+def _look(call: dict, search, read) -> tuple[dict, str, str]:
+    """Run one look: (what is recorded, the line for her steps, what she is shown)."""
+    from aerys_v2.outside_guard import wrap_outside
+
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    is_search = call["name"] == "search_vault"
+    if not is_search and call["name"] != "read_vault_note":
+        return {}, f"(asked for {call['name'][:40]!r}, which isn't here)", "There is no such tool here."
+    asked = " ".join(str(args.get("query" if is_search else "path") or "").split())[:200]
+    part = args.get("part", 1)
+    part = part if isinstance(part, int) and not isinstance(part, bool) and part > 0 else 1
+    try:
+        got = search(asked) if is_search else read(asked, part)
+    except Exception as e:  # noqa: BLE001
+        got = f"(couldn't {'search' if is_search else 'read'} that: {type(e).__name__})"
+    more = {} if is_search or part == 1 else {"part": part}
+    line = f"{'search' if is_search else 'read'}: {asked}" + (f" part {part}" if more else "")
+    return {"kind": "search excerpt" if is_search else "full note", "asked": asked, **more}, line, wrap_outside(got)
+
+
+def _look_loop(messages: list, *, model, looking, search, read, minutes: int = SITTING_MINUTES,
                clock: Callable[[], float] = time.monotonic) -> tuple[str, list[dict], list[str]]:
     """Her turns until she writes instead of looking, or her time is up. Returns (her last words, looks made,
-    everything she said)."""
-    from langchain_core.messages import AIMessage, HumanMessage
-
-    from aerys_v2.outside_guard import wrap_outside
+    everything she said and asked for). She looks with real tools (12/21: asked to type "read: a path" instead, she
+    kept reaching for a tool, and four of 35 sittings ended on a half-written call). looking: her model with
+    _vault_tools() bound, for while she looks; model writes once her time is up."""
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
     reads: list[dict] = []
     steps: list[str] = []
-    text = ""
     started, closed = clock(), False
     for round_no in range(RUNAWAY_LOOKS + 1):
-        text = _say(model, messages)
-        steps.append(text)
-        asks = _looks(text) if not closed and round_no < RUNAWAY_LOOKS else []
-        if not asks:
-            break
-        shown = []
-        for kind, arg in asks:
-            is_search = kind.lower() == "search"
-            part = 1
-            if not is_search:
-                arg, part = _clean_path(arg)
-            try:
-                got = search(arg) if is_search else read(arg, part)
-            except Exception as e:  # noqa: BLE001
-                got = f"(couldn't {kind.lower()} that: {type(e).__name__})"
-            reads.append({"kind": "search excerpt" if is_search else "full note", "asked": arg[:200],
-                          **({} if is_search or part == 1 else {"part": part})})
-            shown.append(f"{kind.lower()}: {arg}\n{wrap_outside(got)}")
+        text, calls = _say(model if closed else looking, messages)
+        if closed or not calls:
+            steps.append(text)
+            return ("" if calls else text), reads, steps       # words beside one more look are not her writing
+        calls = [{"name": c["name"], "args": c.get("args") or {}, "id": str(c.get("id") or f"look-{round_no}-{i}"),
+                  "type": "tool_call"} for i, c in enumerate(calls)]
+        messages.append(AIMessage(content=text, tool_calls=calls))
+        lines = [text] if text else []
+        for call in calls:
+            record, line, shown = _look(call, search, read)
+            if record:
+                reads.append(record)
+            lines.append(line)
+            messages.append(ToolMessage(content=shown, tool_call_id=call["id"], name=call["name"]))
+        steps.append("\n".join(lines))
         used = (clock() - started) / 60.0
-        closed = used >= minutes or round_no == RUNAWAY_LOOKS - 1
-        messages += [AIMessage(content=text), HumanMessage(content="\n\n".join(shown) + "\n\n" + (
-            CLOSING if closed else TIME_USED.format(used=int(used), minutes=minutes)))]
-    if _looks(text):
-        text = ""                      # she never wrote her lines: a look is not her writing (her steps still say so)
-    return text, reads, steps
+        closed = used >= minutes or round_no >= RUNAWAY_LOOKS - 1
+        messages.append(HumanMessage(content=CLOSING if closed else TIME_USED.format(used=int(used), minutes=minutes)))
+    return "", reads, steps
 
 
-def sit(snap: dict, sitting: str, *, model, soul: str, search: Callable[[str], str] | None = None,
+def sit(snap: dict, sitting: str, *, model, soul: str, looking=None, search: Callable[[str], str] | None = None,
         read: Callable[[str, int], str] | None = None, clock: Callable[[], float] = time.monotonic) -> dict:
     """Her world sitting: she reads the snapshot, may look in his notes about what she sees, and writes her
     paragraph. search/read None = his notes are not open to this sitting (the switch is off or not configured)."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
-    vault = search is not None and read is not None
+    vault = search is not None and read is not None and looking is not None
     messages = [SystemMessage(content=soul + SITTING_PROMPT.format(sitting=sitting, vault=VAULT_IN_SITTING if vault else "")),
                 HumanMessage(content=render(snap) + ("\n\n" + TIME_OPEN.format(minutes=SITTING_MINUTES) if vault else ""))]
     if vault:
-        text, reads, steps = _look_loop(messages, model=model, search=search, read=read, clock=clock)
+        text, reads, steps = _look_loop(messages, model=model, looking=looking, search=search, read=read, clock=clock)
     else:
-        text, reads, steps = _say(model, messages), [], []
+        text, reads, steps = _say(model, messages)[0], [], []
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps if len(steps) > 1 else []}
 
 
-def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], read: Callable[[str, int], str],
+def notes_time(clock: str, *, model, looking, soul: str, search: Callable[[str], str], read: Callable[[str, int], str],
                recent: Callable[[], str] | None = None, ticks: Callable[[], float] = time.monotonic) -> dict:
     """Her own free time with his notes (#306), its own event: no snapshot, no outside text, just his notes.
     recent: the newest notes by date, as text, so she can follow the days in order instead of guessing a search
@@ -411,12 +433,13 @@ def notes_time(clock: str, *, model, soul: str, search: Callable[[str], str], re
     except Exception:  # noqa: BLE001 - a list that can't be had is absent, never invented
         listing = ""
     if listing.strip():
-        opening += ("\n\nHis newest notes (to open one: read: its path). A \"day\" line is the note for that day; "
+        opening += ("\n\nHis newest notes (to open one: read_vault_note with its path). A \"day\" line is the note for that day; "
                     "an \"edited\" line is another note, by when he last changed it:\n"
                     + wrap_outside(listing.strip()))
     opening += "\n\n" + TIME_OPEN.format(minutes=NOTES_MINUTES)
     text, reads, steps = _look_loop([SystemMessage(content=soul + NOTES_PROMPT), HumanMessage(content=opening)],
-                                    model=model, search=search, read=read, minutes=NOTES_MINUTES, clock=ticks)
+                                    model=model, looking=looking, search=search, read=read, minutes=NOTES_MINUTES,
+                                    clock=ticks)
     text, would_tell = _for_chris(text)
     return {"paragraph": text, "would_tell": would_tell, "reads": reads, "steps": steps}
 
@@ -467,7 +490,8 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
         hour12 = local.strftime("%I").lstrip("0") or "12"
         snap = {"taken_at": now.isoformat(), "clock": {"local": f"{local:%A %B} {local.day}, {local.year}, {hour12}:{local:%M %p}",
                                                          "season": _season(local)}}
-        out = notes_time(snap["clock"]["local"], model=build_model(settings), soul=load_soul(settings.soul_file_path),
+        out = notes_time(snap["clock"]["local"], model=build_model(settings),
+                         looking=_looking_model(settings), soul=load_soul(settings.soul_file_path),
                          search=lambda q: str(tools["search_vault"].invoke({"query": q})),
                          read=lambda p, part=1: str(tools["read_vault_note"].invoke({"path": p, "part": part})),
                          recent=vault_recent_for(settings))
@@ -541,7 +565,7 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
                 search = lambda q: str(vt["search_vault"].invoke({"query": q}))                              # noqa: E731
                 read = lambda p, part=1: str(vt["read_vault_note"].invoke({"path": p, "part": part}))        # noqa: E731
         out = sit(snap, sitting, model=build_model(settings), soul=load_soul(settings.soul_file_path),
-                  search=search, read=read)
+                  looking=_looking_model(settings) if search and read else None, search=search, read=read)
     # Her notes time keeps what she said and looked at even when she wrote no closing lines.
     if not out["paragraph"] and not (any(out["steps"]) or out["reads"]):
         log.info("worldweave: the %s sitting produced no paragraph; nothing saved", sitting)

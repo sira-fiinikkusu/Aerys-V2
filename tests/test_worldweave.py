@@ -90,20 +90,45 @@ def test_headlines_reach_her_fenced_as_outside_text_and_cannot_close_their_own_f
 
 
 class Model:
-    def __init__(self, *replies):
-        self.replies, self.seen = list(replies), []
+    """Her model: replies in order. A string is words; L(...) is a reply that uses her real tools. `bound` says, call
+    by call, whether she had them."""
 
-    def invoke(self, messages):
+    def __init__(self, *replies):
+        self.replies, self.seen, self.bound, self.tools = list(replies), [], [], []
+
+    def with_tools(self, tools):
+        self.tools = [t.name for t in tools]
+        return type("Bound", (), {"invoke": lambda _s, messages: self.invoke(messages, bound=True)})()
+
+    def invoke(self, messages, bound=False):
         self.seen.append(list(messages))
-        return AIMessage(content=self.replies.pop(0))
+        self.bound.append(bound)
+        reply = self.replies.pop(0)
+        return reply if isinstance(reply, AIMessage) else AIMessage(content=reply)
+
+
+def notes_time(clock, *, model, **kw):
+    """W.notes_time with the scripted model on both sides, as run_sitting wires them."""
+    return W.notes_time(clock, model=model, looking=model.with_tools(W._vault_tools()), **kw)
+
+
+def L(lines, words=""):
+    """'search: a' / 'read: path part 2' lines as the tool calls they stand for, with what she says beside them."""
+    calls = []
+    for n, line in enumerate(lines.split("\n")):
+        kind, arg = line.split(": ", 1)
+        path, _, part = arg.partition(" part ")
+        args = {"query": arg} if kind == "search" else {"path": path, **({"part": int(part)} if part else {})}
+        calls.append({"name": "search_vault" if kind == "search" else "read_vault_note", "args": args, "id": f"c{n}"})
+    return AIMessage(content=words, tool_calls=calls)
 
 
 def test_in_her_world_sitting_she_can_look_up_how_he_is_with_what_she_sees():
     """Chris 12/13 14:34: "you took the vault step out of worldweave, which means she cant do targeted queries in
     there to see how i handled the type of events she saw". The look is there, beside the whole snapshot."""
     asked = []
-    m = Model("search: storm windows open", "He closes up before storms. The windows are still open; worth a word.\n\nFor Chris: storms tonight, windows open.")
-    out = W.sit(snap(), "evening", model=m, soul="SOUL",
+    m = Model(L("search: storm windows open"), "He closes up before storms. The windows are still open; worth a word.\n\nFor Chris: storms tonight, windows open.")
+    out = W.sit(snap(), "evening", model=m, looking=m.with_tools(W._vault_tools()), soul="SOUL",
                 search=lambda q: asked.append(q) or '[path: "home/2026-W40.md"] "closed the windows before the storm"',
                 read=lambda p, part=1: "NOTE")
     assert asked == ["storm windows open"]
@@ -114,7 +139,7 @@ def test_in_her_world_sitting_she_can_look_up_how_he_is_with_what_she_sees():
                 "it is not intruding", "Look as many times as the question needs"):
         assert his in system, his
     assert "Headlines right now" in first and "Weather" in first, "she looks WITH the whole snapshot in front of her"
-    assert "closed the windows before the storm" in m.seen[1][-1].content and "NOTE" not in json.dumps(out)
+    assert "closed the windows before the storm" in m.seen[1][-2].content and "NOTE" not in json.dumps(out)
 
 
 def test_without_his_notes_her_world_sitting_is_one_call():
@@ -131,8 +156,8 @@ NOTES_KW = dict(soul="SOUL", search=lambda q: '[path: "home/2026-W50.md"] excerp
 def test_her_time_with_his_notes_is_its_own_event_in_his_words_and_every_look_is_recorded():
     from aerys_v2.outside_guard import OUTSIDE_OPEN
     asked = []
-    m = Model("search: this week\nread: home/2026-W50.md", "The week reads calmer than it felt. I read W50 whole.")
-    out = W.notes_time("Sunday December 13, 2026, 3:30 PM", model=m, soul="SOUL",
+    m = Model(L("search: this week\nread: home/2026-W50.md"), "The week reads calmer than it felt. I read W50 whole.")
+    out = notes_time("Sunday December 13, 2026, 3:30 PM", model=m, soul="SOUL",
                        search=lambda q: asked.append(("s", q)) or '[path: "home/2026-W50.md"] excerpt',
                        read=lambda p, part=1: asked.append(("r", p, part)) or "NOTE BODY")
     assert asked == [("s", "this week"), ("r", "home/2026-W50.md", 1)]
@@ -141,7 +166,7 @@ def test_her_time_with_his_notes_is_its_own_event_in_his_words_and_every_look_is
                             {"kind": "full note", "asked": "home/2026-W50.md"}]
     assert out["steps"] == ["search: this week\nread: home/2026-W50.md", "The week reads calmer than it felt. I read W50 whole."]
     assert "NOTE BODY" not in json.dumps(out), "the notes' text is never stored, only what she asked for"
-    assert OUTSIDE_OPEN in m.seen[1][-1].content and "NOTE BODY" in m.seen[1][-1].content
+    assert OUTSIDE_OPEN in m.seen[1][-2].content and "NOTE BODY" in m.seen[1][-2].content
     system = m.seen[0][0].content
     for his in ("I actually want you to\nbrowse willingly", "browse the vault at will", "stays between you and him",
                 "You are not intruding", "say so in your own words, and why",
@@ -156,13 +181,13 @@ def test_her_time_with_his_notes_is_its_own_event_in_his_words_and_every_look_is
 
 def test_when_she_declines_her_own_words_are_what_is_kept():
     no = "Not today. It still feels like reading over his shoulder, and I'd rather ask him first."
-    out = W.notes_time("now", model=Model(no), **NOTES_KW)
+    out = notes_time("now", model=Model(no), **NOTES_KW)
     assert out == {"paragraph": no, "would_tell": "", "reads": [], "steps": [no]}
 
 
 def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_parts_work():
     prose = "search: is what I do when I can't sit still.\nToday I can sit still, and that feels like enough for now."
-    out = W.notes_time("now", model=Model(prose), **NOTES_KW)
+    out = notes_time("now", model=Model(prose), **NOTES_KW)
     assert out["reads"] == [] and out["paragraph"] == prose
     # 12/14 (his #324 answer 12): her time bounds a sitting, and she is told it; no hidden count of looks.
     def two_minute_looks():
@@ -174,8 +199,8 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
         return tick
 
     looks = W.NOTES_MINUTES // 2                   # at two minutes a look, this many fill her time
-    looker = Model(*["search: a"] * looks, "My few lines.")
-    out = W.notes_time("now", model=looker, ticks=two_minute_looks(), **NOTES_KW)
+    looker = Model(*[L("search: a")] * looks, "My few lines.")
+    out = notes_time("now", model=looker, ticks=two_minute_looks(), **NOTES_KW)
     assert out["paragraph"] == "My few lines." and len(out["reads"]) == looks and len(looker.seen) == looks + 1
     assert W.TIME_OPEN.format(minutes=W.NOTES_MINUTES) in looker.seen[0][-1].content     # told at the start
     assert W.TIME_USED.format(used=2, minutes=W.NOTES_MINUTES) in looker.seen[1][-1].content   # and after each look
@@ -183,44 +208,52 @@ def test_her_own_words_are_never_taken_for_a_look_and_looks_are_bounded_and_part
     for turn in looker.seen:                       # never two human messages in a row
         kinds = [type(x).__name__ for x in turn[1:]]
         assert all(a != b for a, b in zip(kinds, kinds[1:])), kinds
-    quick = Model(*["search: a"] * 40, "Forty looks, still in time.")      # 40 fast looks: more than the old 24
-    out = W.notes_time("now", model=quick, ticks=lambda: 0.0, **NOTES_KW)
+    quick = Model(*[L("search: a")] * 40, "Forty looks, still in time.")      # 40 fast looks: more than the old 24
+    out = notes_time("now", model=quick, ticks=lambda: 0.0, **NOTES_KW)
     assert out["paragraph"] == "Forty looks, still in time." and len(out["reads"]) == 40
-    stuck = Model(*["search: a"] * (looks + 1))
-    assert W.notes_time("now", model=stuck, ticks=two_minute_looks(), **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
-    lead = Model(*["search: a"] * looks, "One more check:\nread: home/x.md")
-    out = W.notes_time("now", model=lead, ticks=two_minute_looks(), **NOTES_KW)
+    stuck = Model(*[L("search: a")] * (looks + 1))
+    assert notes_time("now", model=stuck, ticks=two_minute_looks(), **NOTES_KW)["paragraph"] == "", "a look is never saved as her note"
+    lead = Model(*[L("search: a")] * looks, L("read: home/x.md", "One more check."))
+    out = notes_time("now", model=lead, ticks=two_minute_looks(), **NOTES_KW)
     assert out["paragraph"] == "" and out["steps"][-1].startswith("One more check"), "also with a lead-in line"
-    runaway = Model(*["search: a"] * (W.RUNAWAY_LOOKS + 5))                 # a clock that never moves: the backstop
-    out = W.notes_time("now", model=runaway, ticks=lambda: 0.0, **NOTES_KW)
+    runaway = Model(*[L("search: a")] * (W.RUNAWAY_LOOKS + 5))                 # a clock that never moves: the backstop
+    out = notes_time("now", model=runaway, ticks=lambda: 0.0, **NOTES_KW)
     assert len(out["reads"]) == W.RUNAWAY_LOOKS and out["paragraph"] == ""
     parts = []
-    m = Model('Let me look.\nread: [path: "home/long.md"] (part 2)', "Done.")
-    out = W.notes_time("now", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: parts.append((p, part)) or "y")
+    m = Model(L("read: home/long.md part 2", "Let me look."), "Done.")
+    out = notes_time("now", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: parts.append((p, part)) or "y")
     assert parts == [("home/long.md", 2)] and out["reads"] == [{"kind": "full note", "asked": "home/long.md", "part": 2}]
-    assert W._clean_path("home/x.md, part 3") == ("home/x.md", 3) and W._clean_path("home/x.md part 0") == ("home/x.md part 0", 1)
 
 
-@pytest.mark.parametrize("ask, path, part", [
-    # 12/21, her words: two sentences (over 80 characters) and then the line. Her time ended before one note.
-    ("I'll start with the earliest of the newest days and read in order. Monday of W51 first.\n\nread: 2026-W51/monday.md",
-     "2026-W51/monday.md", 1),
-    ("read: 2026-W51/monday.md part 4\n```", "2026-W51/monday.md", 4),                      # 12/20: a stray fence
-    ("```\nread: home/x.md\n```", "home/x.md", 1),
-    ("Two things.\nFirst the plan.\nread: home/x.md", "home/x.md", 1),
-])
-def test_a_reply_that_ends_on_a_look_line_is_a_look_and_her_time_goes_on(ask, path, part):
+def test_she_looks_with_real_tools_and_talking_while_she_looks_never_ends_her_time():
+    """12/20-12/21: told to type "read: a path", she said two sentences first, or closed with a stray fence, and her
+    time ended there."""
     got = []
-    out = W.notes_time("now", model=Model(ask, "I read it whole."), soul="S", search=lambda q: "x",
-                       read=lambda p, part=1: got.append((p, part)) or "y")
-    assert got == [(path, part)] and out["paragraph"] == "I read it whole." and out["steps"][0] == ask
+    ask = "I'll start with the earliest of the newest days and read in order. Monday of W51 first."
+    m = Model(L("read: 2026-W51/monday.md", ask), L("read: 2026-W51/monday.md part 2\nread: 2026-W51/tuesday.md"), "I read both.")
+    out = notes_time("now", model=m, soul="S", search=lambda q: "x", read=lambda p, part=1: got.append((p, part)) or "NOTE")
+    assert got == [("2026-W51/monday.md", 1), ("2026-W51/monday.md", 2), ("2026-W51/tuesday.md", 1)]
+    assert out["paragraph"] == "I read both." and m.tools == ["search_vault", "read_vault_note"] and all(m.bound)
+    assert out["steps"] == [ask + "\nread: 2026-W51/monday.md", "read: 2026-W51/monday.md part 2\nread: 2026-W51/tuesday.md",
+                            "I read both."]
+    ids = [c["id"] for x in m.seen[-1] if isinstance(x, AIMessage) for c in x.tool_calls]
+    answered = [x.tool_call_id for x in m.seen[-1] if type(x).__name__ == "ToolMessage"]
+    assert ids == answered and len(answered) == 3, "every look is answered"
 
 
-def test_every_look_counts_when_she_talks_between_them():
-    got = []
-    out = W.notes_time("now", model=Model("read: a.md\nand then the day after\nread: b.md", "Both read."), soul="S",
-                       search=lambda q: "x", read=lambda p, part=1: got.append(p) or "y")
-    assert got == ["a.md", "b.md"] and out["paragraph"] == "Both read."
+def test_a_look_that_cannot_be_run_is_said_plainly_and_her_time_goes_on():
+    odd = AIMessage(content="", tool_calls=[{"name": "delete_everything", "args": {}, "id": "a"},
+                                            {"name": "read_vault_note", "args": {"path": "home/x.md", "part": "two"}, "id": "b"},
+                                            {"name": "search_vault", "args": {}, "id": "c"}])
+
+    def broken(q):
+        raise RuntimeError("secret address")
+    m = Model(odd, "Fine.")
+    out = notes_time("now", model=m, soul="S", search=broken, read=lambda p, part=1: f"{p}#{part}")
+    shown = [x.content for x in m.seen[1] if type(x).__name__ == "ToolMessage"]
+    assert "no such tool" in shown[0] and "home/x.md#1" in shown[1] and "RuntimeError" in shown[2]
+    assert "secret address" not in json.dumps(shown) and out["paragraph"] == "Fine."
+    assert [r["kind"] for r in out["reads"]] == ["full note", "search excerpt"], "only real looks are recorded"
 
 
 @pytest.mark.parametrize("prose", [
@@ -228,8 +261,8 @@ def test_every_look_counts_when_she_talks_between_them():
     "What I'd search: nothing more today.",
     "It was a long week for him.\n```",
 ])
-def test_writing_that_does_not_end_on_a_look_line_is_still_hers(prose):
-    out = W.notes_time("now", model=Model(prose), **NOTES_KW)
+def test_her_writing_is_hers_whatever_it_mentions(prose):
+    out = notes_time("now", model=Model(prose), **NOTES_KW)
     assert out["reads"] == [] and out["paragraph"] == prose
 
 
@@ -238,16 +271,22 @@ NOOPS = '<invoke name="noop">\n</invoke>\n\n\n' * 150
 
 def test_written_out_tool_code_is_never_her_paragraph():
     """12/16 15:32: 22 looks, then 150 empty tool calls written as text and saved as her paragraph."""
-    m = Model("search: a", NOOPS, "The week was fuller than he let on.")
-    out = W.notes_time("now", model=m, **NOTES_KW)
+    m = Model(L("search: a"), NOOPS, "The week was fuller than he let on.")
+    out = notes_time("now", model=m, **NOTES_KW)
     assert out["paragraph"] == "The week was fuller than he let on." and out["steps"] == ["search: a", out["paragraph"]]
     assert m.seen[1] == m.seen[2], "asked again from the same moment: nothing is put in her mouth"
-    stuck = W.notes_time("now", model=Model("search: a", *[NOOPS] * W.SAY_TRIES), **NOTES_KW)
+    stuck = notes_time("now", model=Model(L("search: a"), *[NOOPS] * W.SAY_TRIES), **NOTES_KW)
     assert stuck["paragraph"] == "" and "invoke" not in json.dumps(stuck) and len(stuck["reads"]) == 1
     world = W.sit(snap(), "morning", model=Model(NOOPS, "Grey out."), soul="S")
     assert world["paragraph"] == "Grey out."
     mixed = W.sit(snap(), "morning", model=Model('Grey out.\n<invoke name="noop">\n</invoke>'), soul="S")
     assert mixed["paragraph"] == "Grey out."
+    # 12/21 19:28: a call written as text; only its tags were dropped, and "2026-W51/monday.md 2" was saved as hers
+    for call in ('<invoke name="read"><parameter name="path">2026-W51/monday.md</parameter>\n<parameter name="part">2</parameter></invoke>',
+                 '<function_calls>\n<invoke name="read">\n<parameter name="path">2026-W51/monday.md</parameter>\n</invoke>\n</function_calls>',
+                 '<invoke name="read"><parameter name="path">2026-W51/monday.md</parameter>\n2'):
+        half = notes_time("now", model=Model(L("read: a.md"), call, "It stayed with me."), **NOTES_KW)
+        assert half["paragraph"] == "It stayed with me." and "monday" not in json.dumps(half)
     said = "He wrote <3 beside the date, and x < y > z in the margin."
     assert W.sit(snap(), "morning", model=Model(said), soul="S")["paragraph"] == said
 
@@ -349,8 +388,27 @@ def world(monkeypatch):
     monkeypatch.setattr("psycopg.connect", lambda *a, **k: FakeConn())
     monkeypatch.setattr("aerys_v2.factory.load_soul", lambda p: "SOUL")
     reply = ["The house is still."]
-    monkeypatch.setattr("aerys_v2.factory.build_model", lambda s: Model(*reply))
+    made = {}
+
+    def build_model(s):
+        made["m"] = Model(*reply)
+        return made["m"]
+    monkeypatch.setattr("aerys_v2.factory.build_model", build_model)
+    monkeypatch.setattr("aerys_v2.factory.build_api_tool_model", lambda s, tools: made["m"].with_tools(tools))
     return reply
+
+
+@pytest.mark.parametrize("lifeboat", [None, "http://forge.example:8081/v1"])
+def test_the_model_she_looks_with_is_one_that_can_take_tools(lifeboat):
+    """12/21: the scripted model above took tools and the real one didn't (NotImplementedError in the first dry run)."""
+    from aerys_v2.oauth_model import ClaudeOAuthChatModel
+
+    settings = _settings(model_backend="oauth", local_fallback_url=lifeboat)
+    assert settings.oauth_tool_backend == "api", "the sittings' container leaves this unset"
+    model = W._looking_model(settings)._conv
+    model = getattr(model, "primary", model)
+    assert isinstance(model, ClaudeOAuthChatModel), "never the metered key"
+    assert [t["name"] for t in model.bound_tools] == ["search_vault", "read_vault_note"]
 
 
 def test_a_sitting_saves_exactly_one_row_and_a_dry_run_saves_none(world):
@@ -382,18 +440,18 @@ def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "off"}, "no vault configured: nothing runs"
     tool = lambda name: type("T", (), {"name": name, "invoke": lambda self, a: "RESULT"})()
     monkeypatch.setattr("aerys_v2.tools.vault_search.vault_tools_for", lambda s: [tool("search_vault"), tool("read_vault_note")])
-    world[:] = ["search: this week", "I read the search results only. Quiet week."]
+    world[:] = [L("search: this week"), "I read the search results only. Quiet week."]
     out = W.run_sitting(_settings(), "notes", now=NOW)
     assert out["status"] == "saved" and out["looks"] == 1
     row = FakeConn.saved[0]
     assert row["sitting"] == "notes" and json.loads(row["steps"]) == ["search: this week", "I read the search results only. Quiet week."]
     assert set(json.loads(row["snapshot"])) == {"taken_at", "clock"}, "no headlines, no house: only his notes are in front of her"
     FakeConn.saved = []
-    world[:] = ["search: a"] * (W.RUNAWAY_LOOKS + 1)             # she looked all sitting and never wrote: still kept
+    world[:] = [L("search: a")] * (W.RUNAWAY_LOOKS + 1) + [""] * W.SAY_TRIES             # she looked all sitting and never wrote: still kept
     assert W.run_sitting(_settings(), "notes", now=NOW)["status"] == "saved"
     assert FakeConn.saved[0]["paragraph"] == "" and len(json.loads(FakeConn.saved[0]["steps"])) == W.RUNAWAY_LOOKS + 1
     FakeConn.saved = []
-    world[:] = ["I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note.\nsearch: keys", "Nothing much today."]
+    world[:] = [L("search: keys", "I saw his key sk-ant-api03-" + "A1b2C3d4" * 6 + " in a note."), "Nothing much today."]
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "held"} and FakeConn.saved == [], "a secret in an early step"
     assert W.run_sitting(_settings(worldweave_vault=False), "notes", now=NOW) == {"status": "off"} and FakeConn.saved == []
 
@@ -406,8 +464,8 @@ def test_pairs_keep_only_well_formed_entities():
 def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_keeps_its_own():
     """Chris 12/13 15:41: one long note is four parts; eight looks could not hold two days read through."""
     assert W.NOTES_MINUTES >= 3 * W.SITTING_MINUTES
-    reader = Model(*[f"read: home/day.md part {n}" for n in range(1, 13)], "I read three days whole.")
-    out = W.notes_time("now", model=reader, **NOTES_KW)
+    reader = Model(*[L(f"read: home/day.md part {n}") for n in range(1, 13)], "I read three days whole.")
+    out = notes_time("now", model=reader, **NOTES_KW)
     assert len(out["reads"]) == 12 and out["paragraph"] == "I read three days whole."
     # 12/14 (his #324 answer 12): a world sitting is closed by its own TIME, which she is told, not by a count.
     t = {"n": 0}
@@ -417,8 +475,8 @@ def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_k
         return (t["n"] - 1) * 180.0
 
     looks = -(-W.SITTING_MINUTES // 3)                       # looks that fill a sitting at three minutes each
-    sitter = Model(*["search: a"] * (looks + 3), "never reached")
-    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, soul="S",
+    sitter = Model(*[L("search: a")] * (looks + 3), "never reached")
+    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, looking=sitter.with_tools(W._vault_tools()), soul="S",
                 search=NOTES_KW["search"], read=NOTES_KW["read"], clock=three_minutes_a_look)
     assert len(out["reads"]) == looks, "a world sitting is closed when its time is up"
     assert W.TIME_OPEN.format(minutes=W.SITTING_MINUTES) in sitter.seen[0][-1].content
@@ -428,8 +486,8 @@ def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_k
 def test_she_starts_with_his_newest_notes_by_date_as_quoted_data_or_with_nothing():
     from aerys_v2.outside_guard import OUTSIDE_OPEN
     listing = 'day 2026-12-12  [path: "2026-W50/saturday.md"]  saturday\nday 2026-12-11  [path: "2026-W50/friday.md"]  friday'
-    m = Model("read: 2026-W50/saturday.md", "Read Saturday whole.")
-    W.notes_time("Sunday", model=m, recent=lambda: listing, **NOTES_KW)
+    m = Model(L("read: 2026-W50/saturday.md"), "Read Saturday whole.")
+    notes_time("Sunday", model=m, recent=lambda: listing, **NOTES_KW)
     first = m.seen[0][-1].content
     assert first.startswith("Now: Sunday.") and "2026-W50/saturday.md" in first and OUTSIDE_OPEN in first
     assert first.index("saturday.md") < first.index("friday.md")
@@ -439,7 +497,7 @@ def test_she_starts_with_his_newest_notes_by_date_as_quoted_data_or_with_nothing
 
     for recent in (None, lambda: "", lambda: "   ", broken):
         m = Model("Not today.")
-        W.notes_time("Sunday", model=m, recent=recent, **NOTES_KW)
+        notes_time("Sunday", model=m, recent=recent, **NOTES_KW)
         assert m.seen[0][-1].content == "Now: Sunday.\n\n" + W.TIME_OPEN.format(minutes=W.NOTES_MINUTES), \
             "no list is no list: nothing is invented (only her time is added)"
 
