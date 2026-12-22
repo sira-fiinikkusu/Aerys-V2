@@ -73,6 +73,7 @@ from aerys_v2.turns import (
 )
 from aerys_v2.services.context import RECALLED
 from aerys_v2.speculation import SpeculationAbandoned, SpeculationGate
+from aerys_v2.written_calls import WRITTEN_CALL_MARKER, has_written_call, strip_written_calls
 from aerys_v2.reflex import REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE, error_result
 
 
@@ -296,6 +297,10 @@ def _fire_turn_record(
     if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
         # #340: the primary refused THIS turn (the turn's own flags, never a message from an earlier turn).
         fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), MODEL_REFUSAL_MARKER]))
+    last = (fields.get("messages") or [None])[-1]
+    if WRITTEN_CALL_MARKER in (TURN_FLAGS.get() or ()) or (
+            isinstance(last, AIMessage) and has_written_call(str(getattr(last, "text", "") or ""))):
+        fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), WRITTEN_CALL_MARKER]))
     if reflex is None:
         # Live mode: the decider left its record on the turn's context (see
         # reflex.live_router_for); nothing is threaded through the call sites.
@@ -610,7 +615,9 @@ class TurnTimeout(RuntimeError):
 def _reply_text(message: object) -> str:
     # .text is a property in current langchain-core (calling it is deprecated)
     text_attr = getattr(message, "text", None)
-    return text_attr if isinstance(text_attr, str) else str(message.content)
+    text = text_attr if isinstance(text_attr, str) else str(message.content)
+    # Hers only: a tool call she typed out as text is not her words (12/21, one reached his Discord). His stay as sent.
+    return strip_written_calls(text) if isinstance(message, AIMessage) else text
 
 
 # ── #2 RETURN LOOP: chat→action escalation (owner design, 2026-07-18) ───────────
@@ -2308,6 +2315,11 @@ def _action_history_seed(
             exc_info=True,
         )
         prior = []
+    # A tool call she typed out as text isn't shown back to the hands or the voice either; her tags stay (the callers
+    # that drop them do it themselves).
+    from aerys_v2.factory import _untag_own_replies
+
+    prior = _untag_own_replies(prior, tags=False)
     reading = ""
     if escalated and prior and getattr(prior[-1], "type", "") == "ai":
         # Escalated text turn: the chat invoke already checkpointed BOTH this

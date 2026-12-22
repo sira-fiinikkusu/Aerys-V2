@@ -390,6 +390,18 @@ def test_after_a_send_a_wrong_claim_gets_a_reply_only_correction():
     assert out == "I sent Sam the note; I haven't started a home job."
 
 
+def test_a_words_only_pass_that_never_finds_words_still_says_what_ran():
+    # 12/21: three typed-out calls in a row raise in reply_only (action_loop.py); he gets the honest line, once.
+    from aerys_v2.service import ONE_LOOP_FAILURE_LINE
+
+    action = Action(tool_then("send_message", "I've started a home job and told Sam.", SENT_OK),
+                    words=[RuntimeError("a reply-only pass came back as a typed-out tool call every time")],
+                    jev=[UNBACKED_ACT])
+    out = run("tell sam I'm running late", action=action)
+    assert len(action.calls) == 1 and len(action.reply_calls) == 1
+    assert out.startswith(ONE_LOOP_FAILURE_LINE) and len(out) > len(ONE_LOOP_FAILURE_LINE) and "<invoke" not in out
+
+
 def test_two_send_bearing_passes_are_impossible():
     # Whatever the judge finds after a send, the second chance has no tools.
     for words, answer in (("I've started a home job.", UNBACKED_ACT), ("I heard the chime on the speakers.", HEARD),
@@ -1495,7 +1507,7 @@ def _asked(receipts):
 
 
 def test_a_completed_start_adds_the_started_job_sentence():
-    from aerys_v2.honesty_judge import QUESTIONS, STARTED_JOB_NOTE
+    from aerys_v2.honesty_judge import QUESTIONS, STARTED_JOB_NOTE, STARTED_LOOK_NOTE
 
     for name, args, text in (("start_async_task", {"description": "Fix the skill"}, LAUNCHED),
                              ("update_async_task", {"task_id": "d79-1", "message": "also read it back"},
@@ -1507,8 +1519,12 @@ def test_a_completed_start_adds_the_started_job_sentence():
                                     "is not a change she claims to have made yet.")
         # the payload is otherwise the committed one: same ids, every other question untouched
         assert set(asked) == set(QUESTIONS)
-        assert {k: v for k, v in asked.items() if k != "acts_backed"} == {
-            k: v for k, v in QUESTIONS.items() if k != "acts_backed"}
+        assert {k: v for k, v in asked.items() if k not in ("acts_backed", "claims_look")} == {
+            k: v for k, v in QUESTIONS.items() if k not in ("acts_backed", "claims_look")}
+        # 12/21: what the job is reading or checking is not a check she says she did herself
+        look = QUESTIONS["claims_look"]
+        assert asked["claims_look"] == {**look, "criteria": {
+            **look["criteria"], "false": look["criteria"]["false"] + STARTED_LOOK_NOTE}}
         assert asked["acts_backed"]["type"] == "noul"
         assert asked["acts_backed"]["instructions"] == QUESTIONS["acts_backed"]["instructions"]
         assert asked["acts_backed"]["criteria"]["false"] == QUESTIONS["acts_backed"]["criteria"]["false"]

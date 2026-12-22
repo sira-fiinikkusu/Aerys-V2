@@ -3900,27 +3900,35 @@ def portable_block(identity: dict, portable_context_fn) -> str:
     return f"\n\n{HEADING}\n{block}"
 
 
-def _untag_own_replies(messages):
-    """Prior assistant replies with voice-only emotion tags removed.
+def _untag_own_replies(messages, *, tags: bool = True):
+    """Prior assistant replies with voice-only emotion tags removed (unless TAGS is False: a voice turn keeps its
+    own), and without any tool call she typed out as text (written_calls.py): neither is shown back as an example.
 
     Only her own messages, and only the closed list of real tags — his "[July]" stays
     his. Returns the same list when there is nothing to do, so the usual turn pays
     nothing for this.
     """
     from aerys_v2.service import strip_emotion_tags
+    from aerys_v2.written_calls import NO_WORDS, strip_written_calls
+
+    def _words(text):
+        kept = strip_written_calls(text)
+        if kept != text and not kept:
+            return NO_WORDS                      # it was nothing but the call: an empty message says nothing at all
+        return strip_emotion_tags(kept) if tags and "[" in kept else kept
 
     def _clean(content):
         """A string, or the text blocks inside a multimodal list. Anything else is
         returned untouched — an image block has no tags to strip, and a shape we do
         not recognise is a shape we do not rewrite."""
         if isinstance(content, str):
-            return strip_emotion_tags(content) if "[" in content else content
+            return _words(content)
         if isinstance(content, list):
             blocks, moved = [], False
             for block in content:
                 text = block.get("text") if isinstance(block, dict) else None
-                if isinstance(text, str) and "[" in text:
-                    stripped = strip_emotion_tags(text)
+                if isinstance(text, str):
+                    stripped = _words(text)
                     if stripped != text:
                         blocks.append({**block, "text": stripped})
                         moved = True
@@ -4581,9 +4589,8 @@ def build_graph(
         # on. Telling her not to copy a pattern is weaker than not showing her one.
         # The checkpoint keeps the literal record; this is only what she is SHOWN,
         # the same seam that already redacts private history above.
-        if not is_voice_turn(identity,
-                             ((config or {}).get("configurable") or {}).get("thread_id", "")):
-            messages = _untag_own_replies(messages)
+        messages = _untag_own_replies(messages, tags=not is_voice_turn(
+            identity, ((config or {}).get("configurable") or {}).get("thread_id", "")))
         # Capability overlay, anti-UNDERclaim direction: the soul was written for a
         # brain that couldn't see its own memory. This one can — telling her stops
         # replies like "that won't survive this session" (heard live, voice, 7/3).

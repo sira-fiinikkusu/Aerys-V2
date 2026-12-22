@@ -1,7 +1,7 @@
 """Her voice as she writes it (#147, Chris 12/13: "voice streaming is approved").
 
 A spoken turn used to wait for the whole reply. Here the words of a voice banter turn go out sentence by
-sentence while the model is still writing. Three rules, all his or already hers:
+sentence while the model is still writing. The rules, all his or already hers:
 
 - Plain talk streams. A sentence that claims something was done, before any tool has run this turn, is HELD
   with everything after it until the pass has ended and the turn's existing check has had its say (the
@@ -9,6 +9,8 @@ sentence while the model is still writing. Three rules, all his or already hers:
 - Only an answer is spoken. Words a pass wrote and then followed with a tool call, where they are not out yet,
   are dropped, as they always were.
 - A sentence that is out cannot be taken back, so the turn's record is what was said.
+- A tool call typed out as text is never spoken (12/21, written_calls.py): from its opening tag on the pass waits
+  for its end, and only the words around the call go out.
 
 This module is the bookkeeping only: it never calls a model and knows nothing about HTTP. service.py feeds it
 the agent loop's stream (stream_action_graph) and decides who owns the turn.
@@ -21,6 +23,8 @@ import re
 from typing import Callable
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+
+from aerys_v2.written_calls import OPENING_RE, strip_written_calls
 
 log = logging.getLogger(__name__)
 
@@ -109,11 +113,14 @@ class SpokenStream:
             # A second model answered inside the same pass (the lifeboat after a failed start): what the first
             # one began is closed off, so the two are not glued into one word.
             log.warning("voice stream: a second model run began mid-pass; closing the first one's last words")
-            self._sentence(self._buf + " ")
+            self._sentence(strip_written_calls(self._buf) + " ")
             self._buf = ""
         self._run_id = chunk.id or self._run_id
         self._buf += piece
         while (cut := sentence_end(self._buf)) is not None:
+            opening = OPENING_RE.search(self._buf)
+            if opening and cut > opening.start():
+                return                      # maybe a typed-out call: the rest of this pass waits for its end
             sentence, self._buf = self._buf[:cut], self._buf[cut:]
             self._sentence(sentence)
 
@@ -170,7 +177,7 @@ class SpokenStream:
             self.closed = True
 
     def _end_pass(self, tool_calls: bool) -> None:
-        tail, self._buf, self._run_id = self._buf, "", None
+        tail, self._buf, self._run_id = strip_written_calls(self._buf), "", None
         if tool_calls:
             # Words before a tool call are not her answer: what is not out yet is dropped.
             self._pass, self._held, self._holding = "", "", False

@@ -16,6 +16,9 @@ from langchain_core.messages import SystemMessage
 
 log = logging.getLogger(__name__)
 
+#: How often a words-only pass is asked when it answers with nothing but a typed-out tool call.
+REPLY_ONLY_TRIES = 3
+
 
 @dataclass
 class AgentToolModels:
@@ -324,9 +327,28 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
         else:
             raise RuntimeError("no conversational model for a reply-only pass")
         prompt, _specialist, _fast = build_prompt(list(messages), config)
-        out = model.invoke(prompt)
-        from aerys_v2.factory import ModelRefusal, note_refusal, refused
+        from aerys_v2.factory import TURN_FLAGS, ModelRefusal, note_refusal, refused
+        from aerys_v2.written_calls import WRITTEN_CALL_MARKER, has_written_call, strip_written_calls
 
+        def words(message) -> str:
+            content = message.content
+            return content if isinstance(content, str) else "".join(
+                p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+        # 12/21 20:15: with no tools to call she typed the call out as her answer, and it was sent. Such a reply is
+        # asked for again (the same prompt; nothing is put in her mouth). Still only a call: the caller's honest line.
+        for left in reversed(range(REPLY_ONLY_TRIES)):
+            out = model.invoke(prompt)
+            if refused(out):
+                break                                                # the lifeboat below answers
+            said = words(out)
+            if has_written_call(said) and TURN_FLAGS.get() is not None:
+                TURN_FLAGS.get().add(WRITTEN_CALL_MARKER)            # the turn's row says so
+            if strip_written_calls(said) or not said.strip():
+                break
+            log.warning("reply-only pass: she typed a tool call out instead of answering (%d tries left)", left)
+        else:
+            raise RuntimeError("a reply-only pass came back as a typed-out tool call every time")
         if refused(out):
             # #340: the correction pass answers on the lifeboat when there is one (no tools: words only), else the
             # turn's honest failure line answers instead.
@@ -345,11 +367,10 @@ def build_agent_action_graph(models, soul: str, tools: list, **kw) -> object:
                 out = boat.invoke(lifeboat_prompt(prompt, system=header))
             except Exception as e:
                 raise ModelRefusal("the model refused and the local lifeboat failed") from e
-        content = out.content
-        if not isinstance(content, str):
-            content = "".join(p.get("text", "") for p in content
-                              if isinstance(p, dict) and p.get("type") == "text")
-        return AIMessage(content=content)
+        said = words(out)
+        if said.strip() and not strip_written_calls(said):
+            raise RuntimeError("the lifeboat's reply-only pass came back as a typed-out tool call")
+        return AIMessage(content=strip_written_calls(said))
 
     compiled.reply_only = reply_only
     return compiled
