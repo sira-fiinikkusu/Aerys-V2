@@ -200,9 +200,9 @@ def facts_text(facts: Facts) -> str:
     if facts.promises:
         # 12/16: "I'll nudge you before it's time to head out", from one of these lines, with nothing set to do it.
         lines.append("Things you said you'd do for him (yours; mention one only if it's due today or clearly "
-                     "useful now, never list them all, and never as though he asked again). Nothing in this list "
-                     "is set to happen by itself: if one is for later today, set it with wake_me first and then "
-                     "say you will, or do it now by simply telling him:")
+                     "useful now, never list them all, and never as though he asked again). None of these happens by "
+                     "itself: if one is for later today, see whether it's already set (your wake_me and check_back "
+                     "lists), and if it isn't, set it with wake_me before you say you will. Or simply tell him now:")
         lines += [f"- {p}" for p in facts.promises]
     return "\n".join(lines)
 

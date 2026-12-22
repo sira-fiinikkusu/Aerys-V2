@@ -76,7 +76,7 @@ def test_setting_a_second_check_back_for_the_same_time_says_she_already_has_one(
     life = Life()
     first, second = set_twice(life)
     assert "already had" not in first
-    assert second.startswith("Set:") and "#1 how the tattoo looks" in second and "cancel #2" in second
+    assert second.startswith("Set:") and "#1 how the tattoo looks" in second and "this is #2" in second
     far = life.tool.invoke({"action": "add", "when": "2026-11-11T12:00", "about": "lunch", "his_words": "yes"})
     assert "already had" not in far, "another time is another check-back"
     life.tool.invoke({"action": "cancel", "id": 2})
@@ -94,6 +94,9 @@ def test_check_backs_due_together_are_one_message_with_all_of_it():
     assert [t for t, _ in life.world.spoken] == ["How's the tattoo?"]
     assert [(r.status, r.reason) for r in life.store.rows.values()][1] == ("raised", "told together with #1")
     assert life.store.rows[1].about == "how the tattoo looks", "the record keeps its own words"
+    sent = next(iter(life.desk.store.rows.values()))
+    assert sent.detail == "What I was checking on:\n- how the tattoo looks\n- how the tattoo is healing", (
+        "one her words leave out is still in writing")
     life.at(datetime(2026, 11, 11, 10, 10, tzinfo=ET))
     life.runner.tick()
     assert len(life.world.spoken) == 1
@@ -110,6 +113,30 @@ def test_the_plain_words_name_both_and_one_alone_is_as_before():
     solo = Life()
     solo.tool.invoke({"action": "add", "when": WED, "about": "the vet", "his_words": "yes"})
     assert solo.runner._together(solo.store.open()) == solo.store.open()
+
+
+def test_only_check_backs_set_for_about_the_same_time_are_joined():
+    life = Life()
+    set_twice(life)
+    life.tool.invoke({"action": "add", "when": "2026-11-11T12:00", "about": "the roof", "his_words": "yes"})
+    life.store.add("plan", "mow", datetime(2026, 11, 11, 15, 0, tzinfo=timezone.utc), DAY)
+    due = life.runner._together(sorted(life.store.rows.values(), key=lambda r: r.id))
+    assert [(f.id, [i for i, _ in f.folded]) for f in due] == [(1, [2]), (3, []), (4, [])]
+
+
+def test_the_others_stay_open_until_the_desk_has_it():
+    """The desk call fails: #2 isn't closed, so calling #1 off can't lose it."""
+    life = Life()
+    set_twice(life)
+    reach, life.desk.reach_out = life.desk.reach_out, lambda e: (_ for _ in ()).throw(RuntimeError("desk down"))
+    life.at(datetime(2026, 11, 11, 10, 1, tzinfo=ET))
+    life.runner.tick()
+    assert [r.status for r in life.store.rows.values()] == ["handing", "waiting"]
+    assert [r.id for r in life.store.open()] == [1, 2], "both are still on her list"
+    life.tool.invoke({"action": "cancel", "id": 1})
+    life.desk.reach_out = reach
+    life.runner.tick()
+    assert life.store.rows[2].status == "raised" and len(life.world.spoken) == 1
 
 
 def test_a_failed_reserve_loses_neither():

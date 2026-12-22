@@ -557,9 +557,9 @@ def test_work_titles_never_fence_her_turn():
 
 def test_the_brief_is_told_that_no_promise_sets_itself():
     """12/16: "I'll nudge you before it's time to head out", with no wake-up or check-back behind it. Replayed on her real
-    model 12/22: the old line made that empty promise 3 of 4 times, this one 0 of 12 (she set it first each time)."""
+    model 12/22: the old line made that empty promise 3 of 4 times, this one never (she set it first)."""
     from aerys_v2.brief import Facts, facts_text
 
     text = facts_text(Facts(weather="", events=[], promises=["(for Dec 16, 2026) Aerys offered to remind him before he leaves."]))
-    assert "Nothing in this list is set to happen by itself" in text and "set it with wake_me first" in text
+    assert "None of these happens by itself" in text and "already set" in text and "set it with wake_me before" in text
     assert "wake_me" not in facts_text(Facts(weather="", events=[]))

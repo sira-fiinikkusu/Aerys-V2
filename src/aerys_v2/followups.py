@@ -88,7 +88,8 @@ class FollowUp:
     updated_at: datetime | None = None
     expires_at: datetime | None = None    # unasked: fixed when it's made, never renewed
     message: str = ""                     # the words handed to the desk, kept for a re-hand
-    folded: list = field(default_factory=list)    # never stored: ids told in this one's message (_together)
+    folded: list = field(default_factory=list)    # never stored: (id, about) told in this one's message (_together)
+    alone: str = ""                               # never stored: what this one was about before others joined it
 
 
 @dataclass
@@ -365,7 +366,7 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
                 if near:
                     # 12/21: his "thank you" set the same check-back a second time, 43 seconds after the first.
                     said += (" You already had " + "; ".join(f"#{r.id} {r.about} ({_when(r.due_at, now)})" for r in near)
-                             + f". If this is the same thing, cancel #{row.id}.")
+                             + f". If this is the same thing, keep the one he wants and cancel the other (this is #{row.id}).")
                 return said
             return 'NOT DONE: action must be "add", "list" or "cancel".'
         except Exception:
@@ -412,6 +413,8 @@ class FollowUps:
         carries the expiry fixed when it was made, so a restart never renews it."""
         unasked = f.kind in UNASKED
         return ReachEvent(source=SOURCE[f.kind], topic=TOPIC[f.kind], headline=text, owed=not unasked,
+                          detail=("What I was checking on:\n" + "\n".join(f"- {x}" for x in [f.alone, *(a for _, a in f.folded)])
+                                  if f.folded else ""),
                           dedupe_key=self._key(f), expires_at=f.expires_at if unasked else None)
 
     def _give(self, f: FollowUp, text: str, now: datetime) -> str:
@@ -423,7 +426,12 @@ class FollowUps:
             self.store.mark(f.id, now, status="raised" if went else "skipped", reason=f"desk: {outcome}")
         except Exception:
             log.warning("follow-up %s: the desk has it, but the record failed; reconciled next pass", f.id)
-        log.info("follow-up %s (%s): %s", f.id, f.kind, outcome)
+        for other, _ in f.folded if went else ():
+            try:
+                self.store.mark(other, now, status="raised", reason=f"told together with #{f.id}")
+            except Exception:
+                log.warning("follow-up %s: told with #%s, but the record failed; it may be asked again", other, f.id)
+        log.info("follow-up %s (%s): %s%s", f.id, f.kind, outcome, f" (with {len(f.folded)} more)" if f.folded else "")
         return outcome
 
     def _plain(self, f: FollowUp) -> str:
@@ -454,15 +462,21 @@ class FollowUps:
                 log.warning("follow-up %s: reconciling failed; tried again next pass", f.id, exc_info=True)
 
     def _together(self, due: list) -> list:
-        """Check-backs he asked for that come due in the same pass are ONE message, never two in a row (12/21: the
-        same check-in was set twice). The first carries what each was about; the rest are closed as told with it."""
+        """Check-backs he asked for that were set for about the same time are ONE message, never two in a row
+        (12/21: the same check-in was set twice). The first carries what each was about; the rest are closed as told
+        with it only once the desk has it, and each one is also written under it (_event), so one her words leave
+        out still reaches him."""
         asked = [f for f in due if f.kind == "asked"]
-        if len(asked) < 2:
+        rest = [f for f in asked[1:] if abs(f.due_at - asked[0].due_at) <= SAME_TIME]
+        if not rest:
             return due
-        first = replace(asked[0], about="; ".join(f.about for f in asked),
-                        his_words="; ".join(dict.fromkeys(f.his_words for f in asked if f.his_words)))
-        first.folded = [f.id for f in asked[1:]]
-        return [first if f.id == first.id else f for f in due if f.id not in first.folded]
+        group = [asked[0], *rest]
+        first = replace(asked[0], about="; ".join(f.about for f in group),
+                        his_words="; ".join(dict.fromkeys(f.his_words for f in group if f.his_words)))
+        first.folded = [(f.id, f.about) for f in rest]
+        first.alone = asked[0].about
+        gone = {f.id for f in rest}
+        return [first if f.id == first.id else f for f in due if f.id not in gone]
 
     def _due(self, now: datetime, out: dict) -> None:
         for f in self._together(self.store.due(now)):
@@ -500,8 +514,6 @@ class FollowUps:
                         self.store.mark(f.id, now, status="skipped", reason="today's check-ins were used")
                         continue
                     self.store.mark(f.id, now, status="handing", message=text)
-                for other in f.folded:      # its words are in the message just reserved
-                    self.store.mark(other, now, status="raised", reason=f"told together with #{f.id}")
             except Exception:
                 log.warning("follow-up %s: couldn't reserve it; tried again next pass", f.id, exc_info=True)
                 continue
@@ -825,8 +837,8 @@ def followups_for(settings, desk) -> FollowUps | None:
     has_ha = getattr(settings, "ha_token", None) is not None
     return FollowUps(
         desk, store,
-        say_asked=lambda f: asked(f"What you said you'd check back on: {_clip(f.about, 600)}\n"
-                                  f"What he said then: {_clip(f.his_words, 600) or '(not recorded)'}\n"
+        say_asked=lambda f: asked(f"What you said you'd check back on: {_clip(f.about, 1500)}\n"
+                                  f"What he said then: {_clip(f.his_words, 1500) or '(not recorded)'}\n"
                                   f"When he asked: {_local(f.created_at or f.due_at)}"),
         say_appointment=lambda a: appt(f"What: {_clip(a.title, 120)}\nWhen: {_local(a.start)} to {_local(a.end)}\n"
                                        f"Where: {_clip(a.location, 120) or '(not given)'}\n"
