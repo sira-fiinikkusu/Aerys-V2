@@ -286,11 +286,26 @@ WHOLE_HOUSE_HEAD = ("[Recently around the house: what the satellites heard, each
                     "speaker. " + _NO_SECOND_CALLER)
 THIS_ROOM_HEAD = ("[Recently in this room: what this satellite heard, each line tagged with its speaker. Others "
                   "may be listening. " + _NO_SECOND_CALLER)
+#: Side by side on her real model (12/21 23:31): in a shared kitchen she kept his private things quiet, but only because
+#: they weren't in front of her, so she told him they never came up, and offered to look in his mail (closed there).
+#: This says why they're missing. Facts for the caller voice ID placed; nothing here opens or closes anything.
+SHARED_NOTE = ("[Others may hear you in this room, so what is private to the person asking isn't in front of you here, "
+               "and neither is their mail. If they ask about something like that and you don't see it, that doesn't "
+               "mean it never came up or that you forgot: tell them it may be one for when it's just the two of you. "
+               "Everything else, talk the way you always do.]")
 PLACE_HEAD = "[Recently in this room: what this satellite heard, each line tagged with its speaker. " + _NO_SECOND_CALLER
 
 
+def shared_note(identity: dict) -> str:
+    """SHARED_NOTE for a caller voice ID placed as themselves in a shared place, or ''. A voice nobody placed never gets
+    it: she must not hint to a stranger that there is anything to ask about."""
+    placed = identity.get(HOUSE_PLACE_KEY) == SHARED_PLACE and not identity.get(HOUSE_UNPLACED_KEY)
+    return f"\n\n{SHARED_NOTE}" if placed else ""
+
+
 def house_room_block(identity: dict, house_fn, owner_id: str | None) -> str:
-    """The house-room block, or ''. THE GATE LIVES HERE, as in voice_room_block:
+    """The house-room block, or ''. A placed caller in a shared place also gets SHARED_NOTE, even when the room has no
+    lines to show. THE GATE LIVES HERE, as in voice_room_block:
     - only a voice turn the door marked with a place (VOICE_HOUSE_ROOM on, a mapped satellite);
     - what it may read is read_scope's answer: the whole house only for his verified voice in a place private for
       him; otherwise this place's lines, and in a shared place only lines themselves said in a shared posture (never
@@ -304,6 +319,7 @@ def house_room_block(identity: dict, house_fn, owner_id: str | None) -> str:
     device = str(identity.get("device_id") or "")
     if not device:
         return ""
+    note = shared_note(identity)
     scope, since = read_scope(identity, owner_id)
     try:
         block = house_fn(device, scope, since)
@@ -311,8 +327,8 @@ def house_room_block(identity: dict, house_fn, owner_id: str | None) -> str:
         import logging
 
         logging.getLogger(__name__).warning("house room read failed; continuing without", exc_info=True)
-        return ""
+        return note
     if not block:
-        return ""
+        return note
     head = {HOUSE_SCOPE: WHOLE_HOUSE_HEAD, PLACE_SCOPE: PLACE_HEAD}.get(scope, THIS_ROOM_HEAD)
-    return f"\n\n{head}\n{block}"
+    return f"{note}\n\n{head}\n{block}"
