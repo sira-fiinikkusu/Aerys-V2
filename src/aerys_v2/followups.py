@@ -28,7 +28,7 @@ import json
 import logging
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta, timezone
 from typing import Callable
 
@@ -56,6 +56,8 @@ def _when(dt, now) -> str:
     return local.strftime(fmt)
 
 MINER_BATCH = 40
+#: Check-backs due this close together: she's told about the first when she sets the second.
+SAME_TIME = timedelta(minutes=30)
 HANDING_GRACE = timedelta(minutes=2)      # a row left 'handing' this long is reconciled with the desk
 UNASKED = ("appointment", "plan")
 #: A check-in a welcome-home hello holds (welcome.py): 'skipped' with this reason (and its arrival)
@@ -86,6 +88,7 @@ class FollowUp:
     updated_at: datetime | None = None
     expires_at: datetime | None = None    # unasked: fixed when it's made, never renewed
     message: str = ""                     # the words handed to the desk, kept for a re-hand
+    folded: list = field(default_factory=list)    # never stored: ids told in this one's message (_together)
 
 
 @dataclass
@@ -287,9 +290,9 @@ def no_promise_line(*, check_back: bool, wake_me: bool) -> str:
     names = [n for n, on in (("check_back", check_back), ("wake_me", wake_me)) if on]
     if not names:
         # nothing can set one up, so the promise is never true (review 12/15, r2)
-        return "Never say you'll check back or keep an eye on something."
-    return ("Never say you'll check back or keep an eye on something unless " + " or ".join(names)
-            + " confirmed it.")
+        return "Never say you'll remind them, check back or keep an eye on something."
+    return ("Never say you'll remind or nudge them, check back or keep an eye on something unless " + " or ".join(names)
+            + " confirmed it: nothing else will do it for you.")
 
 
 def _parse_when(when: str) -> datetime | None:
@@ -356,8 +359,14 @@ def build_check_back_tool(store, *, clock=None, withdraw: Callable[[str, datetim
                     return "NOT DONE: that time isn't in the future."
                 if due > now + ASK_HORIZON:
                     return "NOT DONE: that's more than a year out; pick a nearer time."
+                near = [r for r in store.open() if abs(r.due_at - _utc(due)) <= SAME_TIME]
                 row = store.add("asked", what, _utc(due), now, his_words=" ".join((his_words or "").split())[:300])
-                return f"Set: you'll check back on {what} at {_when(due, now)}."
+                said = f"Set: you'll check back on {what} at {_when(due, now)}."
+                if near:
+                    # 12/21: his "thank you" set the same check-back a second time, 43 seconds after the first.
+                    said += (" You already had " + "; ".join(f"#{r.id} {r.about} ({_when(r.due_at, now)})" for r in near)
+                             + f". If this is the same thing, cancel #{row.id}.")
+                return said
             return 'NOT DONE: action must be "add", "list" or "cancel".'
         except Exception:
             log.warning("check_back %s failed", act, exc_info=True)
@@ -444,8 +453,19 @@ class FollowUps:
             except Exception:
                 log.warning("follow-up %s: reconciling failed; tried again next pass", f.id, exc_info=True)
 
+    def _together(self, due: list) -> list:
+        """Check-backs he asked for that come due in the same pass are ONE message, never two in a row (12/21: the
+        same check-in was set twice). The first carries what each was about; the rest are closed as told with it."""
+        asked = [f for f in due if f.kind == "asked"]
+        if len(asked) < 2:
+            return due
+        first = replace(asked[0], about="; ".join(f.about for f in asked),
+                        his_words="; ".join(dict.fromkeys(f.his_words for f in asked if f.his_words)))
+        first.folded = [f.id for f in asked[1:]]
+        return [first if f.id == first.id else f for f in due if f.id not in first.folded]
+
     def _due(self, now: datetime, out: dict) -> None:
-        for f in self.store.due(now):
+        for f in self._together(self.store.due(now)):
             if f.kind == "appointment":
                 continue              # never 'waiting' (made 'handing' or 'skipped'); never the plan path
             if f.kind == "plan" and self.plans != "live":
@@ -480,6 +500,8 @@ class FollowUps:
                         self.store.mark(f.id, now, status="skipped", reason="today's check-ins were used")
                         continue
                     self.store.mark(f.id, now, status="handing", message=text)
+                for other in f.folded:      # its words are in the message just reserved
+                    self.store.mark(other, now, status="raised", reason=f"told together with #{f.id}")
             except Exception:
                 log.warning("follow-up %s: couldn't reserve it; tried again next pass", f.id, exc_info=True)
                 continue
@@ -578,7 +600,8 @@ def start_followups(runner: "FollowUps | None") -> threading.Thread | None:
 ASKED_PROMPT = (
     "\n\n[Checking back] Earlier Chris asked you to check back with him about something, and "
     "it's time. Check back now in one or two short sentences: warm, first person, your own voice. "
-    "Use only what's below; never guess how it went. No lists, no markdown. Reply with ONLY the message."
+    "Use only what's below; never guess how it went. If it's more than one thing, ask about them together, "
+    "each once. No lists, no markdown. Reply with ONLY the message."
 )
 
 APPOINTMENT_PROMPT = (
@@ -802,8 +825,8 @@ def followups_for(settings, desk) -> FollowUps | None:
     has_ha = getattr(settings, "ha_token", None) is not None
     return FollowUps(
         desk, store,
-        say_asked=lambda f: asked(f"What you said you'd check back on: {_clip(f.about)}\n"
-                                  f"What he said then: {_clip(f.his_words, 300) or '(not recorded)'}\n"
+        say_asked=lambda f: asked(f"What you said you'd check back on: {_clip(f.about, 600)}\n"
+                                  f"What he said then: {_clip(f.his_words, 600) or '(not recorded)'}\n"
                                   f"When he asked: {_local(f.created_at or f.due_at)}"),
         say_appointment=lambda a: appt(f"What: {_clip(a.title, 120)}\nWhen: {_local(a.start)} to {_local(a.end)}\n"
                                        f"Where: {_clip(a.location, 120) or '(not given)'}\n"

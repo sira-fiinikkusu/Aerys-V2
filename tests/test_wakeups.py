@@ -631,7 +631,7 @@ def test_the_tool_is_on_the_owner_side_only_and_only_when_armed():
     only_checks = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", followups=True)
     assert "check_back confirmed it" in action_overlay_for(only_checks)
     assert "wake_me" not in action_overlay_for(only_checks), "an unarmed tool is never named"
-    assert no_promise_line(check_back=False, wake_me=False) == "Never say you'll check back or keep an eye on something."
+    assert no_promise_line(check_back=False, wake_me=False) == "Never say you'll remind them, check back or keep an eye on something."
     tool = next(t for t in action_tools_for(on) if t.name == "wake_me")
     assert "Never say you'll check on something later unless this confirmed it." in " ".join(tool.description.split())
     off = settings(database_url="postgresql://u:p@localhost:1/aerys_v2")
@@ -1480,7 +1480,7 @@ def test_her_four_rules_reach_every_turn_of_his():
     assert factory.LATEST_MESSAGE_RULE in wake
     # r2: a held graph without a tool is never told it can use it; with neither armed the rule still stands
     assert "unless wake_me confirmed it" in factory.wake_overlay_for(both, {"wake_me"})
-    assert "Never say you'll check back or keep an eye on something." in factory.action_overlay_for(bare)
+    assert "Never say you'll remind them, check back or keep an eye on something." in factory.action_overlay_for(bare)
     # r2: a wake turn is never his own conversation, so it is not told about the direct email send
     mail = settings(database_url="postgresql://u:p@localhost:1/aerys_v2", email_app_password="pw",
                     email_address="her@example.com")

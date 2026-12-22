@@ -198,8 +198,11 @@ def facts_text(facts: Facts) -> str:
     else:
         lines.append("Came in overnight: nothing (say nothing about it)")
     if facts.promises:
+        # 12/16: "I'll nudge you before it's time to head out", from one of these lines, with nothing set to do it.
         lines.append("Things you said you'd do for him (yours; mention one only if it's due today or clearly "
-                     "useful now, never list them all, and never as though he asked again):")
+                     "useful now, never list them all, and never as though he asked again). Nothing in this list "
+                     "is set to happen by itself: if one is for later today, set it with wake_me first and then "
+                     "say you will, or do it now by simply telling him:")
         lines += [f"- {p}" for p in facts.promises]
     return "\n".join(lines)
 

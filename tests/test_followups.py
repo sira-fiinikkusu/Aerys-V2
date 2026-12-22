@@ -61,6 +61,83 @@ def appt(title="Dentist", ended=DAY - timedelta(minutes=45), key=None, **kw):
     return Appointment(key=key or f"appt:cal:{title}", title=title, start=ended - timedelta(minutes=30), end=ended, **kw)
 
 
+# --- 12/21: his "thank you" set the same check-in twice ---------------------------------------------
+
+WED = "2026-11-11T10:00"
+
+
+def set_twice(life):
+    first = life.tool.invoke({"action": "add", "when": WED, "about": "how the tattoo looks", "his_words": "sure, why not"})
+    second = life.tool.invoke({"action": "add", "when": WED, "about": "how the tattoo is healing", "his_words": "sure, why not"})
+    return first, second
+
+
+def test_setting_a_second_check_back_for_the_same_time_says_she_already_has_one():
+    life = Life()
+    first, second = set_twice(life)
+    assert "already had" not in first
+    assert second.startswith("Set:") and "#1 how the tattoo looks" in second and "cancel #2" in second
+    far = life.tool.invoke({"action": "add", "when": "2026-11-11T12:00", "about": "lunch", "his_words": "yes"})
+    assert "already had" not in far, "another time is another check-back"
+    life.tool.invoke({"action": "cancel", "id": 2})
+    assert [r.id for r in life.store.open()] == [1, 3]
+
+
+def test_check_backs_due_together_are_one_message_with_all_of_it():
+    life = Life()
+    set_twice(life)
+    asked = []
+    life.runner.say_asked = lambda f: (asked.append((f.about, f.his_words)), "How's the tattoo?")[1]
+    life.at(datetime(2026, 11, 11, 10, 1, tzinfo=ET))
+    assert life.runner.tick()["raised"] == 1
+    assert asked == [("how the tattoo looks; how the tattoo is healing", "sure, why not")]
+    assert [t for t, _ in life.world.spoken] == ["How's the tattoo?"]
+    assert [(r.status, r.reason) for r in life.store.rows.values()][1] == ("raised", "told together with #1")
+    assert life.store.rows[1].about == "how the tattoo looks", "the record keeps its own words"
+    life.at(datetime(2026, 11, 11, 10, 10, tzinfo=ET))
+    life.runner.tick()
+    assert len(life.world.spoken) == 1
+
+
+def test_the_plain_words_name_both_and_one_alone_is_as_before():
+    life = Life()
+    set_twice(life)
+    life.words["asked"] = RuntimeError("model down")
+    life.at(datetime(2026, 11, 11, 10, 1, tzinfo=ET))
+    life.runner.tick()
+    said = life.world.spoken[0][0]
+    assert "how the tattoo looks" in said and "how the tattoo is healing" in said
+    solo = Life()
+    solo.tool.invoke({"action": "add", "when": WED, "about": "the vet", "his_words": "yes"})
+    assert solo.runner._together(solo.store.open()) == solo.store.open()
+
+
+def test_a_failed_reserve_loses_neither():
+    life = Life()
+    set_twice(life)
+    mark, fail = life.store.mark, {"on": True}
+
+    def flaky(fid, now, **fields):
+        if fail["on"]:
+            raise RuntimeError("db down")
+        return mark(fid, now, **fields)
+
+    life.store.mark = flaky
+    life.at(datetime(2026, 11, 11, 10, 1, tzinfo=ET))
+    life.runner.tick()
+    assert life.world.spoken == [] and [r.status for r in life.store.rows.values()] == ["waiting", "waiting"]
+    fail["on"] = False
+    life.runner.tick()
+    assert len(life.world.spoken) == 1
+
+
+def test_her_rule_covers_reminding_and_nudging():
+    from aerys_v2.followups import no_promise_line
+
+    line = no_promise_line(check_back=True, wake_me=True)
+    assert "remind or nudge" in line and "check_back or wake_me confirmed it" in line
+
+
 # --- asked: he said yes -------------------------------------------------------------------------
 
 def test_the_tool_writes_it_down_and_she_checks_back_at_its_time():
