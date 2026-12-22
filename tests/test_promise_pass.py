@@ -61,17 +61,22 @@ class Model:
 WAKE = [(SAID, "check for storms every 30 minutes", "ended", 61, SAID + timedelta(days=1), SAID + timedelta(days=1))]
 
 
-def look(answer, conn=None, store=None, day=DAY, told=TOLD):
+def agrees(promise, words, line):
+    return True
+
+
+def look(answer, conn=None, store=None, day=DAY, told=TOLD, done=agrees):
     conn, model = conn or Db(wakeups=WAKE), Model(answer)
-    return pp.look_back(db(conn), db(conn), ME, day, told, model=model, ask=store, clock=lambda: NIGHT), conn, model
+    return pp.look_back(db(conn), db(conn), ME, day, told, model=model, done=done, ask=store,
+                        clock=lambda: NIGHT), conn, model
 
 
 def test_one_the_record_shows_done_is_kept_and_one_she_cant_tell_stays_open_and_is_said():
-    note, conn, model = look('[aaaaaaaa] KEPT | watch for storms | "ended, ran 61 times"\n[bbbbbbbb] OPEN | remind you before the banding | no sign of a reminder')
+    note, conn, model = look('[aaaaaaaa] KEPT | watch for storms | "finished, ran 61 times"\n[bbbbbbbb] OPEN | remind you before the banding | no sign of a reminder')
     assert conn.closed == [(STORM, "promise:kept")]
     assert note == ("My promises:\n- Kept: watch for storms.\n"
                     "- Still open: remind you before the banding (no sign of a reminder).")
-    assert "check for storms every 30 minutes -> ended, ran 61 times" in model.calls[0][1].content
+    assert "check for storms every 30 minutes -> finished, ran 61 times" in model.calls[0][1].content
 
 
 def test_one_for_a_day_that_hasnt_come_isnt_even_looked_at():
@@ -88,8 +93,31 @@ def test_kept_without_its_words_in_the_record_stays_open(quote):
     assert conn.closed == [] and "Still open: check for storms" in note and "couldn't point to where" in note
 
 
+def test_real_words_that_only_make_the_promise_again_never_close_it():
+    """12/16, replayed: the banding reminder was marked kept on the brief that said it would come."""
+    told = "The day:\n08:00 You told him, unasked: I'll nudge you about the banding at four.\n15:13 (dm) He said: heading out"
+    asked = []
+
+    def reader(promise, words, line):
+        asked.append((words, line))
+        return False
+    answer = '[bbbbbbbb] KEPT | remind you before the banding | "I\'ll nudge you about the banding at four"'
+    note, conn, _ = look(answer, told=told, done=reader)
+    assert conn.closed == [] and "Still open: remind you before the banding" in note
+    assert asked == [("I'll nudge you about the banding at four", told.splitlines()[1])]
+    note, conn, _ = look(answer, told=told, done=lambda *_: None)          # no reader tonight
+    assert conn.closed == [] and "couldn't get that checked tonight" in note
+
+
+def test_the_second_reader_is_wired_and_a_low_answer_is_no():
+    from aerys_v2.sleep import DONE_AT, QUESTIONS, Judge
+    client = SimpleNamespace(system_one=lambda state, questions, model: SimpleNamespace(
+        answers={"promise_done": SimpleNamespace(noul=0.4)}))
+    assert Judge(client, budget=5).ask("promise_done", {}) == 0.4 < DONE_AT and "promise_done" in QUESTIONS
+
+
 def test_she_may_point_to_two_places_or_copy_one_bare():
-    for said in ('"check for storms every 30 minutes" -> ended, ran 61 times', '"not in it at all" ... "ended, ran 61 times"'):
+    for said in ('"check for storms every 30 minutes" -> finished, ran 61 times', '"not in it at all" ... "finished, ran 61 times"'):
         note, conn, _ = look(f"[aaaaaaaa] KEPT | {said}")
         assert conn.closed == [(STORM, "promise:kept")] and "- Kept: check for storms through Dec 15." in note
 
@@ -102,7 +130,7 @@ def test_one_still_open_comes_up_for_two_nights_after_its_day_then_on_sundays():
 
 
 def test_an_unreadable_answer_or_two_answers_closes_nothing():
-    for answer in ("All good tonight!", '[aaaaaaaa] KEPT | "ended, ran 61 times"\n[aaaaaaaa] OPEN | not sure'):
+    for answer in ("All good tonight!", '[aaaaaaaa] KEPT | "finished, ran 61 times"\n[aaaaaaaa] OPEN | not sure'):
         note, conn, _ = look(answer)
         assert conn.closed == [] and note.count("Still open") == 2
 
@@ -128,8 +156,21 @@ def test_nothing_up_for_a_look_costs_no_model_call():
     assert note == "" and model.calls == []
 
 
+def test_the_record_says_what_became_of_each_thing_in_plain_words():
+    at = SAID
+    conn = Db(checkins=[(at, "plan", "the tattoo", "raised", "desk: sent", "How's the tattoo?", at),
+                        (at, "asked", "the vet", "waiting", "", "", at),
+                        (at, "plan", "the lawn", "skipped", "muted", "Did you mow?", at)],
+              wakeups=[(at, "watch the radar", "active", 3, at, at)],
+              tickets=[(at, 36, "spoken alerts", "submitted", None, None, None)])
+    tattoo, vet, lawn, radar, ticket = (line.rpartition(pp.BECAME)[2] for line in pp.records(conn, at))
+    assert tattoo.startswith("sent to him (") and tattoo.endswith("; you wrote: How's the tattoo?")
+    assert vet.startswith("still to come, not sent yet") and "muted" in lawn and "you wrote" not in lawn
+    assert radar.startswith("still going, not finished, ran 3 times") and ticket == "no answer yet"
+
+
 def test_a_table_she_cant_read_costs_only_its_lines():
-    note, conn, _ = look('[aaaaaaaa] KEPT | "ended, ran 61 times"', conn=Db(wakeups=WAKE, broken=(pp.TICKETS_SQL,)))
+    note, conn, _ = look('[aaaaaaaa] KEPT | "finished, ran 61 times"', conn=Db(wakeups=WAKE, broken=(pp.TICKETS_SQL,)))
     assert conn.closed == [(STORM, "promise:kept")]
 
 

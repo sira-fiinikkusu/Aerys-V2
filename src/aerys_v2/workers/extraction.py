@@ -188,7 +188,7 @@ EXTRACTION_SYSTEM_PROMPT = """You extract memories from conversation transcripts
 Aerys is the assistant. Keep what SHE said that has lasting value, under the aerys prefix, quoted from ONE [Aerys] line:
 - aerys.suggested.<subject>: something she recommended or suggested, with his response if it is visible ("Aerys suggested trying the Lumetri Color panel; he said he'd try it")
 - aerys.promised.<subject>: something she said she would do that gets DONE (a reminder, a check, finding out, passing on an answer). event_date is the day it's for whenever the line or the conversation gives one
-- aerys.standing.<subject>: a way she said she'll be or act from now on, with nothing to finish ("I'll keep telling you plainly what works", "I'll ease off if it's too much"). event_date null
+- aerys.standing.<subject>: a way she said she'll be or act from now on, with nothing to finish ("I'll keep telling you plainly what works", "I'll ease off if it's too much"). event_date null. How she'll carry out ONE task (how often a check runs, what it would message him about) belongs to that promise and is never a standing one
 - aerys.told.<subject>: specific information she gave him that he may come back to (a schedule, a list, an answer with particulars)
 - aerys.view.<subject>: her own stated opinion or preference
 value_text for these ALWAYS starts with "Aerys" ("Aerys told him the Sunday shift is 8 am - 4 pm").

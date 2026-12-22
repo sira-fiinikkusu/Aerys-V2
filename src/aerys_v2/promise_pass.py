@@ -10,7 +10,8 @@ open and her tool to close them had never been used: nothing brought her back to
     for two nights after; what is still open then comes up again on Sundays, not every night.
   - The record is that day (his turns, what she answered, what ran) and what became of the check-ins, wake-ups and
     tickets set since the promise. Her earlier notes are not in it.
-  - Kept needs her own quote from that record, found in it word for word; without one it stays open.
+  - Kept needs her own quote from that record, found in it word for word, and a second reader that agrees the words
+    show it done and don't just make the promise again. Without both, or with no reader to ask, it stays open.
   - A question for him goes out as one of her check-ins (their daily few, their mutes), once per promise.
   - What she closes reaches him in the next morning's brief, as it always did (D101).
 Her standing ones ("how I act") have no verdict. She looks them over on Sunday nights."""
@@ -96,6 +97,16 @@ def _one(text) -> str:
 BECAME = " -> "
 
 
+#: What became of it, in words. The tables' own ("raised", "active") read wrong to her and to the second reader.
+CHECKIN_WAS = {"waiting": "still to come, not sent yet", "handing": "on its way to him, not sent yet",
+               "raised": "sent to him", "skipped": "never went to him", "canceled": "called off, never sent"}
+WAKEUP_WAS = {"active": "still going, not finished", "paused": "paused, not finished", "ended": "finished",
+              "missed": "missed, it never ran"}
+TICKET_WAS = {"submitted": "no answer yet", "working": "he's working on it, no answer yet",
+              "input-required": "waiting on an answer from you", "completed": "he finished it",
+              "failed": "he couldn't do it", "canceled": "called off"}
+
+
 def records(v2_conn, since: datetime) -> list[str]:
     """What became of what was set since then. A table that can't be read costs its own lines only."""
     from aerys_v2.sleep import _fenced
@@ -110,13 +121,14 @@ def records(v2_conn, since: datetime) -> list[str]:
             log.warning("promises: part of the record couldn't be read; the pass goes without it", exc_info=True)
 
     read(CHECKINS_SQL, lambda at, kind, about, status, reason, message, moved:
-         f"Check-in set {_at(at)} about: {_one(about)}{BECAME}{status} {_at(moved)}"
-         + (f" ({_one(reason)})" if reason else "") + (f"; you wrote: {_one(message)}" if message else ""))
+         f"Check-in set {_at(at)} about: {_one(about)}{BECAME}{CHECKIN_WAS.get(status, status)} ({_at(moved)})"
+         + (f"; {_one(reason)}" if reason and status in ("skipped", "canceled") else "")
+         + (f"; you wrote: {_one(message)}" if message and status == "raised" else ""))
     read(WAKEUPS_SQL, lambda at, note, status, runs, last, until:
-         f"Wake-up set {_at(at)}: {_one(note)}{BECAME}{status}, ran {runs} times"
+         f"Wake-up set {_at(at)}: {_one(note)}{BECAME}{WAKEUP_WAS.get(status, status)}, ran {runs} times"
          + (f", last {_at(last)}" if last else "") + f", until {_at(until)}")
     read(TICKETS_SQL, lambda at, n, ask, status, answer, answered, relayed:
-         f"Ticket T-{n} to Kael {_at(at)}: {_one(ask)}{BECAME}{status}"
+         f"Ticket T-{n} to Kael {_at(at)}: {_one(ask)}{BECAME}{TICKET_WAS.get(status, status)}"
          + (f"; he answered {_at(answered)}: {_one(answer)}" if answer else "")
          + (f"; passed on to Chris {_at(relayed)}" if relayed else ""))
     return out
@@ -146,13 +158,19 @@ def _named(rest: str, kept_text: str) -> tuple[str, str]:
     return _in_her_voice(kept_text), rest
 
 
-def _in_the_record(said: str, evidence: list[dict]) -> bool:
-    """Is any stretch of what she pointed to in the record, word for word? (She may quote two places, or quote one
-    and copy the next bare.) Three words at least: "ended" is in half the lines."""
+def _in_the_record(said: str, evidence: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The stretches of what she pointed to that are in the record word for word, each with its line. (She may quote
+    two places, or quote one and copy the next bare.) Three words at least: "ended" is in half the lines."""
     from aerys_v2.workers.extraction import source_quote_found
 
-    return any(len(part.split()) >= 3 and source_quote_found(part, evidence)
-               for part in re.split(r'["\u201c\u201d]|\.\.\.|\u2026', said))
+    found = []
+    for part in re.split(r'["\u201c\u201d]|\.\.\.|\u2026', said):
+        part = part.strip(" ->;,")
+        if len(part.split()) >= 3:
+            line = next((line for text, line in evidence if source_quote_found(part, [{"content": text}])), None)
+            if line is not None:
+                found.append((part, line))
+    return found
 
 
 def due_tonight(p: dict, day: date) -> bool:
@@ -165,9 +183,11 @@ def due_tonight(p: dict, day: date) -> bool:
     return day - since <= FRESH or day.weekday() == WEEKLY_DAY
 
 
-def look_back(v2_db, mem_db, person_id: str, day: date, told: str, *, model, soul: str = "", ask=None,
+def look_back(v2_db, mem_db, person_id: str, day: date, told: str, *, model,
+              done: Callable[[str, str, str], bool | None], soul: str = "", ask=None,
               clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> str:
-    """The pass for `day`. Returns the lines that go under her note, '' when no promise is up for a look."""
+    """The pass for `day`. Returns the lines that go under her note, '' when no promise is up for a look.
+    done(promise, her quote, the line it's in) -> does it show the promise done? None: couldn't ask."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
     from aerys_v2.followups import PROMISE_KEY
@@ -189,15 +209,19 @@ def look_back(v2_db, mem_db, person_id: str, day: date, told: str, *, model, sou
         "Your open promises:\n" + "\n".join(rows) + "\n\nThe record.\n" + told
         + "\n\nWhat became of what was set since:\n" + (record or "(nothing was set)")))])
     got = verdicts(_reply_text(reply))
-    evidence = [{"content": told}, *({"content": line.rpartition(BECAME)[2]} for line in kept)]
+    # The day line by line, so a quote is judged where it was said; then what became of each thing set.
+    evidence = [*((line, line.strip()) for line in told.splitlines() if line.strip()),
+                *((line.rpartition(BECAME)[2], line) for line in kept)]
     now, lines = clock(), []
     for p in up:
         what, rest = got.get(p["id"][:HANDLE_LEN].lower(), ("OPEN", "I didn't get to it"))
         name, rest = _named(rest, p["text"])
         if what == "KEPT":
-            if not _in_the_record(rest, evidence):
-                log.info("promises: a KEPT without its words in the record stays open (%s)", p["id"])
-                what, rest = "OPEN", "I thought it was done, but couldn't point to where"
+            shown = [done(p["text"], words, line[:1500]) for words, line in _in_the_record(rest, evidence)]
+            if not any(shown):
+                log.info("promises: a KEPT that isn't shown stays open (%s, %s)", p["id"], shown or "no such words")
+                what, rest = "OPEN", ("I think it's done, but couldn't get that checked tonight" if None in shown
+                                      else "I thought it was done, but couldn't point to where")
             else:
                 with mem_db() as mem:
                     closed = mem.execute(CLOSE_SQL, {"id": p["id"], "person_id": person_id,

@@ -148,6 +148,20 @@ QUESTIONS["lasting"] = {
                  "after work\", \"tired today\").",
     },
 }
+#: #337: her pass over her promises (promise_pass.py) quotes what shows one done; this reads whether it does. The
+#: first replay marked a reminder kept on "I'll nudge you about it at four": real words, and only the promise again.
+QUESTIONS["promise_done"] = {
+    "type": "noul",
+    "instructions": "Do `words`, read in `line`, show that what she promised in `promise` has already been done?",
+    "criteria": {
+        "true": "They report it as done or finished (\"completed; he answered on Sunday\" for passing on an answer; "
+                "\"ended, ran 40 times\" for a repeating check; \"You told him: time to leave for the dentist\" for a "
+                "reminder before he leaves).",
+        "false": "They only make the promise again, plan it, set it up, or are about something else (\"I'll remind you "
+                 "at four\"; \"Wake-up set for Monday\"; \"How did the dentist go?\" for a reminder before it).",
+    },
+}
+DONE_AT = 0.7
 LASTING_AT = 0.5           # erring toward careful: a coin flip is read by him, never approved in bulk
 
 LIVE_FACTS_SQL = """\
@@ -1178,9 +1192,15 @@ def her_sleep_for(settings) -> HerSleep | None:
             from aerys_v2.followups import PostgresFollowupStore
 
             ask = PostgresFollowupStore(v2_url)
+        judge = judge_for(settings)
+
+        def done(promise: str, words: str, line: str) -> bool | None:
+            got = judge.ask("promise_done", {"promise": promise, "words": words, "line": line}) if judge else None
+            return None if got is None else got >= DONE_AT
+
         return reflect(v2_db, str(owner), day, model=model, soul=soul,
                        promises=lambda told, on: look_back(v2_db, mem_db, str(owner), on, told, model=model,
-                                                           soul=soul, ask=ask),
+                                                           done=done, soul=soul, ask=ask),
                        standing=lambda on: weekly_look(mem_db, str(owner), on),
                        model_name=str(getattr(settings, "model", "") or ""),
                        test_bodies=patterns_for(settings),
