@@ -3136,7 +3136,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
         from aerys_v2.tools.web_search import build_web_search_tool
 
         tools.append(
-            build_web_search_tool(api_key=settings.tavily_api_key.get_secret_value())
+            build_web_search_tool(api_key=settings.tavily_api_key.get_secret_value(),
+                                  page_key=(settings.firecrawl_api_key.get_secret_value()
+                                            if settings.firecrawl_api_key is not None else None))
         )
 
     if settings.firecrawl_api_key is not None:

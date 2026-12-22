@@ -42,6 +42,68 @@ PAGE_MAX_CHARS = 8000
 READ_TIMEOUT_S = 45.0
 
 
+def link_refusal(url: str) -> str | None:
+    """Why this link can't be opened as a web page (said to the model), or None when it can."""
+    link = url.strip()
+    try:
+        parsed = urlsplit(link)
+        host = unquote(parsed.hostname or "").lower().rstrip(".")
+        # Force port validation here too; malformed URLs must not reach the
+        # outside service. Backslashes/control characters parse ambiguously.
+        parsed.port
+    except ValueError:
+        return "Reading the page failed: provide a valid http/https link."
+    if parsed.scheme not in ("http", "https") or not host:
+        return "Reading the page failed: this tool only reads http/https links."
+    if "\\" in link or any(ord(char) < 32 or ord(char) == 127 for char in link):
+        return "Reading the page failed: provide a valid http/https link."
+
+    # Never disclose home-network links to a hosted service, even when the
+    # URL would otherwise be routed to a document or video tool.
+    if host == "localhost" or host.endswith(
+        (".localhost", ".local", ".lan", ".internal", ".home.arpa")
+    ) or host in ("local", "lan", "internal", "home.arpa"):
+        return "Reading the page failed: home network or private links are not allowed."
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    # A bare single-label name (homeassistant, jetson) only means something on
+    # the home network; sending it out would leak an internal hostname.
+    if address is None and "." not in host:
+        return "Reading the page failed: home network or private links are not allowed."
+    if address is not None and (
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_reserved or not address.is_global or address.is_multicast
+    ):
+        return "Reading the page failed: home network or private addresses are not allowed."
+
+    # Inspect only the path: query strings may contain unrelated filenames
+    # or signatures. Preserve the original URL when sending it to Firecrawl.
+    if unquote(parsed.path).lower().endswith((".pdf", ".docx", ".txt")):
+        return "Use read_document to read this document link."
+    if find_youtube_id(link):
+        return "Use youtube_summary to read this YouTube video."
+    return None
+
+
+def open_page(http: httpx.Client, api_key: str, url: str, *, timeout: float) -> tuple[str, str] | None:
+    """(title, text) of a public page for search_web, or None: not a page it may open, unreadable, or too slow."""
+    if link_refusal(url.strip()) is not None:
+        return None
+    try:
+        r = http.post(FIRECRAWL_SCRAPE_URL, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout,
+                      json={"url": url.strip(), "formats": ["markdown"], "onlyMainContent": True,
+                            "maxAge": PAGE_MAX_AGE_MS})
+        payload = r.json() if r.status_code < 400 else {}
+        data = payload.get("data") if isinstance(payload, dict) and payload.get("success") is True else None
+        text = data.get("markdown") if isinstance(data, dict) else None
+        title = (data.get("metadata") or {}).get("title") if text else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    return (str(title or "untitled"), text) if isinstance(text, str) and text.strip() else None
+
+
 def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None):
     """Close over the Firecrawl API key and return the page-reading tool.
 
@@ -77,45 +139,9 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
         Returns: the page title, source URL, and main text, with a notice if cut.
         """
         link = url.strip()
-        try:
-            parsed = urlsplit(link)
-            host = unquote(parsed.hostname or "").lower().rstrip(".")
-            # Force port validation here too; malformed URLs must not reach the
-            # outside service. Backslashes/control characters parse ambiguously.
-            parsed.port
-        except ValueError:
-            return "Reading the page failed: provide a valid http/https link."
-        if parsed.scheme not in ("http", "https") or not host:
-            return "Reading the page failed: this tool only reads http/https links."
-        if "\\" in link or any(ord(char) < 32 or ord(char) == 127 for char in link):
-            return "Reading the page failed: provide a valid http/https link."
-
-        # Never disclose home-network links to a hosted service, even when the
-        # URL would otherwise be routed to a document or video tool.
-        if host == "localhost" or host.endswith(
-            (".localhost", ".local", ".lan", ".internal", ".home.arpa")
-        ) or host in ("local", "lan", "internal", "home.arpa"):
-            return "Reading the page failed: home network or private links are not allowed."
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            address = None
-        # A bare single-label name (homeassistant, jetson) only means something on
-        # the home network; sending it out would leak an internal hostname.
-        if address is None and "." not in host:
-            return "Reading the page failed: home network or private links are not allowed."
-        if address is not None and (
-            address.is_private or address.is_loopback or address.is_link_local
-            or address.is_reserved or not address.is_global or address.is_multicast
-        ):
-            return "Reading the page failed: home network or private addresses are not allowed."
-
-        # Inspect only the path: query strings may contain unrelated filenames
-        # or signatures. Preserve the original URL when sending it to Firecrawl.
-        if unquote(parsed.path).lower().endswith((".pdf", ".docx", ".txt")):
-            return "Use read_document to read this document link."
-        if find_youtube_id(link):
-            return "Use youtube_summary to read this YouTube video."
+        refused = link_refusal(link)
+        if refused is not None:
+            return refused
 
         try:
             response = http.post(
