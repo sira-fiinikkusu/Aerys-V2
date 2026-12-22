@@ -421,9 +421,15 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
     members = [{**home, "name": p, "description": MEMBER_DESCRIPTION.format(project=p), "graph_id": p}
                for p in sorted({str(p).strip() for p in projects if str(p).strip()} - {HOME_AGENT, HOME_GRAPH_ID,
                                                                               HOME_LOCAL_AGENT, HOME_LOCAL_GRAPH_ID})]
-    own = [home, {**home, "name": HOME_LOCAL_AGENT, "description": HOME_LOCAL_DESCRIPTION,
-                  "graph_id": HOME_LOCAL_GRAPH_ID}] if local else [home]
-    return HomeSubAgents(async_subagents=[*own, *members])
+    on_local = {**home, "name": HOME_LOCAL_AGENT, "description": HOME_LOCAL_DESCRIPTION, "graph_id": HOME_LOCAL_GRAPH_ID}
+    known = HomeSubAgents(async_subagents=[home, on_local, *members])
+    if local:
+        return known
+    # Off, she isn't offered it and can't start one; a local job already going can still be checked, changed, stopped
+    # and listed (review 12/22: switching it off left those jobs "running" for good, out of her reach).
+    offered = HomeSubAgents(async_subagents=[home, *members])
+    offered.tools = [t if t.name == START else next(k for k in known.tools if k.name == t.name) for t in offered.tools]
+    return offered
 
 
 #: T-25 (11/18): what of a running job's own account she sees when she checks on it. Bounded: it

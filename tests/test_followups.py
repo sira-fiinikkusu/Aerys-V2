@@ -139,6 +139,21 @@ def test_the_others_stay_open_until_the_desk_has_it():
     assert life.store.rows[2].status == "raised" and len(life.world.spoken) == 1
 
 
+def test_one_handed_over_again_says_in_writing_what_it_was_about():
+    """Two faults at once (review of 49cba5e): the desk call failed, and her words for the pair had left this one out."""
+    life = Life()
+    set_twice(life)
+    life.words["asked"] = "How's the healing going?"
+    reach, life.desk.reach_out = life.desk.reach_out, lambda e: (_ for _ in ()).throw(RuntimeError("desk down"))
+    life.at(datetime(2026, 11, 11, 10, 1, tzinfo=ET))
+    life.runner.tick()
+    life.desk.reach_out = reach
+    life.at(datetime(2026, 11, 11, 10, 5, tzinfo=ET))
+    life.runner.tick()
+    details = [r.detail for r in life.desk.store.rows.values()]
+    assert any("how the tattoo looks" in d for d in details), details
+
+
 def test_a_failed_reserve_loses_neither():
     life = Life()
     set_twice(life)

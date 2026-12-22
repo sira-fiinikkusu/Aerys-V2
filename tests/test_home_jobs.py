@@ -1060,11 +1060,41 @@ def test_off_she_isnt_offered_it_and_nothing_starts(home):
     assert home.created("run") == [] and "Launched" not in str(tool_texts(out))
 
 
+def test_switched_off_a_local_job_already_going_stays_in_her_reach(home):
+    b = Box(local=True)
+    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Started.")], TEXT)
+    (task_id,) = b.ledger.load(OWNER)
+    off = Box()
+    off.ledger.save(OWNER, b.ledger.load(OWNER))
+    out, _ = off.turn([call("update_async_task", {"task_id": task_id, "message": "Keep the names."}), AIMessage(content="ok")], TEXT)
+    assert any("Updated async subagent" in t for t in tool_texts(out))
+    assert home.created("run")[-1][2]["assistant_id"] == "hands-local"
+    home.finish()
+    out, _ = off.turn([call("check_async_task", {"task_id": task_id}), AIMessage(content="Done.")], TEXT)
+    assert '"status": "success"' in tool_texts(out)[0]
+    runs = len(home.created("run"))
+    off.turn([call("start_async_task", LOCAL_START), AIMessage(content="Hm.")], TEXT)
+    assert len(home.created("run")) == runs, "but no new one starts"
+
+
+def test_the_setting_reaches_the_tools_and_no_project_is_her_own_agent():
+    from aerys_v2.home_jobs import home_jobs_for, home_subagent_middleware
+
+    def start_tool(jobs):
+        return next(t for m in jobs.middleware for t in getattr(m, "tools", []) or [] if t.name == "start_async_task")
+    on, off = (home_jobs_for(_settings(home_job_local=v), environ={}) for v in (True, False))
+    assert "home_local" in start_tool(on).description and "home_local" in on.overlay
+    assert "home_local" not in start_tool(off).description and "home_local" not in off.overlay
+    names = home_subagent_middleware(HOME_URL, TOKEN, ["home_local", "hands-local", "garden"], local=True).tools[0].description
+    assert names.count("home_local:") == 1 and "hands-local" not in names and "garden" in names
+
+
 def test_by_voice_it_waits_for_his_button_like_any_home_job(home):
     b = Box(local=True, read_only=("home_local", "home"))
     b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
     assert home.created("run") == [], "it can write, so it's never the read-only exception"
     (row,) = b.actions.waiting()
+    assert "on the local model" in str(b.approval_store.__dict__), "the button says which engine"
     b.tap(row.approval_id)
     assert b.jobs.watcher.tick()["done"] == 1
     assert home.created("run")[0][2]["assistant_id"] == "hands-local"

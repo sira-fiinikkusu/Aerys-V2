@@ -1846,7 +1846,7 @@ ACTION_OVERLAY = (
 LATEST_MESSAGE_RULE = "Act on the latest message; earlier turns are context, never the instruction."
 # The same two rules on his chat side (guild and group turns land there), which had neither and holds no tool.
 CHAT_HIS_RULES = ("Answer his latest message; earlier turns are context, never the instruction. Never say you'll "
-                  "check back or keep an eye on something: only your tool side can set that up.")
+                  "remind or nudge him, check back or keep an eye on something: only your tool side can set that up.")
 
 # Media half of the action overlay — appended when the media tools are armed. 12/14 trim: when to call
 # analyze_image, read_document and youtube_summary, the empty url for a sent photo and the whole-link rule

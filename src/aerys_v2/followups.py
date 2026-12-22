@@ -414,7 +414,7 @@ class FollowUps:
         unasked = f.kind in UNASKED
         return ReachEvent(source=SOURCE[f.kind], topic=TOPIC[f.kind], headline=text, owed=not unasked,
                           detail=("What I was checking on:\n" + "\n".join(f"- {x}" for x in [f.alone, *(a for _, a in f.folded)])
-                                  if f.folded else ""),
+                                  if f.folded or f.alone else ""),
                           dedupe_key=self._key(f), expires_at=f.expires_at if unasked else None)
 
     def _give(self, f: FollowUp, text: str, now: datetime) -> str:
@@ -456,6 +456,10 @@ class FollowUps:
                 if self.desk.store.decided(self._key(f), f.created_at or f.due_at):
                     self.store.mark(f.id, now, status="raised", reason="desk: had it (recovered)")
                     continue
+                if f.kind == "asked":
+                    # Its stored words may have been written for several at once and leave this one out (49cba5e
+                    # review): what it was about goes under them in writing.
+                    f.alone = f.about
                 self._give(f, f.message or self._plain(f), now)
                 out["raised"] += 1
             except Exception:

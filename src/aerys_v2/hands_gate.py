@@ -469,7 +469,8 @@ class HandsGate:
                      else "Asked by a voice I wasn't sure was his")
         if name == START:
             words = str(args.get("description") or "").strip()
-            summary = f"Start a home job, {how}: {words}"
+            where = " on the local model" if args.get("subagent_type") == HOME_LOCAL else ""
+            summary = f"Start a home job{where}, {how}: {words}"
             what = f"the home job you {how.replace('asked', 'asked for')}"
         elif name == UPDATE:
             words = str(args.get("message") or "").strip()
