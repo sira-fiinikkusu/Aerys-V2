@@ -1358,6 +1358,8 @@ def _invoke_action_graph(action_graph: object, messages: list, config: dict, *, 
 
 #: #330: the longest a room line's short line waits for her judgment (she takes 2 to 4 s; HA gives up at 15).
 AMBIENT_LEAD_S = 6.0
+#: Not yet a sign that a room line was for her: doing nothing, and looking in her own memory while she decides.
+STILL_JUDGING = frozenset({"no_action", "search_memory", "search_history"})
 
 
 def _with_callback(config: dict, handler: object) -> dict:
@@ -1371,12 +1373,12 @@ def _with_callback(config: dict, handler: object) -> dict:
 
 
 def _first_tool_watch(on_first) -> object:
-    """A callback that calls ON_FIRST when she starts her first real tool; no_action is not one."""
+    """A callback that calls ON_FIRST when she starts her first real tool (see STILL_JUDGING)."""
     from langchain_core.callbacks import BaseCallbackHandler
 
     class _Watch(BaseCallbackHandler):
         def on_tool_start(self, serialized, input_str, **kwargs):
-            if (serialized or {}).get("name") != "no_action":
+            if (serialized or {}).get("name") not in STILL_JUDGING:
                 on_first()
 
     return _Watch()
@@ -3854,7 +3856,7 @@ def _voice_parallel_start(
                 if spec is not None:
                     spec.settle()
                 _settle(False)          # done, and no tool on the way: what she has to say, if anything, follows by itself
-            did = [t for t in extract_tool_calls(result_messages) if t.get("name") != "no_action"] if stayed_quiet else []
+            did = stayed_quiet and [t for t in extract_tool_calls(result_messages) if t.get("name") not in STILL_JUDGING]
             if stayed_quiet and not did:
                 # #330 (12/22): the router took room talk for a command; she judged it wasn't for her. Nothing more is
                 # said, his thread gives the words back, and the row keeps none (as on the banter path).

@@ -241,6 +241,12 @@ def test_the_short_line_waits_for_her_own_judgment(monkeypatch):
     assert [f[0] for f in followups] == ["It's off."] and turns[-1]["emitted_reply"] == ACK
 
 
+def test_looking_in_her_own_memory_is_still_judging(monkeypatch):
+    """12/22, her real model: she searched her memory for a stranger's sentence, then let it pass; no line should go out."""
+    out, followups, _, _, _ = action_turn(monkeypatch, "It was the blue one.", tool="search_memory", work=.3)
+    assert out == "" and [f[0] for f in followups] == ["It was the blue one."]
+
+
 def test_a_wake_word_command_hears_the_short_line_at_once(monkeypatch):
     out, _, _, _, took = action_turn(monkeypatch, "It's off.", tool="home_control", think=.6, ambient=False)
     assert out == ACK and took < .5
@@ -261,6 +267,11 @@ def test_quiet_on_an_action_turn_says_nothing_more_and_keeps_no_words(monkeypatc
     assert out == "" and followups == [], "not even the short line"
     assert msgs == [] and HEARD not in json.dumps(turns[-1], default=str)
     assert AMBIENT_QUIET_MARKER in turns[-1]["degraded"] and turns[-1]["emitted_reply"] == out
+
+
+def test_a_look_in_her_memory_before_staying_quiet_keeps_no_words_either(monkeypatch):
+    out, followups, turns, msgs, _ = action_turn(monkeypatch, "<<QUIET>>", tool="search_memory")
+    assert out == "" and followups == [] and msgs == [] and HEARD not in json.dumps(turns[-1], default=str)
 
 
 def test_quiet_after_she_did_something_keeps_the_record_and_says_nothing(monkeypatch):
