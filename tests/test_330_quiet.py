@@ -195,40 +195,83 @@ def test_the_do_nothing_tool_passes_her_choice_on():
     assert "Which lamp?" in tool.invoke({"reason": "Which lamp?"})
 
 
-def action_turn(monkeypatch, *replies, ambient=True, tool="no_action", thread="voice:quiet-act"):
-    from langchain_core.messages import AIMessage, ToolMessage
+def action_turn(monkeypatch, *replies, ambient=True, tool="no_action", thread="voice:quiet-act", think=0.0, work=0.0,
+                lead_s=5.0):
+    """One turn the router took for a command, through the real loop: THINK before her first pass answers, WORK inside the tool."""
+    import time
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import StructuredTool
     from test_action_orchestration import action_router
+    from aerys_v2.factory import build_action_graph
 
-    class Loop:
-        def invoke(self, state, config=None, **kw):
-            return {"messages": [*state["messages"],
-                                 AIMessage(content="", tool_calls=[{"name": tool, "args": {}, "id": "t1"}]),
-                                 ToolMessage(content="ok", name=tool, tool_call_id="t1"), AIMessage(content=replies[0])]}
+    def do(**kw):
+        time.sleep(work)
+        return "ok"
 
+    class Model:
+        passes = 0
+
+        def invoke(self, messages, **kw):
+            self.passes += 1
+            if self.passes == 1:
+                time.sleep(think)
+                return AIMessage(content="", tool_calls=[{"name": tool, "args": {}, "id": "t1", "type": "tool_call"}])
+            return AIMessage(content=replies[0])
+
+    monkeypatch.setattr(service, "AMBIENT_LEAD_S", lead_s)
     graph = build_graph(fake_model("never spoken"), soul="s")
+    loop = build_action_graph(Model(), soul="s", tools=[StructuredTool.from_function(do, name=tool, description="d")])
     followups, turns = [], []
     identity = {**CHRIS, "device_id": "dev-office", "voice": True, **({"ambient": True} if ambient else {})}
-    out = ask(graph, HEARD, identity=identity, thread_id=thread, router=action_router, action_graph=Loop(),
+    began = time.monotonic()
+    out = ask(graph, HEARD, identity=identity, thread_id=thread, router=action_router, action_graph=loop,
               followup_router=lambda text, device: followups.append((text, device)), record_turn=turns.append)
+    took = time.monotonic() - began
     wait_until(lambda: turns)
-    return out, followups, turns, graph.get_state({"configurable": {"thread_id": thread}}).values.get("messages", [])
+    return out, followups, turns, graph.get_state({"configurable": {"thread_id": thread}}).values.get("messages", []), took
+
+
+ACK = "[warmly] Getting that light for you"
+
+
+def test_the_short_line_waits_for_her_own_judgment(monkeypatch):
+    """Chris 12/22: "one second is valuable for long replies but if there is no judge before then thats kinda silly"."""
+    out, followups, turns, _, took = action_turn(monkeypatch, "It's off.", tool="home_control", think=.4, work=1.0)
+    assert out == ACK and .4 <= took < 1.0, "said once she reaches for a tool, not after it is done"
+    assert [f[0] for f in followups] == ["It's off."] and turns[-1]["emitted_reply"] == ACK
+
+
+def test_a_wake_word_command_hears_the_short_line_at_once(monkeypatch):
+    out, _, _, _, took = action_turn(monkeypatch, "It's off.", tool="home_control", think=.6, ambient=False)
+    assert out == ACK and took < .5
+
+
+def test_she_never_leaves_him_waiting_past_the_limit(monkeypatch):
+    out, _, turns, _, took = action_turn(monkeypatch, "It's off.", tool="home_control", think=1.0, lead_s=.3)
+    assert out == ACK and took < .9 and turns[-1]["emitted_reply"] == ACK
+
+
+def test_quiet_that_comes_after_the_limit_still_says_nothing_more(monkeypatch):
+    out, followups, turns, msgs, _ = action_turn(monkeypatch, "<<QUIET>>", think=.8, lead_s=.2)
+    assert out == ACK and followups == [] and msgs == [] and turns[-1]["emitted_reply"] == ACK
 
 
 def test_quiet_on_an_action_turn_says_nothing_more_and_keeps_no_words(monkeypatch):
-    out, followups, turns, msgs = action_turn(monkeypatch, "[softly] <<QUIET>>")
-    assert out and followups == [], "the short line had already gone out; nothing follows it"
+    out, followups, turns, msgs, _ = action_turn(monkeypatch, "[softly] <<QUIET>>")
+    assert out == "" and followups == [], "not even the short line"
     assert msgs == [] and HEARD not in json.dumps(turns[-1], default=str)
     assert AMBIENT_QUIET_MARKER in turns[-1]["degraded"] and turns[-1]["emitted_reply"] == out
 
 
 def test_quiet_after_she_did_something_keeps_the_record_and_says_nothing(monkeypatch):
-    _, followups, turns, msgs = action_turn(monkeypatch, "<<QUIET>>", tool="home_control")
+    _, followups, turns, msgs, _ = action_turn(monkeypatch, "<<QUIET>>", tool="home_control")
     assert followups == [] and msgs[-1].content == QUIET_ACTED_REPLY and len(msgs) == 2
     assert turns[-1]["raw_reply"] == QUIET_ACTED_REPLY and AMBIENT_QUIET_MARKER not in (turns[-1].get("degraded") or [])
 
 
 def test_a_question_she_really_has_is_still_asked(monkeypatch):
-    _, followups, turns, msgs = action_turn(monkeypatch, "Which lamp do you mean?")
+    out, followups, turns, msgs, _ = action_turn(monkeypatch, "Which lamp do you mean?")
+    assert out == "", "her question is the first thing he hears"
     assert [f[0] for f in followups] == ["Which lamp do you mean?"] and len(msgs) == 2
 
 

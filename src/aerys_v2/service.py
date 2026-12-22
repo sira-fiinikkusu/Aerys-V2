@@ -1356,6 +1356,32 @@ def _invoke_action_graph(action_graph: object, messages: list, config: dict, *, 
         return action_graph.invoke({"messages": messages}, config)
 
 
+#: #330: the longest a room line's short line waits for her judgment (she takes 2 to 4 s; HA gives up at 15).
+AMBIENT_LEAD_S = 6.0
+
+
+def _with_callback(config: dict, handler: object) -> dict:
+    """CONFIG with HANDLER added beside whatever is already watching the run."""
+    have = config.get("callbacks")
+    if have is not None and not isinstance(have, list):
+        have = have.copy()
+        have.add_handler(handler)
+        return {**config, "callbacks": have}
+    return {**config, "callbacks": [*(have or []), handler]}
+
+
+def _first_tool_watch(on_first) -> object:
+    """A callback that calls ON_FIRST when she starts her first real tool; no_action is not one."""
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class _Watch(BaseCallbackHandler):
+        def on_tool_start(self, serialized, input_str, **kwargs):
+            if (serialized or {}).get("name") != "no_action":
+                on_first()
+
+    return _Watch()
+
+
 def _run_action_gated(
     action_graph: object, seeded_messages: list, config: dict
 ) -> tuple[dict, list[str]]:
@@ -3740,11 +3766,27 @@ def _voice_parallel_start(
         thread finishes the tool loop, lands the real outcome in the thread,
         and follows up per the silent-success rule. (escalated= is kept for
         the audit-marker contract; nothing escalates from voice anymore.)"""
+        # #330 (Chris 12/22 17:42: "one second is valuable for long replies but if there is no judge before then thats
+        # kinda silly"): on a room line her own judgment comes first. The short line is said once she reaches for a tool
+        # (it is for her, and it will take a moment), and not at all when she lets it pass or answers without one.
+        hold = threading.Event() if ambient_turn and ack else None
+        lead = {"said": "" if hold is not None else ack, "closed": False}
+        lead_lock = threading.Lock()
+
+        def _settle(say_it: bool) -> None:
+            with lead_lock:
+                if hold is None or lead["closed"]:
+                    return
+                lead["closed"] = True
+                if say_it:
+                    lead["said"] = ack
+            hold.set()
+
         ack_at = time.monotonic()  # the ack leaves for the speaker ~now
         # Her face speaks the ack; the pusher defers the working face until
         # the ack's estimated playback runs out (panel.py owns that timing).
         # A silent direct command (J8) has nothing to speak: straight to working.
-        if ack:
+        if ack and hold is None:
             _face(face_push, "speaking", ack)
         _face(face_push, "working")
 
@@ -3760,6 +3802,8 @@ def _voice_parallel_start(
                 "tier": normalize_tier(decision.tier),
             },
         }
+        if hold is not None:
+            action_config = _with_callback(action_config, _first_tool_watch(lambda: _settle(True)))
 
         # Seed BEFORE the human turn lands (the seed appends the current human
         # itself), then write the human turn NOW — at ack time — so a slow
@@ -3809,12 +3853,13 @@ def _voice_parallel_start(
                 # next CLI: one new process at a time per turn on a host short of memory.
                 if spec is not None:
                     spec.settle()
+                _settle(False)          # done, and no tool on the way: what she has to say, if anything, follows by itself
             did = [t for t in extract_tool_calls(result_messages) if t.get("name") != "no_action"] if stayed_quiet else []
             if stayed_quiet and not did:
                 # #330 (12/22): the router took room talk for a command; she judged it wasn't for her. Nothing more is
                 # said, his thread gives the words back, and the row keeps none (as on the banter path).
                 log.info("background action (ambient): she chose to stay quiet")
-                _drop_room_words(ack)
+                _drop_room_words(lead["said"])
                 return
             if stayed_quiet:
                 final = QUIET_ACTED_REPLY       # she did something first: the thread and the record keep it, unspoken
@@ -3882,14 +3927,20 @@ def _voice_parallel_start(
                 reflex=reflex,
                 classifier_intent="action",
                 raw_reply="" if blank else final,
-                emitted_reply=ack,
+                emitted_reply=lead["said"],
                 messages=result_messages,
                 extra_degraded=degraded or None,
                 error=final if failed else None,
             )
 
         threading.Thread(target=_in_ctx(_complete_action), daemon=True).start()
-        return ack
+        if hold is not None:
+            hold.wait(AMBIENT_LEAD_S)
+            _settle(True)               # still deciding: he has waited long enough to hear something
+            if lead["said"]:
+                _face(face_push, "speaking", lead["said"])
+                _face(face_push, "working")
+        return lead["said"]
 
     # voice_router_parallel: the banter run starts BESIDE the router instead of after it (speculation.py). Only a
     # loop that holds tools and words for the gate (the create_agent loop) is run this way, and only when the caller
