@@ -187,7 +187,8 @@ EXTRACTION_SYSTEM_PROMPT = """You extract memories from conversation transcripts
 ## Aerys's own words (lines marked [Aerys]):
 Aerys is the assistant. Keep what SHE said that has lasting value, under the aerys prefix, quoted from ONE [Aerys] line:
 - aerys.suggested.<subject>: something she recommended or suggested, with his response if it is visible ("Aerys suggested trying the Lumetri Color panel; he said he'd try it")
-- aerys.promised.<subject>: something she said she would do, with its date if one was given
+- aerys.promised.<subject>: something she said she would do that gets DONE (a reminder, a check, finding out, passing on an answer). event_date is the day it's for whenever the line or the conversation gives one
+- aerys.standing.<subject>: a way she said she'll be or act from now on, with nothing to finish ("I'll keep telling you plainly what works", "I'll ease off if it's too much"). event_date null
 - aerys.told.<subject>: specific information she gave him that he may come back to (a schedule, a list, an answer with particulars)
 - aerys.view.<subject>: her own stated opinion or preference
 value_text for these ALWAYS starts with "Aerys" ("Aerys told him the Sunday shift is 8 am - 4 pm").
@@ -706,7 +707,7 @@ def errand_shaped(key: str | None, value_text: str | None, source_text: str | No
     list" never sinks a taste stated in his own words. Her promises (aerys.promised.*) are hers to keep and stay.
     Anything unsure stays: this only catches the clear shape.
     """
-    if (key or "").startswith("aerys.promised."):
+    if (key or "").startswith(("aerys.promised.", "aerys.standing.")):
         return False
     return _receipt_only(value_text) or _receipt_only(source_text)
 

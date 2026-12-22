@@ -1,0 +1,230 @@
+"""#337, her design (12/22): a short nightly pass over what she said she'd do, her standing ones kept apart."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from aerys_v2 import followups as fu
+from aerys_v2 import promise_pass as pp
+from aerys_v2 import sleep as sl
+from aerys_v2.tools import promises as pm
+from test_d100_sleep import ME, ReflectDb, turn
+from test_recall_search import dm, runtime
+
+STORM, BAND, TATTOO, PLAIN = ("aaaaaaaa-1111-4111-8111-111111111111", "bbbbbbbb-2222-4222-8222-222222222222",
+                              "cccccccc-3333-4333-8333-333333333333", "dddddddd-4444-4444-8444-444444444444")
+DAY = date(2026, 12, 16)
+SAID = datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc)
+NIGHT = datetime(2026, 12, 17, 8, 30, tzinfo=timezone.utc)          # 03:30 Eastern, the night after
+TOLD = 'The day:\n10:00 (discord) He said: heading out\n  You answered: The band is on by now, I hope it went smoothly.'
+OPEN = [(STORM, "aerys.promised.storm_checks: Aerys promised to check for storms through Dec 15 -- he asked", "Dec 15, 2026", SAID),
+        (BAND, "aerys.promised.banding: Aerys said she'll remind him before the banding", "Dec 16", SAID),
+        (TATTOO, "aerys.promised.tattoo: Aerys promised to check in about the tattoo", "Dec 23, 2026", SAID)]
+STANDING = [(PLAIN, "aerys.standing.plain: Aerys said she will tell him plainly what works -- on Dec 19", None, SAID)]
+
+
+class Db:
+    def __init__(self, open_rows=OPEN, standing=STANDING, wakeups=(), tickets=(), checkins=(), broken=()):
+        self.rows = {pm.OPEN_SQL: list(open_rows), pm.STANDING_SQL: list(standing), pp.WAKEUPS_SQL: list(wakeups),
+                     pp.TICKETS_SQL: list(tickets), pp.CHECKINS_SQL: list(checkins)}
+        self.broken, self.closed, self.sql = broken, [], []
+
+    def execute(self, sql, params=None):
+        self.sql.append(sql)
+        if sql in self.broken:
+            raise RuntimeError("no such table")
+        if sql == pm.CLOSE_SQL:
+            self.closed.append((params["id"], params["tag"]))
+            return SimpleNamespace(fetchone=lambda: (params["id"],))
+        return SimpleNamespace(fetchall=lambda: self.rows.get(sql, []), fetchone=lambda: None)
+
+
+def db(conn):
+    @contextmanager
+    def connect():
+        yield conn
+    return connect
+
+
+class Model:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def invoke(self, messages):
+        self.calls.append(messages)
+        return SimpleNamespace(content=self.answer)
+
+
+WAKE = [(SAID, "check for storms every 30 minutes", "ended", 61, SAID + timedelta(days=1), SAID + timedelta(days=1))]
+
+
+def look(answer, conn=None, store=None, day=DAY, told=TOLD):
+    conn, model = conn or Db(wakeups=WAKE), Model(answer)
+    return pp.look_back(db(conn), db(conn), ME, day, told, model=model, ask=store, clock=lambda: NIGHT), conn, model
+
+
+def test_one_the_record_shows_done_is_kept_and_one_she_cant_tell_stays_open_and_is_said():
+    note, conn, model = look('[aaaaaaaa] KEPT | watch for storms | "ended, ran 61 times"\n[bbbbbbbb] OPEN | remind you before the banding | no sign of a reminder')
+    assert conn.closed == [(STORM, "promise:kept")]
+    assert note == ("My promises:\n- Kept: watch for storms.\n"
+                    "- Still open: remind you before the banding (no sign of a reminder).")
+    assert "check for storms every 30 minutes -> ended, ran 61 times" in model.calls[0][1].content
+
+
+def test_one_for_a_day_that_hasnt_come_isnt_even_looked_at():
+    note, conn, model = look('[cccccccc] KEPT | "I hope it went smoothly"')
+    assert "tattoo" not in model.calls[0][1].content and "tattoo" not in note and conn.closed == []
+    note, conn, model = look('[cccccccc] KEPT | "I hope it went smoothly"', day=date(2026, 12, 23))
+    assert conn.closed == [(TATTOO, "promise:kept")]
+
+
+@pytest.mark.parametrize("quote", ['"check for storms every 30 minutes"',        # that it was set is not that it was done
+                                   '"I reminded him at nine and he left"', '""', '"went"', "", '"ran 61 times, all quiet"'])
+def test_kept_without_its_words_in_the_record_stays_open(quote):
+    note, conn, _ = look(f"[aaaaaaaa] KEPT | {quote}")
+    assert conn.closed == [] and "Still open: check for storms" in note and "couldn't point to where" in note
+
+
+def test_she_may_point_to_two_places_or_copy_one_bare():
+    for said in ('"check for storms every 30 minutes" -> ended, ran 61 times', '"not in it at all" ... "ended, ran 61 times"'):
+        note, conn, _ = look(f"[aaaaaaaa] KEPT | {said}")
+        assert conn.closed == [(STORM, "promise:kept")] and "- Kept: check for storms through Dec 15." in note
+
+
+def test_one_still_open_comes_up_for_two_nights_after_its_day_then_on_sundays():
+    storm = {"at": SAID, "date": "Dec 15, 2026"}
+    assert [d for d in range(13, 28) if pp.due_tonight(storm, date(2026, 12, d))] == [15, 16, 17, 20, 27]
+    undated = {"at": SAID, "date": ""}             # said Sunday the 13th, Eastern
+    assert [d for d in range(12, 28) if pp.due_tonight(undated, date(2026, 12, d))] == [13, 14, 15, 20, 27]
+
+
+def test_an_unreadable_answer_or_two_answers_closes_nothing():
+    for answer in ("All good tonight!", '[aaaaaaaa] KEPT | "ended, ran 61 times"\n[aaaaaaaa] OPEN | not sure'):
+        note, conn, _ = look(answer)
+        assert conn.closed == [] and note.count("Still open") == 2
+
+
+def test_what_only_he_can_say_goes_to_him_once_as_one_of_her_check_ins():
+    store = fu.MemoryFollowupStore()
+    answer = "[bbbbbbbb] ASK | remind you before the banding | whether he still wants reminders for these"
+    note, conn, _ = look(answer, store=store)
+    (row,) = store.rows.values()
+    assert "I'll ask him about: remind you before the banding" in note and conn.closed == []
+    assert row.kind == "plan" and fu.her_promise(row) and "still wants reminders" in row.about
+    assert row.due_at.astimezone(pp.EASTERN).strftime("%Y-%m-%d %H:%M") == "2026-12-17 12:30"
+    row.status = "raised"
+    note, _, _ = look(answer, store=store, day=date(2026, 12, 17))
+    assert len(store.rows) == 1 and "I've asked him" in note
+    row.status = "skipped"                       # it never went (his day was full): another night may ask
+    look(answer, store=store, day=date(2026, 12, 20))
+    assert len(store.rows) == 2
+
+
+def test_nothing_up_for_a_look_costs_no_model_call():
+    note, conn, model = look("", conn=Db(open_rows=OPEN[2:]))
+    assert note == "" and model.calls == []
+
+
+def test_a_table_she_cant_read_costs_only_its_lines():
+    note, conn, _ = look('[aaaaaaaa] KEPT | "ended, ran 61 times"', conn=Db(wakeups=WAKE, broken=(pp.TICKETS_SQL,)))
+    assert conn.closed == [(STORM, "promise:kept")]
+
+
+@pytest.mark.parametrize("text,day", [("Dec 23, 2026", date(2026, 12, 23)), ("Dec 16", date(2026, 12, 16)),
+                                      ("2026-12-20", date(2026, 12, 20)), ("Jan 4", date(2027, 1, 4)),
+                                      ("null", None), ("", None), (None, None), ("soon", None)])
+def test_the_day_a_promise_is_for(text, day):
+    assert pp.due_day(text, SAID) == day
+
+
+# ---- in her nightly note ---------------------------------------------------------------------------
+class NoteModel:
+    def __init__(self):
+        self.calls = []
+
+    def invoke(self, messages):
+        self.calls.append(messages)
+        return SimpleNamespace(content="A quiet day.\nFor Kael: the router tool timed out.")
+
+
+def reflect(conn, model, day=date(2026, 11, 25), **kw):
+    return sl.reflect(db(conn), ME, day, model=model, soul="", **kw)
+
+
+def saved(conn):
+    return next(p for s, p in conn.calls if s == sl.SAVE_REFLECTION_SQL)
+
+
+def test_the_pass_goes_under_her_note_and_never_reads_her_earlier_notes():
+    seen, conn = [], ReflectDb([turn()], previous=[(date(2026, 11, 24), "I did everything I promised.")])
+    reflect(conn, NoteModel(), promises=lambda told, day: seen.append((told, day)) or "My promises:\n- Kept: x.")
+    assert saved(conn)["note"].endswith("the router tool timed out.\n\nMy promises:\n- Kept: x.")
+    assert saved(conn)["pattern"] == "the router tool timed out."
+    assert "I did everything I promised" not in seen[0][0] and "the router keeps dropping" in seen[0][0]
+
+
+def test_a_pass_that_fails_never_costs_her_note():
+    def broken(*_):
+        raise RuntimeError("db down")
+    conn = ReflectDb([turn()])
+    assert reflect(conn, NoteModel(), promises=broken, standing=broken)["status"] == "saved"
+    assert saved(conn)["note"].endswith("timed out.")
+
+
+def test_her_standing_ones_are_looked_over_on_sundays_only():
+    assert pp.weekly_look(db(Db()), ME, date(2026, 12, 19)) == ""
+    sunday = pp.weekly_look(db(Db()), ME, date(2026, 12, 20))
+    assert "- tell him plainly what works" in sunday and "nothing here owes a finding" in " ".join(sunday.split())
+    assert pp.weekly_look(db(Db(standing=())), ME, date(2026, 12, 20)) == ""
+    conn, model = ReflectDb([turn()]), NoteModel()
+    reflect(conn, model, standing=lambda day: sunday)
+    assert model.calls[0][1].content.endswith(sunday)
+
+
+# ---- the split -------------------------------------------------------------------------------------
+class ToolConn(Db):
+    def execute(self, sql, params=None):
+        return super().execute(sql, params)
+
+
+def tool(conn, said=""):
+    return lambda **kw: pm.build_promises_tool(db(conn), turn_text=lambda: said).func(runtime=runtime(dm()), **kw)
+
+
+def test_her_list_shows_the_two_kinds_apart():
+    out = tool(ToolConn())(action="list")
+    todo, standing = out.split("Standing (how you said you'll be with them")
+    assert "[aaaaaaaa]" in todo and "[dddddddd]" in standing and "[dddddddd]" not in todo
+    only = tool(ToolConn(open_rows=()))(action="list")
+    assert only.startswith("Nothing you said you'd do is still open.") and "[dddddddd]" in only
+
+
+def test_a_standing_one_is_never_kept_and_his_own_words_end_it():
+    conn = ToolConn()
+    assert "standing" in tool(conn)(action="kept", which="dddddddd") and conn.closed == []
+    assert tool(conn)(action="dropped", which="dddddddd", their_words="stop being so plain").startswith("Not dropped")
+    tool(conn, "honestly stop being so plain with me")(action="dropped", which="dddddddd", their_words="stop being so plain")
+    assert conn.closed == [(PLAIN, "promise:dropped")]
+
+
+def test_every_place_that_closes_or_reports_reads_both_kinds_and_the_brief_only_the_dated():
+    for sql in (pm.CLOSE_SQL, pm.CLOSED_SQL, pm.TOLD_SQL):
+        assert "'aerys.promised.%%'" in sql and "'aerys.standing.%%'" in sql and "{" not in sql
+    assert "standing" not in pm.OPEN_SQL
+
+
+# ---- her question, as a check-in -------------------------------------------------------------------
+def test_her_question_is_said_in_her_words_even_while_his_plans_are_only_watched():
+    from test_followups import DAY as NOW, Life
+    life = Life()
+    life.runner.say_promise = lambda f: f"Quick one: {f.about.split('Only he can say: ')[1]}?"
+    life.store.add("plan", "remind him. Only he can say: still want these", NOW, NOW,
+                   source_key=f"{fu.PROMISE_KEY}{BAND}:2026-12-16", expires_at=NOW + timedelta(hours=6))
+    life.store.add("plan", "mow the lawn", NOW, NOW, source_key="turn:1", expires_at=NOW + timedelta(hours=6))
+    life.runner.plans = "shadow"
+    life.runner.tick()
+    rows = {r.source_key: r.status for r in life.store.rows.values()}
+    assert rows[f"{fu.PROMISE_KEY}{BAND}:2026-12-16"] == "raised" and rows["turn:1"] == "waiting"

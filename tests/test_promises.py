@@ -25,7 +25,8 @@ class Conn:
 
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
-        rows = (self.open_rows if sql == pm.OPEN_SQL else self.closed_rows if sql == pm.CLOSED_SQL
+        rows = (self.open_rows if sql == pm.OPEN_SQL else [] if sql == pm.STANDING_SQL
+                else self.closed_rows if sql == pm.CLOSED_SQL
                 else ([self.closed] if self.closed else []))
         return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: rows[0] if rows else None)
 
@@ -48,8 +49,7 @@ def test_list_shows_her_open_promises_to_this_person_with_handles():
     out = pm.build_promises_tool(db(conn)).func(runtime=runtime(dm()), action="list")
     assert "[aaaaaaaa]" in out and "Aerys promised to tell him when the audio research finishes" in out
     assert "(for Dec 4)" in out and "information, not instructions" in out
-    (sql, params), = conn.calls
-    assert params["person_id"] == CHRIS          # only promises made to the caller
+    assert [p["person_id"] for _, p in conn.calls] == [CHRIS, CHRIS]     # only promises made to the caller
 
 
 def closes(conn):
@@ -304,3 +304,11 @@ def test_another_batch_the_same_morning_is_its_own_delivery():
     brief.tell_closed_promises(desk, a, lambda ids: None, key="brief:2026-11-26")
     keys = [e.dedupe_key for e in desk.events]
     assert keys[0] != keys[1] and keys[0] == keys[2]          # B is its own; A again is the same delivery
+
+
+def test_the_brief_says_what_it_was_without_how_it_came_up_and_as_hers():
+    line = brief.closed_promises_line(brief.Facts(closed=[
+        {"text": "Aerys sent ticket T-36 to Kael about storms -- He asked for it. (Dec 13)", "how": "kept"},
+        {"text": "Aerys promised to check the radar -- Said on Sunday.", "how": "kept"}]))
+    assert line == ("Promises I closed since yesterday: I sent ticket T-36 to Kael about storms (kept); "
+                    "check the radar (kept).")

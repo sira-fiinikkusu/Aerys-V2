@@ -65,6 +65,9 @@ UNASKED = ("appointment", "plan")
 HELLO_KEPT = "kept for the welcome-home hello"
 #: Taken while the day's unasked check-ins are counted and one is reserved, by the runner here and
 #: by the welcome-home hello: the two can't both take the last one (one brain process runs both).
+#: A promise of HERS that only he can say is settled (#337, her design 12/22: "I ask him instead of assuming"). A
+#: to-do check-in like any other: one of the day's few, muted with them, and never one of his plans.
+PROMISE_KEY = "promise:"
 CHECKIN_LOCK = threading.Lock()
 TOPIC = {"asked": "follow-ups", "appointment": "appointments", "plan": "to-dos"}
 #: The unasked check-ins' topics: questions with their own life here, never folded into a brief or
@@ -102,6 +105,10 @@ class Appointment:
     repeats: bool = False
 
 
+def her_promise(f: FollowUp) -> bool:
+    return f.kind == "plan" and (f.source_key or "").startswith(PROMISE_KEY)
+
+
 def _utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
@@ -134,6 +141,11 @@ class MemoryFollowupStore:
 
     def has(self, source_key):
         return any(r.source_key == source_key for r in self.rows.values())
+
+    def reached(self, prefix):
+        """Did a check-in whose key starts so go to him, or is one on its way? (her question about a promise)"""
+        return any((r.source_key or "").startswith(prefix) and r.status in ("waiting", "handing", "raised")
+                   for r in self.rows.values())
 
     def by_key(self, source_key):
         return next((r for r in self.rows.values() if r.source_key == source_key), None)
@@ -209,6 +221,11 @@ class PostgresFollowupStore:
     def has(self, source_key):
         with self._connect() as conn:
             return conn.execute("SELECT 1 FROM v2_followups WHERE source_key = %s", (source_key,)).fetchone() is not None
+
+    def reached(self, prefix):
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM v2_followups WHERE starts_with(source_key, %s) "
+                                "AND status IN ('waiting', 'handing', 'raised') LIMIT 1", (prefix,)).fetchone() is not None
 
     def by_key(self, source_key):
         with self._connect() as conn:
@@ -387,10 +404,12 @@ class FollowUps:
                  say_appointment: Callable[[Appointment], str],
                  appointments: Callable[[datetime], list] | None = None,
                  say_plan: Callable[[FollowUp], str] | None = None,
+                 say_promise: Callable[[FollowUp], str] | None = None,
                  mine: Callable[[datetime], int] | None = None, plans: str = "shadow",
                  clock: Callable[[], datetime] | None = None):
         self.desk, self.store = desk, store
         self.say_asked, self.say_appointment, self.say_plan = say_asked, say_appointment, say_plan
+        self.say_promise = say_promise
         self.appointments, self.mine, self.plans = appointments, mine, plans
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.last_appts: datetime | None = None
@@ -436,6 +455,7 @@ class FollowUps:
 
     def _plain(self, f: FollowUp) -> str:
         return (f"Checking back like you asked: {f.about}. How did it go?" if f.kind == "asked"
+                else f"Something I said I'd do, and only you'd know if it's settled: {f.about}" if her_promise(f)
                 else f"Did you get to {f.about}?" if f.kind == "plan" else f"How did {f.about} go?")
 
     def _reconcile(self, now: datetime, out: dict) -> None:
@@ -486,7 +506,7 @@ class FollowUps:
         for f in self._together(self.store.due(now)):
             if f.kind == "appointment":
                 continue              # never 'waiting' (made 'handing' or 'skipped'); never the plan path
-            if f.kind == "plan" and self.plans != "live":
+            if f.kind == "plan" and self.plans != "live" and not her_promise(f):
                 continue              # shadow rows are never 'waiting'; belt and braces
             if f.kind in UNASKED:
                 if f.expires_at is not None and now >= f.expires_at:
@@ -499,7 +519,7 @@ class FollowUps:
                 if not self._room_for_one_more(now):
                     self.store.mark(f.id, now, status="skipped", reason="today's check-ins were used")
                     continue
-            say = self.say_asked if f.kind == "asked" else self.say_plan
+            say = self.say_asked if f.kind == "asked" else self.say_promise if her_promise(f) else self.say_plan
             text = ""
             try:
                 text = (say(f) or "").strip() if say else ""
@@ -633,6 +653,13 @@ PLAN_PROMPT = (
     "whether he got to it: one short sentence, warm, first person, your own voice, never nagging. "
     "Use only what's below. If it no longer makes sense to ask, reply with exactly HOLD. Reply with "
     "ONLY the message, or HOLD."
+)
+
+PROMISE_PROMPT = (
+    "\n\n[A question about your own promise] You told Chris you'd do something, and going over it you couldn't tell "
+    "whether it's settled, because that part is his. Ask him, lightly: one short sentence, warm, first person, your "
+    "own voice. Use only what's below, and never say it's done or that you did it. If it no longer makes sense to "
+    "ask, reply with exactly HOLD. Reply with ONLY the message, or HOLD."
 )
 
 MINER_PROMPT = (
@@ -837,6 +864,7 @@ def followups_for(settings, desk) -> FollowUps | None:
     store = PostgresFollowupStore(settings.database_url)
     asked, appt, plan = (_her_words(settings, ASKED_PROMPT), _her_words(settings, APPOINTMENT_PROMPT),
                          _her_words(settings, PLAN_PROMPT))
+    promise = _her_words(settings, PROMISE_PROMPT)
     mode = str(getattr(settings, "followup_plans", "shadow") or "shadow").strip().lower()
     has_ha = getattr(settings, "ha_token", None) is not None
     return FollowUps(
@@ -849,6 +877,8 @@ def followups_for(settings, desk) -> FollowUps | None:
                                        f"Repeats: {'yes' if a.repeats else 'no'}"),
         say_plan=lambda f: plan(f"What he said he'd do: {_clip(f.about)}\n"
                                 f"His words: {_clip(f.his_words, 300) or '(not recorded)'}"),
+        say_promise=lambda f: promise(f"What you told him, and what only he can settle: {_clip(f.about, 700)}\n"
+                                      f"When you went over it: {_local(f.created_at or f.due_at)}"),
         appointments=appointments_for(settings) if has_ha else None,
         mine=miner_for(settings, store, live=mode == "live") if mode in ("shadow", "live") else None,
         plans=mode)

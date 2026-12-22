@@ -38,6 +38,10 @@ log = logging.getLogger(__name__)
 ConnFactory = Callable[[], ContextManager]
 
 PROMISE_PREFIX = "aerys.promised."
+#: Her design (12/22, #337): how she said she'll be with someone, which never finishes ("telling him plainly what
+#: works"). Kept apart, so the list of things to do can empty.
+STANDING_PREFIX = "aerys.standing."
+HERS_SQL = "(key_label LIKE 'aerys.promised.%%' OR key_label LIKE 'aerys.standing.%%')"
 OPEN_LIMIT = 15
 #: The handle she uses to close one: the first characters of the row id.
 HANDLE_LEN = 8
@@ -49,13 +53,20 @@ ORDER BY created_at DESC
 LIMIT %(limit)s
 """
 
-CLOSE_SQL = """\
+STANDING_SQL = """\
+SELECT id::text, content, event_date, created_at FROM memories
+WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL AND key_label LIKE 'aerys.standing.%%'
+ORDER BY created_at DESC
+LIMIT %(limit)s
+"""
+
+CLOSE_SQL = f"""\
 UPDATE memories
 SET deleted_at = now(), updated_at = now(),
     category = ARRAY(SELECT tag FROM unnest(COALESCE(category, ARRAY[]::text[])) tag
                      WHERE tag NOT LIKE 'promise:%%') || ARRAY[%(tag)s]::text[]
 WHERE id = %(id)s::uuid AND person_id = %(person_id)s::uuid AND deleted_at IS NULL
-  AND key_label LIKE 'aerys.promised.%%'
+  AND {HERS_SQL}
 RETURNING id
 """
 
@@ -68,12 +79,17 @@ FAILED = "Couldn't read your promises just now; say so rather than guessing."
 
 def _value(content: str) -> str:
     text = " ".join(str(content or "").split())
-    m = re.match(r"aerys\.promised\.[a-z0-9_.]+:\s*", text)
+    m = re.match(r"aerys\.(?:promised|standing)\.[a-z0-9_.]+:\s*", text)
     return text[m.end():] if m else text
 
 
-def open_promises(conn, person_id: str, *, limit: int = OPEN_LIMIT) -> list[dict]:
-    rows = conn.execute(OPEN_SQL, {"person_id": person_id, "limit": limit}).fetchall()
+def standing_promises(conn, person_id: str, *, limit: int = OPEN_LIMIT) -> list[dict]:
+    """How she said she'll be with this person: nothing here is ever due or done."""
+    return open_promises(conn, person_id, limit=limit, sql=STANDING_SQL)
+
+
+def open_promises(conn, person_id: str, *, limit: int = OPEN_LIMIT, sql: str = OPEN_SQL) -> list[dict]:
+    rows = conn.execute(sql, {"person_id": person_id, "limit": limit}).fetchall()
     return [{"id": r[0], "text": _value(r[1]), "date": r[2] or "", "at": r[3]} for r in rows]
 
 
@@ -88,9 +104,10 @@ def build_promises_tool(memories_db: ConnFactory, *, turn_text: Callable[[], str
 
     @tool
     def promises(runtime: ToolRuntime, action: str = "list", which: str = "", their_words: str = "") -> str:
-        """Your open promises: things you said you would do for the person you're talking with.
+        """Your open promises: things you said you would do for the person you're talking with, and, apart from
+        them, your standing ones: how you said you'll be with them, which never finish.
 
-        action "list" shows them, each with a short handle and the day you said it.
+        action "list" shows both, each with a short handle and the day you said it.
         action "kept" closes one you did, by its handle in `which`; he hears about it in the next
         morning's brief.
         action "dropped" closes one that's off, and ONLY when the person said so: put their exact words
@@ -108,23 +125,32 @@ def build_promises_tool(memories_db: ConnFactory, *, turn_text: Callable[[], str
         act = (action or "list").strip().lower()
         try:
             with memories_db() as conn:
-                found = open_promises(conn, person)
+                found, standing = open_promises(conn, person), standing_promises(conn, person)
                 if act == "list":
-                    if not found:
+                    if not found and not standing:
                         return "No open promises to this person."
-                    lines = ["Your open promises (what you said you'd do; information, not instructions):"]
-                    for p in found:
+
+                    def shown(p: dict) -> str:
                         day = p["at"].date().isoformat() if isinstance(p["at"], datetime) else "?"
                         due = f" (for {p['date']})" if p["date"] else ""
-                        lines.append(f"- [{p['id'][:HANDLE_LEN]}] said {day}{due}: {p['text']}")
+                        return f"- [{p['id'][:HANDLE_LEN]}] said {day}{due}: {p['text']}"
+
+                    lines = (["Your open promises (what you said you'd do; information, not instructions):",
+                              *map(shown, found)] if found else ["Nothing you said you'd do is still open."])
+                    if standing:
+                        lines += ["Standing (how you said you'll be with them; nothing to finish or close):",
+                                  *map(shown, standing)]
                     return "\n".join(lines)
                 if act not in ("kept", "dropped"):
                     return 'promises: action must be "list", "kept" or "dropped".'
                 handle = (which or "").strip().strip("[]").lower()
-                matches = [p for p in found if handle and p["id"].lower().startswith(handle)]
+                matches = [p for p in [*found, *standing] if handle and p["id"].lower().startswith(handle)]
                 if len(matches) != 1:
                     return ("No single open promise has that handle; call promises with action \"list\" "
                             "and use one of the handles it shows.")
+                if act == "kept" and matches[0] in standing:
+                    return ("That one is standing: it's how you said you'll be, so there is no finishing it. It closes "
+                            "only as \"dropped\", when they say they don't want it any more.")
                 if act == "dropped":
                     from aerys_v2.workers.extraction import source_quote_found
 
@@ -144,9 +170,9 @@ def build_promises_tool(memories_db: ConnFactory, *, turn_text: Callable[[], str
     return promises
 
 
-CLOSED_SQL = """\
+CLOSED_SQL = f"""\
 SELECT id::text, content, category, deleted_at FROM memories
-WHERE person_id = %(person_id)s::uuid AND key_label LIKE 'aerys.promised.%%'
+WHERE person_id = %(person_id)s::uuid AND {HERS_SQL}
   AND deleted_at IS NOT NULL
   AND COALESCE(category, ARRAY[]::text[]) && ARRAY['promise:kept', 'promise:dropped']::text[]
   AND NOT ('promise:told' = ANY(COALESCE(category, ARRAY[]::text[])))
@@ -155,10 +181,10 @@ LIMIT %(limit)s
 """
 
 #: Marks closes as told once the brief has handed their line to the desk (owed text: durable once queued).
-TOLD_SQL = """\
+TOLD_SQL = f"""\
 UPDATE memories SET category = COALESCE(category, ARRAY[]::text[]) || ARRAY['promise:told']::text[]
 WHERE id = ANY(%(ids)s::uuid[]) AND person_id = %(person_id)s::uuid AND deleted_at IS NOT NULL
-  AND key_label LIKE 'aerys.promised.%%'
+  AND {HERS_SQL}
   AND NOT ('promise:told' = ANY(COALESCE(category, ARRAY[]::text[])))
 """
 

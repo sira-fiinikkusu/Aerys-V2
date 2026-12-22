@@ -146,8 +146,9 @@ _ABOUT_HER = re.compile(r"^aerys (?:promised|said (?:she(?:'d| would| will)|she'
 
 
 def _in_her_voice(text: str) -> str:
-    text = " ".join(str(text or "").split()).rstrip(".")
-    return _ABOUT_HER.sub("", text, count=1) or text
+    text = " ".join(str(text or "").split()).split(" -- ", 1)[0].rstrip(".")     # what it was, not how it came up
+    hers = _ABOUT_HER.sub("", text, count=1)
+    return re.sub(r"^Aerys\b", "I", hers) if hers == text else hers or text
 
 
 #: The desk took the line: an owed text is durable once queued, so these count as told.

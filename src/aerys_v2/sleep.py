@@ -988,8 +988,11 @@ def pattern_of(note: str) -> str:
 
 def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: str = "",
             test_bodies=(), sealed_ids=(), file_gap: Callable[[str, str], None] | None = None,
-            mem_db: Callable | None = None) -> dict:
-    """Her note for `day`, once: an existing note is never redone. A day with no turns gets no note."""
+            mem_db: Callable | None = None, promises: Callable[[str, date], str] | None = None,
+            standing: Callable[[date], str] | None = None) -> dict:
+    """Her note for `day`, once: an existing note is never redone. A day with no turns gets no note.
+    promises(the day, day) -> how her pass over her open promises ended, written under the note (promise_pass.py).
+    standing(day) -> her standing promises on the night of her weekly look at them, '' on any other."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
     with v2_db() as v2:
@@ -1008,14 +1011,21 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
                 attach_recalled(mem, turns)
         except Exception:  # noqa: BLE001 -- the note goes without them
             log.warning("sleep: the memory database couldn't be read for her recall", exc_info=True)
+    told = transcript(turns, previous, reached, day=day, kael=kael)
+    weekly = _quietly(standing, "reading her standing promises", day)
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
-                          HumanMessage(content=transcript(turns, previous, reached, day=day, kael=kael))])
+                          HumanMessage(content=told + (f"\n\n{weekly}" if weekly else ""))])
     from aerys_v2.service import _reply_text
 
     note = _reply_text(reply).strip()
     if not note:
         return {"status": "empty"}
     pattern = for_kael_of(note)                  # kept in the same column her older notes used
+    # The day alone, never her earlier notes: a note of hers saying "I did it" is not a record that she did.
+    ended = _quietly(promises, "her pass over her promises",
+                     transcript(turns, [], reached, day=day, kael=kael), day) if promises is not None else ""
+    if ended:
+        note = f"{note}\n\n{ended}"
     with v2_db() as v2:
         v2.execute(SAVE_REFLECTION_SQL, {"day": day, "person_id": person_id, "note": note, "pattern": pattern,
                                          "turns": len(turns), "model": model_name})
@@ -1029,6 +1039,17 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
     log.info("sleep: her note for %s saved (%d turns, %d words%s)", day, len(turns), len(note.split()),
              ", with a line for Kael" if pattern else "")
     return {"status": "saved", "turns": len(turns), "pattern": pattern}
+
+
+def _quietly(fn, what: str, *args) -> str:
+    """fn(*args), or '' when it isn't wired or fails: her note is saved either way."""
+    if fn is None:
+        return ""
+    try:
+        return (fn(*args) or "").strip()
+    except Exception:  # noqa: BLE001
+        log.warning("sleep: %s failed; the note goes without it", what, exc_info=True)
+        return ""
 
 
 def gap_filer_for(v2_db) -> Callable[[str, str], None]:
@@ -1147,10 +1168,20 @@ def her_sleep_for(settings) -> HerSleep | None:
 
     def reflect_with(day: date) -> dict:
         from aerys_v2.factory import build_model, load_soul
+        from aerys_v2.promise_pass import look_back, weekly_look
         from aerys_v2.services.recall_search import sealed_ids_from
         from aerys_v2.test_bodies import patterns_for
 
-        return reflect(v2_db, str(owner), day, model=build_model(settings), soul=load_soul(settings.soul_file_path),
+        model, soul = build_model(settings), load_soul(settings.soul_file_path)
+        ask = None
+        if getattr(settings, "followups", False):
+            from aerys_v2.followups import PostgresFollowupStore
+
+            ask = PostgresFollowupStore(v2_url)
+        return reflect(v2_db, str(owner), day, model=model, soul=soul,
+                       promises=lambda told, on: look_back(v2_db, mem_db, str(owner), on, told, model=model,
+                                                           soul=soul, ask=ask),
+                       standing=lambda on: weekly_look(mem_db, str(owner), on),
                        model_name=str(getattr(settings, "model", "") or ""),
                        test_bodies=patterns_for(settings),
                        sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
