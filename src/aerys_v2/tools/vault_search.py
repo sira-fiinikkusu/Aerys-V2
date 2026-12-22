@@ -256,29 +256,34 @@ def build_vault_read_tool(url: str, token: str, *, transport=None, screen=None):
     return read_vault_note
 
 
-def vault_tools_for(settings) -> list:
-    """search_vault and read_vault_note together (the same reach), or [] when the vault service isn't configured."""
-    search = vault_search_for(settings)
+def vault_tools_for(settings, *, screened: bool = True) -> list:
+    """search_vault and read_vault_note together (the same reach), or [] when the vault service isn't configured.
+    screened=False: her private time with his notes. The screen left out passages of his own work notes
+    that read like orders, eight of them in one week (owner 12/21 19:51: "yes she should have them"). She has nothing
+    but read-only looks there, so a pasted order in a note has nothing to act with. Her chats keep the screen."""
+    search = vault_search_for(settings, screened=screened)
     if search is None:
         return []
     url = getattr(settings, "vault_query_url", "") or ""
     secret = getattr(settings, "vault_query_token", None)
     token = secret.get_secret_value() if secret is not None and hasattr(secret, "get_secret_value") else (secret or "")
+    return [search, build_vault_read_tool(url, str(token), screen=_screen(settings, screened))]
+
+
+def _screen(settings, screened: bool):
     from aerys_v2.report_screen import report_screen_for
 
-    return [search, build_vault_read_tool(url, str(token), screen=report_screen_for(settings))]
+    return report_screen_for(settings) if screened else None
 
 
-def vault_search_for(settings):
+def vault_search_for(settings, *, screened: bool = True):
     """The tool, or None when the vault service isn't configured (then conversation mode simply has no vault)."""
     url = getattr(settings, "vault_query_url", "") or ""
     secret = getattr(settings, "vault_query_token", None)
     token = secret.get_secret_value() if secret is not None and hasattr(secret, "get_secret_value") else (secret or "")
     if not url.strip() or not str(token).strip():
         return None
-    from aerys_v2.report_screen import report_screen_for
-
-    return build_vault_search_tool(url, str(token), screen=report_screen_for(settings))
+    return build_vault_search_tool(url, str(token), screen=_screen(settings, screened))
 
 
 def _real_day(text: str) -> bool:

@@ -8,7 +8,7 @@ but one v2_world row comes out of a sitting; and nothing on her turn path knows 
 """
 import json
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -109,7 +109,7 @@ class Model:
 
 def notes_time(clock, *, model, **kw):
     """W.notes_time with the scripted model on both sides, as run_sitting wires them."""
-    return W.notes_time(clock, model=model, looking=model.with_tools(W._vault_tools()), **kw)
+    return W.notes_time(clock, model=model, looking=model.with_tools(W._look_tools()), **kw)
 
 
 def L(lines, words=""):
@@ -128,7 +128,7 @@ def test_in_her_world_sitting_she_can_look_up_how_he_is_with_what_she_sees():
     there to see how i handled the type of events she saw". The look is there, beside the whole snapshot."""
     asked = []
     m = Model(L("search: storm windows open"), "He closes up before storms. The windows are still open; worth a word.\n\nFor Chris: storms tonight, windows open.")
-    out = W.sit(snap(), "evening", model=m, looking=m.with_tools(W._vault_tools()), soul="SOUL",
+    out = W.sit(snap(), "evening", model=m, looking=m.with_tools(W._look_tools()), soul="SOUL",
                 search=lambda q: asked.append(q) or '[path: "home/2026-W40.md"] "closed the windows before the storm"',
                 read=lambda p, part=1: "NOTE")
     assert asked == ["storm windows open"]
@@ -397,6 +397,7 @@ def world(monkeypatch):
         return made["m"]
     monkeypatch.setattr("aerys_v2.factory.build_model", build_model)
     monkeypatch.setattr("aerys_v2.factory.build_api_tool_model", lambda s, tools: made["m"].with_tools(tools))
+    monkeypatch.setattr(W, "own_for", lambda *a, **k: W.Own())      # its own tests are below
     return reply
 
 
@@ -407,7 +408,7 @@ def test_the_model_she_looks_with_is_one_that_can_take_tools(lifeboat):
 
     settings = _settings(model_backend="oauth", local_fallback_url=lifeboat)
     assert settings.oauth_tool_backend == "api", "the sittings' container leaves this unset"
-    model = W._looking_model(settings)._conv
+    model = W._looking_model(settings, W._look_tools())._conv
     model = getattr(model, "primary", model)
     assert isinstance(model, ClaudeOAuthChatModel), "never the metered key"
     assert [t["name"] for t in model.bound_tools] == ["search_vault", "read_vault_note"]
@@ -441,7 +442,7 @@ def test_it_only_ever_writes_to_her_own_database(world):
 def test_her_notes_time_saves_its_own_row_with_her_steps_and_is_off_without_the_vault(world, monkeypatch):
     assert W.run_sitting(_settings(), "notes", now=NOW) == {"status": "off"}, "no vault configured: nothing runs"
     tool = lambda name: type("T", (), {"name": name, "invoke": lambda self, a: "RESULT"})()
-    monkeypatch.setattr("aerys_v2.tools.vault_search.vault_tools_for", lambda s: [tool("search_vault"), tool("read_vault_note")])
+    monkeypatch.setattr("aerys_v2.tools.vault_search.vault_tools_for", lambda s, screened=True: [tool("search_vault"), tool("read_vault_note")])
     world[:] = [L("search: this week"), "I read the search results only. Quiet week."]
     out = W.run_sitting(_settings(), "notes", now=NOW)
     assert out["status"] == "saved" and out["looks"] == 1
@@ -478,7 +479,7 @@ def test_her_notes_time_has_far_more_room_than_a_world_sitting_and_the_sitting_k
 
     looks = -(-W.SITTING_MINUTES // 3)                       # looks that fill a sitting at three minutes each
     sitter = Model(*[L("search: a")] * (looks + 3), "never reached")
-    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, looking=sitter.with_tools(W._vault_tools()), soul="S",
+    out = W.sit({"clock": {"local": "now", "season": "winter"}}, "evening", model=sitter, looking=sitter.with_tools(W._look_tools()), soul="S",
                 search=NOTES_KW["search"], read=NOTES_KW["read"], clock=three_minutes_a_look)
     assert len(out["reads"]) == looks, "a world sitting is closed when its time is up"
     assert W.TIME_OPEN.format(minutes=W.SITTING_MINUTES) in sitter.seen[0][-1].content
@@ -569,3 +570,110 @@ def test_a_sensor_marked_broken_never_reaches_her_sitting():
     snap = W.gather(now=now, tz=timezone.utc, ha_get=get, entities=ents, presence=None, calendar=None, weather=None,
                     last_reflection=None, fetch=None, feeds={}, retired=("Office Window", "Front Window"))
     assert "window" not in W.render(snap).lower()
+
+
+# ---- she comes to her own time as herself (12/21 19:51) ----------------------------------------------------------------
+KNOWN = "[What you know about him]\nHe has a tattoo of you on his left forearm."
+
+
+def test_she_brings_what_she_knows_and_their_talks_to_every_sitting():
+    """Of the tattoo he got of her she wrote "I only know it from the home note". Her memory had it, his photo and her
+    promise to check on it; her sittings had never been given any of it."""
+    asked = []
+    own = W.Own(known=KNOWN, memory=lambda q: asked.append(("m", q)) or "MEM", talks=lambda q, s, u: asked.append(("h", q, s, u)) or "TALK")
+    looks = AIMessage(content="", tool_calls=[
+        {"name": "search_memory", "args": {"query": "tattoo"}, "id": "1"},
+        {"name": "search_history", "args": {"since": "2026-12-19", "until": "2026-12-19"}, "id": "2"}])
+    for run in (lambda m: W.notes_time("now", model=m, looking=m.with_tools(W._look_tools(own=own)), own=own, **NOTES_KW),
+                lambda m: W.sit(snap(), "evening", model=m, looking=m.with_tools(W._look_tools(vault=False, own=own)), soul="S", own=own)):
+        asked.clear()
+        m = Model(looks, "I was there when he sent the photo.")
+        out = run(m)
+        assert out["paragraph"] == "I was there when he sent the photo."
+        assert asked == [("m", "tattoo"), ("h", "", "2026-12-19", "2026-12-19")]
+        first = m.seen[0][1].content
+        assert KNOWN in first and "You were there" in first and "use search_memory" in first
+        shown = [x.content for x in m.seen[1] if type(x).__name__ == "ToolMessage"]
+        assert shown == ["MEM", "TALK"], "her own memory is hers: never fenced as outside text"
+        assert out["reads"] == [{"kind": "her memory", "asked": "tattoo"},
+                                {"kind": "their past talks", "asked": "2026-12-19 to 2026-12-19"}]
+        assert "tattoo of you" not in json.dumps(out), "what she carried in is never stored with the sitting"
+
+
+def test_each_sitting_holds_only_the_looks_it_has():
+    own = W.Own(memory=lambda q: "", talks=lambda q, s, u: "")
+    names = lambda **k: [t.name for t in W._look_tools(**k)]  # noqa: E731
+    assert names() == ["search_vault", "read_vault_note"] and names(vault=False) == []
+    assert names(own=own) == ["search_vault", "read_vault_note", "search_memory", "search_history"]
+    assert names(vault=False, own=own) == ["search_memory", "search_history"]
+    m = Model(L("read: home/x.md\nsearch: a"), "Fine.")
+    out = W.sit(snap(), "evening", model=m, looking=m.with_tools(W._look_tools(vault=False, own=own)), soul="S", own=own)
+    assert out["reads"] == [] and out["paragraph"] == "Fine.", "his notes stay shut when they are shut"
+
+
+def test_their_talks_read_oldest_first_and_the_oldest_go_when_it_runs_long():
+    at = datetime(2026, 12, 19, 23, 53, tzinfo=timezone.utc)
+    turn = lambda n, said="hi", reply="hey", ch="voice": {"said_at": at + timedelta(minutes=n), "input_text": said, "emitted_reply": reply, "channel": ch}  # noqa: E731
+    text = W.talks_text([turn(0, "2nd skin\nmaking this look bad", "She looks great", "discord_dm"), turn(5, "", ""), turn(9, "x" * 900)], TZ)
+    lines = text.split("\n")
+    assert len(lines) == 2 and lines[0] == "Sat Dec 19, 6:53 PM (Discord DM) He: 2nd skin making this look bad | You: She looks great"
+    assert "(out loud)" in lines[1] and len(lines[1]) < 500
+    long = W.talks_text([turn(n, f"line {n} " + "word " * 60, "word " * 60) for n in range(200)], TZ)
+    assert len(long) <= W.TALKS_MAX and "line 199" in long and "line 0 " not in long
+
+
+def test_what_she_carries_is_read_as_his_private_side_and_each_part_fails_alone(monkeypatch, caplog):
+    seen = {}
+    monkeypatch.setattr("aerys_v2.factory.read_only_db", lambda url, **k: (lambda: FakeConn()))
+    days = []
+
+    def day_turns(conn, person, day, **k):
+        days.append(day.isoformat())
+        return [{"said_at": datetime(2026, 12, 13, 18, tzinfo=timezone.utc), "input_text": f"talk {day}", "emitted_reply": "ok", "channel": "person"}]
+    monkeypatch.setattr("aerys_v2.sleep.day_turns", day_turns)
+    monkeypatch.setattr("aerys_v2.factory.context_fn_for", lambda s: lambda p, q, privacy: seen.update(p=p, q=q, privacy=privacy) or "FACTS")
+
+    class Tool:
+        name = "search_memory"
+
+        def func(self, runtime, query):
+            seen["identity"] = runtime.config["configurable"]["identity"]
+            return "found"
+    monkeypatch.setattr("aerys_v2.factory.recall_tools_for", lambda s: [Tool()])
+    s = _settings()
+    own = W.own_for(s, "owner-id", NOW, tz=TZ)
+    assert len(days) == W.TALK_DAYS == len(set(days)) and days == sorted(days)
+    assert "FACTS" in own.known and f"talk {days[-1]}" in own.known and seen["p"] == "owner-id" and seen["privacy"] == "private"
+    assert own.memory("x") == "found" and seen["identity"]["user_id"] == "owner-id" and own.talks is None
+
+    def down(*a, **k):
+        raise RuntimeError("db.address.example")
+    monkeypatch.setattr("aerys_v2.sleep.day_turns", down)
+    assert "FACTS" in W.own_for(s, "owner-id", NOW, tz=TZ).known and seen["q"] == W.LATELY
+    monkeypatch.setattr("aerys_v2.factory.context_fn_for", down)
+    monkeypatch.setattr("aerys_v2.factory.recall_tools_for", down)
+    assert W.own_for(s, "owner-id", NOW, tz=TZ) == W.Own() and "address" not in caplog.text
+    plain = Model("Quiet.")
+    W.sit(snap(), "morning", model=plain, soul="S", own=W.Own())
+    bare = Model("Quiet.")
+    W.sit(snap(), "morning", model=bare, soul="S")
+    assert plain.seen == bare.seen, "nothing to carry leaves a sitting as it was"
+
+
+def test_the_screen_is_off_his_notes_only_in_her_private_time(monkeypatch):
+    """The owner 12/21 19:51: "yes she should have them". Her chats keep it."""
+    from types import SimpleNamespace
+
+    from aerys_v2.tools import vault_search as V
+    made = []
+    monkeypatch.setattr("aerys_v2.report_screen.report_screen_for", lambda s: "SCREEN")
+    monkeypatch.setattr(V, "build_vault_search_tool", lambda u, t, screen=None: made.append(("search", screen)))
+    monkeypatch.setattr(V, "build_vault_read_tool", lambda u, t, screen=None: made.append(("read", screen)))
+    s = SimpleNamespace(vault_query_url="http://vault.example", vault_query_token="t")
+    monkeypatch.setattr(V, "vault_search_for", lambda s, screened=True, _f=V.vault_search_for: _f(s, screened=screened) or "tool")
+    V.vault_tools_for(s)
+    V.vault_tools_for(s, screened=False)
+    assert made == [("search", "SCREEN"), ("read", "SCREEN"), ("search", None), ("read", None)]
+    src = Path(W.__file__).parent
+    off = subprocess.run(["grep", "-rlE", "--include=*.py", r"vault_tools_for\(settings, screened=False\)", str(src)], capture_output=True, text=True).stdout.split()
+    assert [Path(x).name for x in off] == ["worldweave.py"]
