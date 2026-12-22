@@ -149,8 +149,10 @@ def text_copy(headline: str, detail: str) -> str:
 
 def told_quietly(rows: Iterable) -> list:
     """What went as quiet text that a spoken brief may mention: never a text_only message (email
-    stays out of the room), except her overnight note (D74), which only says how many came in."""
-    return [r for r in rows if not r.text_only or r.source == OVERNIGHT_SOURCE]
+    stays out of the room), except her overnight note (D74), which only says how many came in; and never
+    an answer she had already told him herself (#341)."""
+    return [r for r in rows if (not r.text_only or r.source == OVERNIGHT_SOURCE)
+            and getattr(r, "reason", "") != TOLD_IN_PART]
 
 
 def overnight_lines(held: list) -> str:
@@ -976,8 +978,9 @@ class Deliverer:
 
 #: Why a held item wasn't sent: she had told him herself by the time it was due (#341).
 TOLD_MEANWHILE = "she told him herself while it waited"
-#: She told him the news but not all of the answer: it goes in full as quiet text, never aloud again.
-TOLD_IN_PART = "she told him the gist while it waited: the rest as quiet text"
+#: She told him the news but not all of the answer: it goes in full in writing, never aloud again
+#: (nor listed by the morning brief as something she only told him quietly).
+TOLD_IN_PART = "she told him the gist while it waited: the whole of it in writing"
 
 
 class ReachDesk:
@@ -1428,9 +1431,14 @@ class ReachDesk:
                         log.info("reach %s (%s): %s", row.id, row.source, TOLD_MEANWHILE)
                         out["dropped"] += 1
                         continue
-                    if told == "part":         # never said to him twice; what she left out still reaches him
-                        d = Decision("send", TOLD_IN_PART, silent=True, voice="reroute")
+                    if told:
+                        # Never said to him twice; what she left out still reaches him, and a step he has to take
+                        # also buzzes his phone. (A night or meeting decision is already quiet: it stands.)
+                        self.store.mark(row.id, now, reason=TOLD_IN_PART)
                         log.info("reach %s (%s): %s", row.id, row.source, TOLD_IN_PART)
+                        if d.voice == "ok":
+                            d = (Decision("send", TOLD_IN_PART, voice="notify") if told == "step"
+                                 else Decision("send", TOLD_IN_PART, silent=True, voice="reroute"))
                     out[self._attempt(row, d, now)] += 1
             if self.replied_since is not None:
                 for row in self.store.awaiting_reply(now - self.follow_through_after, now - FOLLOW_THROUGH_FOR,
@@ -1474,7 +1482,7 @@ class ReachDesk:
         return out
 
     def _told_meanwhile(self, row: Reach) -> str:
-        """"all", "part" or "" (already_told.py). Not known: "", so it goes as it always did."""
+        """"all", "part", "step" or "" (already_told.py). Not known: "", so it goes as it always did."""
         if self.already_told is None:
             return ""
         try:

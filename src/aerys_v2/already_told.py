@@ -6,10 +6,11 @@ out as well. The desk asks here just before a HELD ticket answer goes: her repli
 and Jev judges each against the relay.
 
 The decision, in code, from the reply that told him most:
-  ALL   it gave him the news, any step for him, and nothing else was reported   -> not sent again
-  PART  it gave him the news, but something is left over (a second matter, a step, a link, a long write-up, or the
-        judge can't tell)                                                       -> the whole answer, quietly in writing
-  ""    he hasn't had the news from her, no judge, or an error                  -> sent as always, aloud if he's near
+  ALL   it gave him the news, any step for him, every figure and day, and nothing else was reported  -> not sent again
+  PART  it gave him the news, but something is left over (a second matter, a figure or day, a link, a long write-up,
+        she was stopped after it began, or the judge can't tell)          -> the whole answer, quietly in writing
+  STEP  it gave him the news, but not (surely) what he has to do          -> in writing, with a notification
+  ""    he hasn't had the news from her, no judge, or an error            -> sent as always, aloud if he's near
 So nothing he's owed is lost, and nothing she already said is said to him a second time."""
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ SOURCES = frozenset({"ticket"})
 REPLIES_MAX = 8
 #: A longer answer is never ALL told: her passing mention of it can't stand in for the full write-up.
 MESSAGE_MAX = 600
-ALL, PART = "all", "part"
+ALL, PART, STEP = "all", "part", "step"
 
 #: What she said to HIM since `since`: his own turns on the surfaces where her reply reaches him at once (never a voice
 #: that was his by default, a test body, his stick, which syncs late, or the machines' channels), started after the
@@ -44,9 +45,19 @@ REPLIES_SQL = (
 #: What a passing mention can't carry: a link or a file path is his only if she sent it.
 _LINK_RE = re.compile(r"https?://\S+|(?<!\w)[~/][\w.-]+/[\w./-]+")
 
+#: Figures and days are the part of an answer he'd come back for ("$84, arrives Thursday"). Checked in code: any the
+#: reply doesn't have, as written, is left over. A ticket's own label (T-42) isn't news.
+_LABEL_RE = re.compile(r"\bT-\d+\b")
+_SPECIFIC_RE = re.compile(r"\d+(?:[.,:]\d+)*|\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b(?:tomorrow|tonight)\b", re.I)
+
+
+def specifics(text: str) -> set[str]:
+    return {m.lower() for m in _SPECIFIC_RE.findall(_LABEL_RE.sub(" ", text or ""))}
+
 
 def cut_off(channel, channel_id, started_at) -> bool:
-    """She was stopped on that speaker after this turn began (he talked over her, or hushed her): he may have missed it."""
+    """She was stopped on that speaker after this turn began (he talked over her, or hushed her, then or
+    later: the last hush is all that's known): he may not have heard it whole."""
     from aerys_v2.speaker_redirect import hushed_at
 
     return channel == "voice" and hushed_at(str(channel_id or "")) > started_at.timestamp()
@@ -96,8 +107,9 @@ def state(message: str, replies: list[tuple[str, str]]) -> dict:
             "replies": {f"reply_{i}": {"he_said": said or "", "she_said": reply} for i, (said, reply) in enumerate(replies)}}
 
 
-def told(answers, whole: list[bool]) -> str:
-    """The rule above over Jev's answers. whole[i]: reply i could carry all of it (no link missing, not a long write-up).
+def told(answers, whole: list[bool], heard: list[bool]) -> str:
+    """The rule above over Jev's answers. whole[i]: reply i has every link, figure and day of it;
+    heard[i]: she wasn't stopped in it.
     A score that is missing or not a probability never counts as a yes."""
     def score(key):
         try:
@@ -116,14 +128,18 @@ def told(answers, whole: list[bool]) -> str:
     for i, could in enumerate(whole):
         if not yes(score(f"told_{i}")):
             continue
-        if could and no(score(f"more_{i}")) and (no(score("needs_him")) or yes(score(f"step_{i}"))):
+        stepped = no(score("needs_him")) or (heard[i] and yes(score(f"step_{i}")))
+        if could and heard[i] and stepped and no(score(f"more_{i}")):
             return ALL
-        best = PART
+        if stepped:
+            best = PART
+        elif not best:
+            best = STEP
     return best
 
 
 def already_told_for(settings, *, client=None, read=None) -> Callable[[object], str] | None:
-    """fn(row) -> ALL, PART or "": how much of it her own replies since it was queued already gave him. None = no judge."""
+    """fn(row) -> ALL, PART, STEP or "": how much of it her own replies since it was queued already gave him. None = no judge."""
     key = getattr(settings, "typesafe_api_key", None)
     if client is None:
         if not key or not getattr(settings, "database_url", None):
@@ -146,14 +162,16 @@ def already_told_for(settings, *, client=None, read=None) -> Callable[[object], 
     def already_told(row) -> str:
         if row.source not in SOURCES or row.created_at is None:
             return ""
-        replies = [(said, reply) for said, reply, channel, channel_id, started in read(row.created_at)
-                   if not cut_off(channel, channel_id, started)]
-        if not replies:
+        rows = read(row.created_at)
+        if not rows:
             return ""
         message = row.detail or row.headline      # with a detail, the headline is only its spoken pointer
-        links = _LINK_RE.findall(message)
-        whole = [len(message) <= MESSAGE_MAX and all(link in reply for link in links) for _, reply in replies]
+        links, figures = _LINK_RE.findall(message), specifics(message)
+        replies = [(said, reply) for said, reply, *_ in rows]
+        whole = [len(message) <= MESSAGE_MAX and all(link in reply for link in links)
+                 and figures <= specifics(reply) for _, reply in replies]
+        heard = [not cut_off(channel, channel_id, started) for *_, channel, channel_id, started in rows]
         answers = client.system_one(state=state(message, replies), questions=questions(len(replies)), model=MODEL).answers
-        return told(answers, whole)
+        return told(answers, whole, heard)
 
     return already_told
