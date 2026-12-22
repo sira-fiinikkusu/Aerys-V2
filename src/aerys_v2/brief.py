@@ -233,7 +233,7 @@ def held_detail(held: list) -> str:
 
 
 #: A brief that couldn't be said this long after it was written is written again when it can be.
-REWRITE_AFTER = timedelta(minutes=10)
+REWRITE_AFTER, REWRITE_BUSY_AFTER = timedelta(minutes=10), timedelta(hours=1)
 REWRITTEN = "waited too long: written again when it can be said"
 
 
@@ -279,26 +279,22 @@ class MorningBrief:
         with self.lock:
             return self._tick()
 
-    def _taken_back(self, key: str, now: datetime) -> bool:
+    def _taken_back(self, key: str, now: datetime, start: datetime) -> bool:
         """12/21 (her own note): written at 09:00, held through his meetings, said at 11:10 as written: "the huddle is
-        at ten". One still waiting REWRITE_AFTER after it was written is taken back, and she writes it again when it
-        can be said. What it carried stays reserved for that one."""
-        old = [r for r in self.desk.store.rows_for(key) if r.status == "queued" and r.created_at
-               and now - r.created_at >= REWRITE_AFTER]
-        if not old:
+        at ten". One still waiting for its moment is taken back, and she writes it again when it can be said: after
+        ten minutes when a meeting or a nap holds it, an hour when the room is busy. One the speaker can't deliver is
+        left alone (writing it again wouldn't help). The desk's own take-over does it, so a brief being said, or said
+        and not yet recorded, is never pulled, and what the night held is free for whoever greets him next."""
+        rows = self.desk.store.rows_for(key)
+        if rows and rows[-1].status == "dropped" and rows[-1].reason == REWRITTEN:
+            return True                                # taken back already, and the answer to that was lost
+        waiting = [r for r in rows if r.status == "queued" and r.created_at and not r.attempts
+                   and now - r.created_at >= (REWRITE_AFTER if (r.reason or "").startswith(("meeting:", "nap:", "asleep:"))
+                                              else REWRITE_BUSY_AFTER)]
+        if not waiting or self.desk.take_over_brief(key, now, start, reason=REWRITTEN) != "taken":
             return False
-        with self.desk.lock:                           # never one the desk is saying right now
-            if not self.desk.store.withdraw(key, now, REWRITTEN):
-                return False
         log.info("brief: waited too long to be said as written; she'll write it again")
         return True
-
-    def _still_carried(self, key: str, now: datetime) -> list:
-        """What a brief taken back today was carrying: still held for the next one."""
-        store = self.desk.store
-        ids = {i for r in store.rows_for(key) if r.status == "dropped" and r.reason == REWRITTEN for i in r.folds}
-        return [r for r in store.waiting(now - timedelta(days=2)) if r.id in ids
-                and (r.expires_at is None or r.expires_at > now)] if ids else []
 
     def _tick(self) -> str:
         now = self.clock()
@@ -310,7 +306,7 @@ class MorningBrief:
         key = f"brief:{day.isoformat()}"
         store = self.desk.store
         if self.waiting == day:
-            if self._taken_back(key, now):
+            if self._taken_back(key, now, start):
                 self.waiting = self.done = None
             elif not any(r.status == "queued" for r in store.rows_for(key)):
                 self.waiting = None                    # it was said (or let go): nothing more to look at
@@ -351,9 +347,7 @@ class MorningBrief:
         since = _at(day - timedelta(days=1), 18)       # "overnight": since yesterday evening
         # Reserved first: what it will carry can't also go out on its own while she composes.
         # Never a check-in (a question with its own life, followups.py): it goes on its own.
-        again = self._still_carried(key, now)
-        held = again + [r for r in self.desk.reserve_for_brief(since, cutoff, skip_topics=CHECK_IN_TOPICS)
-                        if r.id not in {a.id for a in again}]
+        held = self.desk.reserve_for_brief(since, cutoff, skip_topics=CHECK_IN_TOPICS)
         # Never a text_only one out loud, not even in the brief (email); her overnight note only counts.
         quiet = told_quietly(store.sent_quietly(since))
         try:
@@ -368,7 +362,9 @@ class MorningBrief:
             log.warning("brief: her words failed; the plain version goes", exc_info=True)
         if not text:
             text = plain_brief(facts)
-        report_house(self.desk, getattr(self.compose, "house", None), source=SOURCE, topic=TOPIC, key=key)
+        written = len(store.rows_for(key))             # what she changed while writing it again is reported too
+        report_house(self.desk, getattr(self.compose, "house", None), source=SOURCE, topic=TOPIC,
+                     key=f"{key}:{written + 1}" if written else key)
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=self.room,
             brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff,

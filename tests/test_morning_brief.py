@@ -114,6 +114,55 @@ def test_one_that_waited_through_his_meetings_is_written_again_when_it_can_be_sa
     assert h.at(IN_OFFICE + timedelta(hours=2, minutes=20)).brief.tick() == "done" and len(h.composed) == 2
 
 
+def waiting_brief(*, reason="meeting: waits until 10 minutes after", **fields):
+    h = House()
+    h.desk.store.add(ReachEvent(source="brief", topic="brief", headline="old words", brief=True, dedupe_key="brief:2026-11-10",
+                                room="office"), IN_OFFICE, status="queued", reason=reason, not_before=None)
+    (row,) = h.desk.store.rows.values()
+    for k, v in fields.items():
+        setattr(row, k, v)
+    h.brief.tick()                                      # this process learns one is waiting
+    return h, row
+
+
+def test_one_said_but_not_yet_recorded_is_never_taken_back():
+    h, row = waiting_brief()
+    h.desk.unrecorded[row.id] = ({}, ())
+    assert h.at(IN_OFFICE + timedelta(minutes=30)).brief.tick() == "done" and row.status == "queued" and h.composed == []
+
+
+def test_a_speaker_that_fails_doesnt_make_her_write_it_again_and_a_busy_room_takes_an_hour():
+    h, row = waiting_brief(attempts=3)
+    assert h.at(IN_OFFICE + timedelta(hours=3)).brief.tick() == "done" and h.composed == []
+    h, row = waiting_brief(reason="the room was mid-conversation")
+    assert h.at(IN_OFFICE + timedelta(minutes=40)).brief.tick() == "done" and h.composed == []
+    assert h.at(IN_OFFICE + timedelta(minutes=61)).brief.tick() == "sent" and len(h.composed) == 1
+
+
+def test_a_take_back_whose_answer_was_lost_still_ends_in_a_brief():
+    h, row = waiting_brief()
+    real = h.desk.store.withdraw
+
+    def lost(*a, **k):
+        real(*a, **k)
+        raise ConnectionError("the answer was lost")
+    h.desk.store.withdraw = lost
+    with pytest.raises(ConnectionError):
+        h.at(IN_OFFICE + timedelta(minutes=11)).brief.tick()
+    h.desk.store.withdraw = real
+    assert h.at(IN_OFFICE + timedelta(minutes=12)).brief.tick() == "sent" and h.world.spoken == [(h.words, "dev-office")]
+
+
+def test_after_a_take_back_what_the_night_held_is_free_for_the_hello():
+    h, row = waiting_brief()
+    parcel = h.desk.store.add(ReachEvent(source="mail", topic="mail", headline="A parcel", dedupe_key="m"), WOKE - timedelta(hours=3),
+                              status="queued", reason="carried by the morning brief", not_before=IN_OFFICE + timedelta(hours=5))
+    row.folds, h.meeting = (parcel.id,), IN_OFFICE + timedelta(hours=2)
+    assert h.at(IN_OFFICE + timedelta(minutes=11)).brief.tick() == "held: meeting"
+    got = h.desk.reserve_for_brief(WOKE - timedelta(hours=14), IN_OFFICE + timedelta(hours=5), reason="carried by the welcome-home hello")
+    assert [r.id for r in got] == [parcel.id]
+
+
 def test_a_restart_while_one_waits_still_writes_it_again():
     h = House()
     h.brief.desk.voice_held = lambda now=None: None

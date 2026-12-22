@@ -142,7 +142,12 @@ def test_a_wake_up_that_never_ran_or_failed_is_never_said_to_be_done():
                                    (at, "look", "ended", 1, at, {"outcome": "told", "summary": "Time to go."})]), at)
     never, failed, told = (line.rpartition(pp.BECAME)[2] for line in lines)
     assert never == "called off or out of time: it never ran" and "finished" not in "".join(lines)
-    assert failed.endswith("that last run failed") and told.endswith("what you wrote that time: Time to go.")
+    assert failed.endswith("that last run failed") and told.endswith("; what you told him: Time to go.")
+
+
+def test_a_quiet_wake_up_never_reads_as_if_she_told_him():
+    (line,) = pp.records(Db(wakeups=[(SAID, "remind him", "ended", 1, SAID, {"outcome": "quiet", "summary": "Time to leave."})]), SAID)
+    assert "you had nothing to tell him that time; your own note of it: Time to leave." in line
 
 
 def test_words_from_a_web_page_or_a_mail_are_never_the_proof():
@@ -235,6 +240,11 @@ def test_a_table_she_cant_read_costs_only_its_lines():
                                       ("Thu, Dec 24th", date(2026, 12, 24)), ("Dec 16-18, 2026", date(2026, 12, 18)),
                                       ("Dec 23, 2026 at 10 AM", date(2026, 12, 23)), ("Sept 5, 2027", date(2027, 9, 5)),
                                       ("Dec 13, 2026", None),          # the day it was said: no day was given
+                                      ("Jul 4", date(2027, 7, 4)), ("Aug 15", date(2027, 8, 15)),
+                                      ("from Dec 21 until Jan 5", date(2027, 1, 5)), ("Dec 20 to Dec 27", date(2026, 12, 27)),
+                                      ("Dec 30 - Jan 2", date(2027, 1, 2)), ("week of Dec 21", date(2026, 12, 27)),
+                                      ("12/30/2026", date(2026, 12, 30)), ("2026-12-24T10:00", date(2026, 12, 24)),
+                                      ("Dec 12, 2026", None), ("Dec 12", None),        # before she said it: no due day
                                       ("Feb 30", None), ("null", None), ("", None), (None, None), ("soon", None)])
 def test_the_day_a_promise_is_for(text, day):
     assert pm.due_day(text, SAID) == day
@@ -326,6 +336,17 @@ def test_every_place_that_closes_or_reports_reads_both_kinds_and_the_brief_only_
 
 
 # ---- her question, as a check-in -------------------------------------------------------------------
+def test_every_question_of_a_long_night_is_handed_to_her_and_written_under_the_message():
+    from test_followups import DAY as NOW, Life
+    life, given = Life(), []
+    about = "\n".join(f"promise number {i}, {'with quite a lot of words ' * 5} (only he can say: still on?)" for i in range(7))
+    life.runner.say_promise = lambda f: given.append(f.about) or "A few of mine only you can settle."
+    life.store.add("plan", about, NOW, NOW, source_key=f"{fu.PROMISE_KEY}{BAND}:x", expires_at=NOW + timedelta(hours=6))
+    life.runner.tick()
+    (row,) = life.desk.store.rows.values()
+    assert given == [about] and all(f"- promise number {i}" in row.detail for i in range(7))
+
+
 def test_her_question_is_said_in_her_words_even_while_his_plans_are_only_watched():
     from test_followups import DAY as NOW, Life
     life = Life()

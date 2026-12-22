@@ -1250,7 +1250,7 @@ class ReachDesk:
                 return "taken" if self.store.withdraw(dedupe_key, now, reason=reason) else "went"
             return "free"
 
-    def take_over_brief(self, dedupe_key: str, now: datetime, since: datetime) -> str:
+    def take_over_brief(self, dedupe_key: str, now: datetime, since: datetime, *, reason: str = TAKEN_OVER) -> str:
         """D88: the welcome-home hello carries a morning brief that is still waiting, so he's greeted
         once. In ONE step under the delivery lock, like take_back:
           'went'       a brief under this key was said (at any time: the caller checks how long ago),
@@ -1279,7 +1279,7 @@ class ReachDesk:
             if self.unrecorded:
                 return "delivering"
             held = {r.id: r for r in self.store.waiting(now - timedelta(days=2))}
-            if not self.store.withdraw(dedupe_key, now, reason=TAKEN_OVER):
+            if not self.store.withdraw(dedupe_key, now, reason=reason):
                 return "delivering"          # it moved under us: whoever moved it says it
             for brief in waiting:
                 for rid in brief.folds:

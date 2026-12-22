@@ -104,27 +104,35 @@ _EASTERN = ZoneInfo("America/New_York")
 
 
 def due_day(text: str | None, said_at: datetime | None) -> date | None:
-    """The day a promise is for, from what the extractor kept ("Dec 23, 2026", "Thu, Dec 24th", "Dec 16-18"). None when
-    there isn't one, or when it's only the day it was said (the extractor writes that when no day was given)."""
+    """The day a promise is for, from what the extractor kept ("Dec 23, 2026", "Thu, Dec 24th", "Dec 30 - Jan 2"): the
+    last day it names. A promise looks forward, so "Jul 4" said in December is next July's. None when there is none, or
+    when it's only the day it was said (the extractor writes that when no day was given)."""
     raw = str(text or "")
     said = said_at.astimezone(_EASTERN).date() if isinstance(said_at, datetime) else None
-    got = None
-    try:
-        if m := re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", raw):
-            got = date(*map(int, m.groups()))
-        else:
-            for m in _DAY.finditer(raw):
-                month = _MONTHS.get(m.group(1)[:3].lower())
-                year = int(m.group(4)) if m.group(4) else said.year if said else None
-                if not month or not year:
-                    continue
-                got = date(year, month, int(m.group(3) or m.group(2)))
-                if not m.group(4) and said and got < said - timedelta(days=180):
-                    got = date(year + 1, month, int(m.group(3) or m.group(2)))      # "Jan 4" said in December
-                break
-    except ValueError:
+    found = []
+
+    def day(year, month, d, *, own_year: bool) -> None:
+        try:
+            got = date(year, month, d)
+            if not own_year and said and got < said - timedelta(days=2):
+                got = date(year + 1, month, d)
+            found.append(got)
+        except ValueError:
+            pass                                       # Feb 30, or Feb 29 in a year without one
+
+    for y, m, d in re.findall(r"\b(\d{4})-(\d{2})-(\d{2})(?!\d)", raw):
+        day(int(y), int(m), int(d), own_year=True)
+    for m, d, y in re.findall(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", raw):
+        day(int(y), int(m), int(d), own_year=True)
+    for m in _DAY.finditer(raw):
+        month = _MONTHS.get(m.group(1)[:3].lower())
+        year = int(m.group(4)) if m.group(4) else said.year if said else None
+        if month and year:
+            day(year, month, int(m.group(3) or m.group(2)), own_year=bool(m.group(4)))
+    if not found:
         return None
-    return None if got is not None and got == said else got
+    got = max(found) + timedelta(days=6 if re.search(r"\bweek of\b", raw, re.I) else 0)
+    return None if said and got <= said else got
 
 
 def day_passed(p: dict, today: date | None = None) -> bool:

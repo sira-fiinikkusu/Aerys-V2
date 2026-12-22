@@ -445,7 +445,8 @@ class FollowUps:
         carries the expiry fixed when it was made, so a restart never renews it."""
         unasked = f.kind in UNASKED
         return ReachEvent(source=SOURCE[f.kind], topic=TOPIC[f.kind], headline=text, owed=not unasked,
-                          detail=("What I was checking on:\n" + "\n".join(f"- {x}" for x in [f.alone, *(a for _, a in f.folded)])
+                          detail=("What I'm asking about:\n" + "\n".join(f"- {x}" for x in f.about.splitlines())
+                                  if her_promise(f) and "\n" in f.about else "What I was checking on:\n" + "\n".join(f"- {x}" for x in [f.alone, *(a for _, a in f.folded)])
                                   if f.folded or f.alone else ""),
                           dedupe_key=self._key(f), expires_at=f.expires_at if unasked else None)
 
@@ -468,7 +469,7 @@ class FollowUps:
 
     def _plain(self, f: FollowUp) -> str:
         return (f"Checking back like you asked: {f.about}. How did it go?" if f.kind == "asked"
-                else f"Something I said I'd do, and only you'd know if it's settled: {f.about}" if her_promise(f)
+                else f"Something I said I'd do, and only you'd know if it's settled: {'; '.join(f.about.splitlines())}" if her_promise(f)
                 else f"Did you get to {f.about}?" if f.kind == "plan" else f"How did {f.about} go?")
 
     def _reconcile(self, now: datetime, out: dict) -> None:
@@ -890,7 +891,7 @@ def followups_for(settings, desk) -> FollowUps | None:
                                        f"Repeats: {'yes' if a.repeats else 'no'}"),
         say_plan=lambda f: plan(f"What he said he'd do: {_clip(f.about)}\n"
                                 f"His words: {_clip(f.his_words, 300) or '(not recorded)'}"),
-        say_promise=lambda f: promise(f"What you told him, and what only he can settle: {_clip(f.about, 700)}\n"
+        say_promise=lambda f: promise(f"What you told him, and what only he can settle: \n{f.about}\n"
                                       f"When you went over it: {_local(f.created_at or f.due_at)}"),
         appointments=appointments_for(settings) if has_ha else None,
         mine=miner_for(settings, store, live=mode == "live") if mode in ("shadow", "live") else None,

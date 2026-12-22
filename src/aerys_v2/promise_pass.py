@@ -121,7 +121,10 @@ def records(v2_conn, since: datetime) -> list[str]:
         end = log_ if isinstance(log_, dict) else {}
         if str(end.get("outcome") or "").startswith("failed"):
             return line + ", and that last run failed"
-        return line + (f"; what you wrote that time: {_one(end.get('summary'))}" if end.get("summary") else "")
+        if end.get("outcome") == "quiet":
+            line += ", and you had nothing to tell him that time"
+        whose = "what you told him" if str(end.get("outcome") or "").startswith("told") else "your own note of it"
+        return line + (f"; {whose}: {_one(end.get('summary'))}" if end.get("summary") else "")
 
     read(CHECKINS_SQL, lambda at, about, status, reason, message, moved:
          f"Check-in set {_at(at)} about: {_one(about)}{BECAME}{CHECKIN_WAS.get(status, status)} ({_at(moved)})"
@@ -286,7 +289,7 @@ def _ask_him(ask, questions: list, day: date, now: datetime, prefix: str) -> boo
     that never reached him may be asked another night."""
     at = max(datetime.combine(now.astimezone(EASTERN).date(), ASK_AT, tzinfo=EASTERN), now.astimezone(EASTERN))
     try:
-        ask.add("plan", "; and ".join(f"{name} (only he can say: {q.rstrip('.')})" for _, name, q in questions), at, now,
+        ask.add("plan", "\n".join(f"{name} (only he can say: {q.rstrip('.')})" for _, name, q in questions), at, now,
                 source_key=prefix + "+".join(p["id"] for p, _, _ in questions) + f":{day.isoformat()}",
                 expires_at=at + ASK_FOR)
     except Exception:  # noqa: BLE001
