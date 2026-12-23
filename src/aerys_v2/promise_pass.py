@@ -229,6 +229,7 @@ def look_back(v2_db, mem_db, person_id: str, day: date, told: str, *, model,
     asked = {p["id"]: ask.question_about(p["id"]) for p in still} if ask is not None else {}
     up = [p for p in still if due_tonight(p, day, (asked.get(p["id"]) or (None,))[0])]
     if not up:
+        log.info("promises: none of %d open is due a look for %s", len(still), day)     # a quiet night, not a skipped one
         return ""
     since = min((p["at"] for p in up if isinstance(p["at"], datetime)), default=end - timedelta(days=14))
     with v2_db() as v2:

@@ -764,9 +764,9 @@ class _WarmClient:
                         yield pieces.get_nowait()
                     out = fut.result()
                 except (CacheMarkRefused, OAuthBackendError) as first:
-                    if not (isinstance(first, PlanRefused) and first.kind == "sign_in" and not said and attempt == 1):
+                    if not (isinstance(first, PlanRefused) and first.kind != "limit" and not said and attempt == 1):
                         raise
-                    speculation.check()     # one passing 401 gets its second try on a fresh process, as in ask()
+                    speculation.check()     # one passing 401 or 429 gets its second try on a fresh process, as in ask()
                     continue
                 except Exception as first:
                     speculation.check()
@@ -906,10 +906,14 @@ class ClaudeOAuthChatModel(BaseChatModel):
                                      **({"tool_choice": "any"} if force else {}))
             model, extra = bound.bound, dict(bound.kwargs)
         whole = None
+        until = time.monotonic() + self.turn_timeout_s      # the whole answer, as on the plan: a trickle has an end too
         try:
             try:
                 for chunk in model._stream(list(messages), **extra):
                     speculation.check()
+                    done = (chunk.message.response_metadata or {}).get("stop_reason")     # never throw away a finished answer
+                    if time.monotonic() >= until and not done:
+                        raise TimeoutError(f"the API key's answer took over {self.turn_timeout_s:.0f}s")
                     whole = chunk.message if whole is None else whole + chunk.message
                     piece = _text_of(chunk.message)
                     if piece:
@@ -958,7 +962,12 @@ class ClaudeOAuthChatModel(BaseChatModel):
             result = self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
         except PlanRefused as no:
             self.plan_key.refused(self.model, no.kind, no.resets_at)
-            if room is not None or not self.plan_key.room():
+            if room is None:
+                room = self.plan_key.room()
+            elif room:
+                raise               # the key has had its one try
+            if not room:
+                self.plan_key.no_room(no.kind)
                 raise
             try:
                 return on_key(no.kind)
@@ -1004,7 +1013,13 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 yield chunk
         except PlanRefused as no:
             self.plan_key.refused(self.model, no.kind, no.resets_at)
-            if said or room is not None or not self.plan_key.room():
+            if room is None:
+                room = self.plan_key.room()
+            elif room:
+                raise               # the key has had its one try
+            if not room:
+                self.plan_key.no_room(no.kind)
+            if said or not room:
                 raise
             try:
                 yield from on_key(no.kind)
