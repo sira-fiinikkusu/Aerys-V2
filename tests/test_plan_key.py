@@ -1,0 +1,230 @@
+"""The API key's turn when the plan says no (Chris 2026-12-22). Offline: the SDK and the metered model are faked."""
+
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import claude_agent_sdk
+import pytest
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from langchain_core.outputs import ChatGenerationChunk
+
+from aerys_v2 import factory, plan_key as pk
+from aerys_v2.oauth_model import ClaudeOAuthChatModel, OAuthBackendError, PlanRefused
+from tests.test_oauth_stream import _delta, _result, fake_sdk
+
+LIMIT_WORDS = "You've hit your session limit · resets 7:10pm (UTC)"          # a real one, 2026-07
+SIGN_IN_WORDS = "Failed to authenticate. API Error: 401 Invalid bearer token"  # the CLI with a made-up token, 2026-12-22
+USAGE = {"input_tokens": 32000, "output_tokens": 100, "total_tokens": 32100,
+         "input_token_details": {"cache_read": 0, "cache_creation": 30000}}
+NOW = datetime(2026, 12, 22, 20, 0, tzinfo=timezone.utc)
+
+
+def _no(words):
+    r = _result(words)
+    r.is_error = True
+    return r
+
+
+class Ledger:
+    def __init__(self, used=0, broken=False):
+        self.rows, self.broken, self.told = [used], broken, False
+
+    def used(self, since):
+        if self.broken:
+            raise OSError("db down")
+        return sum(self.rows)
+
+    def add(self, day, mills):
+        if self.broken:
+            raise OSError("db down")
+        self.rows.append(mills)
+
+    def first_today(self, day):
+        first, self.told = not self.told, True
+        return first
+
+
+class Metered:
+    """What ChatAnthropic gives: chunks with block content, usage on them, bind_tools -> a binding."""
+
+    def __init__(self, fail=None, calls=(), pieces=("Hi ", "Chris.")):
+        self.fail, self.calls, self.pieces, self.asked, self.bound = fail, list(calls), pieces, [], None
+
+    def bind_tools(self, tools, **kw):
+        self.bound = (tools, kw)
+        return SimpleNamespace(bound=self, kwargs={"tools": tools, **kw})
+
+    def _stream(self, messages, **kw):
+        self.asked.append((messages, kw))
+        if self.fail:
+            raise self.fail
+        for p in self.pieces:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=[{"type": "text", "text": p, "index": 0}]))
+        yield ChatGenerationChunk(message=AIMessageChunk(
+            content="", usage_metadata=USAGE, response_metadata={"stop_reason": "end_turn"},
+            tool_call_chunks=[{"name": n, "args": "{}", "id": f"c{i}", "index": i + 1} for i, n in enumerate(self.calls)]))
+
+
+def make(monkeypatch, scripts, metered=None, ledger=None, usd=50, tell=None, clock=None):
+    made = fake_sdk(monkeypatch, scripts)
+    metered = metered or Metered()
+    key = pk.PlanKey(ledger or Ledger(), usd, build=lambda m: metered, tell=tell, now=clock or (lambda: NOW))
+    return ClaudeOAuthChatModel(plan_key=key), key, metered, made
+
+
+ASK = [HumanMessage("hi")]
+
+
+@pytest.mark.parametrize("words", [LIMIT_WORDS, SIGN_IN_WORDS])
+def test_plan_says_no_the_key_answers(monkeypatch, words):
+    model, key, metered, _ = make(monkeypatch, [[_no(words)], [_no(words)], [_no(words)]])
+    token = factory.TURN_FLAGS.set(set())
+    try:
+        out = model.invoke(ASK)
+        assert pk.FLAG in factory.TURN_FLAGS.get()
+    finally:
+        factory.TURN_FLAGS.reset(token)
+    assert out.content == "Hi Chris." and out.response_metadata["wallet"] == "api_key"
+    assert len(metered.asked) == 1
+    assert key.ledger.rows[1:] == [80]      # 2,000 fresh, 30,000 written, 100 out: $0.004 + $0.075 + $0.001
+
+
+@pytest.mark.parametrize("scripts", [
+    [[RuntimeError("the CLI died")], [RuntimeError("the CLI died")]],
+    [[_no("API Error: 529 Overloaded")], [_no("API Error: 529 Overloaded")]],
+    [[_no("API Error: 500 Internal server error")], [_no("API Error: 500 Internal server error")]],
+])
+def test_any_other_failure_never_reaches_the_key(monkeypatch, scripts):
+    model, key, metered, _ = make(monkeypatch, scripts)
+    with pytest.raises(OAuthBackendError) as err:
+        model.invoke(ASK)
+    assert not isinstance(err.value, PlanRefused) and metered.asked == [] and key.ledger.rows == [0]
+
+
+def test_her_own_words_about_limits_are_not_a_no(monkeypatch):
+    model, _, metered, _ = make(monkeypatch, [[_result("You've hit your usage limit on cookies, not logged in.")]])
+    assert "cookies" in model.invoke(ASK).content and metered.asked == []
+
+
+def test_off_is_exactly_as_before(monkeypatch):
+    fake_sdk(monkeypatch, [[_no(LIMIT_WORDS)]] * 2)
+    with pytest.raises(OAuthBackendError, match="session limit"):
+        ClaudeOAuthChatModel().invoke(ASK)
+
+
+@pytest.mark.parametrize("ledger", [Ledger(used=50_000), Ledger(broken=True)])
+def test_amount_used_or_count_unreadable_means_no_key(monkeypatch, ledger):
+    model, _, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, ledger=ledger)
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+    assert metered.asked == []
+
+
+def test_key_fails_too_the_callers_failover_still_sees_an_outage(monkeypatch):
+    model, _, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(fail=RuntimeError("low balance")))
+    with pytest.raises(PlanRefused) as err:
+        model.invoke(ASK)
+    assert factory.is_lifeboat_failure(err.value) and len(metered.asked) == 1
+
+
+def test_plan_is_skipped_while_it_is_out_then_asked_again(monkeypatch):
+    clock = [NOW]
+    model, key, metered, made = make(monkeypatch, [[_no(LIMIT_WORDS)]], clock=lambda: clock[0])
+    model.invoke(ASK)
+    assert key.plan_is_out(model.model) == pk.LIMIT and key.plan_is_out("claude-opus-5-5") is None
+    monkeypatch.setattr(ClaudeOAuthChatModel, "_query", lambda self, p: pytest.fail("the plan was asked while out"))
+    model.invoke(ASK)
+    assert len(metered.asked) == 2
+    clock[0] += timedelta(seconds=pk.RECHECK_LIMIT_S + 1)
+    monkeypatch.setattr(ClaudeOAuthChatModel, "_query", lambda self, p: "back on the plan")
+    assert model.invoke(ASK).content == "back on the plan" and len(metered.asked) == 2
+    assert key.plan_is_out(model.model) is None
+
+
+def test_asked_again_when_the_plan_said_it_is_back():
+    key = pk.PlanKey(Ledger(), 50, now=lambda: NOW)
+    key.refused("m", pk.LIMIT, (NOW + timedelta(minutes=5)).timestamp())
+    key.now = lambda: NOW + timedelta(minutes=6)
+    assert key.plan_is_out("m") is None
+
+
+def test_stream_hands_each_piece_once(monkeypatch):
+    model, key, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2)
+    chunks = list(model.stream(ASK))
+    assert [c.content for c in chunks if c.content] == ["Hi ", "Chris."]
+    whole = chunks[0]
+    for c in chunks[1:]:
+        whole += c
+    assert whole.usage_metadata["input_tokens"] == 32000 and key.ledger.rows[1:] == [80]
+
+
+def test_stream_never_starts_over_after_words_are_out(monkeypatch):
+    model, _, metered, _ = make(monkeypatch, [[_delta("The first "), _no(LIMIT_WORDS)]])
+    got = []
+    with pytest.raises(PlanRefused):
+        for c in model.stream(ASK):
+            got.append(c.content)
+    assert "".join(got) == "The first " and metered.asked == []
+
+
+@pytest.mark.parametrize("name,forced", [("claude-sonnet-5-5", False), ("claude-haiku-5-5", True)])
+def test_tools_go_along_and_forcing_follows_the_model(monkeypatch, name, forced):
+    metered = Metered(calls=["home_control"], pieces=())
+    model, _, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 3, metered=metered)
+    model = model.model_copy(update={"model": name})
+    tool = {"type": "function", "function": {"name": "home_control", "description": "d",
+                                             "parameters": {"type": "object", "properties": {}}}}
+    out = model.bind_tools([tool], tool_choice="any").invoke(ASK)
+    assert [c["name"] for c in out.tool_calls] == ["home_control"]
+    tools, kw = metered.bound
+    assert tools[0]["function"]["name"] == "home_control" and (kw == {"tool_choice": "any"}) is forced
+
+
+def test_real_metered_model_takes_what_we_hand_it():
+    """The real class, no network: our tool shape binds, and its request carries the tools and our cache marks."""
+    from aerys_v2.anthropic_model import _PrefixCached
+    real = _PrefixCached(model="claude-sonnet-5-5", api_key="x", max_tokens=10, cache_prefix=True)
+    bound = real.bind_tools([{"type": "function", "function": {"name": "t", "description": "d",
+                                                               "parameters": {"type": "object", "properties": {}}}}])
+    payload = bound.bound._get_request_payload(ASK, **bound.kwargs)
+    assert payload["tools"][0]["name"] == "t" and "input_schema" in payload["tools"][0]
+
+
+def test_he_is_told_once_a_day(monkeypatch):
+    said = []
+    key = pk.PlanKey(Ledger(used=1250), 50, tell=said.append, now=lambda: NOW)
+    key._tell(pk.LIMIT)
+    key._tell(pk.SIGN_IN)
+    assert len(said) == 1 and "usage limit" in said[0] and "$1.25 of $50" in said[0]
+
+
+def test_unwritten_spend_still_counts():
+    ledger = Ledger()
+    key = pk.PlanKey(ledger, 0.1, now=lambda: NOW)
+    ledger.broken = True
+    key.spent("claude-sonnet-5-5", USAGE)
+    key.spent("claude-sonnet-5-5", USAGE)
+    ledger.broken = False
+    assert key._unwritten == 160 and key.room() is False
+    key.spent("claude-sonnet-5-5", USAGE)
+    assert ledger.rows == [0, 240] and key._unwritten == 0
+
+
+def test_cycle_and_unknown_price():
+    assert pk.cycle_start(date(2026, 12, 22), 7) == date(2026, 12, 7)
+    assert pk.cycle_start(date(2027, 1, 3), 7) == date(2026, 12, 7)
+    assert pk.cost_mills("claude-new", USAGE) > pk.cost_mills("claude-opus-5-5", USAGE) > 80
+
+
+@pytest.mark.parametrize("words,kind", [
+    (LIMIT_WORDS, pk.LIMIT), ("You've hit your weekly limit · resets Dec 26", pk.LIMIT), (SIGN_IN_WORDS, pk.SIGN_IN),
+    ("Not logged in · Please run /login", pk.SIGN_IN), ("API Error: 529 Overloaded", None),
+    ("API Error: 400 cache_control", None), ("", None)])
+def test_kinds(words, kind):
+    assert pk.refusal_kind(words) == kind
+
+
+def test_needs_a_database_and_an_amount():
+    s = SimpleNamespace(plan_key_monthly_usd=0, database_url="x", plan_key_cycle_day=7)
+    assert pk.plan_key_for(s) is None
+    assert pk.plan_key_for(SimpleNamespace(plan_key_monthly_usd=50, database_url=None, plan_key_cycle_day=7)) is None

@@ -60,6 +60,15 @@ class CacheMarkRefused(OAuthBackendError):
     asks once more without our mark instead (_query_blocks). Codex review 2026-09-29."""
 
 
+class PlanRefused(OAuthBackendError):
+    """The plan itself said no: its usage limit is reached or its sign-in failed (plan_key.refusal_kind). Nothing
+    ran. Same class of failure as before for every caller; the kind lets the API key answer instead."""
+
+    def __init__(self, message: str, *, kind: str, resets_at: Any = None):
+        super().__init__(message)
+        self.kind, self.resets_at = kind, resets_at
+
+
 # Tools are exposed to the CLI as an in-process MCP server under this prefix; the
 # model calls them as mcp__lc__<name>. We NEVER let the SDK run one: the
 # PreToolUse hook defers every call, the run ends with stop_reason
@@ -644,7 +653,7 @@ class _WarmClient:
                         refusal = str(getattr(message, "result", "") or "")
                         if "API Error: 400" in refusal and "cache_control" in refusal:
                             raise CacheMarkRefused(f"the API refused a cache breakpoint: {refusal[:300]}")
-                        raise RuntimeError(
+                        words = (
                             "oauth backend error: "
                             f"subtype={getattr(message, 'subtype', None)!r} "
                             f"result={message.result!r} "
@@ -652,6 +661,13 @@ class _WarmClient:
                             f"stop_reason={getattr(message, 'stop_reason', None)!r} "
                             f"permission_denials={getattr(message, 'permission_denials', None)!r}"
                         )
+                        from aerys_v2.plan_key import refusal_kind
+
+                        meter = meta.get("rate_limit") or {}
+                        kind = refusal_kind(refusal, status=getattr(message, "api_error_status", None), meter=meter)
+                        if kind:
+                            raise PlanRefused(words, kind=kind, resets_at=meter.get("resets_at"))
+                        raise RuntimeError(words)
                     result_text = message.result
         except asyncio.CancelledError:
             cancelled = True
@@ -691,10 +707,14 @@ class _WarmClient:
             except CacheMarkRefused:
                 raise              # deterministic: a fresh process would be refused the same way
             except Exception as first:
+                if isinstance(first, PlanRefused) and first.kind == "limit":
+                    raise          # a used-up plan is still used up a second later
                 speculation.hold_current()      # a voice run the router has not kept yet asks again only at chat
                 # A dead spare (idle timeout, OOM, upgrade) — one retry on a fresh process.
                 try:
                     return self._run(self._turn(prompt))
+                except PlanRefused:
+                    raise
                 except Exception as second:
                     raise OAuthBackendError(f"{type(first).__name__}: {str(first)[:160]} / "
                                             f"retry {type(second).__name__}: {str(second)[:160]}") from second
@@ -810,6 +830,25 @@ def _as_chunk(content, tool_calls, usage_metadata, response_metadata) -> AIMessa
     )
 
 
+def _text_of(message: Any) -> str:
+    """The words of an API message, whose content is a string or a list of blocks (thinking left out)."""
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    return "".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+
+
+def _key_meta(model: str, message: Any) -> dict:
+    return {**(getattr(message, "response_metadata", None) or {}), "model": model, "wallet": "api_key"}
+
+
+def _key_failed(exc: Exception) -> None:
+    from aerys_v2 import speculation
+
+    speculation.check()     # an abandoned voice run stops here, it does not try the next thing
+    log.warning("plan_key: the API key could not answer either (%s)", type(exc).__name__)
+
+
 class ClaudeOAuthChatModel(BaseChatModel):
     """LangChain chat model backed by a warm Claude Agent SDK client.
 
@@ -824,6 +863,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
     bound_tools: list[dict] = []
     force_tool: bool = False
     turn_timeout_s: float = 60.0
+    plan_key: Any = None        # plan_key.PlanKey: the API key's turn when the plan says no. None = off
 
     _warm: Any = None  # lazily created _WarmClient (pydantic private-ish)
     _warm_partial: Any = None  # #147: the same, for the pool that reports her words as they are written
@@ -843,7 +883,117 @@ class ClaudeOAuthChatModel(BaseChatModel):
         object.__setattr__(bound, "_warm_partial", None)
         return bound
 
-    def _generate(
+    # ---- the API key's turn, when the plan says no (plan_key.py) -------------------
+    def _on_key(self, messages: list[BaseMessage], kind: str):
+        """Her answer from the API key, as chunks (the last one whole: tool calls, usage, metadata). The metered
+        model is asked through its own _stream, not .stream: this call is already the traced one, and a second
+        traced call would hand every word to the listener twice."""
+        from aerys_v2 import speculation
+        from aerys_v2.anthropic_model import supports_forced_tool_choice
+
+        speculation.hold_current()      # a second call of an early voice run waits for the router's chat
+        model, extra = self.plan_key.build(self.model), {}
+        if self.bound_tools:
+            force = self.force_tool and supports_forced_tool_choice(self.model)
+            bound = model.bind_tools([{"type": "function", "function": t} for t in self.bound_tools],
+                                     **({"tool_choice": "any"} if force else {}))
+            model, extra = bound.bound, dict(bound.kwargs)
+        self.plan_key.note(self.model, kind)
+        whole = None
+        try:
+            for chunk in model._stream(list(messages), **extra):
+                speculation.check()
+                whole = chunk.message if whole is None else whole + chunk.message
+                piece = _text_of(chunk.message)
+                if piece:
+                    yield piece
+        finally:
+            if whole is not None:       # billed however this ended
+                self.plan_key.spent(self.model, whole.usage_metadata)
+        if whole is None:
+            raise OAuthBackendError("the API key's answer was empty")
+        yield whole
+
+    def _key_may_answer(self) -> bool:
+        return self.plan_key is not None and self.plan_key.room()
+
+    def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None,
+                  run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any) -> ChatResult:
+        def on_key(kind: str) -> ChatResult:
+            whole = list(self._on_key(messages, kind))[-1]
+            calls, _dropped = _valid_tool_calls(whole.tool_calls)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(
+                content=_text_of(whole), tool_calls=calls, usage_metadata=whole.usage_metadata,
+                response_metadata=_key_meta(self.model, whole)))])
+
+        if self.plan_key is None:
+            return self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
+        out = self.plan_key.plan_is_out(self.model)
+        if out and self._key_may_answer():
+            try:
+                return on_key(out)
+            except Exception as exc:  # noqa: BLE001 - the plan is asked after all
+                _key_failed(exc)
+        try:
+            result = self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
+        except PlanRefused as no:
+            self.plan_key.refused(self.model, no.kind, no.resets_at)
+            if not self._key_may_answer():
+                raise
+            try:
+                return on_key(no.kind)
+            except Exception as exc:  # noqa: BLE001 - the plan's own no is what the caller handles
+                _key_failed(exc)
+                raise no from exc
+        self.plan_key.answered(self.model)
+        return result
+
+    def _stream(self, messages: list[BaseMessage], stop: list[str] | None = None,
+                run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any):
+        said = False
+
+        def on_key(kind: str):
+            nonlocal said
+            for item in self._on_key(messages, kind):
+                if isinstance(item, str):
+                    said = True
+                    yield ChatGenerationChunk(message=AIMessageChunk(content=item))
+                else:
+                    calls, _dropped = _valid_tool_calls(item.tool_calls)
+                    yield ChatGenerationChunk(message=_as_chunk("", calls, item.usage_metadata,
+                                                                _key_meta(self.model, item)))
+
+        if self.plan_key is None:
+            yield from self._stream_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
+            return
+        out = self.plan_key.plan_is_out(self.model)
+        if out and self._key_may_answer():
+            try:
+                yield from on_key(out)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if said:
+                    raise           # words already out are never said twice
+                _key_failed(exc)
+        try:
+            for chunk in self._stream_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs):
+                said = said or bool(chunk.message.content)
+                yield chunk
+        except PlanRefused as no:
+            self.plan_key.refused(self.model, no.kind, no.resets_at)
+            if said or not self._key_may_answer():
+                raise
+            try:
+                yield from on_key(no.kind)
+                return
+            except Exception as exc:  # noqa: BLE001
+                if said:
+                    raise
+                _key_failed(exc)
+                raise no from exc
+        self.plan_key.answered(self.model)
+
+    def _generate_on_plan(
         self,
         messages: list[BaseMessage],
         stop: list[str] | None = None,
@@ -885,7 +1035,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                         response_metadata={k: v for k, v in (meta or {}).items() if k != "usage"})
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
-    def _stream(
+    def _stream_on_plan(
         self,
         messages: list[BaseMessage],
         stop: list[str] | None = None,
@@ -897,7 +1047,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
         goes through _generate, unchanged. A forced-tool pass is never streamed: nothing it writes is spoken, and
         its retry and honest-refusal lines live in _generate."""
         if self.force_tool and self.bound_tools:
-            whole = self._generate(messages, stop=stop, run_manager=run_manager, **kwargs).generations[0].message
+            whole = self._generate_on_plan(messages, stop=stop, run_manager=run_manager,
+                                          **kwargs).generations[0].message
             yield ChatGenerationChunk(message=_as_chunk(whole.content, whole.tool_calls, whole.usage_metadata,
                                                         whole.response_metadata))
             return
