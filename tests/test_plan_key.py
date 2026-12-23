@@ -50,6 +50,13 @@ class Ledger:
 
 
 @pytest.fixture(autouse=True)
+def _someone_is_talking():
+    token = factory.TURN_FLAGS.set(set())       # what service.ask() does for a person's turn
+    yield
+    factory.TURN_FLAGS.reset(token)
+
+
+@pytest.fixture(autouse=True)
 def _no_threads(monkeypatch):
     monkeypatch.setattr(pk.PlanKey, "_aside", staticmethod(lambda work, *args: work(*args)))
 
@@ -341,3 +348,46 @@ def test_a_plan_that_answers_is_back_at_once(monkeypatch):
     monkeypatch.setattr(ClaudeOAuthChatModel, "_query", lambda self, p: "back on the plan")
     assert model.invoke(ASK).content == "back on the plan"
     assert key.plan_is_out(model.model) is None and metered.asked == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_her_background_work_never_uses_the_key(monkeypatch, stream):
+    model, key, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 3)
+    key.refused(model.model, pk.LIMIT)
+    token = factory.TURN_FLAGS.set(None)
+    try:
+        with pytest.raises(PlanRefused):
+            list(model.stream(ASK)) if stream else model.invoke(ASK)
+    finally:
+        factory.TURN_FLAGS.reset(token)
+    assert metered.asked == []
+
+
+@pytest.mark.parametrize("voice", [False, True])
+def test_a_persons_turn_reaches_the_key_through_the_real_door(monkeypatch, voice):
+    """service.ask and the real chat graph, not a flag set by the test: LangGraph runs her node in its own context."""
+    from langgraph.checkpoint.memory import InMemorySaver
+    from aerys_v2 import service
+
+    factory.TURN_FLAGS.set(None)
+    model, _, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 3)
+    rows = []
+    graph = factory.build_graph(model, soul="You are Aerys.", checkpointer=InMemorySaver())
+    reply = service.ask(graph, "hi", identity={"person_id": "p", "channel": "voice" if voice else "dm"},
+                        thread_id="voice:p" if voice else "dm:p", record_turn=rows.append)
+    assert reply == "Hi Chris." and len(metered.asked) == 1
+    assert pk.FLAG in str(rows)
+
+
+def test_her_actions_reach_the_key_through_the_real_loop(monkeypatch):
+    from langchain_core.tools import tool
+    from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
+
+    @tool
+    def timer(minutes: int) -> str:
+        """Start a timer."""
+        return "started"
+    model, _, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 3)
+    loop = build_agent_action_graph(AgentToolModels(model, (model, False)), "You are Aerys.", [timer])
+    out = loop.invoke({"messages": [HumanMessage("hi")]}, {"configurable": {"thread_id": "t"}})
+    assert out["messages"][-1].content == "Hi Chris." and metered.asked

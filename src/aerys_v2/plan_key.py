@@ -7,6 +7,9 @@ answer in an outage either): those go to the local models, as before. Off unless
 What it has used is counted per day in v2_model_usage (tier USED, in thousandths of a dollar), shared by every
 container. When the count cannot be read, or the month's amount is used, the key is not asked: she goes to the
 local models, exactly as she would without this module.
+
+Only a turn where someone is talking to her may use it (Chris, the same evening: "i really dont wanna do more than we
+need to on API"): her sleep, briefs, sittings, wake-ups and notices never do.
 """
 
 import logging
@@ -43,6 +46,13 @@ _SIGN_IN = re.compile(r"failed to authenticate|not logged in|invalid (?:bearer t
                       r"oauth token (?:has )?(?:expired|been revoked|revoked)|api error: 401\b|"
                       r"oauth authentication is (?:currently )?not (?:allowed|supported)", re.I)
 _LIMIT = re.compile(r"hit your [\w ]*limit|(?:session|usage|weekly) limit reached|usage limit", re.I)
+
+
+def someone_is_talking() -> bool:
+    """True inside service.ask(), the one door a person's turn comes in by; its flags are set nowhere else."""
+    from aerys_v2.factory import TURN_FLAGS
+
+    return TURN_FLAGS.get() is not None
 
 
 def refusal_kind(detail: str, *, status: int | None = None, meter: dict | None = None) -> str | None:

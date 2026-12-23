@@ -936,6 +936,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
 
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None,
                   run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any) -> ChatResult:
+        from aerys_v2.plan_key import someone_is_talking
+
         def on_key(kind: str) -> ChatResult:
             whole = list(self._on_key(messages, kind))[-1]
             calls, _dropped = _valid_tool_calls(whole.tool_calls)
@@ -943,7 +945,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 content=_text_of(whole), tool_calls=calls, usage_metadata=whole.usage_metadata,
                 response_metadata=_key_meta(self.model, whole)))])
 
-        if self.plan_key is None:
+        if self.plan_key is None or not someone_is_talking():
             return self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
         out = self.plan_key.plan_is_out(self.model)
         room = self.plan_key.room() if out else None        # asked once a call, and the key is tried once a call
@@ -968,6 +970,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
 
     def _stream(self, messages: list[BaseMessage], stop: list[str] | None = None,
                 run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any):
+        from aerys_v2.plan_key import someone_is_talking
+
         said = False
 
         def on_key(kind: str):
@@ -981,7 +985,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                     yield ChatGenerationChunk(message=_as_chunk("", calls, item.usage_metadata,
                                                                 _key_meta(self.model, item)))
 
-        if self.plan_key is None:
+        if self.plan_key is None or not someone_is_talking():
             yield from self._stream_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
             return
         out = self.plan_key.plan_is_out(self.model)
