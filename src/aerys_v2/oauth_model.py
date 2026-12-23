@@ -906,10 +906,13 @@ class ClaudeOAuthChatModel(BaseChatModel):
                                      **({"tool_choice": "any"} if force else {}))
             model, extra = bound.bound, dict(bound.kwargs)
         whole = None
+        until = time.monotonic() + self.turn_timeout_s      # the whole answer, as on the plan: a trickle has an end too
         try:
             try:
                 for chunk in model._stream(list(messages), **extra):
                     speculation.check()
+                    if time.monotonic() >= until:
+                        raise TimeoutError(f"the API key's answer took over {self.turn_timeout_s:.0f}s")
                     whole = chunk.message if whole is None else whole + chunk.message
                     piece = _text_of(chunk.message)
                     if piece:

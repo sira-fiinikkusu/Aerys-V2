@@ -23,11 +23,11 @@ from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
 
-LIMIT, SIGN_IN = "limit", "sign_in"
+LIMIT, SIGN_IN, BUSY = "limit", "sign_in", "busy"
 FLAG = "plan_key_fallback"              # in v2_turns.degraded: this turn was answered on the key
 USED, TOLD = "plan_key_mills", "plan_key_told"
 HIS_DAY = ZoneInfo("America/New_York")
-RECHECK_LIMIT_S, RECHECK_SIGN_IN_S = 1800, 600      # how long before the plan is asked again
+RECHECK_LIMIT_S, RECHECK_SIGN_IN_S, RECHECK_BUSY_S = 1800, 600, 120      # how long before the plan is asked again
 
 #: US dollars per million tokens: (input, 5-minute cache write, cache read, output). Anthropic's price list, 2026-12-22.
 PRICES = {
@@ -56,7 +56,8 @@ def someone_is_talking() -> bool:
 
 
 def refusal_kind(detail: str, *, status: int | None = None, meter: dict | None = None) -> str | None:
-    """LIMIT, SIGN_IN, or None for anything else. Read from the CLI's own error result, never from her words."""
+    """LIMIT, SIGN_IN, BUSY (a bare "too many requests": the plan won't take her now, but nothing says it is used up),
+    or None for anything else. Read from the CLI's own error result, never from her words."""
     if status == 401 or _SIGN_IN.search(detail or ""):
         return SIGN_IN
     if _LIMIT.search(detail or ""):
@@ -67,6 +68,8 @@ def refusal_kind(detail: str, *, status: int | None = None, meter: dict | None =
     outage = (status or 0) >= 500 or re.search(r"api error: 5\d\d\b", detail or "", re.I)
     if meter.get("status") == "rejected" and not outage and not str(meter.get("overage_status") or "").startswith("allowed"):
         return LIMIT
+    if status == 429 or (not outage and re.search(r"api error: 429\b", detail or "", re.I)):
+        return BUSY
     return None
 
 
@@ -159,7 +162,7 @@ class PlanKey:
 
     def refused(self, model: str, kind: str, resets_at: Any = None) -> None:
         """The plan said no. Later calls skip it until it may be back, instead of waiting on a no each time."""
-        wait = self.now() + timedelta(seconds=RECHECK_SIGN_IN_S if kind == SIGN_IN else RECHECK_LIMIT_S)
+        wait = self.now() + timedelta(seconds={SIGN_IN: RECHECK_SIGN_IN_S, BUSY: RECHECK_BUSY_S}.get(kind, RECHECK_LIMIT_S))
         try:
             back = datetime.fromtimestamp(float(resets_at), timezone.utc)
         except (TypeError, ValueError, OverflowError, OSError):
@@ -178,6 +181,8 @@ class PlanKey:
             return False
         if used >= self.monthly_usd * 1000:
             log.warning("plan_key: this month's $%.2f is used; not using the key", self.monthly_usd)
+            if self.tell is not None:
+                self._aside(self._tell_used_up)
             return False
         return True
 
@@ -212,25 +217,41 @@ class PlanKey:
         flags = TURN_FLAGS.get()
         if flags is not None:
             flags.add(FLAG)
-        if self.tell is not None:
+        if self.tell is not None and kind != BUSY:          # a passing "too many requests" is nothing he must know
             self._aside(self._tell, kind)
 
-    def _tell(self, kind: str) -> None:
+    def _tell_used_up(self) -> None:
+        """Once a month: the amount is used and the plan is out, so she is on the small local models meanwhile."""
+        start = cycle_start(self.now().date(), self.cycle_day)
+        again = cycle_start(start + timedelta(days=31), self.cycle_day)
+        self._say(start, "used_up", f"The Claude plan can't answer me right now, and this month's ${self.monthly_usd:.0f} for "
+                  f"the API key is used. Until the plan is back I'm on the small local models: house controls and "
+                  f"simple talk. The amount starts again {again:%B} {again.day}.")
+
+    def _say(self, day: date, kind: str, text: str) -> None:
+        """TEXT to him, once for (day, kind) whichever container gets there first; tried again if it didn't go out."""
         try:
-            today = self.now().astimezone(HIS_DAY).date()
-            if not self.ledger.first_today(today, kind):
+            if not self.ledger.first_today(day, kind):
                 return
-            used = (self.ledger.used(cycle_start(self.now().date(), self.cycle_day)) + self._unwritten) / 1000
-            why = ("The Claude plan has hit its usage limit" if kind == LIMIT
-                   else "My sign-in to the Claude plan stopped working")
             try:
-                self.tell(f"{why}, so I'm answering on the API key for now. I go back to the plan by myself once it "
-                          f"works again. Used so far this month: ${used:.2f} of ${self.monthly_usd:.0f}.")
+                self.tell(text)
             except Exception:
-                self.ledger.not_told(today, kind)
+                self.ledger.not_told(day, kind)
                 raise
         except Exception:  # noqa: BLE001 - a notice never costs her a turn
             log.warning("plan_key: could not tell him", exc_info=True)
+
+    def _tell(self, kind: str) -> None:
+        try:
+            used = (self.ledger.used(cycle_start(self.now().date(), self.cycle_day)) + self._unwritten) / 1000
+            why = ("The Claude plan has hit its usage limit" if kind == LIMIT
+                   else "My sign-in to the Claude plan stopped working")
+        except Exception:  # noqa: BLE001 - a notice never costs her a turn
+            log.warning("plan_key: this month's count could not be read for the notice", exc_info=True)
+            return
+        self._say(self.now().astimezone(HIS_DAY).date(), kind,
+                  f"{why}, so I'm answering on the API key for now. I go back to the plan by myself once it works again. "
+                  f"Used so far this month: ${used:.2f} of ${self.monthly_usd:.0f}.")
 
 
 _ONE: dict[tuple, PlanKey] = {}

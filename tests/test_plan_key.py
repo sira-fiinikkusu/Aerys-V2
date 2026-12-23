@@ -331,7 +331,8 @@ def test_cycle_and_unknown_price():
 @pytest.mark.parametrize("words,kind", [
     (LIMIT_WORDS, pk.LIMIT), ("You've hit your weekly limit · resets Dec 26", pk.LIMIT), (SIGN_IN_WORDS, pk.SIGN_IN),
     ("Not logged in · Please run /login", pk.SIGN_IN), ("API Error: 529 Overloaded", None),
-    ("API Error: 400 cache_control", None), ("", None)])
+    ("API Error: 400 cache_control", None), ("", None), ("API Error: 429 rate_limit_error", pk.BUSY),
+    ("You've hit your session limit (API Error: 429)", pk.LIMIT)])
 def test_kinds(words, kind):
     assert pk.refusal_kind(words) == kind
 
@@ -391,3 +392,43 @@ def test_her_actions_reach_the_key_through_the_real_loop(monkeypatch):
     loop = build_agent_action_graph(AgentToolModels(model, (model, False)), "You are Aerys.", [timer])
     out = loop.invoke({"messages": [HumanMessage("hi")]}, {"configurable": {"thread_id": "t"}})
     assert out["messages"][-1].content == "Hi Chris." and metered.asked
+
+
+def test_too_many_requests_is_a_short_pause_and_no_message(monkeypatch):
+    said, clock = [], [NOW]
+    busy = _no("API Error: 429 This request would exceed your account's rate limit")
+    model, key, metered, _ = make(monkeypatch, [[busy], [busy], [busy]], tell=said.append, clock=lambda: clock[0])
+    assert model.invoke(ASK).content == "Hi Chris." and said == []
+    clock[0] += timedelta(seconds=pk.RECHECK_BUSY_S - 1)
+    assert key.plan_is_out(model.model) == pk.BUSY
+    clock[0] += timedelta(seconds=2)
+    assert key.plan_is_out(model.model) is None
+    assert pk.refusal_kind("x", status=429, meter={"status": "rejected", "overage_status": "rejected"}) == pk.LIMIT
+
+
+def test_he_hears_once_a_month_that_the_amount_is_used(monkeypatch):
+    said = []
+    model, key, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 8, ledger=Ledger(used=50_000), tell=said.append)
+    for _ in range(3):
+        with pytest.raises(PlanRefused):
+            model.invoke(ASK)
+    assert len(said) == 1 and "$50" in said[0] and "January 7" in said[0] and metered.asked == []
+
+
+def test_an_unreadable_count_is_not_called_used_up(monkeypatch):
+    said = []
+    model, _, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, ledger=Ledger(broken=True), tell=said.append)
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+    assert said == []
+
+
+def test_a_trickling_answer_has_an_end(monkeypatch):
+    model, key, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(pieces=("a", "b", "c")))
+    ticks = iter([0, 0, 1, 61, 62, 63, 64])
+    monkeypatch.setattr("aerys_v2.oauth_model.time", SimpleNamespace(monotonic=lambda: next(ticks, 99)))
+    gen, got = model._on_key([HumanMessage("x" * 30_000)], pk.LIMIT), []
+    with pytest.raises(OAuthBackendError, match="took over"):
+        for piece in gen:
+            got.append(piece)
+    assert got and "c" not in got and key.ledger.rows[-1] >= 1      # what came was billed
