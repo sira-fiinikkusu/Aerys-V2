@@ -9,6 +9,7 @@ comes back as an honest string, never an exception (the ToolNode contract).
 from io import BytesIO
 
 import httpx
+import pytest
 
 from aerys_v2.channels.vision_ladder import VISION_MODEL
 from aerys_v2.tools.media import (
@@ -100,8 +101,15 @@ class FakeOpenRouter:
         return json.loads(self.requests[idx].content)
 
 
+@pytest.fixture(autouse=True)
+def _every_name_is_public(monkeypatch):
+    """No DNS in tests: every made-up host answers with one public address (#349)."""
+    from aerys_v2 import public_fetch
+    monkeypatch.setattr(public_fetch, "addresses", lambda host, port: ["93.184.216.34"])
+
+
 class FakeCDN:
-    """Serves document bytes; records the FULL URL each fetch used."""
+    """Serves document bytes; records the FULL URL each fetch used (by the name the site was asked for)."""
 
     def __init__(self, content: bytes, status: int = 200):
         self.content = content
@@ -109,7 +117,7 @@ class FakeCDN:
         self.urls: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
-        self.urls.append(str(request.url))
+        self.urls.append(str(request.url.copy_with(host=request.headers["host"])))
         if self.status >= 400:
             return httpx.Response(self.status)
         return httpx.Response(200, content=self.content)

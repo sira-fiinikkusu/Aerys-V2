@@ -237,8 +237,10 @@ def _docx_text(data: bytes) -> str:
 
 
 def build_read_document_tool(*, client: httpx.Client | None = None):
-    """Return the document-reading tool. No credentials — it only fetches URLs."""
-    http = client or httpx.Client(timeout=30.0, follow_redirects=True)
+    """Return the document-reading tool. No credentials — it only fetches URLs, public ones (#349)."""
+    from aerys_v2.public_fetch import NotPublic, get_public
+
+    http = client or httpx.Client(timeout=30.0, trust_env=False)
 
     @tool
     def read_document(url: str, start: int = 0) -> str:
@@ -265,12 +267,15 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
         # kind check reuses detect_media_kind, where document extensions are
         # matched BEFORE the image catch-all (contract 4) — and the extension is
         # read from the URL *path*, so `report.pdf?ex=...` still says pdf.
-        if find_youtube_id(target):
+        try:
+            youtube, kind = find_youtube_id(target), detect_media_kind(target)
+        except ValueError:
+            return "Couldn't open that link: it is not a valid link."
+        if youtube:
             return (
                 "That is a YouTube link, not a document — call the "
                 "youtube_summary tool instead."
             )
-        kind = detect_media_kind(target)
         if kind == "image":
             return (
                 f"{filename_from_url(target, 'That URL')} does not look like a "
@@ -280,8 +285,12 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 
         # The fetch uses the FULL URL, signature params intact (contract 3).
         try:
-            r = http.get(target)
-        except httpx.HTTPError as e:
+            r = get_public(http, target)
+        except NotPublic as e:
+            return f"Couldn't open that link: {e}. This tool reads documents on the public internet only."
+        except ValueError:
+            return "Couldn't open that link: it is not a valid link, or it leads to one that isn't."
+        except (httpx.HTTPError, httpx.InvalidURL) as e:
             return f"Couldn't fetch the document ({e})."
         if r.status_code >= 400:
             if r.status_code in (403, 404) and looks_like_signed_discord_url(target):
