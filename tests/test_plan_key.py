@@ -3,7 +3,8 @@
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
-import claude_agent_sdk
+import anthropic
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.outputs import ChatGenerationChunk
@@ -27,7 +28,7 @@ def _no(words):
 
 class Ledger:
     def __init__(self, used=0, broken=False):
-        self.rows, self.broken, self.told = [used], broken, False
+        self.rows, self.broken, self.told = [used], broken, set()
 
     def used(self, since):
         if self.broken:
@@ -39,16 +40,26 @@ class Ledger:
             raise OSError("db down")
         self.rows.append(mills)
 
-    def first_today(self, day):
-        first, self.told = not self.told, True
+    def first_today(self, day, kind):
+        first = kind not in self.told
+        self.told.add(kind)
         return first
+
+    def not_told(self, day, kind):
+        self.told.discard(kind)
+
+
+@pytest.fixture(autouse=True)
+def _no_threads(monkeypatch):
+    monkeypatch.setattr(pk.PlanKey, "_aside", staticmethod(lambda work, *args: work(*args)))
 
 
 class Metered:
     """What ChatAnthropic gives: chunks with block content, usage on them, bind_tools -> a binding."""
 
-    def __init__(self, fail=None, calls=(), pieces=("Hi ", "Chris.")):
+    def __init__(self, fail=None, calls=(), pieces=("Hi ", "Chris."), fail_after=False, stop="end_turn"):
         self.fail, self.calls, self.pieces, self.asked, self.bound = fail, list(calls), pieces, [], None
+        self.fail_after, self.stop = fail_after, stop
 
     def bind_tools(self, tools, **kw):
         self.bound = (tools, kw)
@@ -56,12 +67,14 @@ class Metered:
 
     def _stream(self, messages, **kw):
         self.asked.append((messages, kw))
-        if self.fail:
+        if self.fail and not self.fail_after:
             raise self.fail
         for p in self.pieces:
             yield ChatGenerationChunk(message=AIMessageChunk(content=[{"type": "text", "text": p, "index": 0}]))
+        if self.fail:
+            raise self.fail
         yield ChatGenerationChunk(message=AIMessageChunk(
-            content="", usage_metadata=USAGE, response_metadata={"stop_reason": "end_turn"},
+            content="", usage_metadata=USAGE, response_metadata={"stop_reason": self.stop},
             tool_call_chunks=[{"name": n, "args": "{}", "id": f"c{i}", "index": i + 1} for i, n in enumerate(self.calls)]))
 
 
@@ -194,8 +207,100 @@ def test_he_is_told_once_a_day(monkeypatch):
     said = []
     key = pk.PlanKey(Ledger(used=1250), 50, tell=said.append, now=lambda: NOW)
     key._tell(pk.LIMIT)
-    key._tell(pk.SIGN_IN)
+    key._tell(pk.LIMIT)
     assert len(said) == 1 and "usage limit" in said[0] and "$1.25 of $50" in said[0]
+    key._tell(pk.SIGN_IN)       # the one he has to fix himself is never hidden by the other
+    assert len(said) == 2 and "sign-in" in said[1]
+
+
+def test_a_message_that_did_not_go_out_is_tried_again():
+    said = []
+
+    def flaky(text):
+        said.append(text)
+        if len(said) == 1:
+            raise OSError("discord down")
+    key = pk.PlanKey(Ledger(), 50, tell=flaky, now=lambda: NOW)
+    key._tell(pk.LIMIT)
+    key._tell(pk.LIMIT)
+    key._tell(pk.LIMIT)
+    assert len(said) == 2
+
+
+def test_he_is_not_told_when_the_key_did_not_answer(monkeypatch):
+    said = []
+    model, _, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(fail=RuntimeError("low")), tell=said.append)
+    token = factory.TURN_FLAGS.set(set())
+    try:
+        with pytest.raises(PlanRefused):
+            model.invoke(ASK)
+        assert said == [] and pk.FLAG not in factory.TURN_FLAGS.get()
+    finally:
+        factory.TURN_FLAGS.reset(token)
+
+
+def _status_error(status):
+    req = httpx.Request("POST", "https://x")
+    return anthropic.APIStatusError("overloaded", response=httpx.Response(status, request=req), body=None)
+
+
+def test_a_key_answer_that_breaks_off_is_counted_and_reads_as_an_outage(monkeypatch):
+    model, key, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(fail=_status_error(200), fail_after=True))
+    got = []
+    with pytest.raises(OAuthBackendError) as err:
+        for c in model.stream([HumanMessage("x" * 90_000)]):
+            got.append(c.content)
+    assert "".join(got) == "Hi Chris." and factory.is_lifeboat_failure(err.value)
+    assert 70 <= key.ledger.rows[-1] <= 80      # about 30,000 tokens written to the cache
+
+
+def test_a_call_the_api_turned_away_is_free(monkeypatch):
+    model, key, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(fail=_status_error(400)))
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+    assert key.ledger.rows == [0]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_key_is_tried_once_a_call(monkeypatch, stream):
+    model, key, metered, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 3, metered=Metered(fail=RuntimeError("down")))
+    key.refused(model.model, pk.LIMIT)
+    with pytest.raises(PlanRefused):
+        list(model.stream(ASK)) if stream else model.invoke(ASK)
+    assert len(metered.asked) == 1
+
+
+def test_one_passing_401_gets_its_second_try(monkeypatch):
+    for on in (True, False):
+        model, _, metered, _ = make(monkeypatch, [[_no(SIGN_IN_WORDS)], [_delta("Back."), _result("Back.")], [_result("")]])
+        if not on:
+            model = ClaudeOAuthChatModel()
+        assert "".join(c.content for c in model.stream(ASK)) == "Back." and metered.asked == []
+
+
+def test_half_a_tool_call_never_runs(monkeypatch):
+    model, _, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2, metered=Metered(calls=["send"], stop="max_tokens"))
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+
+
+def test_the_meter_alone():
+    out = {"status": "rejected", "overage_status": "rejected"}
+    assert pk.refusal_kind("something", status=429, meter=out) == pk.LIMIT
+    assert pk.refusal_kind("API Error: 529 Overloaded", status=529, meter=out) is None
+    assert pk.refusal_kind("API Error: 529 Overloaded", meter=out) is None
+    assert pk.refusal_kind("something", meter={**out, "overage_status": "allowed_warning"}) is None
+    assert pk.refusal_kind("API Error: 403 forbidden by proxy", status=403) is None
+
+
+def test_every_model_she_can_run_on_the_plan_has_its_price():
+    from aerys_v2.config import Settings
+    fields = Settings.model_fields
+    for name in ("model", "tier_fast_model", "tier_standard_model", "tier_deep_model"):
+        assert fields[name].default in pk.PRICES, name
+    small = {"input_tokens": 14_000, "output_tokens": 0, "input_token_details": {"cache_creation": 14_000}}
+    big = {"input_tokens": 200_000, "output_tokens": 0}
+    assert pk.cost_mills("claude-haiku-5-5", small) == 2 and pk.cost_mills("claude-haiku-5-5", big) == 100
 
 
 def test_unwritten_spend_still_counts():

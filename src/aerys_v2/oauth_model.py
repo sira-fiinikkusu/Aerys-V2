@@ -31,11 +31,14 @@ import logging
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 import uuid
 from typing import Any
 
+import anthropic
+import httpx
 from langchain_core.callbacks import CallbackManagerForLLMRun
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -760,8 +763,11 @@ class _WarmClient:
                         said = True
                         yield pieces.get_nowait()
                     out = fut.result()
-                except (CacheMarkRefused, OAuthBackendError):
-                    raise
+                except (CacheMarkRefused, OAuthBackendError) as first:
+                    if not (isinstance(first, PlanRefused) and first.kind == "sign_in" and not said and attempt == 1):
+                        raise
+                    speculation.check()     # one passing 401 gets its second try on a fresh process, as in ask()
+                    continue
                 except Exception as first:
                     speculation.check()
                     if said or attempt == 2:
@@ -890,6 +896,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
         traced call would hand every word to the listener twice."""
         from aerys_v2 import speculation
         from aerys_v2.anthropic_model import supports_forced_tool_choice
+        from aerys_v2.plan_key import guessed_usage
 
         speculation.hold_current()      # a second call of an early voice run waits for the router's chat
         model, extra = self.plan_key.build(self.model), {}
@@ -898,24 +905,34 @@ class ClaudeOAuthChatModel(BaseChatModel):
             bound = model.bind_tools([{"type": "function", "function": t} for t in self.bound_tools],
                                      **({"tool_choice": "any"} if force else {}))
             model, extra = bound.bound, dict(bound.kwargs)
-        self.plan_key.note(self.model, kind)
         whole = None
         try:
-            for chunk in model._stream(list(messages), **extra):
-                speculation.check()
-                whole = chunk.message if whole is None else whole + chunk.message
-                piece = _text_of(chunk.message)
-                if piece:
-                    yield piece
-        finally:
-            if whole is not None:       # billed however this ended
-                self.plan_key.spent(self.model, whole.usage_metadata)
+            try:
+                for chunk in model._stream(list(messages), **extra):
+                    speculation.check()
+                    whole = chunk.message if whole is None else whole + chunk.message
+                    piece = _text_of(chunk.message)
+                    if piece:
+                        yield piece
+            finally:
+                # Counted however this ended. The usage comes with the last chunk only, so a call that broke off is
+                # counted from its size; one the API turned away before a word (no credit, no connection) is free.
+                exc = sys.exc_info()[1]
+                billed = whole is not None or not isinstance(exc, (anthropic.APIStatusError, httpx.ConnectError,
+                                                                   httpx.ConnectTimeout))
+                if billed:
+                    usage = whole.usage_metadata if whole is not None else None
+                    self.plan_key.spent(self.model, usage or guessed_usage(messages, _text_of(whole) if whole else ""))
+        except Exception as exc:
+            # One class for every way the key can fail, so the callers' failover sees an outage (an error event
+            # inside a 200 answer would otherwise read as a client mistake).
+            raise OAuthBackendError(f"the API key: {type(exc).__name__}: {str(exc)[:160]}") from exc
         if whole is None:
             raise OAuthBackendError("the API key's answer was empty")
+        if whole.tool_calls and (whole.response_metadata or {}).get("stop_reason") == "max_tokens":
+            raise OAuthBackendError("the API key's tool call was cut off")      # never run half a call
+        self.plan_key.note(self.model, kind)
         yield whole
-
-    def _key_may_answer(self) -> bool:
-        return self.plan_key is not None and self.plan_key.room()
 
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None,
                   run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any) -> ChatResult:
@@ -929,7 +946,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
         if self.plan_key is None:
             return self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
         out = self.plan_key.plan_is_out(self.model)
-        if out and self._key_may_answer():
+        room = self.plan_key.room() if out else None        # asked once a call, and the key is tried once a call
+        if room:
             try:
                 return on_key(out)
             except Exception as exc:  # noqa: BLE001 - the plan is asked after all
@@ -938,7 +956,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
             result = self._generate_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
         except PlanRefused as no:
             self.plan_key.refused(self.model, no.kind, no.resets_at)
-            if not self._key_may_answer():
+            if room is not None or not self.plan_key.room():
                 raise
             try:
                 return on_key(no.kind)
@@ -967,7 +985,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
             yield from self._stream_on_plan(messages, stop=stop, run_manager=run_manager, **kwargs)
             return
         out = self.plan_key.plan_is_out(self.model)
-        if out and self._key_may_answer():
+        room = self.plan_key.room() if out else None
+        if room:
             try:
                 yield from on_key(out)
                 return
@@ -981,7 +1000,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 yield chunk
         except PlanRefused as no:
             self.plan_key.refused(self.model, no.kind, no.resets_at)
-            if said or not self._key_may_answer():
+            if said or room is not None or not self.plan_key.room():
                 raise
             try:
                 yield from on_key(no.kind)

@@ -16,12 +16,14 @@ import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
 
 LIMIT, SIGN_IN = "limit", "sign_in"
 FLAG = "plan_key_fallback"              # in v2_turns.degraded: this turn was answered on the key
 USED, TOLD = "plan_key_mills", "plan_key_told"
+HIS_DAY = ZoneInfo("America/New_York")
 RECHECK_LIMIT_S, RECHECK_SIGN_IN_S = 1800, 600      # how long before the plan is asked again
 
 #: US dollars per million tokens: (input, 5-minute cache write, cache read, output). Anthropic's price list, 2026-12-22.
@@ -30,21 +32,30 @@ PRICES = {
     "claude-sonnet-5-6": (2.0, 2.5, 0.10, 10.0),
     "claude-opus-5-5": (4.0, 5.0, 0.20, 20.0),
     "claude-opus-5-6": (4.0, 5.0, 0.20, 20.0),
+    "claude-haiku-5-5": (0.10, 0.125, 0.01, 0.50),
 }
+#: Haiku 5.5 costs five times as much for a prompt over this many tokens.
+LONG_PROMPT, LONG_FACTOR = {"claude-haiku-5-5": 100_000}, 5
 #: A model this list does not know is counted at the dearest price, so the amount is never passed by surprise.
 DEAREST = (10.0, 20.0, 1.0, 50.0)
 
 _SIGN_IN = re.compile(r"failed to authenticate|not logged in|invalid (?:bearer token|api key)|"
-                      r"oauth token (?:has )?(?:expired|been revoked|revoked)|api error: 40[13]\b|"
+                      r"oauth token (?:has )?(?:expired|been revoked|revoked)|api error: 401\b|"
                       r"oauth authentication is (?:currently )?not (?:allowed|supported)", re.I)
 _LIMIT = re.compile(r"hit your [\w ]*limit|(?:session|usage|weekly) limit reached|usage limit", re.I)
 
 
 def refusal_kind(detail: str, *, status: int | None = None, meter: dict | None = None) -> str | None:
     """LIMIT, SIGN_IN, or None for anything else. Read from the CLI's own error result, never from her words."""
-    if status in (401, 403) or _SIGN_IN.search(detail or ""):
+    if status == 401 or _SIGN_IN.search(detail or ""):
         return SIGN_IN
-    if (meter or {}).get("status") == "rejected" or _LIMIT.search(detail or ""):
+    if _LIMIT.search(detail or ""):
+        return LIMIT
+    # The meter also says "rejected" while the plan still answers on extra usage, and an overloaded API is an
+    # outage whatever the meter says (review of 052ff11).
+    meter = meter or {}
+    outage = (status or 0) >= 500 or re.search(r"api error: 5\d\d\b", detail or "", re.I)
+    if meter.get("status") == "rejected" and not outage and not str(meter.get("overage_status") or "").startswith("allowed"):
         return LIMIT
     return None
 
@@ -57,9 +68,19 @@ def cost_mills(model: str, usage: dict | None) -> int:
     cached = int(detail.get("cache_read") or 0)
     written = max(int(detail.get("cache_creation") or 0),
                   sum(int(detail.get(k) or 0) for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")))
-    plain = max(0, int(usage.get("input_tokens") or 0) - cached - written)
+    prompt = int(usage.get("input_tokens") or 0)
+    plain = max(0, prompt - cached - written)
     usd = (plain * fresh + written * write + cached * read + int(usage.get("output_tokens") or 0) * out) / 1e6
+    if prompt > LONG_PROMPT.get(model, math.inf):
+        usd *= LONG_FACTOR
     return math.ceil(usd * 1000)
+
+
+def guessed_usage(messages: list, said: str) -> dict:
+    """For a call that broke off before its usage came: about three characters a token, on the high side, the whole
+    prompt counted as written to the cache."""
+    prompt = sum(len(str(getattr(m, "content", m))) for m in messages) // 3
+    return {"input_tokens": prompt, "output_tokens": len(said) // 3, "input_token_details": {"cache_creation": prompt}}
 
 
 def cycle_start(today: date, day: int) -> date:
@@ -77,7 +98,7 @@ class Ledger:
 
     def _connect(self):
         import psycopg
-        return psycopg.connect(self.dsn, connect_timeout=3)
+        return psycopg.connect(self.dsn, connect_timeout=3, options="-c statement_timeout=3000")
 
     def used(self, since: date) -> int:
         with self._connect() as conn, conn.cursor() as cur:
@@ -92,12 +113,18 @@ class Ledger:
                         "call_count = v2_model_usage.call_count + EXCLUDED.call_count, updated_at = now()",
                         (day, USED, mills))
 
-    def first_today(self, day: date) -> bool:
-        """True for the one container that gets to tell him today."""
+    def first_today(self, day: date, kind: str) -> bool:
+        """True for the one container that gets to tell him about this kind of no today."""
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("INSERT INTO v2_model_usage (day, tier, call_count) VALUES (%s, %s, 1) "
-                        "ON CONFLICT (day, tier) DO NOTHING RETURNING day", (day, TOLD))
+                        "ON CONFLICT (day, tier) DO UPDATE SET call_count = 1, updated_at = now() "
+                        "WHERE v2_model_usage.call_count = 0 RETURNING day", (day, f"{TOLD}_{kind}"))
             return cur.fetchone() is not None
+
+    def not_told(self, day: date, kind: str) -> None:
+        """The message did not go out: the next turn may try again."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE v2_model_usage SET call_count = 0 WHERE day = %s AND tier = %s", (day, f"{TOLD}_{kind}"))
 
 
 @dataclass
@@ -113,6 +140,7 @@ class PlanKey:
     _out: dict = field(default_factory=dict)    # model -> (when to ask the plan again, the kind of no)
     _unwritten: int = 0                         # used, but not yet in the database
     _lock: Any = field(default_factory=threading.Lock)
+    _writing: Any = field(default_factory=threading.Lock)
 
     def plan_is_out(self, model: str) -> str | None:
         """The kind of no the plan gave a moment ago, while it still stands; None = ask the plan."""
@@ -144,37 +172,53 @@ class PlanKey:
         return True
 
     def spent(self, model: str, usage: dict | None) -> None:
+        """Counted at once (room() sees it), written off the turn's own thread: a slow database never holds her up."""
         with self._lock:
             self._unwritten += cost_mills(model, usage)
+        self._aside(self._write)
+
+    def _write(self) -> None:
+        with self._writing:
             owed = self._unwritten
+            if not owed:
+                return
             try:
                 self.ledger.add(self.now().date(), owed)
             except Exception as exc:  # noqa: BLE001 - kept, counted by room(), and written with the next one
                 log.warning("plan_key: %d thousandths of a dollar not written yet (%s)", owed, type(exc).__name__)
                 return
-            self._unwritten -= owed
+            with self._lock:
+                self._unwritten -= owed
+
+    @staticmethod
+    def _aside(work: Callable, *args: Any) -> None:
+        threading.Thread(target=work, args=args, name="plan-key", daemon=True).start()
 
     def note(self, model: str, kind: str) -> None:
-        """This turn is on the key: mark its record, and tell him once a day, off the turn's own thread."""
+        """The key answered this turn: mark its record, and tell him once a day."""
         from aerys_v2.factory import TURN_FLAGS
 
-        log.warning("plan_key: the plan cannot answer (%s); %s is answering on the API key", kind, model)
+        log.warning("plan_key: the plan cannot answer (%s); %s answered on the API key", kind, model)
         flags = TURN_FLAGS.get()
         if flags is not None:
             flags.add(FLAG)
         if self.tell is not None:
-            threading.Thread(target=self._tell, args=(kind,), name="plan-key-tell", daemon=True).start()
+            self._aside(self._tell, kind)
 
     def _tell(self, kind: str) -> None:
         try:
-            today = self.now().date()
-            if not self.ledger.first_today(today):
+            today = self.now().astimezone(HIS_DAY).date()
+            if not self.ledger.first_today(today, kind):
                 return
-            used = self.ledger.used(cycle_start(today, self.cycle_day)) / 1000
+            used = (self.ledger.used(cycle_start(self.now().date(), self.cycle_day)) + self._unwritten) / 1000
             why = ("The Claude plan has hit its usage limit" if kind == LIMIT
                    else "My sign-in to the Claude plan stopped working")
-            self.tell(f"{why}, so I'm answering on the API key for now. I go back to the plan by myself once it "
-                      f"works again. Used so far this month: ${used:.2f} of ${self.monthly_usd:.0f}.")
+            try:
+                self.tell(f"{why}, so I'm answering on the API key for now. I go back to the plan by myself once it "
+                          f"works again. Used so far this month: ${used:.2f} of ${self.monthly_usd:.0f}.")
+            except Exception:
+                self.ledger.not_told(today, kind)
+                raise
         except Exception:  # noqa: BLE001 - a notice never costs her a turn
             log.warning("plan_key: could not tell him", exc_info=True)
 
@@ -200,9 +244,12 @@ def plan_key_for(settings) -> PlanKey | None:
             from aerys_v2.factory import discord_dm_notify_for
 
             def build(model: str):
-                return build_metered_model(settings, model=model, api_key=settings.anthropic_api_key, max_tokens=4096,
+                return build_metered_model(settings, model=model, api_key=settings.anthropic_api_key, max_tokens=8192,
                                            timeout=60.0, max_retries=1, cache_prefix=True)
 
+            tell = discord_dm_notify_for(settings)
+            if tell is None:
+                log.warning("plan_key: no Discord token or owner id here, so he is not told from this process")
             made = _ONE[(dsn, usd, settings.plan_key_cycle_day)] = PlanKey(
-                Ledger(dsn), usd, settings.plan_key_cycle_day, build=build, tell=discord_dm_notify_for(settings))
+                Ledger(dsn), usd, settings.plan_key_cycle_day, build=build, tell=tell)
         return made
