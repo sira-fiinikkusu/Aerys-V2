@@ -484,6 +484,9 @@ def main() -> None:
             from aerys_v2.wakeups import start_wakeups, wakeups_for
 
             start_wakeups(wakeups_for(settings, reach_desk, action_graph=action_graph))
+            from aerys_v2 import warm_heads
+
+            warm_heads.arm(settings)      # #350: her opening stays warm through a quiet hour. Off unless WARM_HEADS
             start_home_notices(home_notices)
             # Her desktop's job lights and its "something for you" (desk_signals.py): two counts to the
             # mirror listener. None unless the mirror is set.

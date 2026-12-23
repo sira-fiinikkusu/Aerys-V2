@@ -1113,6 +1113,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                     if close is not None:
                         close()
                 _accepted(attempt, refused)
+                self._note_head(attempt)
                 break
             except CacheMarkRefused:
                 if said or last:
@@ -1154,8 +1155,15 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 speculation.hold_current()      # a second call of an early voice run waits for the router's chat
                 continue
             _accepted(attempt, refused)
+            self._note_head(attempt)
             return out
         return self._query(ladder[-1])
+
+    def _note_head(self, blocks: list[dict]) -> None:
+        """This opening is warm now; keep it so while people are about (warm_heads.py; nothing unless switched on)."""
+        from aerys_v2 import warm_heads
+
+        warm_heads.note((self.model, _schema_key(self.model, self.bound_tools)), blocks, self._query)
 
     def _query(self, prompt):
         if self._warm is None:
