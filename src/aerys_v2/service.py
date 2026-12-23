@@ -599,13 +599,19 @@ def _reclassify_if_needed(
     _reclassify_content_privacy(graph, config, msg_id, text, reply, classifier)
 
 
+#: Steps for a caller outside the household. On the main graph a round of tools is three steps (her skills hook, the
+#: model, the tools) and the rest of the turn is four, so 25 is seven rounds and an answer; the guest graph has no
+#: skills hook, so it gets eleven. The old 10 was two rounds on the main graph (#348).
+GUEST_STEP_LIMIT = 25
+
+
 @dataclass(frozen=True)
 class Rails:
     """Per-request safety limits (cross-review #13) — enforced at the seam, not by prompts.
 
-    turn_limit bounds LangGraph super-steps: owner turns default to 60.
-    ask() caps non-owner turns at 10, including allowlisted guests and callers
-    without a configured owner. The wall-clock budget is independent.
+    turn_limit bounds LangGraph super-steps: the owner and the household default to 60.
+    ask() caps everyone else at GUEST_STEP_LIMIT, callers without a configured owner
+    included. The wall-clock budget is independent.
     """
 
     wall_clock_s: float = 90.0
@@ -1708,11 +1714,15 @@ def _ask_turn(
         if action_graph is None:
             router = None
 
-    # The action allowlist can include guests; only the configured owner gets 60.
+    # The household gets his 60 (#348): on 12/19 a household member's request was cut off at 10 steps: her
+    # answer was in her last tool call (no_action), and the step that says it never ran. Her skills hook takes a step
+    # on every round too.
     from aerys_v2 import factory
 
-    owner_turn = bool(factory._OWNER_ID) and identity.get("user_id") == factory._OWNER_ID
-    step_limit = rails.turn_limit if owner_turn else min(rails.turn_limit, 10)
+    caller = identity.get("user_id")
+    owner_turn = bool(factory._OWNER_ID) and caller == factory._OWNER_ID
+    household_turn = caller == HOUSEHOLD_VOICE_ID or (action_allowlist is not None and caller in action_allowlist)
+    step_limit = rails.turn_limit if owner_turn or household_turn else min(rails.turn_limit, GUEST_STEP_LIMIT)
 
     started = time.monotonic()
     # A mutable holder the graph writes into and the audit row reads back out.
