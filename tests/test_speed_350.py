@@ -101,3 +101,105 @@ def test_who_is_talking_is_never_waited_on_for_minutes(monkeypatch):
                                                       channel_id="1", channel_label="", thread_id="t", text="hi"))
     assert asked["connect_timeout"] == 5 and "statement_timeout=5000" in asked["options"]
     assert who["user_id"].startswith("discord:")                 # a stranger, as before: never him
+
+
+# ---- her first line, quick, only where the decision is already made -------------------------------------------------
+
+def jev(route="action", conf=.97, p=.98, unaddressed=.05):
+    return {"route": route, "p_action": p, "confidence": conf, "tier": "fast", "tier_score": .2, "unaddressed": unaddressed,
+            "cancelled": .05, "model": "jev", "input_tokens": 1, "latency_ms": 1}
+
+
+class Router:
+    """The careful one: slow. quick: what the quick call would say (a callable), or None for a router without one."""
+
+    def __init__(self, quick=None, delay=.3, ack="[warmly] Let me get the light", route="action", unaddressed=False):
+        from aerys_v2.router import RouteDecision
+        self.decision, self.delay, self.calls = RouteDecision(route=route, ack=ack, unaddressed=unaddressed), delay, 0
+        self.quick_calls = 0
+        if quick is not None:
+            def quick_ack(text):
+                self.quick_calls += 1
+                return quick(text)
+            self.quick_ack = quick_ack
+
+    def __call__(self, text):
+        self.calls += 1
+        time.sleep(self.delay)
+        return self.decision
+
+
+def decide(router, verdict, text="turn on the office light", surface="voice"):
+    from aerys_v2.config import Settings
+    from aerys_v2.reflex import LAST_REFLEX, REFLEX_SURFACE, live_router_for
+    settings = Settings(_env_file=None, anthropic_api_key="t", reflex_mode="live", typesafe_api_key="k", reflex_router_sample=0.0)
+    token = REFLEX_SURFACE.set(surface)
+    try:
+        began = time.monotonic()
+        d = live_router_for(settings, lambda t, c: verdict, router)(text)
+        return d, time.monotonic() - began, LAST_REFLEX.get().collect()
+    finally:
+        REFLEX_SURFACE.reset(token)
+
+
+def test_a_sure_voice_action_starts_on_the_quick_line_and_keeps_both_verdicts():
+    router = Router(quick=lambda t: "[warmly] Let me get that light")
+    d, took, record = decide(router, jev())
+    assert (d.route, d.ack) == ("action", "[warmly] Let me get that light") and took < .2
+    assert record["ack_from"] == "quick" and record["router"]["route"] == "action" and router.calls == 1
+
+
+@pytest.mark.parametrize("quick", [lambda t: "", lambda t: 1 / 0])
+def test_no_quick_line_waits_for_the_careful_one(quick):
+    d, took, record = decide(Router(quick=quick), jev())
+    assert d.ack == "[warmly] Let me get the light" and took >= .28 and record["ack_from"] == "router"
+
+
+@pytest.mark.parametrize("verdict,kind", [(jev(conf=.2), "unsure"), (jev("chat", .95, .02, unaddressed=.6), "maybe not for her")])
+def test_every_judgement_stays_with_the_careful_router(verdict, kind):
+    router = Router(quick=lambda t: "Let me do that", route="chat", ack="", unaddressed=True)
+    d, took, record = decide(router, verdict, text="and then she said it was raining")
+    assert took >= .28 and d.ack == "" and record.get("ack_from") is None and d.route == "chat", kind
+
+
+def test_typed_turns_never_ask_for_a_line():
+    router = Router(quick=lambda t: "Let me")
+    d, _, _ = decide(router, jev(), surface="discord_dm")
+    assert d.ack == "" and router.quick_calls == 0
+
+
+def quick_with(reply):
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from aerys_v2.router import build_quick_ack
+    return build_quick_ack(GenericFakeChatModel(messages=iter([AIMessage(content=reply)])), "soul")("turn it on")
+
+
+@pytest.mark.parametrize("ack,said", [
+    ("[warmly] Let me check that", "[warmly] Let me check that"), ("One second", "One second"),
+    ("[warmly] Passing that along to Kael now.", ""), ("Done, it's on", ""), ("Turned it off", ""), ("", "")])
+def test_the_quick_line_says_she_will_try_never_that_it_is_done(ack, said):
+    import json
+    assert quick_with(json.dumps({"route": "action", "ack": ack, "tier": "fast", "unaddressed": False})) == said
+
+
+@pytest.mark.parametrize("reply", ["Sure! Let me help.", "", '{"route": "action"}', '{"route": "chat", "ack": "Let me", "tier": "fast", "unaddressed": false}'])
+def test_anything_else_from_the_quick_call_is_no_line(reply):
+    assert quick_with(reply) == ""
+
+
+def test_the_real_router_carries_it_with_thinking_off_and_the_same_prompt(monkeypatch):
+    import langchain_anthropic
+    from aerys_v2 import router as r
+    from aerys_v2.config import Settings
+    made = []
+
+    class Fake:
+        def __init__(self, **kw):
+            made.append(kw)
+    monkeypatch.setattr(langchain_anthropic, "ChatAnthropic", Fake)
+    monkeypatch.setattr("aerys_v2.anthropic_model.build_metered_model", lambda s, **kw: object())
+    route = r.router_for(Settings(_env_file=None, anthropic_api_key="t"), "soul", extra_routes={"notes": "a note"})
+    assert callable(route.quick_ack) and made[0]["thinking"] == {"type": "disabled"} and made[0]["max_retries"] == 0
+    assert made[0]["output_config"]["format"]["schema"]["properties"]["route"]["enum"] == ["chat", "action", "notes"]
+    assert '- "notes": a note' in r._router_system("soul", {"notes": "a note"}).content
