@@ -13,6 +13,7 @@ Design split for testability:
     not in CI (the spike's reconnect soak happens on real hardware).
 """
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -284,6 +285,7 @@ class AerysDiscordClient(discord.Client):
         super().__init__(intents=intents)
         self._ask = ask_fn
         self._resolve = resolve_fn
+        self._resolving = asyncio.Lock()
         self._guild_id = allowed_guild_id
         self._channel_ids = allowed_channel_ids
         self._open_ids = open_channel_ids
@@ -330,7 +332,8 @@ class AerysDiscordClient(discord.Client):
             )
             return
         event = normalize(message, self_id=self.user.id)
-        identity: Identity = self._resolve(event)
+        async with self._resolving:       # off the loop, so a slow database never freezes her Discord; in order (#350)
+            identity: Identity = await asyncio.to_thread(self._resolve, event)
         if message.guild is not None:
             sealed = sealed_room_for(message.channel.id, self._sealed_ids,
                                      getattr(message.channel, "parent_id", None))

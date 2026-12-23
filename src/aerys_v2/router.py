@@ -630,6 +630,17 @@ def parse_route_reply(
         return fallback_decision(user_text, extra_predicates=extra_predicates)
 
 
+def _router_system(soul: str, extra_routes: dict[str, str] | None = None) -> SystemMessage:
+    """The router's one prompt: her persona and the routing rules, with any extra routes written in."""
+    instructions = _ROUTER_INSTRUCTIONS
+    if extra_routes:
+        bullets = "\n".join(f'- "{name}": {description}' for name, description in extra_routes.items())
+        instructions = instructions.replace('- "chat": pure conversation', bullets + '\n- "chat": pure conversation')
+        instructions = instructions.replace('"route": "chat" or "action"', '"route": ' + ' or '.join(
+            json.dumps(name) for name in ("chat", "action", *extra_routes)))
+    return SystemMessage(content=f"{soul}\n\n{instructions}")
+
+
 def build_router(
     model: BaseChatModel, soul: str, *, extra_routes: dict[str, str] | None = None,
     extra_predicates: dict[str, Callable[[str], bool]] | None = None,
@@ -646,13 +657,7 @@ def build_router(
     if set(extra_predicates or {}) - extra_routes.keys():
         raise ValueError("predicates must name registered extra routes")
     registered_routes = ("chat", "action", *extra_routes)
-    instructions = _ROUTER_INSTRUCTIONS
-    if extra_routes:
-        bullets = "\n".join(f'- "{name}": {description}' for name, description in extra_routes.items())
-        instructions = instructions.replace('- "chat": pure conversation', bullets + '\n- "chat": pure conversation')
-        instructions = instructions.replace('"route": "chat" or "action"',
-                                            '"route": ' + ' or '.join(json.dumps(name) for name in registered_routes))
-    system = SystemMessage(content=f"{soul}\n\n{instructions}")
+    system = _router_system(soul, extra_routes)
 
     def route(text: str) -> RouteDecision:
         # A message that is only images (no words at all) has nothing that could ask
@@ -675,6 +680,53 @@ def build_router(
                                  extra_predicates=extra_predicates)
 
     return route
+
+
+#: An ack says she is about to try (_ROUTER_INSTRUCTIONS); these openings say it is happening or done.
+#: Refusing one only means the router's line is used instead.
+_ACK_CLAIMS = re.compile(r"^(?:okay[,.]? |ok[,.]? )?(?:\w+ing|done|sent|added|turned|played|paused|passed|told|finished|all (?:set|done)"
+                         r"|it's (?:done|on|off|set)|i'm \w+ing)\b", re.I)
+
+
+def quick_ack_for(settings, soul: str, *, extra_routes=None) -> Callable[[str], str]:
+    """Only her first line ("Let me check that"), fast: the same prompt with thinking off and a fixed answer form (#350).
+
+    For a voice action the fast judge has already decided: until 12/23 the turn waited for the thinking router just for
+    this line (median 1.3 s, worst 4.6 s before she started; this takes 0.8 s, worst 0.93, on 50 real requests, in the
+    same words). It never decides anything: with thinking off the router's own verdicts were wrong too often to use.
+    '' = no usable line (it failed, it would have chatted, or it claims something is done): the caller waits for the
+    router's instead, which has been running all along and has the local backup behind it."""
+    from langchain_anthropic import ChatAnthropic
+
+    routes = ["chat", "action", *(extra_routes or {})]
+    form = {"type": "object", "additionalProperties": False, "required": ["route", "ack", "tier", "unaddressed"], "properties": {
+        "route": {"type": "string", "enum": routes}, "ack": {"type": "string"},
+        "tier": {"type": "string", "enum": ["fast", "standard", "deep"]}, "unaddressed": {"type": "boolean"}}}
+    model = ChatAnthropic(
+        model=ROUTER_MODEL, api_key=settings.anthropic_api_key, max_tokens=300, timeout=4.0, max_retries=0,
+        thinking={"type": "disabled"}, output_config={"format": {"type": "json_schema", "schema": form}})
+    return build_quick_ack(model, soul, extra_routes=extra_routes)
+
+
+def build_quick_ack(model: BaseChatModel, soul: str, *, extra_routes=None) -> Callable[[str], str]:
+    """quick_ack_for's logic around an injected model (tests use fakes)."""
+    system = _router_system(soul, extra_routes)
+
+    def quick_ack(text: str) -> str:
+        try:
+            reply = model.invoke([system, HumanMessage(content=text)])
+            data = json.loads(reply.text if isinstance(reply.text, str) else str(reply.content))
+            if data["route"] == "chat":
+                return ""
+            from aerys_v2.spoken import no_whisper
+
+            ack = no_whisper(str(data["ack"]).strip())
+        except Exception:
+            log.warning("quick ack failed; waiting for the router's", exc_info=True)
+            return ""
+        return "" if _ACK_CLAIMS.match(re.sub(r"^(?:\[[^\]]*\]\s*)+", "", ack)) else ack
+
+    return quick_ack
 
 
 def router_for(settings, soul: str, *, extra_routes=None, extra_predicates=None) -> Callable[[str], RouteDecision]:
@@ -700,4 +752,6 @@ def router_for(settings, soul: str, *, extra_routes=None, extra_predicates=None)
         timeout=10.0,        # slow router = fall back to heuristic, not a stall
         max_retries=1,
     )
-    return build_router(model, soul, extra_routes=extra_routes, extra_predicates=extra_predicates)
+    route = build_router(model, soul, extra_routes=extra_routes, extra_predicates=extra_predicates)
+    route.quick_ack = quick_ack_for(settings, soul, extra_routes=extra_routes)      # reflex.live_router_for, voice
+    return route

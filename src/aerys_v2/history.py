@@ -5,7 +5,7 @@ import hmac
 import re
 import secrets
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
@@ -78,12 +78,18 @@ _LOOKALIKE = re.compile(
 _OUTSIDE_LOOKALIKE = re.compile(r"<\s*+/?\s*+outside_text\s*+>?", re.I)
 
 
-def _shadow(text: str) -> tuple[str, list[int]]:
+def _shadow(text: str) -> tuple[str, Sequence[int]]:
     """TEXT normalised for MATCHING only (NFKC per character, invisible characters dropped), with, for each
     character of the shadow, the index of the original character it came from."""
+    if text.isascii():
+        return text, range(len(text))       # plain letters are their own shadow (#350: this was 71 ms per 100 KB)
     chars: list[str] = []
     index: list[int] = []
     for i, ch in enumerate(text):
+        if ch < "\x80":
+            chars.append(ch)
+            index.append(i)
+            continue
         for c in unicodedata.normalize("NFKC", ch).translate(_INVISIBLE):
             if unicodedata.category(c) in ("Mn", "Me"):     # combining marks can't hide a lookalike either
                 continue

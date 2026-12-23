@@ -94,7 +94,7 @@ def db_resolver(
     seam and same one-conn-per-turn tradeoff as factory.context_fn_for (personal-
     assistant volume, ~1ms LAN roundtrip to the NAS; a pool is a drop-in swap behind
     this seam). `connect` is injectable so the shell is testable with a fake
-    connection; production passes psycopg.connect.
+    connection; production opens a connection with short limits.
 
     ANY exception (NAS down, DNS hiccup, malformed row) resolves the caller COLD via
     identity_from_lookup(None, event) — logged, never raised. Per the module
@@ -104,7 +104,10 @@ def db_resolver(
     if connect is None:
         import psycopg
 
-        connect = psycopg.connect
+        def connect(url):
+            # A person is waiting on this: a stalled database means "a stranger" after a few seconds, never minutes (#350).
+            # tcp_user_timeout: the same when the database host vanishes after answering.
+            return psycopg.connect(url, connect_timeout=5, tcp_user_timeout=5000, options="-c statement_timeout=5000")
 
     def resolve(event: Any) -> Identity:
         try:
