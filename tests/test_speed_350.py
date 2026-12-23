@@ -88,6 +88,14 @@ def test_a_slow_database_does_not_freeze_her_discord_and_messages_stay_in_order(
     assert max(b - a for a, b in zip(ticks, ticks[1:])) < .1      # the loop kept running while the database was slow
 
 
+def test_telegram_looks_up_who_is_talking_the_same_way():
+    import inspect
+    from aerys_v2.transports import telegram_gateway
+    for gateway in (discord_gateway.AerysDiscordClient.on_message, telegram_gateway.AerysTelegramClient._on_message):
+        source = inspect.getsource(gateway)
+        assert "async with self._resolving" in source and "asyncio.to_thread(self._resolve, event)" in source
+
+
 def test_who_is_talking_is_never_waited_on_for_minutes(monkeypatch):
     import psycopg
     from aerys_v2.transports.resolver import db_resolver
@@ -99,7 +107,7 @@ def test_who_is_talking_is_never_waited_on_for_minutes(monkeypatch):
     monkeypatch.setattr(psycopg, "connect", connect)
     who = db_resolver("postgres://x")(SimpleNamespace(platform="discord", platform_user_id="9", display_name="Someone", channel_kind="dm",
                                                       channel_id="1", channel_label="", thread_id="t", text="hi"))
-    assert asked["connect_timeout"] == 5 and "statement_timeout=5000" in asked["options"]
+    assert asked["connect_timeout"] == 5 and asked["tcp_user_timeout"] == 5000 and "statement_timeout=5000" in asked["options"]
     assert who["user_id"].startswith("discord:")                 # a stranger, as before: never him
 
 
@@ -162,6 +170,19 @@ def test_every_judgement_stays_with_the_careful_router(verdict, kind):
     assert took >= .28 and d.ack == "" and record.get("ack_from") is None and d.route == "chat", kind
 
 
+def test_a_slow_quick_call_never_holds_up_a_router_that_is_done():
+    router = Router(quick=lambda t: time.sleep(1) or "Let me", delay=.1)
+    d, took, record = decide(router, jev())
+    assert d.ack == "[warmly] Let me get the light" and took < .4 and record["ack_from"] == "router"
+
+
+def test_a_failed_router_waits_for_the_quick_line():
+    router = Router(quick=lambda t: time.sleep(.15) or "Let me", delay=0)
+    router.decision = None
+    d, took, record = decide(router, jev())
+    assert d.ack == "Let me" and record["ack_from"] == "quick"
+
+
 def test_typed_turns_never_ask_for_a_line():
     router = Router(quick=lambda t: "Let me")
     d, _, _ = decide(router, jev(), surface="discord_dm")
@@ -177,7 +198,8 @@ def quick_with(reply):
 
 @pytest.mark.parametrize("ack,said", [
     ("[warmly] Let me check that", "[warmly] Let me check that"), ("One second", "One second"),
-    ("[warmly] Passing that along to Kael now.", ""), ("Done, it's on", ""), ("Turned it off", ""), ("", "")])
+    ("[warmly] Passing that along to Kael now.", ""), ("Done, it's on", ""), ("Turned it off", ""), ("It's done", ""),
+    ("Okay, done", ""), ("I'm turning it off", ""), ("", "")])
 def test_the_quick_line_says_she_will_try_never_that_it_is_done(ack, said):
     import json
     assert quick_with(json.dumps({"route": "action", "ack": ack, "tier": "fast", "unaddressed": False})) == said

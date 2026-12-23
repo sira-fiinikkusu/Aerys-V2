@@ -683,7 +683,9 @@ def build_router(
 
 
 #: An ack says she is about to try (_ROUTER_INSTRUCTIONS); these openings say it is happening or done.
-_ACK_CLAIMS = re.compile(r"^(?:\w+ing|done|sent|added|turned|played|passed|finished)\b", re.I)
+#: Refusing one only means the router's line is used instead.
+_ACK_CLAIMS = re.compile(r"^(?:okay[,.]? |ok[,.]? )?(?:\w+ing|done|sent|added|turned|played|paused|passed|told|finished|all (?:set|done)"
+                         r"|it's (?:done|on|off|set)|i'm \w+ing)\b", re.I)
 
 
 def quick_ack_for(settings, soul: str, *, extra_routes=None) -> Callable[[str], str]:
