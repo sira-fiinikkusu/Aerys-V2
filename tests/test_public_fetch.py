@@ -3,7 +3,7 @@ import httpx
 import pytest
 
 from aerys_v2 import public_fetch
-from aerys_v2.public_fetch import NotPublic, checked_address, get_public
+from aerys_v2.public_fetch import NotPublic, TooBig, checked_address, get_public
 from aerys_v2.tools.media import build_read_document_tool
 
 NAMES = {"docs.example.com": ["93.184.216.34"], "evil.example.com": ["93.184.216.35"], "home.example.com": ["192.168.1.107"],
@@ -70,7 +70,7 @@ def test_a_public_link_that_redirects_home_is_stopped_at_the_redirect(code):
 def test_a_redirect_through_a_second_public_site_is_checked_too():
     web = Web({"evil.example.com/a.txt": to("https://docs.example.com/b"), "docs.example.com/b": to("//home.example.com/c")})
     with pytest.raises(NotPublic):
-        get_public(web.client(), "https://evil.example.com/a.txt")
+        get_public(web.client(), "https://evil.example.com/a.txt", max_bytes=1000)
     assert len(web.requests) == 2
 
 
@@ -84,7 +84,7 @@ def test_an_ordinary_redirect_still_works_and_the_whole_link_is_kept():
 def test_it_connects_to_the_address_it_checked_under_the_sites_own_name():
     """A name that says "public" to the check and "home" a moment later gets the connection to the checked address."""
     web = Web({"docs.example.com/a.txt": "x"})
-    get_public(web.client(), "https://docs.example.com/a.txt")
+    get_public(web.client(), "https://docs.example.com/a.txt", max_bytes=1000)
     sent = web.requests[0]
     assert sent.url.host == "93.184.216.34" and sent.headers["host"] == "docs.example.com"
     assert sent.extensions["sni_hostname"] == "docs.example.com" and sent.headers["connection"] == "close"
@@ -93,7 +93,7 @@ def test_it_connects_to_the_address_it_checked_under_the_sites_own_name():
 def test_nothing_is_carried_between_sites_on_one_address():
     web = Web({"docs.example.com/a.txt": httpx.Response(200, text="x", headers={"set-cookie": "who=me"})})
     http = web.client()
-    get_public(http, "https://docs.example.com/a.txt"); get_public(http, "https://docs.example.com/a.txt")
+    get_public(http, "https://docs.example.com/a.txt", max_bytes=1000); get_public(http, "https://docs.example.com/a.txt", max_bytes=1000)
     assert "cookie" not in web.requests[1].headers
 
 
@@ -125,6 +125,57 @@ def test_a_broken_link_is_words_never_a_crash(monkeypatch, url):
 def test_a_name_with_its_own_letters_is_asked_for_the_same_way_everywhere(monkeypatch):
     monkeypatch.setattr(public_fetch, "addresses", lambda host, port: ["93.184.216.34"])
     web = Web({})
-    get_public(web.client(), "https://fa\u00df.example/a.txt")
+    get_public(web.client(), "https://fa\u00df.example/a.txt", max_bytes=1000)
     sent = web.requests[0]
     assert sent.headers["host"] == sent.extensions["sni_hostname"] == "xn--fa-hia.example"
+
+
+class Stream(httpx.SyncByteStream):
+    """A body sent piece by piece; `given` counts the pieces that were really taken."""
+
+    def __init__(self, pieces, size):
+        self.pieces, self.size, self.given, self.closed = pieces, size, 0, False
+
+    def __iter__(self):
+        for _ in range(self.pieces):
+            self.given += 1
+            yield b"x" * self.size
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("says", [{}, {"content-length": "10"}, {"content-length": "nonsense"}])
+def test_a_file_over_the_limit_is_stopped_part_way_whatever_it_claims(says):
+    body = Stream(100, 65536)
+    web = Web({"docs.example.com/a.txt": httpx.Response(200, headers=says, stream=body)})
+    with pytest.raises(TooBig):
+        get_public(web.client(), "https://docs.example.com/a.txt", max_bytes=200_000)
+    assert body.given <= 5 and body.closed
+
+
+def test_a_file_that_says_it_is_too_big_is_not_downloaded_at_all():
+    body = Stream(100, 65536)
+    web = Web({"docs.example.com/a.txt": httpx.Response(200, headers={"content-length": "6553600"}, stream=body)})
+    with pytest.raises(TooBig):
+        get_public(web.client(), "https://docs.example.com/a.txt", max_bytes=200_000)
+    assert body.given == 0 and body.closed
+
+
+def test_a_small_packed_file_that_unpacks_huge_is_stopped():
+    import gzip
+    packed = gzip.compress(b"0" * 5_000_000)
+    web = Web({"docs.example.com/a.txt": httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(packed))})
+    assert len(packed) < 200_000
+    with pytest.raises(TooBig):
+        get_public(web.client(), "https://docs.example.com/a.txt", max_bytes=200_000)
+
+
+def test_exactly_the_limit_is_read_whole_and_she_says_so_when_it_is_over(monkeypatch):
+    from aerys_v2.tools import media
+    web = Web({"docs.example.com/a.txt": "y" * 1000, "docs.example.com/b.txt": "y" * 1001})
+    assert len(get_public(web.client(), "https://docs.example.com/a.txt", max_bytes=1000).content) == 1000
+    assert media.DOC_MAX_BYTES == 100_000_000
+    monkeypatch.setattr(media, "DOC_MAX_BYTES", 1000)
+    said = build_read_document_tool(client=web.client()).invoke({"url": "https://docs.example.com/b.txt"})
+    assert "none of it was read" in said and "yyy" not in said

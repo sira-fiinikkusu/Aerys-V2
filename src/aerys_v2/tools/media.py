@@ -58,6 +58,9 @@ log = logging.getLogger(__name__)
 # like n8n credential gvgPllzFhLSds5Qv served both jobs.
 OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 
+#: The largest document she opens: it is held in memory while it is read (Chris 12/23 13:48, "yeah that works for me").
+DOC_MAX_BYTES = 100_000_000
+
 # Document text cap — a tool message rides inside the model's context window, so
 # a 300-page PDF must not blow the turn. Truncation says so honestly (contract 2).
 DOC_MAX_CHARS = 8_000
@@ -238,7 +241,7 @@ def _docx_text(data: bytes) -> str:
 
 def build_read_document_tool(*, client: httpx.Client | None = None):
     """Return the document-reading tool. No credentials — it only fetches URLs, public ones (#349)."""
-    from aerys_v2.public_fetch import NotPublic, get_public
+    from aerys_v2.public_fetch import NotPublic, TooBig, get_public
 
     http = client or httpx.Client(timeout=30.0, trust_env=False)
 
@@ -285,7 +288,10 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 
         # The fetch uses the FULL URL, signature params intact (contract 3).
         try:
-            r = get_public(http, target)
+            r = get_public(http, target, max_bytes=DOC_MAX_BYTES)
+        except TooBig:
+            return (f"That document is over {DOC_MAX_BYTES // 1_000_000} MB, the most this tool opens, so none of it was read. "
+                    "Say so; a smaller copy or the part that matters would work.")
         except NotPublic as e:
             return f"Couldn't open that link: {e}. This tool reads documents on the public internet only."
         except ValueError:

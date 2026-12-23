@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 from collections.abc import Callable
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import httpx
@@ -17,6 +18,16 @@ import httpx
 MAX_HOPS = 6
 _V6_INTERNET = ipaddress.ip_network("2000::/3")            # all of the IPv6 internet handed out so far
 _HOME_NAMES = (".localhost", ".local", ".lan", ".internal", ".home", ".home.arpa")
+
+
+class TooBig(Exception):
+    """The file is larger than the caller takes. Raised before the rest of it is downloaded."""
+
+
+@dataclass(frozen=True)
+class Fetched:
+    status_code: int
+    content: bytes
 
 
 class NotPublic(Exception):
@@ -66,9 +77,23 @@ def checked_address(url: str, resolve: Callable[[str, int], list[str]] | None = 
     return next((a for a in found if ":" not in a), found[0])       # IPv4 first: her container has no IPv6
 
 
-def get_public(http: httpx.Client, url: str, resolve: Callable[[str, int], list[str]] | None = None) -> httpx.Response:
-    """GET URL, following redirects one checked hop at a time. Raises NotPublic, httpx's own errors, or ValueError for a
-    link (his or a redirect's) that is no link at all."""
+def _body(response: httpx.Response, max_bytes: int) -> bytes:
+    """The body as it unpacks, stopped as soon as it is over MAX_BYTES (a small packed file can unpack to a huge one)."""
+    said = response.headers.get("content-length", "")
+    if said.isascii() and said.isdigit() and int(said) > max_bytes:
+        raise TooBig
+    data = bytearray()
+    for chunk in response.iter_bytes(65536):
+        data += chunk
+        if len(data) > max_bytes:
+            raise TooBig
+    return bytes(data)
+
+
+def get_public(http: httpx.Client, url: str, *, max_bytes: int,
+               resolve: Callable[[str, int], list[str]] | None = None) -> Fetched:
+    """GET URL, following redirects one checked hop at a time. Raises NotPublic, TooBig, httpx's own errors, or
+    ValueError for a link (his or a redirect's) that is no link at all."""
     current = httpx.URL(url)
     for _hop in range(MAX_HOPS):
         address = checked_address(str(current), resolve)
@@ -78,8 +103,11 @@ def get_public(http: httpx.Client, url: str, resolve: Callable[[str, int], list[
                                      headers={"Host": current.netloc.decode("ascii"), "Connection": "close"},
                                      extensions={"sni_hostname": current.raw_host.decode("ascii")})
         request.headers.pop("cookie", None)
-        response = http.send(request, follow_redirects=False)
-        if not response.has_redirect_location:
-            return response
-        current = current.join(response.headers["location"])
+        response = http.send(request, follow_redirects=False, stream=True)
+        try:
+            if not response.has_redirect_location:
+                return Fetched(response.status_code, _body(response, max_bytes) if response.status_code < 400 else b"")
+            current = current.join(response.headers["location"])
+        finally:
+            response.close()
     raise httpx.TooManyRedirects(f"more than {MAX_HOPS} redirects")
