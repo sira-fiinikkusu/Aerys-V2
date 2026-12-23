@@ -104,7 +104,9 @@ def db_resolver(
     if connect is None:
         import psycopg
 
-        connect = psycopg.connect
+        def connect(url):
+            # A person is waiting on this: a stalled database means "a stranger" after a few seconds, never minutes (#350).
+            return psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000")
 
     def resolve(event: Any) -> Identity:
         try:

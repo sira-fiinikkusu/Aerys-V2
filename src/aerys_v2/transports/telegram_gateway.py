@@ -141,6 +141,7 @@ class AerysTelegramClient:
     ) -> None:
         self._ask = ask_fn
         self._resolve = resolve_fn
+        self._resolving = asyncio.Lock()
         self._chat_ids = allowed_chat_ids
         self._bot_username = bot_username
         self._dp = Dispatcher()
@@ -177,7 +178,8 @@ class AerysTelegramClient:
         ):
             return
         event = normalize(message, bot_username=self._bot_username or "")
-        identity: Identity = self._resolve(event)
+        async with self._resolving:       # off the loop, in order (parity with discord_gateway, #350)
+            identity: Identity = await asyncio.to_thread(self._resolve, event)
         # Person-keyed threading (parity with discord_gateway): the checkpointer key
         # is derived from the RESOLVED identity, so a Telegram DM/group joins the SAME
         # 'person:{id}' thread as his Discord surfaces (cross-surface continuity).
