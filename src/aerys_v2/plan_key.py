@@ -45,6 +45,9 @@ DEAREST = (10.0, 20.0, 1.0, 50.0)
 _SIGN_IN = re.compile(r"failed to authenticate|not logged in|invalid (?:bearer token|api key)|"
                       r"oauth token (?:has )?(?:expired|been revoked|revoked)|api error: 401\b|"
                       r"oauth authentication is (?:currently )?not (?:allowed|supported)", re.I)
+#: The CLI's words for a passing hiccup: "Server is temporarily limiting requests (not your usage limit)".
+_NOT_THE_LIMIT = re.compile(r"\(?not your usage limit\)?", re.I)
+_BUSY = re.compile(r"temporarily limiting requests|api error: 429\b|rate_limit_error", re.I)
 _LIMIT = re.compile(r"hit your [\w ]*limit|(?:session|usage|weekly) limit reached|usage limit", re.I)
 
 
@@ -58,17 +61,20 @@ def someone_is_talking() -> bool:
 def refusal_kind(detail: str, *, status: int | None = None, meter: dict | None = None) -> str | None:
     """LIMIT, SIGN_IN, BUSY (a bare "too many requests": the plan won't take her now, but nothing says it is used up),
     or None for anything else. Read from the CLI's own error result, never from her words."""
-    if status == 401 or _SIGN_IN.search(detail or ""):
+    detail, passing = _NOT_THE_LIMIT.subn("", detail or "")
+    if status == 401 or _SIGN_IN.search(detail):
         return SIGN_IN
-    if _LIMIT.search(detail or ""):
+    if _LIMIT.search(detail):
         return LIMIT
+    if passing:
+        return BUSY             # in so many words, whatever the meter says
     # The meter also says "rejected" while the plan still answers on extra usage, and an overloaded API is an
     # outage whatever the meter says (review of 052ff11).
     meter = meter or {}
-    outage = (status or 0) >= 500 or re.search(r"api error: 5\d\d\b", detail or "", re.I)
+    outage = (status or 0) >= 500 or re.search(r"api error: 5\d\d\b", detail, re.I)
     if meter.get("status") == "rejected" and not outage and not str(meter.get("overage_status") or "").startswith("allowed"):
         return LIMIT
-    if status == 429 or (not outage and re.search(r"api error: 429\b", detail or "", re.I)):
+    if status == 429 or (not outage and _BUSY.search(detail)):
         return BUSY
     return None
 
@@ -152,6 +158,7 @@ class PlanKey:
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     _out: dict = field(default_factory=dict)    # model -> (when to ask the plan again, the kind of no)
     _unwritten: int = 0                         # used, but not yet in the database
+    _used_up: bool = False                      # why room() last said no: the amount, not an unreadable count
     _lock: Any = field(default_factory=threading.Lock)
     _writing: Any = field(default_factory=threading.Lock)
 
@@ -174,6 +181,7 @@ class PlanKey:
 
     def room(self) -> bool:
         """May the key be asked? No whenever that cannot be known."""
+        self._used_up = False
         try:
             used = self.ledger.used(cycle_start(self.now().date(), self.cycle_day)) + self._unwritten
         except Exception as exc:  # noqa: BLE001 - an unreadable count means no
@@ -181,8 +189,7 @@ class PlanKey:
             return False
         if used >= self.monthly_usd * 1000:
             log.warning("plan_key: this month's $%.2f is used; not using the key", self.monthly_usd)
-            if self.tell is not None:
-                self._aside(self._tell_used_up)
+            self._used_up = True
             return False
         return True
 
@@ -220,13 +227,21 @@ class PlanKey:
         if self.tell is not None and kind != BUSY:          # a passing "too many requests" is nothing he must know
             self._aside(self._tell, kind)
 
-    def _tell_used_up(self) -> None:
-        """Once a month: the amount is used and the plan is out, so she is on the small local models meanwhile."""
+    def no_room(self, kind: str) -> None:
+        """The plan has just said no in this very turn and room() said no too: tell him, if it's the amount that is used.
+        Never for a passing "too many requests", nor before the plan was asked (it may be back)."""
+        if self._used_up and kind != BUSY and self.tell is not None:
+            self._aside(self._tell_used_up, kind)
+
+    def _tell_used_up(self, kind: str) -> None:
+        """Once a month for each kind: she is on the small local models meanwhile, and a sign-in is his to fix."""
         start = cycle_start(self.now().date(), self.cycle_day)
         again = cycle_start(start + timedelta(days=31), self.cycle_day)
-        self._say(start, "used_up", f"The Claude plan can't answer me right now, and this month's ${self.monthly_usd:.0f} for "
-                  f"the API key is used. Until the plan is back I'm on the small local models: house controls and "
-                  f"simple talk. The amount starts again {again:%B} {again.day}.")
+        why = ("The Claude plan has hit its usage limit" if kind == LIMIT
+               else "My sign-in to the Claude plan stopped working (that one needs you)")
+        self._say(start, f"used_up_{kind}", f"{why}, and this month's ${self.monthly_usd:.0f} for the API key is used. Until "
+                  f"the plan works again I'm on the small local models: house controls and simple talk. The amount "
+                  f"starts again {again:%B} {again.day}.")
 
     def _say(self, day: date, kind: str, text: str) -> None:
         """TEXT to him, once for (day, kind) whichever container gets there first; tried again if it didn't go out."""

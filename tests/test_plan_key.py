@@ -332,7 +332,8 @@ def test_cycle_and_unknown_price():
     (LIMIT_WORDS, pk.LIMIT), ("You've hit your weekly limit · resets Dec 26", pk.LIMIT), (SIGN_IN_WORDS, pk.SIGN_IN),
     ("Not logged in · Please run /login", pk.SIGN_IN), ("API Error: 529 Overloaded", None),
     ("API Error: 400 cache_control", None), ("", None), ("API Error: 429 rate_limit_error", pk.BUSY),
-    ("You've hit your session limit (API Error: 429)", pk.LIMIT)])
+    ("You've hit your session limit (API Error: 429)", pk.LIMIT),
+    ("API Error: Server is temporarily limiting requests (not your usage limit)", pk.BUSY)])
 def test_kinds(words, kind):
     assert pk.refusal_kind(words) == kind
 
@@ -432,3 +433,51 @@ def test_a_trickling_answer_has_an_end(monkeypatch):
         for piece in gen:
             got.append(piece)
     assert got and "c" not in got and key.ledger.rows[-1] >= 1      # what came was billed
+
+
+NOT_YOURS = "API Error: Server is temporarily limiting requests (not your usage limit)"
+
+
+def test_used_up_is_never_said_for_a_passing_429(monkeypatch):
+    said = []
+    model, _, _, _ = make(monkeypatch, [[_no(NOT_YOURS)]] * 4, ledger=Ledger(used=50_000), tell=said.append)
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+    assert said == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_used_up_is_not_said_when_the_plan_then_answers(monkeypatch, stream):
+    said = []
+    model, key, _, _ = make(monkeypatch, [[_delta("Back."), _result("Back.")]] * 2, ledger=Ledger(used=50_000), tell=said.append)
+    key.refused(model.model, pk.LIMIT)
+    out = "".join(c.content for c in model.stream(ASK)) if stream else model.invoke(ASK).content
+    assert out == "Back." and said == []
+
+
+def test_used_up_names_a_broken_sign_in_even_after_a_limit(monkeypatch):
+    said = []
+    model, key, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)], [_no(LIMIT_WORDS)]] + [[_no(SIGN_IN_WORDS)]] * 4,
+                            ledger=Ledger(used=50_000), tell=said.append)
+    with pytest.raises(PlanRefused):
+        model.invoke(ASK)
+    for _ in range(3):
+        with pytest.raises(PlanRefused):
+            model.invoke(ASK)
+    assert len(said) == 2 and "usage limit" in said[0] and "needs you" in said[1]
+
+
+def test_one_passing_429_gets_its_second_try_on_the_stream(monkeypatch):
+    for on in (True, False):
+        model, _, metered, _ = make(monkeypatch, [[_no(NOT_YOURS)], [_delta("Back."), _result("Back.")], [_result("")]])
+        if not on:
+            model = ClaudeOAuthChatModel()
+        assert "".join(c.content for c in model.stream(ASK)) == "Back." and metered.asked == []
+
+
+def test_a_finished_answer_is_kept_even_a_moment_late(monkeypatch):
+    model, _, _, _ = make(monkeypatch, [[_no(LIMIT_WORDS)]] * 2)
+    ticks = iter([0, 1, 2, 61])
+    monkeypatch.setattr("aerys_v2.oauth_model.time", SimpleNamespace(monotonic=lambda: next(ticks, 99)))
+    got = list(model._on_key(ASK, pk.LIMIT))
+    assert got[:2] == ["Hi ", "Chris."] and got[-1].usage_metadata
