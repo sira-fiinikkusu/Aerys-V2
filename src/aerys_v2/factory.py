@@ -992,9 +992,11 @@ def build_model(settings: Settings, *, timeout_s: float = 60.0) -> BaseChatModel
         # Subscription-auth backend (the June credit-pool decision, landed) — the
         # graph gets "a chat model" and can't tell which wallet it bills.
         from aerys_v2.oauth_model import ClaudeOAuthChatModel
+        from aerys_v2.plan_key import plan_key_for
 
         return _maybe_failover(
-            settings, ClaudeOAuthChatModel(model=settings.model, turn_timeout_s=settings.oauth_turn_timeout_s), timeout_s
+            settings, ClaudeOAuthChatModel(model=settings.model, turn_timeout_s=settings.oauth_turn_timeout_s,
+                                           plan_key=plan_key_for(settings)), timeout_s
         )
     if settings.model_backend == "cli":
         raise RuntimeError(CLI_BLOCKED)
@@ -1077,9 +1079,11 @@ def tier_models_for(settings: Settings, *, timeout_s: float = 60.0) -> dict[str,
 
     def plan_model(name: str) -> BaseChatModel:
         from aerys_v2.oauth_model import ClaudeOAuthChatModel
+        from aerys_v2.plan_key import plan_key_for
 
         return _maybe_failover(
-            settings, ClaudeOAuthChatModel(model=name, turn_timeout_s=settings.oauth_turn_timeout_s), timeout_s
+            settings, ClaudeOAuthChatModel(model=name, turn_timeout_s=settings.oauth_turn_timeout_s,
+                                           plan_key=plan_key_for(settings)), timeout_s
         )
 
     return {

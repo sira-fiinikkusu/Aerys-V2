@@ -297,6 +297,10 @@ def _fire_turn_record(
     if REFUSAL_FLAG in (TURN_FLAGS.get() or ()):
         # #340: the primary refused THIS turn (the turn's own flags, never a message from an earlier turn).
         fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), MODEL_REFUSAL_MARKER]))
+    from aerys_v2.plan_key import FLAG as PLAN_KEY_FLAG
+
+    if PLAN_KEY_FLAG in (TURN_FLAGS.get() or ()):       # the plan could not answer; the API key did
+        fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), PLAN_KEY_FLAG]))
     last = (fields.get("messages") or [None])[-1]
     if WRITTEN_CALL_MARKER in (TURN_FLAGS.get() or ()) or (
             isinstance(last, AIMessage) and has_written_call(str(getattr(last, "text", "") or ""))):

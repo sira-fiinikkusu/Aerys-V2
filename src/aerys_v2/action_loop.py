@@ -95,7 +95,10 @@ def _agent_models(settings, tools: list, *, backend: str, timeout_s: float = 60.
         if backend == "oauth":
             from aerys_v2.oauth_model import ClaudeOAuthChatModel
 
-            return ClaudeOAuthChatModel(model=model_name, turn_timeout_s=settings.oauth_turn_timeout_s)
+            from aerys_v2.plan_key import plan_key_for
+
+            return ClaudeOAuthChatModel(model=model_name, turn_timeout_s=settings.oauth_turn_timeout_s,
+                                        plan_key=plan_key_for(settings))
         return build_metered_model(
             settings, model=model_name, api_key=settings.anthropic_api_key,
             max_tokens=1024, timeout=timeout_s, max_retries=2, cache_prefix=True,

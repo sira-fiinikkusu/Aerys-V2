@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     oauth_tool_backend: Literal["oauth", "api"] = "api"    # text action/tool turns on the plan
     oauth_voice_backend: Literal["oauth", "api"] = "api"   # voice on the plan (after the soak)
     oauth_deep_backend: Literal["oauth", "api"] = "api"    # the deep tier (Opus, still capped by the deep gate) on the plan (Chris 2026-09-28)
+    # When the plan's sign-in fails or its usage limit is reached: answer on the API key instead, up to this many
+    # dollars a month (Chris 2026-12-22; plan_key.py). 0 = off: straight to the local models, as before. Keep it
+    # under the $100 monthly credit: her router and memory extraction draw on the same credit.
+    plan_key_monthly_usd: float = Field(default=0.0, ge=0)
+    plan_key_cycle_day: int = Field(default=7, ge=1, le=28)    # the day of the month the credit renews
     oauth_turn_timeout_s: float = Field(default=60.0, gt=0)  # a hung CLI turn fails here, no retry, client reset
     cli_persistent: bool = True          # keep a warm CLI client per conversation (2 s warm vs 10 s cold)
     cli_prewarm: bool = True             # one tiny turn at boot so the first user turn is not the cold spawn
