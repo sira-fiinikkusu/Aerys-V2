@@ -333,3 +333,11 @@ def test_needs_a_database_and_an_amount():
     s = SimpleNamespace(plan_key_monthly_usd=0, database_url="x", plan_key_cycle_day=7)
     assert pk.plan_key_for(s) is None
     assert pk.plan_key_for(SimpleNamespace(plan_key_monthly_usd=50, database_url=None, plan_key_cycle_day=7)) is None
+
+
+def test_a_plan_that_answers_is_back_at_once(monkeypatch):
+    model, key, metered, _ = make(monkeypatch, [], ledger=Ledger(used=50_000))      # no room, so the plan is asked
+    key.refused(model.model, pk.LIMIT)
+    monkeypatch.setattr(ClaudeOAuthChatModel, "_query", lambda self, p: "back on the plan")
+    assert model.invoke(ASK).content == "back on the plan"
+    assert key.plan_is_out(model.model) is None and metered.asked == []
