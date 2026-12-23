@@ -1,14 +1,18 @@
 """Keep her fixed opening warm, so the first thing anyone asks after a quiet hour is not the slow one (#350).
 
-Every turn of hers starts with the same long text (her tools, persona and rules). The service keeps it ready for one hour
-after its last use; past that the next turn waits for it to be read again: 4.5 s for that model call against 2.1 s
-(12 of 50 calls, 12/23). So when a head a person's turn used has been quiet for REFRESH_AFTER_S, it is sent once more
-with a one-line question whose answer is thrown away. That call touches nothing: no thread, no record, no memory, no
-tool runs, and never the paid key (that path exists only inside a turn, plan_key.py).
+Every turn of hers starts with a long text that stays the same from turn to turn: her tools, persona and rules, and on
+his private turns Kael's shared notes and her stick's history. The service keeps it ready for one hour after its last
+use; past that the next turn waits for it to be read again: 4.5 s for that model call against 2.1 s (12 of 50 calls,
+12/23). So when an opening a person's turn used has been quiet for REFRESH_AFTER_S, it is sent once more, to the same
+service, with a one-line question whose answer is thrown away. That call touches nothing: no thread, no record, no
+memory, no tool runs, and never the paid key (that path exists only inside a turn, plan_key.py). In the morning the
+opening used last goes once although it is cold, so the day's first words are not the slow ones.
 
-Off unless WARM_HEADS is on: `note` is then a no-op and no thread runs."""
+Off unless WARM_HEADS is on: `note` is then a no-op and no thread runs. Only with PROMPT_CONTEXT_TRAILING: without it a
+thread's first prompt carries the clock and her memories in its opening, which is never the same twice."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -22,14 +26,14 @@ log = logging.getLogger(__name__)
 REFRESH_AFTER_S = 50 * 60       # of the hour it is kept for; a check a minute never misses it
 KEPT_S = 59 * 60                # past this it has gone cold: a refresh would only pay for reading it again
 MIN_CHARS = 40_000              # a short opening costs nothing to read again
-MAX_HEADS = 4
+MAX_HEADS = 4                   # conversation and action, private and shared
 ASK = {"type": "text", "text": "\n(No one is talking. Answer with a single full stop.)"}
 
 
 @dataclass
 class _Head:
     block: dict
-    ask: Callable[[list[dict]], object]
+    ask: Callable[[list[dict]], dict | None]
     used: float                 # the last call that carried it, a turn's or a refresh
     talked: float = field(default=0.0)      # the last turn that carried it
 
@@ -46,13 +50,16 @@ class HeadKeeper:
         self._heads: dict[tuple, _Head] = {}
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._night = False                     # the last check was outside the hours
 
-    def note(self, key: tuple, blocks: list[dict], ask: Callable[[list[dict]], object]) -> None:
-        """A person's turn just used this opening."""
+    def note(self, key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None]) -> None:
+        """A person's turn just used this opening. ASK sends a refresh through the pool that turn used: usage counts, or
+        None when the pool is busy (a turn is on it: try again at the next check). Openings are told apart by their text."""
         head = blocks[0] if blocks else {}
         if "cache_control" not in head or len(head.get("text", "")) < MIN_CHARS or len(blocks) < 2:
             return
         now = self._clock()
+        key = (*key, hashlib.sha256(head["text"].encode()).hexdigest()[:16])
         with self._lock:
             self._heads[key] = _Head(dict(head), ask, now, now)
             for old in sorted(self._heads, key=lambda k: self._heads[k].talked)[:-MAX_HEADS]:
@@ -61,10 +68,18 @@ class HeadKeeper:
     def due(self) -> list[tuple]:
         start, end = self._hours
         if not start <= self._hour() < end:
+            self._night = True
             return []
         now = self._clock()
         with self._lock:
-            for key in [k for k, h in self._heads.items() if now - h.used >= KEPT_S or now - h.talked >= self._idle_stop_s]:
+            for key in [k for k, h in self._heads.items() if now - h.talked >= self._idle_stop_s]:
+                del self._heads[key]
+            if self._night:
+                self._night = False
+                newest = max(self._heads, key=lambda k: self._heads[k].talked, default=None)
+                self._heads = {newest: self._heads[newest]} if newest is not None else {}
+                return list(self._heads)
+            for key in [k for k, h in self._heads.items() if now - h.used >= KEPT_S]:
                 del self._heads[key]
             return [k for k, h in self._heads.items() if now - h.used >= REFRESH_AFTER_S]
 
@@ -79,18 +94,21 @@ class HeadKeeper:
                 block, ask, before = dict(head.block), head.ask, head.used
             began = self._clock()
             try:
-                ask([block, dict(ASK)])
+                usage = ask([block, dict(ASK)])
             except Exception as error:  # noqa: BLE001
                 log.info("warm head: not refreshed (%s)", type(error).__name__)
                 with self._lock:
                     if self._heads.get(key) is head and head.used == before:
                         del self._heads[key]
                 continue
+            if usage is None:
+                continue                        # someone is talking to her on that pool; look again in a minute
             sent += 1
             with self._lock:
                 if self._heads.get(key) is head and head.used == before:       # a turn may have used it meanwhile
                     head.used = began
-            log.info("warm head: refreshed (%d letters, %.1f s)", len(block["text"]), self._clock() - began)
+            log.info("warm head: refreshed (%d letters, %.1f s, %s read from the warm copy, %s written)", len(block["text"]),
+                     self._clock() - began, usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens"))
         return sent
 
     def run_forever(self, every_s: float = 60.0) -> None:
@@ -115,6 +133,9 @@ def arm(settings) -> HeadKeeper | None:
     global _KEEPER
     if not getattr(settings, "warm_heads", False) or _KEEPER is not None:
         return _KEEPER
+    if not getattr(settings, "prompt_context_trailing", False):
+        log.warning("warm heads: not started, PROMPT_CONTEXT_TRAILING is off (an opening is then never the same twice)")
+        return None
     _KEEPER = HeadKeeper(start_hour=settings.warm_heads_start_hour, end_hour=settings.warm_heads_end_hour,
                          idle_stop_h=settings.warm_heads_idle_stop_h)
     _KEEPER.start()
@@ -122,7 +143,11 @@ def arm(settings) -> HeadKeeper | None:
     return _KEEPER
 
 
-def note(key: tuple, blocks: list[dict], ask: Callable[[list[dict]], object]) -> None:
+def on() -> bool:
+    return _KEEPER is not None
+
+
+def note(key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None]) -> None:
     """Called after a successful model call. Only a turn somebody is waiting on counts (TURN_FLAGS, as plan_key)."""
     if _KEEPER is None:
         return

@@ -10,12 +10,14 @@ TURN = [HEAD, {"type": "text", "text": "his words"}]
 
 class Rig:
     def __init__(self, hour=12, idle_stop_h=10):
-        self.now, self.hour, self.sent = 1000.0, hour, []
+        self.now, self.hour, self.sent, self.busy = 1000.0, hour, [], False
         self.keeper = HeadKeeper(start_hour=7, end_hour=24, idle_stop_h=idle_stop_h, clock=lambda: self.now, hour=lambda: self.hour)
 
     def ask(self, blocks):
+        if self.busy:
+            return None
         self.sent.append(blocks)
-        return "."
+        return {"cache_read_input_tokens": 30000}
 
     def turn(self, key="a", blocks=TURN):
         self.keeper.note((key,), blocks, self.ask)
@@ -92,38 +94,116 @@ def test_only_the_newest_few_are_kept():
     rig = Rig()
     for n in range(7):
         rig.now += 1
-        rig.turn(key=n)
+        rig.turn(blocks=[{**HEAD, "text": HEAD["text"] + str(n)}, TURN[1]])
     assert rig.after(REFRESH_AFTER_S + 1) == warm_heads.MAX_HEADS
 
 
-class Model:
-    """The real model class around a stubbed query."""
+def test_conversation_and_action_openings_are_both_kept():
+    """Same model, same tools, another text: a light command must not make her forget the conversation's opening."""
+    rig = Rig()
+    rig.turn()
+    rig.turn(blocks=[{**HEAD, "text": "action " + HEAD["text"]}, TURN[1]])
+    assert rig.after(REFRESH_AFTER_S + 1) == 2 and {b[0]["text"][:6] for b in rig.sent} == {"hhhhhh", "action"}
 
-    def __new__(cls, monkeypatch, sent):
-        from aerys_v2.oauth_model import ClaudeOAuthChatModel
-        monkeypatch.setattr(ClaudeOAuthChatModel, "_query", lambda self, blocks: sent.append(blocks) or ("Hi.", [], {}))
-        return ClaudeOAuthChatModel(model="claude-sonnet-5-5")
+
+def test_a_busy_pool_is_left_alone_and_looked_at_again():
+    rig = Rig()
+    rig.turn()
+    rig.busy = True
+    assert rig.after(REFRESH_AFTER_S + 1) == 0
+    rig.busy = False
+    assert rig.after(60) == 1
 
 
+def test_in_the_morning_the_newest_opening_goes_once_although_it_is_cold():
+    rig = Rig(hour=23, idle_stop_h=12)
+    rig.turn(blocks=[{**HEAD, "text": "older " + HEAD["text"]}, TURN[1]])
+    rig.now += 60
+    rig.turn()
+    rig.hour = 3
+    assert rig.after(6 * 3600) == 0
+    rig.hour = 7
+    assert rig.after(3600) == 1 and rig.sent == [[HEAD, ASK]]
+    assert rig.after(60) == 0 and rig.after(REFRESH_AFTER_S) == 1
+
+
+def test_a_night_with_nobody_there_is_a_morning_with_nothing_to_send():
+    rig = Rig(hour=20, idle_stop_h=4)
+    rig.turn()
+    rig.hour = 2
+    rig.after(6 * 3600)
+    rig.hour = 7
+    assert rig.after(5 * 3600) == 0
+
+
+# ---- the real model and the real pool --------------------------------------------------------------------------------
+
+def real_model(monkeypatch, refresh, asked):
+    from aerys_v2 import oauth_model
+
+    class Pool:
+        def ask(self, blocks):
+            asked.append(blocks)
+            return "Hi.", [], {}
+
+        def ask_stream(self, blocks):
+            asked.append(blocks)
+            yield "Hi."
+            yield "Hi.", [], {}
+
+        def __init__(self, partial):
+            self.partial = partial
+
+        def refresh(self, blocks):
+            return refresh(self.partial, blocks)
+    monkeypatch.setattr(oauth_model, "warm_client_for", lambda model, tools, timeout, partial=False: Pool(partial))
+    return oauth_model.ClaudeOAuthChatModel(model="claude-sonnet-5-5")
+
+
+def her_prompt():
+    from langchain_core.messages import AIMessage, HumanMessage
+    from aerys_v2.history import prompt_with_context
+    return prompt_with_context("her soul " + "s" * 50_000, [HumanMessage(content="earlier"), AIMessage(content="yes"),
+                                                           HumanMessage(content="PRIVATE WORDS")], "PRIVATE MEMORY", instructions="style")
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("talking,kept", [(True, 1), (False, 0)])
-def test_the_real_model_notes_a_persons_turn_and_no_background_call(monkeypatch, talking, kept):
-    from langchain_core.messages import HumanMessage, SystemMessage
+def test_a_persons_turn_is_kept_warm_through_its_own_pool_with_the_opening_only(monkeypatch, talking, kept, stream):
     from aerys_v2.factory import TURN_FLAGS
-    rig, sent = Rig(), []
+    rig, asked, warmed = Rig(), [], []
     monkeypatch.setattr(warm_heads, "_KEEPER", rig.keeper)
-    monkeypatch.setattr("aerys_v2.oauth_model._prompt_blocks", lambda messages, **kw: [dict(HEAD), {"type": "text", "text": "hi"}])
-    model = Model(monkeypatch, sent)
+    model = real_model(monkeypatch, lambda partial, blocks: warmed.append((partial, blocks)) or {}, asked)
     token = TURN_FLAGS.set(set() if talking else None)
     try:
-        model.invoke([SystemMessage(content="s"), HumanMessage(content="hi")])
+        list(model.stream(her_prompt())) if stream else model.invoke(her_prompt())
     finally:
         TURN_FLAGS.reset(token)
-    assert rig.after(REFRESH_AFTER_S + 1) == kept
-    assert len(sent) == 1 + kept and (not kept or sent[1] == [HEAD, ASK])
+    assert rig.after(REFRESH_AFTER_S + 1) == kept and len(asked) == 1
+    if kept:
+        partial, blocks = warmed[0]
+        assert partial is stream and blocks[0] == asked[0][0] and "her soul" in blocks[0]["text"] and blocks[1] == ASK
+        assert "PRIVATE" in str(asked) and "PRIVATE" not in str(blocks)
 
 
-def test_off_is_nothing_at_all(monkeypatch):
+def test_the_real_pool_never_waits_behind_or_holds_up_a_turn(monkeypatch):
+    import threading
+    from aerys_v2.oauth_model import _WarmClient
+    pool = _WarmClient.__new__(_WarmClient)
+    pool._lock, ran = threading.Lock(), []
+    monkeypatch.setattr(_WarmClient, "_turn", lambda self, prompt: prompt)
+    monkeypatch.setattr(_WarmClient, "_run", lambda self, coro, timeout=None: ran.append(timeout) or ("ignored", [], {"usage": {"cache_read_input_tokens": 9}}))
+    with pool._lock:
+        assert pool.refresh(["x"]) is None and ran == []
+    assert pool.refresh(["x"]) == {"cache_read_input_tokens": 9} and ran == [20.0]
+    assert not pool._lock.locked()
+
+
+def test_off_is_nothing_at_all_and_it_needs_the_trailing_layout(monkeypatch):
     from aerys_v2.config import Settings
     monkeypatch.setattr(warm_heads, "_KEEPER", None)
-    assert Settings(_env_file=None, anthropic_api_key="t").warm_heads is False
-    assert warm_heads.arm(Settings(_env_file=None, anthropic_api_key="t")) is None and warm_heads.note(("a",), TURN, None) is None
+    monkeypatch.setattr(HeadKeeper, "start", lambda self: None)
+    made = lambda **kw: warm_heads.arm(Settings(_env_file=None, anthropic_api_key="t", **kw))
+    assert made() is None and not warm_heads.on()
+    assert made(warm_heads=True, prompt_context_trailing=False) is None and not warm_heads.on()
+    assert made(warm_heads=True, prompt_context_trailing=True) is not None and warm_heads.on()

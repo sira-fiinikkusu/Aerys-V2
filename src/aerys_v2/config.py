@@ -545,14 +545,15 @@ class Settings(BaseSettings):
     # The owner's quiet hours, Eastern (#174, 2026-11-07: "quiet hours between 9PM and
     # 9 AM"). Inside them a message she owes him arrives as silent text, never spoken.
     owner_quiet_start_hour: int = 21
+    owner_quiet_end_hour: int = 9
     # WARM_HEADS (#350, warm_heads.py): send her fixed opening again before the hour it is kept for runs out, so the
     # first thing asked after a quiet hour is not 2.4 s slower. One small call an hour per opening, on the plan, never
-    # the paid key; only between these hours (Eastern), and not after this many hours without a word to her.
+    # the paid key; only between these hours (Eastern), and not after this many hours
+    # without a word to her. Needs PROMPT_CONTEXT_TRAILING.
     warm_heads: bool = False
     warm_heads_start_hour: int = 7
     warm_heads_end_hour: int = 24
-    warm_heads_idle_stop_h: float = 10.0
-    owner_quiet_end_hour: int = 9
+    warm_heads_idle_stop_h: float = 12.0
     # HIS MORNINGS FROM HIS PHONE (D74, the owner 2026-11-19, board #177; wake.py): with both of his
     # phone's sleep sensors named (the companion app's sleep confidence and sleep segment), quiet
     # hours end when he's UP (the settled room, presence_settled_entity, leaves wake_bedroom_room
