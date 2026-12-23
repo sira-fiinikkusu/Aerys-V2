@@ -691,6 +691,18 @@ class _WarmClient:
                 final = said
         return final, tool_calls, meta
 
+    def refresh(self, prompt) -> dict | None:
+        """Send PROMPT only to keep its opening warm (warm_heads.py): the answer is dropped, one try, a short limit.
+        Returns the usage counts; None when a turn is on this pool (never in its way, and nothing is sent)."""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            self._turn_gate = None
+            _text_out, _calls, meta = self._run(self._turn(prompt), 20.0)
+            return dict((meta or {}).get("usage") or {})
+        finally:
+            self._lock.release()
+
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
         import concurrent.futures
 
@@ -1113,6 +1125,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                     if close is not None:
                         close()
                 _accepted(attempt, refused)
+                self._note_head(attempt, self._warm_partial)
                 break
             except CacheMarkRefused:
                 if said or last:
@@ -1154,8 +1167,16 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 speculation.hold_current()      # a second call of an early voice run waits for the router's chat
                 continue
             _accepted(attempt, refused)
+            self._note_head(attempt, self._warm)
             return out
         return self._query(ladder[-1])
+
+    def _note_head(self, blocks: list[dict], pool: "_WarmClient | None") -> None:
+        """This opening is warm now; keep it so while people are about (warm_heads.py; nothing unless switched on)."""
+        from aerys_v2 import warm_heads
+
+        if warm_heads.on() and pool is not None:
+            warm_heads.note((_schema_key(self.model, self.bound_tools),), blocks, pool.refresh)
 
     def _query(self, prompt):
         if self._warm is None:
