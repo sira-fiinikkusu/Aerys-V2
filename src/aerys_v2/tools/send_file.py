@@ -411,7 +411,9 @@ def deliver_for(settings, *, post: Callable | None = None,
 
     def ok(r, what: str):
         if not 200 <= r.status_code < 300:
-            raise RuntimeError(f"{what} answered HTTP {r.status_code}")
+            refused = RuntimeError(f"{what} answered HTTP {r.status_code}")
+            refused.status = r.status_code       # send_video_clip tells "too big" and "may have gone" apart by it
+            raise refused
         return r
 
     def to_discord(name: str, data: bytes, note: str) -> None:
@@ -421,9 +423,13 @@ def deliver_for(settings, *, post: Callable | None = None,
         if not user:
             raise RuntimeError("no Discord id for him")
         hdrs = {"Authorization": f"Bot {discord.get_secret_value()}", "User-Agent": USER_AGENT}
-        dm = ok(send(f"{DISCORD_API}/users/@me/channels", headers={**hdrs, "Content-Type": "application/json"},
-                     content=json.dumps({"recipient_id": user})), "Discord")
-        channel = json.loads(dm.content)["id"]
+        try:
+            dm = ok(send(f"{DISCORD_API}/users/@me/channels", headers={**hdrs, "Content-Type": "application/json"},
+                         content=json.dumps({"recipient_id": user})), "Discord")
+            channel = json.loads(dm.content)["id"]
+        except Exception as e:
+            e.nothing_left = True                # the file wasn't sent yet, whatever broke: never "may have gone"
+            raise
         payload = {"content": note, "attachments": [{"id": 0, "filename": name}]}
         ok(send(f"{DISCORD_API}/channels/{channel}/messages", headers=hdrs,
                 data={"payload_json": json.dumps(payload)},

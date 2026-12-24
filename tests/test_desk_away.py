@@ -1,4 +1,5 @@
 """While he was out (desk_away.py): what her desktop shows when he is back at his desk."""
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -89,6 +90,28 @@ def test_the_source_reads_only_lines_said_on_a_speaker_in_a_room_of_the_house():
     assert "detail" not in sql                                                # the text that followed is never read
     assert args[0] == ago(30) and "brief" not in args[1] and "welcome" not in args[1] and "home-job" in args[1]
     assert next(x for x in conn.asked if "v2_approvals" in x[0])[1] == (NOW, "4242")
+
+
+def test_her_welcome_home_about_to_be_said_is_not_something_held_for_him():
+    # 12/12 13:41: the card was read in the 14 s between her hello being queued and said, and showed it as held.
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE v2_reachouts (source TEXT, status TEXT, expires_at TEXT)")
+
+    class Queue(Conn):
+        def execute(self, sql, args=()):
+            if "status = 'queued'" in sql:                    # the real count, run on real rows
+                return db.execute(sql.replace("%s", "?"), [str(a) for a in args])
+            return super().execute(sql, args)
+
+    def waiting():
+        return PostgresAwaySource("unused", connect=Queue).read(ago(30), NOW)["waiting"]
+
+    db.execute("INSERT INTO v2_reachouts VALUES ('welcome', 'queued', ?)", (str(NOW + timedelta(hours=1)),))
+    assert waiting() == 0
+    db.executemany("INSERT INTO v2_reachouts VALUES (?, ?, ?)", [
+        ("home-job", "queued", None), ("brief", "queued", str(NOW + timedelta(hours=1))),
+        ("wakeup", "queued", str(ago(1))), ("home-job", "sent", None)])        # one expired, one already said
+    assert waiting() == 2                                     # what is really held is still counted
 
 
 def test_with_company_set_nothing_else_is_even_read_and_no_settings_row_is_not_company():

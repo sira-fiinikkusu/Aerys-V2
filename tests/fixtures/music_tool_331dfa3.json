@@ -1,0 +1,34 @@
+{
+ "type": "function",
+ "function": {
+  "name": "music",
+  "description": "Play and control music on the speaker that heard the request.\n\n        CALL THIS TOOL whenever the user asks to play music, a song, an artist,\n        an album, or a playlist (\"play some daft punk\", \"put on my focus\n        playlist\", \"play one more time\"), or to pause/resume/skip/stop music or\n        change the volume (\"pause the music\", \"next song\", \"volume 40\").\n\n        play: his own library first (playlists, then saved songs and artists,\n            forgiving of misheard words), then Spotify search. Pass just the name;\n            drop \"from my list\" / \"from my liked songs\".\n        dj: query on|off; owner only. Off lasts until 06:00 local.\n        like: save a song to his favorites (query = the song; empty = the one playing).\n        recently_played: what he's played lately (his private rooms only).\n        queue: the songs coming up on this speaker (Music Assistant's queue).\n        add_to_playlist: add a song (query; empty = the one playing) to the playlist named in playlist.\n        Making a new playlist and adding a song to his library aren't possible through Music\n            Assistant right now: say so; like and add_to_playlist (one he already has) do work.\n        my_playlists: list library playlist names; optional query filters names.\n        my_taste: read his library at a glance (top saved artists, playlists).\n        play_next: resolve query like play and queue it next, without interrupting.\n        add_to_queue: resolve query like play and append it to the queue.\n        up_next: read the next item (HA exposes only one upcoming item).\n        more_like_this: start similar-track radio from the track playing now.\n        shuffle: query must be on or off.\n        repeat: query must be off, one, or all.\n        pause: pause playback.\n        resume: resume playback.\n        stop: stop playback.\n        next: skip to the next track.\n        previous: return to the previous track.\n        volume: query is a level from 0 to 100.\n        now_playing: read the current track and volume. When they ask what they're listening to\n            without naming a speaker, also read their phone's media session sensor (search_entities\n            'media session' for its id, then home_control get_state): the title, who it's by and which\n            app. If nothing is playing anywhere, say that.\n        His phone: target=\"phone\" with pause, resume, stop, next or previous controls\n            whatever app is playing there (owner only); play with target=\"phone\" starts a song,\n            artist or album there through Spotify. Nothing else works on the phone.\n\n        Call for music requests. query is the user's name/artist/song/playlist.\n        media_type optionally specifies track, artist, album, playlist, radio,\n        audiobook or podcast for play/play_next/add_to_queue. Leave it empty\n        unless explicit. target overrides the speaker ONLY if a room is named;\n        otherwise leave empty and NEVER ask which speaker.\n        \"Play X then keep going with my liked songs\": play X, then add_to_queue\n        with query=\"my liked songs\". Pick for a mood from my_playlists first.\n        On the owner side only, use remember when the owner loves or hates a\n        song, artist or kind of music, or skips the same thing twice. You may\n        write your own DJ skill using the live skills tools as you learn.\n        After music starts, name it in a few words of your own; vary the wording.\n        At most one short sentence, no explaining, no offers, no questions;\n        any question waits until the user asks. Never claim a change unless\n        the tool reply confirms it. \"Sent, not confirmed\" and \"MAY HAVE GONE\" are\n        said as they are, in as many words as that takes.",
+  "parameters": {
+   "properties": {
+    "operation": {
+     "type": "string"
+    },
+    "query": {
+     "default": "",
+     "type": "string"
+    },
+    "media_type": {
+     "default": "",
+     "type": "string"
+    },
+    "target": {
+     "default": "",
+     "type": "string"
+    },
+    "playlist": {
+     "default": "",
+     "type": "string"
+    }
+   },
+   "required": [
+    "operation"
+   ],
+   "type": "object"
+  }
+ }
+}

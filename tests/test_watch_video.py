@@ -46,8 +46,10 @@ class FakeForge:
 
 def test_times_read_as_clock_or_seconds():
     assert parse_time("1:05") == 65 and parse_time("83") == 83 and parse_time("0:04.5") == 4.5 and parse_time("") is None
-    with pytest.raises(ValueError):
-        parse_time("a minute in")
+    assert parse_time("1:02:03") == 3723 and parse_time("0:00:04.5") == 4.5 and parse_time("75:03") == 4503
+    for bad in ("a minute in", "1:2:3:4", "1:", ":05", "-3", "1:02:"):
+        with pytest.raises(ValueError):
+            parse_time(bad)
 
 
 def test_a_look_is_a_timeline_in_time_order_and_every_frame_a_picture():

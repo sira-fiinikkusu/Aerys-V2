@@ -65,6 +65,7 @@ from aerys_v2.services.content_privacy import (
     PUBLIC,
     SEALED_ROOM_KEY,
     gate_for_room,
+    she_started_it,
 )
 from aerys_v2.state import HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
 from aerys_v2.turns import (
@@ -118,8 +119,12 @@ def _direct_device_seed(action_graph: object, seed: list) -> list:
     except Exception as exc:  # the tool never raises by contract; belt and braces
         log.warning("direct device command raised — handing the specialist the failure", exc_info=True)
         receipt = f"The {command.get('operation')} on {command.get('entity_id')} FAILED — {exc}"
-    direct["executed"] = True
+    from aerys_v2.tools.home_control import KIND_REFUSED
+
     direct["receipt"] = receipt[:200]
+    if getattr(action_graph, "whole_house", False) and receipt.startswith(KIND_REFUSED):
+        return seed         # nothing was sent: a fan is for the tool her specialist holds (HA_WHOLE_HOUSE)
+    direct["executed"] = True
     call_id = f"direct-{uuid.uuid4().hex[:12]}"
     return [
         *seed,
@@ -546,6 +551,15 @@ def _retag_landed(graph: object, configurable: dict, msg_id: str) -> bool:
     return m is not None and content_privacy_of(m) == PUBLIC
 
 
+def _answers_her_own_line(graph: object, configurable: dict, msg_id: str) -> bool:
+    """His line comes right after one she sent him on her own (a mail notice, something she found). The judge reads only
+    his words and her reply ("oh nice, when?" / "Thursday, the bridge"), not what they are about, so such a turn stays
+    private like the line it answers (12/24)."""
+    msgs = graph.get_state({"configurable": configurable}).values.get("messages", [])
+    at = next((i for i, m in enumerate(msgs) if getattr(m, "id", None) == msg_id), 0)
+    return at > 0 and she_started_it(msgs[at - 1])
+
+
 def _reclassify_content_privacy(
     graph: object,
     config: dict,
@@ -592,6 +606,8 @@ def _reclassify_content_privacy(
                 except Exception:
                     return  # no traceback: presence exceptions may contain location
 
+            if _answers_her_own_line(graph, config["configurable"], msg_id):
+                return
             if classifier(f"{text}\n{reply}") != PUBLIC:
                 return  # judge kept it private — the ingest tag already is; nothing to do
             configurable = config["configurable"]
@@ -936,7 +952,8 @@ ONE_LOOP_TIER_SOURCE = "one_loop"
 #: action_tools_for plus the home-job, send-file and skill-file middleware tools (the D79 replay, turn 3069,
 #: ran write_file and send_file_to_chris; tests/test_d79_text_one_loop.py builds that graph and checks each
 #: bound name is sorted here).
-ONE_LOOP_SEND = frozenset({"send_message", "send_email", "message_kael", "send_file_to_chris", "pass_to_chris"})
+ONE_LOOP_SEND = frozenset({"send_message", "send_email", "message_kael", "send_file_to_chris", "pass_to_chris",
+                           "send_video_clip"})
 ONE_LOOP_START = frozenset({"start_async_task", "update_async_task", "continue_home_job"})
 #: Stopping a home job: an act, but not a start (it backs "I stopped it", never "I started it").
 ONE_LOOP_STOP = frozenset({"cancel_async_task"})
@@ -1013,6 +1030,7 @@ ONE_LOOP_ACT_WORDS = {
     "start_async_task": "the home job", "update_async_task": "the change to the home job",
     "continue_home_job": "the go-ahead for the home job", "cancel_async_task": "stopping the home job",
     "send_file_to_chris": "the file", "write_file": "the file change", "edit_file": "the file change",
+    "send_video_clip": "the video clip",
     "home_control": "the house change", "music": "the music change", "timer": "the timer",
     "control_alarm": "the alarm change", "remember": "the note to my memory", "sticky_note": "the Sticky note",
     "manage_list": "the list change", "chores": "the chore change", "dinners": "the dinner change", "kael_tickets": "the update to Kael's ticket", "wake_me": "the wake-up", "house_routines": "the change to my house routine",
@@ -1080,12 +1098,14 @@ _ONE_LOOP_DONE_WORDS = {
                            r"The continuation was queued)\b", {"start"}),),
     "cancel_async_task": ((r"^Cancelled async subagent task\b", {"stop"}),),
     "send_file_to_chris": ((r"^(?:ALREADY )?SENT:", {"send"}),),     # already sent: it is in his DM
+    "send_video_clip": ((r"^(?:ALREADY )?SENT:", {"send"}),),
     "write_file": ((r"^Updated file ", {"record"}),),          # outside_guard's own test of a write
     "edit_file": ((r"^Successfully replaced ", {"record"}),),
 }
 #: music's acts answer "Done: …" on success (WRITE_OK_PREFIX), DJ breaks their own line (dj.set_enabled); what
 #: kind they are comes from the operation.
-_ONE_LOOP_MUSIC_DONE = re.compile(r"^(?:(?:His library couldn't be read, [^.]*\. )?Done:|DJ breaks are (?:back on|off)\b)")
+_ONE_LOOP_MUSIC_DONE = re.compile(r"^(?:(?:(?:Playing|Queued) from Chris's library: )?"
+                                  r"(?:His library couldn't be read, [^.]*\. )?Done:|DJ breaks are (?:back on|off)\b)")
 #: A music command that went out to his phone but whose effect the phone's own reading did not confirm
 #: (tools.music.SENT_UNCONFIRMED_PREFIX). It completed a SEND and nothing more: it backs "I sent the pause",
 #: never "I paused it" (honesty_judge.this_turn writes it as two lines).

@@ -13,6 +13,7 @@ Three safety layers, outermost first:
    model, so it can tell the caller the truth) for any entity not in
    ha_canary_entities. Reads are unrestricted: looking at a state can't break
    anything. This is the same crawl-walk-run gate as the V1 owner-gated action.
+   HA_WHOLE_HOUSE (whole_house_tool) lifts it on Chris's own turns.
 2. OUTBOX-INLINE — every write that reaches HA is recorded in v2_outbox
    (INSERT intent as 'executing' -> call HA -> UPDATE receipt/status), the
    write-ahead pattern from db/migrations/001. A crash mid-call leaves an
@@ -26,6 +27,7 @@ Three safety layers, outermost first:
 import colorsys
 import json
 import logging
+import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -74,6 +76,116 @@ _GENERIC_TERMS = frozenset({"light", "lights", "lamp", "lamps", "switch", "switc
 # v1 scope: only domains where a misfire is an annoyance, not a hazard.
 # (No locks, no covers, no climate — those arrive with confirmation semantics.)
 WRITABLE_DOMAINS = frozenset({"light", "switch"})
+#: How a write to any other kind is refused, before anything is sent (service._direct_device_seed reads it).
+KIND_REFUSED = "Refused: writes to"
+
+# --- the whole house (Chris 12/14: "13. yeah lets do it"; HA_WHOLE_HOUSE) ---
+_ON_OFF = {"turn_on": "turn_on", "turn_off": "turn_off", "toggle": "toggle"}
+#: Kind of thing -> her operation -> Home Assistant's service. (Speakers have their own tool, music.)
+SERVICES: dict[str, dict[str, str]] = {
+    "light": {**_ON_OFF, "set_brightness": "turn_on", "set_color": "turn_on"},
+    "switch": _ON_OFF,
+    "input_boolean": _ON_OFF,
+    "fan": {**_ON_OFF, "set_speed": "set_percentage"},
+    "cover": {"open": "open_cover", "close": "close_cover", "stop": "stop_cover",
+              "set_position": "set_cover_position"},
+    "climate": {"turn_on": "turn_on", "turn_off": "turn_off", "set_temperature": "set_temperature",
+                "set_hvac_mode": "set_hvac_mode"},
+    "scene": {"turn_on": "turn_on"},
+    "script": {"turn_on": "turn_on", "turn_off": "turn_off"},
+    "button": {"press": "press"},
+    "number": {"set_value": "set_value"},
+    "select": {"select_option": "select_option"},
+}
+#: The service field that carries `value`, and the attribute a look finds the number in (else it is the state itself).
+VALUE_FIELD = {"set_speed": "percentage", "set_position": "position", "set_temperature": "temperature",
+               "set_hvac_mode": "hvac_mode", "set_value": "value", "select_option": "option"}
+_WORDS = ("set_hvac_mode", "select_option")          # their value is a word, not a number
+_SHOWN_IN = {"set_speed": "percentage", "set_temperature": "temperature",
+             **dict.fromkeys(("set_position", "open", "close"), "current_position")}
+#: Home Assistant's supported_features bit an operation needs, where not every thing of the kind can do it.
+FEATURE = {("cover", "open"): 1, ("cover", "close"): 2, ("cover", "set_position"): 4, ("cover", "stop"): 8,
+           ("fan", "set_speed"): 1, ("climate", "set_temperature"): 1, ("climate", "turn_off"): 128,
+           ("climate", "turn_on"): 256}
+
+
+def can_take(entity: str, op: str, attrs: dict) -> bool:
+    domain = entity.split(".", 1)[0]
+    has, needs = attrs.get("supported_features"), FEATURE.get((domain, op))
+    return op in SERVICES.get(domain, {}) and (needs is None or not isinstance(has, int) or bool(has & needs))
+
+
+def held(entity: str, attrs: dict) -> bool:
+    """A lock, the alarm, a garage door or a gate: by its kind, by its device class, or, for a cover or a button, by
+    a whole word of its id or name."""
+    domain = entity.split(".", 1)[0]
+    words = set(re.split(r"[^a-z0-9]+", f"{entity} {attrs.get('friendly_name')}".lower()))
+    return (domain in ("lock", "alarm_control_panel") or attrs.get("device_class") in ("garage", "garage_door", "gate")
+            or domain in ("cover", "button") and bool(words & {"garage", "gate", "lock", "unlock", "alarm"}))
+
+
+def is_act(entity: str, op: str) -> bool:
+    """A scene, a script, a button or a stop: something that happens, with no state to read back."""
+    return op == "stop" or entity.startswith(("scene.", "script.", "button."))
+
+
+def shown(op: str, st: dict) -> float | str | None:
+    """The number or word a look finds for what this operation sets; None when it shows none."""
+    attr = _SHOWN_IN.get(op)
+    now = (st.get("attributes") or {}).get(attr) if attr else st.get("state")
+    if op in _WORDS:
+        return now
+    try:
+        return float(now)
+    except (TypeError, ValueError):
+        return None
+
+
+def reached(op: str, value: float | str | None, st: dict, late: bool) -> tuple[bool, bool]:
+    """(does this look show what was asked of a fan, a blind, a thermostat ..., is that this command's doing).
+    late: it changed since the command was sent."""
+    state, now = str(st.get("state")), shown(op, st)
+    if op == "turn_on":
+        ok = state != "off"
+    elif op == "turn_off" or (op == "set_speed" and value == 0):
+        ok = state == "off"
+    elif op in ("open", "close"):
+        moving, there, end = ("opening", "open", 100) if op == "open" else ("closing", "closed", 0)
+        ok = state == moving or (state == there if now is None else abs(now - end) <= 5)
+    elif op == "set_position" and state in ("opening", "closing"):
+        ok = late                       # on its way: only a move since the command is this command's
+    elif op in _WORDS:
+        ok = now == value
+    elif now is None or (op == "set_speed" and state != "on"):
+        ok = False
+    else:
+        off_by = abs(now - value)
+        ok = off_by <= {"set_temperature": 0.5, "set_value": 0.01}.get(op, 2)
+        # A fan with three speeds goes to one of them: 40% shows as 66. Its doing only when it moved.
+        ok = ok or (op == "set_speed" and late and off_by < (st["attributes"].get("percentage_step") or 0) - 1)
+    return ok, ok and late
+
+
+def beside(op: str, value: float | str | None, st: dict) -> str:
+    """What the thing is, where that isn't simply what was asked ("off, at 72"); "" when there is nothing to add."""
+    state, now = str(st.get("state")), shown(op, st)
+    if state in DEAD_STATES:
+        return f"not reachable right now (Home Assistant shows it {state})"
+    if op not in VALUE_FIELD and op not in ("open", "close"):
+        return ""
+    if op == "set_speed" and state == "off":
+        return "" if value == 0 else "off"
+    if now == {"open": 100, "close": 0}.get(op, value) and not (op == "set_temperature" and state == "off"):
+        return ""
+    return f"{state}, at {now:g}" if op in _SHOWN_IN and now is not None else state
+
+
+def ha_said(e: Exception) -> object:
+    """Home Assistant's own words in an error it answered with, else the error itself."""
+    try:
+        return " ".join(str(e.response.json()["message"]).split()).rstrip(".") or e
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return e
 
 # The connection seam: a zero-arg callable returning a DB connection usable as
 # a context manager (psycopg.connect in prod, a fake in tests). None = no
@@ -792,10 +904,11 @@ def build_home_control_tool(
     def _resolve_targets(raw: str, op: str) -> tuple[list[str], str | None]:
         return resolve_targets(raw, op, canary_entities, aliases)
 
-    def _read_state(entity: str, full: bool = False, him: bool = False, look: bool = False) -> dict | str:
+    def _read_state(entity: str, full: bool = False, him: bool = False, look: bool = False,
+                    raw: bool = False) -> dict | str:
         """GET one entity's state: a dict, or an honest error STRING. full: the whole reading (her own
         get_state, D47); the write path's read-backs only need the state. look: a read-back after a write, one
-        short try (it is asked again anyway)."""
+        short try (it is asked again anyway). raw: Home Assistant's own answer, as it is."""
         try:
             url = f"{base}/api/states/{entity}"
             r = (http.get(url, headers=headers, timeout=LOOK_TIMEOUT_S) if look
@@ -809,6 +922,8 @@ def build_home_control_tool(
                 # honest string, and a read-back caller treats it as "unverified".
                 return f"Home Assistant returned an unexpected reply for {entity}."
             attrs = data.get("attributes") or {}
+            if raw:
+                return {**data, "attributes": attrs}
             out = {
                 "entity_id": entity,
                 "state": data.get("state"),
@@ -839,6 +954,7 @@ def build_home_control_tool(
                 out["rgb_color"] = list(attrs["rgb_color"])
             if look:
                 out["color_mode"] = attrs.get("color_mode")
+                out["attributes"] = attrs
             if full:
                 out.update(reading_details(entity, data))
                 age = reading_age(data, clock() if clock else None)
@@ -957,9 +1073,13 @@ def build_home_control_tool(
                                "each stretch kept; highest, lowest and average are of all of them")
         return out
 
-    def _desired_phrase(op: str, pct: int | None, color: str | None = None) -> str:
+    def _desired_phrase(op: str, pct: int | None, color: str | None = None, value: float | str | None = None) -> str:
         if op == "turn_off":
             return "off"
+        if value is not None:
+            return f"at {value}"
+        if op in ("open", "close"):
+            return "open or opening" if op == "open" else "closed or closing"
         if color is not None and pct is not None:
             return f"on, {color} at {pct}%"
         if color is not None:
@@ -971,6 +1091,7 @@ def build_home_control_tool(
     def _verify_after_write(
         entities: list[str], op: str, pct: int | None, since: datetime | None = None,
         color: str | None = None, rgb: list[int] | None = None, blind: set[str] | None = None,
+        value: float | str | None = None, seen: dict | None = None,
     ) -> tuple[list[str], list[str], list[str], dict[str, list[int]]]:
         """Read back entities HA reported no new state for: (already_there, not_applied, done_late, the colour each
         light shows, when one was asked for).
@@ -986,8 +1107,9 @@ def build_home_control_tool(
         after turning them off; this is the fix. 12/24: a new brightness or colour on a lamp that was already on
         moves last_updated, not last_changed, so those are judged by it.
 
-        blind, when given, gets the entities whose last look brought nothing back at all."""
-        shown: dict[str, list[int]] = {}
+        blind, when given, gets the entities whose last look brought nothing back at all; seen, each thing's last
+        look. A thing that isn't reachable never shows what was asked, and an act is never looked for."""
+        colours: dict[str, list[int]] = {}
 
         def check(e: str) -> tuple[bool, bool]:
             """(in target state, changed at/after `since`)."""
@@ -996,8 +1118,12 @@ def build_home_control_tool(
                 (blind.discard if isinstance(st, dict) else blind.add)(e)
             if not isinstance(st, dict):
                 return False, False
+            if seen is not None:
+                seen[e] = st
+            if str(st.get("state")) in DEAD_STATES:
+                return False, False
             moved = st.get("last_changed")
-            if pct is not None or color is not None:
+            if pct is not None or color is not None or op not in WRITE_OPS:
                 moved = st.get("last_updated") or moved
             late = False
             if since is not None and moved:
@@ -1007,13 +1133,15 @@ def build_home_control_tool(
                     late = False
             if op == "toggle":
                 return late, late
+            if op not in WRITE_OPS or e.split(".", 1)[0] not in WRITABLE_DOMAINS:
+                return reached(op, value, st, late)
             want_on = op != "turn_off"
             ok = (st.get("state") == "on") == want_on
             if ok and want_on and pct is not None:
                 ok = abs(int(st.get("brightness_pct") or 0) - pct) <= 2
             if ok and color is not None:
                 if st.get("rgb_color") is not None:
-                    shown[e] = st["rgb_color"]
+                    colours[e] = st["rgb_color"]
                 ok = _shows_colour(st, color, rgb)
                 if rgb is None:
                     ok = ok and late        # a name can't be compared with what it shows: only a change says it took
@@ -1021,7 +1149,8 @@ def build_home_control_tool(
 
         already: list[str] = []
         done_late: list[str] = []
-        pending = list(entities)
+        acts = [e for e in entities if is_act(e, op)]
+        pending = [e for e in entities if e not in acts]
         for delay in _VERIFY_DELAYS_S:
             if not pending:
                 break
@@ -1038,7 +1167,52 @@ def build_home_control_tool(
                 else:
                     still.append(e)
             pending = still
-        return already, pending, done_late, shown
+        return already, acts + pending, done_late, colours
+
+    def _his_turn(runtime) -> bool:
+        """Chris asking, with him there. A guest, someone else in the household, Kael's line, a wake-up, a job's
+        return, a voice nobody placed or one that doesn't clearly lean him (his 11/30 rule): no."""
+        from aerys_v2.rooms import runtime_identity
+        from aerys_v2.state import is_lens_surface, is_voice_turn
+        from aerys_v2.vault_reach import his_voice
+        from aerys_v2.wakeups import autonomous
+
+        identity, thread = runtime_identity(runtime)
+        if (not owner_person_id or str(identity.get("user_id") or "") != owner_person_id or autonomous(identity)
+                or thread.lower().startswith("kael:")):
+            return False
+        if is_lens_surface(identity) or not is_voice_turn(identity, thread):
+            return True                         # his own glasses carry no speaker verdict (11/27)
+        return isinstance(identity.get("speaker"), dict) and his_voice(identity)
+
+    def _look_first(targets: list[str], op: str) -> tuple[dict[str, str], dict[str, str]]:
+        """One read of each thing before it is changed, side by side: why some can't be, and what each is called."""
+        names: dict[str, str] = {}
+
+        def why(e: str) -> str:
+            if not ENTITY_ID.match(e):
+                return f"'{e[:80]}' isn't an entity id (like fan.bedroom)."
+            data = _read_state(e, raw=True)
+            if isinstance(data, str):
+                return data                     # no such thing, or the house isn't answering
+            domain, attrs = e.split(".", 1)[0], data["attributes"]
+            names[e] = " ".join(str(attrs.get("friendly_name") or "").split())[:60]
+            me = f"{e} ({names[e]})" if names[e] else e
+            if held(e, attrs):
+                return (f"{me} is a lock, the alarm, a garage door or a gate, and this tool doesn't work those (the "
+                        "alarm has its own, control_alarm).")
+            if domain not in SERVICES:
+                return f"{me} isn't a kind this tool changes ({', '.join(SERVICES)})."
+            if not can_take(e, op, attrs):
+                takes = ", ".join(o for o in SERVICES[domain] if can_take(e, o, attrs))
+                return f"{me} can't take {op}, only: {takes or 'nothing'}."
+            if data.get("state") == "unavailable":
+                return f"{me} is {beside(op, None, data)}."
+            return ""
+
+        with ThreadPoolExecutor(max_workers=16) as side_by_side:
+            whys = dict(zip(targets, side_by_side.map(why, targets)))
+        return {e: said for e, said in whys.items() if said}, names
 
     @tool
     def home_control(
@@ -1095,6 +1269,12 @@ def build_home_control_tool(
         so. A reply starting "OK (already there)" means the device was already
         in the requested state — say that plainly.
         """
+        return _control(operation, entity_id, brightness_pct, color, hours, runtime)
+
+    def _control(operation: str, entity_id: str, brightness_pct: int | None, color: str | None, hours: int | None,
+                 runtime, value: float | str | None = None, whole_house: bool = False) -> str:
+        """The tool itself. whole_house: the call came through whole_house_tool."""
+        whole = whole_house and _his_turn(runtime)
         op = operation.strip().lower()
         who: dict = {}
         if guest_lights_only:
@@ -1107,6 +1287,9 @@ def build_home_control_tool(
                 return GUEST_LIGHTS_ONLY
         targets, problem = _resolve_targets(entity_id, "get_state" if op == "history" else op)
         if problem:
+            if whole and problem.startswith("Refused: nothing I may control matches"):
+                return (f"Not done: '{entity_id}' isn't one of the names I know. Find it with search_entities, then "
+                        "call this again with its exact id.")
             return problem
         label = ", ".join(targets)
 
@@ -1131,10 +1314,12 @@ def build_home_control_tool(
                 return text[:READ_MAX] + " … (cut: ask for fewer things at once)"
             return text
 
-        if op not in WRITE_OPS:
+        if op not in WRITE_OPS and not (whole and any(op in ops for ops in SERVICES.values())):
             return (
                 f"Unknown operation '{operation}'. "
-                "Valid operations: get_state, history, turn_on, turn_off, toggle, set_brightness, set_color."
+                "Valid operations: get_state, history, turn_on, turn_off, toggle, set_brightness, set_color"
+                + (", open, close, stop, set_position, set_speed, set_temperature, set_hvac_mode, press, set_value, "
+                   "select_option." if whole else ".")
             )
 
         # ---- writes: domain gate, then canary gate — over EVERY target -------
@@ -1143,12 +1328,25 @@ def build_home_control_tool(
                 e.startswith("light.") or e in guest_light_switches for e in targets)):
             return GUEST_LIGHTS_ONLY
         bad = sorted(d for d in domains if d not in WRITABLE_DOMAINS)
+        not_allowed = [e for e in targets if e not in canary_entities]
+        unfit: dict[str, str] = {}
+        names: dict[str, str] = {}
+        if whole and (bad or not_allowed or op not in WRITE_OPS):       # his known lights and switches: as ever
+            unfit, names = _look_first(targets, op)
+            by_name = "." not in entity_id and "," not in entity_id
+            can = [e for e in targets if e not in unfit]
+            if unfit and not (can and by_name):     # a name is done for what can take it; a list is all or nothing
+                return (f"Not done: {next(iter(unfit.values()))}"
+                        + (" Nothing was sent." if len(targets) > 1 else "")
+                        + (" If another thing was meant, search_entities finds its id." if by_name else ""))
+            targets, domains = can, {e.split(".", 1)[0] for e in can}
+            label = ", ".join(targets)
+            bad = not_allowed = []
         if bad:
             return (
-                f"Refused: writes to '{bad[0]}' entities aren't enabled yet — "
+                f"{KIND_REFUSED} '{bad[0]}' entities aren't enabled yet — "
                 "only lights and switches can be controlled in this beta."
             )
-        not_allowed = [e for e in targets if e not in canary_entities]
         if not_allowed:
             log.info("home_control refused %s: not on the beta write allowlist", not_allowed)
             # Honest refusal STRING back to the model — never an exception, and
@@ -1228,6 +1426,24 @@ def build_home_control_tool(
                     f"{'does' if len(no_color) == 1 else 'do'} not support color — "
                     "white / color-temperature only. I can turn it on, off, or dim it."
                 )
+        # ---- a speed, a position, a temperature, a mode ... ------------------
+        field = VALUE_FIELD.get(op)
+        if op in _WORDS:
+            value = f"{value:g}" if isinstance(value, float) else str(value or "").strip()
+            value = value.lower() if op == "set_hvac_mode" else value
+            if not value:
+                return f"Not done: {op} needs a value (get_state shows what it can be)."
+        elif field:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = math.nan
+            if not math.isfinite(value) or (field in ("percentage", "position") and not 0 <= value <= 100):
+                return f"Not done: {op} needs a number in value" + (
+                    ", 0-100." if field in ("percentage", "position") else ".")
+            value = int(value) if value == int(value) or field in ("percentage", "position") else value
+        else:
+            value = None
         # A name can span lights AND switches ("living room"). One HA call per
         # domain (Gemini review 9/04: a refusal here was a dead end — the model
         # can only address them by that same name). Brightness applies to the
@@ -1242,6 +1458,8 @@ def build_home_control_tool(
             did = f"{op} {color_label}"
         if brightness_pct is not None:
             did = f"{did} {brightness_pct}%"
+        if value is not None:
+            did = f"{did} {value}"
         done: list[str] = []
         already: list[str] = []
         dropped: list[str] = []
@@ -1249,18 +1467,29 @@ def build_home_control_tool(
         failures: list[str] = []
         broke = ""
         errored = silent = False     # it answered with an error and the device shows it; it answers nothing at all
-        shown: dict[str, list[int]] = {}
+        colours: dict[str, list[int]] = {}
+        seen: dict[str, dict] = {}   # what each thing showed after the command
+
+        def look(entities: list[str], blind: set[str] | None = None):
+            return _verify_after_write(entities, op, brightness_pct, since=sent_at, color=color_label,
+                                       rgb=color_body.get("rgb_color"), blind=blind, value=value, seen=seen)
+
+        def listed(entities: list[str]) -> str:
+            return ", ".join(f"{e} ({names[e]})" if names.get(e) else e for e in entities)
+
         for domain, group in groups.items():
             if silent:
                 failures.append(f"The {op} on {', '.join(group)} was NOT sent: Home Assistant isn't answering.")
                 continue
-            service = "turn_on" if (wants_pct or wants_color) else op
+            service = SERVICES[domain][op]
             entity_field: Any = group if len(group) > 1 else group[0]
             body: dict[str, Any] = {"entity_id": entity_field}
             if wants_pct:
                 body["brightness_pct"] = brightness_pct
             if wants_color:
                 body.update(color_body)
+            if value is not None:
+                body[field] = value
             # ---- the audited write: intent -> HA -> receipt ------------------
             payload = {"operation": op, "entity_id": entity_field, "domain": domain}
             if guest_lights_only:
@@ -1272,10 +1501,12 @@ def build_home_control_tool(
                 payload["brightness_pct"] = brightness_pct
             if color_label is not None:
                 payload["color"] = color_label
-            if skipped:
+            if value is not None:
+                payload[field] = value
+            if skipped or unfit:
                 # The resolved intent included these; they were left alone on
                 # purpose (no brightness on a switch). Audit the whole intent.
-                payload["skipped"] = skipped
+                payload["skipped"] = [*skipped, *unfit]
             outbox_id = _outbox_open(payload)
             try:
                 # HA REST: POST /api/services/<domain>/<service> — the same
@@ -1295,28 +1526,26 @@ def build_home_control_tool(
                     left = group
                     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500:
                         # One lamp of four that raises makes the whole call an error; the other three are done.
-                        g_already, left, g_late, g_shown = _verify_after_write(
-                            group, op, brightness_pct, since=sent_at, color=color_label, rgb=color_body.get("rgb_color"))
+                        g_already, left, g_late, g_shown = look(group)
                         already += g_already
                         done += g_late
-                        shown.update(g_shown)
+                        colours.update(g_shown)
                         errored = errored or not left
                     _outbox_close(outbox_id, "failed" if left else "succeeded", error=str(e),
                                   receipt={"seen_done": [x for x in group if x not in left], "failed": left})
                     if left:
-                        failures.append(f"The {op} on {', '.join(left)} FAILED — Home Assistant said: {e}.")
+                        failures.append(f"The {op} on {listed(left)} FAILED — Home Assistant said: "
+                                        f"{ha_said(e) if whole else e}.")
                     continue
                 # Sent, and no answer: the device itself says whether it took it.
                 broke = type(e).__name__
                 blind: set[str] = set()
-                g_already, g_unsure, g_late, g_shown = _verify_after_write(
-                    group, op, brightness_pct, since=sent_at, color=color_label, rgb=color_body.get("rgb_color"),
-                    blind=blind)
+                g_already, g_unsure, g_late, g_shown = look(group, blind)
                 silent = blind == set(group)
                 already += g_already
                 done += g_late
                 unsure += g_unsure
-                shown.update(g_shown)
+                colours.update(g_shown)
                 _outbox_close(outbox_id, "failed" if g_unsure else "succeeded",
                               receipt={"no_answer": broke, "seen_done": g_late, "already_there": g_already,
                                        "unknown": g_unsure},
@@ -1328,10 +1557,18 @@ def build_home_control_tool(
                 changed = r.json()
             except ValueError:
                 changed = None
-            changed_ids = (
-                {c.get("entity_id") for c in changed if isinstance(c, dict)}
-                if isinstance(changed, list) else set()
-            )
+            rows = {c.get("entity_id"): c for c in changed if isinstance(c, dict)} if isinstance(changed, list) else {}
+            seen.update({e: rows[e] for e in group if e in rows})
+
+            def took(e: str) -> bool:
+                """Is the answer enough for this one? An act sent and accepted is all there is to know."""
+                st = rows.get(e)
+                if is_act(e, op) or st is None or str(st.get("state")) in DEAD_STATES:
+                    return is_act(e, op)
+                known_kind = op in WRITE_OPS and domain in WRITABLE_DOMAINS
+                return op == "toggle" or known_kind or reached(op, value, st, True)[0]
+
+            changed_ids = {e for e in group if took(e)}
             unverified = [e for e in group if e not in changed_ids]
             done += [e for e in group if e in changed_ids]
             # HA accepted the command (200) but reported no new state for some
@@ -1340,15 +1577,11 @@ def build_home_control_tool(
             # light: "on at 30%" while it stayed dark). Instead of handing the
             # model a "go verify" note (a whole extra round-trip), READ THE
             # DEVICE BACK here and say which it was.
-            g_already, g_dropped, g_late, g_shown = (
-                _verify_after_write(unverified, op, brightness_pct, since=sent_at, color=color_label,
-                                    rgb=color_body.get("rgb_color"))
-                if unverified else ([], [], [], {})
-            )
+            g_already, g_dropped, g_late, g_shown = look(unverified) if unverified else ([], [], [], {})
             already += g_already
             dropped += g_dropped
             done += g_late  # changed a beat after HA answered — this command did it
-            shown.update(g_shown)
+            colours.update(g_shown)
             _outbox_close(
                 outbox_id, "succeeded",
                 receipt={
@@ -1357,20 +1590,31 @@ def build_home_control_tool(
                 },
             )
         note = f" ({', '.join(skipped)} can't take a brightness — left as is.)" if skipped else ""
-        want = _desired_phrase(op, brightness_pct, color_label)
-        showing = ("Showing now: " + "; ".join(f"{e} rgb({', '.join(str(c) for c in got)})" for e, got in shown.items())
-                   + ".") if shown else ""
-        if failures or unsure or dropped:
+        if any(is_act(e, op) for e in done):
+            note += " A scene, a script, a button or a stop can't be read back: say it was sent, not what it did."
+        if unfit:
+            note += f" Left as is: {' '.join(unfit.values())}"
+        gone = [e for e in dropped if str(seen.get(e, {}).get("state")) in DEAD_STATES]
+        dropped = [e for e in dropped if e not in gone]
+        for e, st in seen.items():
+            if e not in gone and not is_act(e, op) and (what := beside(op, value, st)):
+                note += f" {listed([e])} is {what}."
+        want = _desired_phrase(op, brightness_pct, color_label, value)
+        showing = ("Showing now: " + "; ".join(f"{e} rgb({', '.join(str(c) for c in got)})" for e, got in colours.items())
+                   + ".") if colours else ""
+        if failures or unsure or dropped or gone:
             parts = []
             if unsure:       # first: service.py and turns.py read these words at the start of the answer
                 parts.append(
-                    f"{MAY_HAVE_GONE} to Home Assistant broke ({broke}) after {did} was sent to {', '.join(unsure)}, "
+                    f"{MAY_HAVE_GONE} to Home Assistant broke ({broke}) after {did} was sent to {listed(unsure)}, "
                     "and a look doesn't show it. It may still take it: say that, and look again before sending it a "
                     "second time.")
             parts += failures
+            parts += [f"Sent {did}, but {listed([e])} is {beside(op, value, seen[e])}. Say that, not that it happened."
+                      for e in gone]
             if dropped:
                 parts.append(
-                    f"Sent {did} to {', '.join(dropped)}; Home Assistant accepted it (200) but "
+                    f"Sent {did} to {listed(dropped)}; Home Assistant accepted it (200) but "
                     f"{', '.join(dropped)} reported NO state change and a read-back does not "
                     "show the requested state — the device may not have applied it (cloud "
                     "lights sometimes drop commands). Do not tell the user it definitely "
@@ -1380,25 +1624,55 @@ def build_home_control_tool(
             if done:
                 parts.append(f"{WENT_THROUGH} {', '.join(done)}.")
             if already:
-                parts.append(f"Already {want}: {', '.join(already)}.")
+                parts.append(f"Already {want}: {listed(already)}.")
             return " ".join(parts) + note
         if not done:
             verb = "was" if len(already) == 1 else "were"
             return (
-                f"{NOOP_OK_PREFIX} {', '.join(already)} {verb} already "
+                f"{NOOP_OK_PREFIX} {listed(already)} {verb} already "
                 f"{want} — nothing to change.{note}"
             )
-        extra = f" {', '.join(already)} already {want}." if already else ""
+        extra = f" {listed(already)} already {want}." if already else ""
         heard = ("the answer didn't come, but the device shows it" if broke else
                  "Home Assistant answered with an error, but the device shows it" if errored else "HA responded 200")
-        return f"{WRITE_OK_PREFIX} {did} sent to {', '.join(done)} ({heard}).{extra}{note}{' ' + showing if showing else ''}"
+        return f"{WRITE_OK_PREFIX} {did} sent to {listed(done)} ({heard}).{extra}{note}{' ' + showing if showing else ''}"
 
     # D54 (Codex 11/15): the autonomy blocklist is checked on what a call RESOLVES to (a room or alias can
     # reach a blocked device), so the resolver rides on the tool for wakeups.wake_house_refusal.
     from aerys_v2.wakeups import RESOLVER_ATTR
 
     object.__setattr__(home_control, RESOLVER_ATTR, _resolve_targets)
+    object.__setattr__(home_control, CONTROL_ATTR, _control)
     return home_control
+
+
+CONTROL_ATTR = "_aerys_control"
+#: The one sentence of the description that isn't true with the whole house in reach, and what stands there then.
+_KNOWN_LIST_ONLY = re.compile(r"Writes only work on lights and switches\s+on the beta allowlist — if")
+_WHOLE_HOUSE = (
+    "For Chris himself, writes reach the whole house by exact id: lights, switches, on/off helpers, fans, blinds, "
+    "thermostats, scenes, scripts (turn_on runs one), buttons, numbers and choices. A name finds only his usual lights "
+    "and switches; for anything else, get the id from search_entities first. Blinds also take open, close, stop and "
+    "set_position; fans set_speed; thermostats set_temperature and set_hvac_mode; buttons press; numbers set_value; "
+    "choices select_option: the number or word goes in value (position and speed 0-100, 100 is fully open). Before "
+    "changing something new to you, look at what and where it is: its name, area and device are on its "
+    "search_entities line, and searching the device's name shows its other things. A thermostat (search \"climate\") "
+    "can be the car's: if he meant the house and only the car has one, say that instead, and ask when it isn't clear "
+    "which he means. Locks, gates, the garage door and the alarm aren't worked here. If")
+
+
+def whole_house_tool(known):
+    """His own graph's copy of home_control (HA_WHOLE_HOUSE): any thing Home Assistant has, by its exact id, on a
+    turn that is Chris himself. Every other turn, and every known light and switch, is the known tool as it is."""
+    control = getattr(known, CONTROL_ATTR)
+
+    def home_control(
+        operation: str, entity_id: str, brightness_pct: int | None = None, color: str | None = None,
+        hours: int | None = None, value: float | str | None = None, runtime: ToolRuntime = None,
+    ) -> str:
+        return control(operation, entity_id, brightness_pct, color, hours, runtime, value, whole_house=True)
+
+    return tool("home_control", description=_KNOWN_LIST_ONLY.sub(_WHOLE_HOUSE, known.description))(home_control)
 
 
 def build_search_entities_tool(
@@ -1409,8 +1683,10 @@ def build_search_entities_tool(
     his_places: frozenset[str] = frozenset(),
     private_entities: tuple[str, ...] = (),
     owner_person_id: str | None = None,
+    places: bool = False,
 ):
-    """Close over the config and return the READ-ONLY entity discovery tool.
+    """Close over the config and return the READ-ONLY entity discovery tool. places (HA_WHOLE_HOUSE): a thing that can
+    be changed also says its area and its device, so the car's thermostat isn't taken for the house's.
 
     Why this exists (observed live, 2026-07-03): home_control's get_state needs
     an EXACT entity id. Asked "what is jolteon's charge level?", the model
@@ -1422,6 +1698,20 @@ def build_search_entities_tool(
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=10.0)
+
+    def _places(entities: list[str]) -> dict[str, str]:
+        """The end of each one's line (area: ..., device: ...), by one template call; nothing when it doesn't answer."""
+        ask = ("{% for e in " + json.dumps(entities) + " %}{{ e }}\t{{ area_name(e) or '' }}\t"
+               "{{ device_attr(e, 'name_by_user') or device_attr(e, 'name') or '' }}\n{% endfor %}")
+        try:
+            r = http.post(f"{base}/api/template", headers=headers, json={"template": ask}, timeout=LOOK_TIMEOUT_S)
+            r.raise_for_status()
+        except httpx.HTTPError:
+            log.warning("search_entities: areas and devices not read", exc_info=True)
+            return {}
+        rows = [line.split("\t") for line in r.text.splitlines()]
+        said = {row[0]: ", ".join(f"{k}: {v}" for k, v in zip(("area", "device"), row[1:]) if v.strip()) for row in rows}
+        return {e: f" | {text}" for e, text in said.items() if text}
 
     @tool
     def search_entities(query: str, runtime: ToolRuntime = None) -> str:
@@ -1537,6 +1827,8 @@ def build_search_entities_tool(
         identity, thread = runtime_identity(runtime)
         hide = his_private_read(identity, thread, owner_person_id) is not None
         lines = []
+        changeable = [s[1] for s in live if s[1].split(".", 1)[0] in SERVICES]
+        where = _places(changeable) if places and changeable else {}
         for _, entity, friendly, item in live:
             his_location = entity in his_places or (private_entity(entity, private_entities) and whereabouts(entity))
             if his_location:
@@ -1568,7 +1860,7 @@ def build_search_entities_tool(
                 state = f"{state} ({age})"
             if entity in retired:
                 state = f"{state}{RETIRED_NOTE}"
-            lines.append(f"{entity} | {friendly or '(no name)'} | {state}")
+            lines.append(f"{entity} | {friendly or '(no name)'} | {state}{where.get(entity, '')}")
         if silent:
             lines.append(f"Not reporting right now ({len(silent)}): {', '.join(silent)}")
         return "\n".join(lines)

@@ -242,12 +242,16 @@ _TOOL_FAILURE_STARTS: tuple[tuple[str, str], ...] = (
     ("the calendar is unreachable right now", "calendar_read_failed"),
     ("couldn't get a transcript for video", "transcript_failed"),
     ("couldn't reach the forge", "unreachable"),
+    ("not sent: couldn't reach the forge", "unreachable"),
     ("not sent: discord couldn't be reached", "unreachable"),
     ("not sent: the message record is unavailable", "message_record_failed"),
     ("not sent: i could not check the person or approval", "people_records_unreadable"),
     ("not sent: i can't check who that is right now", "people_records_unreadable"),
     ("not passed on: i could not confirm the desk took it", "relay_failed"),
     ("not saved: i couldn't reach my people records", "people_records_unreadable"),
+    ("not done: your own spotify couldn't be read", "music_failed"),        # music: someone's own account
+    ("not done: your own spotify isn't answering", "music_failed"),
+    ("not done: chris's library couldn't be read", "music_failed"),
 )
 
 # When a tool genuinely RAISES (status=='error') the ToolNode-caught exception

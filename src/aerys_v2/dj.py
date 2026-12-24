@@ -25,6 +25,7 @@ class MemoryDJStore:
         self.rows = {}
         self.lock = threading.Lock()
         self.saved_tracks = lambda: []
+        self.saved_tracks_for = None
 
     def get(self, key, default=None):
         with self.lock:
@@ -39,6 +40,7 @@ class PostgresDJStore:
     def __init__(self, url):
         self.url = url
         self.saved_tracks = lambda: []
+        self.saved_tracks_for = None
 
     def connect(self):
         import psycopg
@@ -69,6 +71,38 @@ def set_enabled(store, enabled, *, now=None):
         morning += timedelta(days=1)
     store.put("control", {"enabled": True, "off_until": 0 if enabled else morning.timestamp()})
     return "DJ breaks are back on." if enabled else "DJ breaks are off until 06:00."
+
+
+#: How long a speaker counts as playing someone's own music without a new ask, whatever else is missed.
+LISTENER_MAX_S = 12 * 3600
+
+
+#: A mark this new is an ask still on its way: the speaker may be quiet while it loads.
+LISTENER_YOUNG_S = 60
+
+
+def set_listener(store, player, person):
+    """Whose own account a speaker's queue was started from by asking her ("" = his, as always; config.music_accounts).
+    The mark is {"who", "at"}; "quiet" and "song" are added while the speaker is silent (DJWatcher). Returns the mark as
+    it was, for put_back. His own plays write nothing when nobody else is marked."""
+    before = store.get("listener:" + player) or {}
+    if person or before.get("who"):
+        store.put("listener:" + player, {"who": person, "at": time.time()} if person else {})
+    return before
+
+
+def put_back(store, player, before):
+    """The play that was marked isn't on after all: the mark as it was before it, or (None) nobody's."""
+    now, before = store.get("listener:" + player) or {}, before or {}
+    if now != before:
+        store.put("listener:" + player, before)
+
+
+def resume_listener(store, player):
+    """She was asked to carry on: the queue is still whoever's it was before the quiet."""
+    mark = store.get("listener:" + player) or {}
+    if mark.get("who"):
+        store.put("listener:" + player, {"who": mark["who"], "at": time.time()})
 
 
 _VOICE_MARKS: "queue.Queue[tuple]" = queue.Queue(maxsize=64)
@@ -179,11 +213,48 @@ def dj_turn_for(model, soul, owner):
 
 class DJWatcher:
     def __init__(self, *, store, players, satellites, read, turn, announce, record, saved,
-                 enabled=True, cooldown=900, clock=time.time):
+                 enabled=True, cooldown=900, clock=time.time, saved_for=None):
         self.store, self.players, self.satellites = store, players, satellites
         self.read, self.turn, self.announce, self.record = read, turn, announce, record
         self.saved, self.enabled, self.cooldown, self.clock = saved, enabled, cooldown, clock
         self.seen = {}
+        # Someone else's own account (config.music_accounts); None = nobody has one and nothing below is looked up.
+        self.saved_for = saved_for
+        self.sounding, self.last, self.young = {}, {}, set()   # per speaker: is it on, its last song, a new mark
+
+    def listener(self, player, song):
+        """The person whose own music this speaker plays, or "" (his, as always). Music sent from the Spotify app
+        (spotify_connect://) was nobody's ask."""
+        if self.saved_for is None or song["id"].startswith("spotify_connect://"):
+            return ""
+        mark = self.store.get("listener:" + player) or {}
+        if mark.get("quiet") or self.clock() - mark.get("at", 0) >= LISTENER_MAX_S:
+            return ""
+        return mark.get("who") or ""
+
+    def _whose(self, player, current, song):
+        """Keep the mark right while a speaker stops and starts. A queue outlives a pause or a stop, so a speaker gone
+        quiet keeps the owner, set aside: the same song coming back is that queue carrying on, another one was started
+        by hand and is nobody's. The store is only read when the speaker changes, or while a mark is new."""
+        on, was = current.get("state") in ("playing", "buffering", "paused"), self.sounding.get(player)
+        if on and not (song["id"] or song["title"]):
+            return                                             # still loading: the song decides
+        key, now = "listener:" + player, self.clock()
+        if (on and was is False) or (not on and (was is not False or player in self.young)):
+            mark = self.store.get(key) or {}
+            young = bool(mark.get("who")) and now - mark.get("at", 0) <= LISTENER_YOUNG_S
+            self.young.discard(player)
+            if not on and young and not mark.get("quiet"):
+                self.young.add(player)                         # an ask on its way, or its first minute: look again
+            elif not on and mark.get("who") and not mark.get("quiet"):
+                self.store.put(key, {**mark, "quiet": now, "song": self.last.get(player)})
+            elif on and mark.get("quiet") and mark.get("song") and same_song(mark["song"], song):
+                self.store.put(key, {"who": mark["who"], "at": mark["at"]})
+            elif on and mark.get("who") and (mark.get("quiet") or not young):
+                self.store.put(key, {})
+        if on:
+            self.last[player] = song
+        self.sounding[player] = on
 
     def reason(self, player, previous, now):
         control = self.store.get("control", {})
@@ -225,11 +296,16 @@ class DJWatcher:
             if reason:
                 return
             last = self.store.get("break", {})
-            saved = self.saved()
+            who = self.listener(player, starting)
+            saved = self.saved_for(who) if who else self.saved()
+            if who:       # their own lines only: what she said over his music stays out of theirs, and the reverse
+                last = {**last, "lines": self.store.get("lines:" + who, [])}
             data = {"ended": describe(ended, saved), "starting": describe(starting, saved),
                     "local_time": datetime.fromtimestamp(now, EASTERN).isoformat(),
                     "minutes_since_your_last_dj_line": (round((now - last["at"]) / 60, 1) if "at" in last else None),
                     "last_three_lines": last.get("lines", [])[-3:]}
+            if who:
+                data["listener"] = "someone else at home, playing their own music; this is not Chris"
             seed = "<dj_data>\n" + _inert(json.dumps(data)) + "\n</dj_data>"
             answer = parse_answer(self.turn(seed))
             if answer.kind != "tell":
@@ -250,11 +326,17 @@ class DJWatcher:
                 reason = "repeat"
                 return
             # Reserve before network I/O: an ambiguous timeout must not retry speech.
-            self.store.put("break", {"at": self.clock(), "lines": lines})
+            his = self.store.get("break", {}).get("lines", [])[-3:] if who else lines
+            self.store.put("break", {"at": self.clock(), "lines": his})
             self.store.put("previous:" + player, True)
             self.announce(player, answer.text)
-            self.store.put("break", {"at": self.clock(), "lines": (lines + [answer.text])[-3:]})
-            self.record(player, answer.text)
+            if who:
+                self.store.put("break", {"at": self.clock(), "lines": his})
+                self.store.put("lines:" + who, (lines + [answer.text])[-3:])
+                self.record(player, answer.text, who)
+            else:
+                self.store.put("break", {"at": self.clock(), "lines": (lines + [answer.text])[-3:]})
+                self.record(player, answer.text)
             reason = "spoken"
         finally:
             log.info("DJ event | player=%s reason=%s", player, reason or "error")
@@ -264,6 +346,8 @@ class DJWatcher:
             try:
                 current = self.read(player)
                 song = track(current)
+                if self.saved_for is not None:
+                    self._whose(player, current, song)
                 old = self.seen.get(player)
                 self.seen[player] = song
                 if (old and (old["id"] or old["title"]) and (song["id"] or song["title"])
@@ -296,9 +380,9 @@ def history_recorder(graph, owner):
     from langchain_core.messages import AIMessage
     from aerys_v2.services.said_when import SAID_AT_KEY, said_at_now
 
-    def record(player, text):
+    def record(player, text, who=None):
         from aerys_v2.thread_lock import locked_update_state      # #209: a DJ line waits for a running turn
-        locked_update_state(graph, {"configurable": {"thread_id": f"person:{owner}"}},
+        locked_update_state(graph, {"configurable": {"thread_id": f"person:{who or owner}"}},
                            {"messages": [AIMessage(content=text, additional_kwargs={
                                "content_privacy": "private", SAID_AT_KEY: said_at_now(),
                                "dj_player": player})]}, as_node="chat")
@@ -325,7 +409,8 @@ def start_dj(settings, graph, action_graph, model, soul):
                         read=read, turn=dj_turn_for(model, soul, str(settings.owner_person_id)),
                         announce=announcement_for(settings, http),
                         record=history_recorder(graph, settings.owner_person_id), saved=store.saved_tracks,
-                        enabled=settings.dj_breaks, cooldown=settings.dj_cooldown_s)
+                        enabled=settings.dj_breaks, cooldown=settings.dj_cooldown_s,
+                        saved_for=getattr(store, "saved_tracks_for", None))
     thread = threading.Thread(target=watcher.run_forever, daemon=True, name="dj-breaks")
     thread.start()
     log.info("DJ breaks armed | players=%d cooldown=%ss default=%s", len(set(players.values())),

@@ -11,6 +11,7 @@ the whole request) and a picture's long edge at most 2,000 px (the forge refuses
 from __future__ import annotations
 
 import logging
+import math
 import re
 
 import httpx
@@ -20,11 +21,11 @@ from langchain_core.tools import tool
 log = logging.getLogger(__name__)
 
 TOOL_NAME = "watch_video"
-_TIME = re.compile(r"^\s*(?:(\d+):)?(\d+(?:\.\d+)?)\s*$")
+_TIME = re.compile(r"^\s*(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d+)?)\s*$")
 
 
 def parse_time(text: str | float | int | None) -> float | None:
-    """'1:23', '83', '1:23.5' or a number -> seconds; '' or None -> None. Anything else raises ValueError."""
+    """'1:23', '83', '1:23.5', '1:02:03' or a number -> seconds; '' or None -> None. Anything else raises ValueError."""
     if text is None or (isinstance(text, str) and not text.strip()):
         return None
     if isinstance(text, (int, float)):
@@ -32,7 +33,10 @@ def parse_time(text: str | float | int | None) -> float | None:
     m = _TIME.match(str(text))
     if not m:
         raise ValueError(f"'{text}' isn't a time (use 1:23 or seconds)")
-    return int(m.group(1) or 0) * 60 + float(m.group(2))
+    t = float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3))
+    if not math.isfinite(t):                     # hundreds of digits
+        raise ValueError("that isn't a time in any video (use 1:23 or seconds)")
+    return t
 
 
 def _mmss(t: float, fine: bool) -> str:
@@ -522,3 +526,150 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
                           "To look closer, call watch_video with start and end around a moment."])
 
     return find_in_video
+
+
+def _mb(n: float) -> str:
+    return f"{n / 1024 ** 2:.1f} MB"
+
+
+def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: str, deliver, max_bytes: int, ledger,
+                               client: httpx.Client | None = None):
+    """send_video_clip (#305 Cut, step 1: owner 12/24): the forge cuts part of a video (or takes one full-size frame) and
+    it goes to his Discord DM through the same leg as her files (tools/send_file.py: DELIVER, and LEDGER, the record of
+    sends: names and sizes, never the bytes). MAX_BYTES: what Discord takes; over it the forge makes one smaller version."""
+    from datetime import datetime, timedelta, timezone
+
+    from aerys_v2.tools.home_control import may_have_gone
+    from aerys_v2.tools.send_file import NOTE_CHARS, SAME_SEND_MINUTES, FileSend, SendInProgress
+
+    root = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {token}"}
+    http = client or httpx.Client(timeout=httpx.Timeout(FORGE_WAIT_S, connect=10.0))
+    unsure: dict[str, datetime] = {}        # sends that may have gone, by clip: never sent again unasked
+
+    @tool("send_video_clip")
+    def send_video_clip(url: str, start: str = "", end: str = "", still: str = "", note: str = "",
+                        again: bool = False) -> str:
+        """Send Chris a part of a video as a clip of its own: it lands in his Discord DM, ready to play.
+
+        CALL THIS when he wants a piece of a video: "cut out the part where the lights come on", "send me 3 to 7
+        seconds of that", "clip that for me"; or one picture out of it ("send me that frame": use still). It goes to
+        his Discord DM wherever he asks from, so when he asks out loud or at his desk, tell him that's where it is.
+        No times yet? Find them first: find_in_video for words said or shown, watch_video for something seen.
+
+        url: the video link exactly as it appeared.
+        start, end: the part to cut, like "1:05" and "1:20", "1:02:03", or seconds. Leave one out for the video's own
+        start or end.
+        still: one moment, instead of start and end: he gets the full-size picture at that time.
+        note: a short line to send with it (optional).
+        again: true to send another copy of one that went out in the last few minutes.
+
+        Returns SENT with the real times once he has it, ALREADY SENT when this same send just went, NOT SENT and why,
+        or MAY HAVE GONE when the connection broke; never say he has it otherwise.
+        """
+        if _caller() != str(owner_person_id):
+            return "NOT SENT: clips go only to Chris, when he asks."
+        try:
+            s, e, t = parse_time(start), parse_time(end), parse_time(still)
+        except ValueError as err:
+            return f"NOT SENT: that time can't be read ({err})."
+        cid, bad = _prepared(http, root, headers, url)
+        if bad:
+            return f"NOT SENT: {bad}"
+        body = {k: v for k, v in (("start", s), ("end", e), ("still", t)) if v is not None}
+        body |= {"max_bytes": max_bytes, "wait_s": FORGE_WAIT_S}
+        got, bad = _cut(cid, body)
+        if bad:
+            return f"NOT SENT: {bad}"
+        if t is None:
+            fine = got["end"] - got["start"] <= 120
+            at = f"{_mmss(got['start'], fine)} to {_mmss(got['end'], fine)}"
+            what, name, exact = f"the clip from {at}", f"clip-{at}.mp4", f"{got['start']}-{got['end']}"
+        else:
+            at = _mmss(got["at"], True)
+            what, name, exact = f"the picture at {at}", f"still-{at}.jpg", f"{got['at']}"
+        name, key = name.replace(" to ", "-").replace(":", "m"), f"video {cid} {exact}"
+        try:
+            with ledger.claim(owner_person_id, key):
+                return _send(cid, body, got, what, name, key, f"{_one(note or '')[:NOTE_CHARS]} ({at})".strip(), again)
+        except SendInProgress:
+            return ("NOT SENT: this same clip is being sent to him right now by another part of me. Give it a minute "
+                    "before sending it again.")
+
+    def _cut(cid: str, body: dict) -> tuple[dict | None, str | None]:
+        """(the forge's facts about the file it made, None), or (None, why not)."""
+        try:
+            r = http.post(f"{root}/clips/{cid}/cut", headers=headers, json=body)
+            return (r.json(), None) if r.status_code == 200 else (None, f"{_one(_err(r))}.")
+        except httpx.HTTPError as err:
+            return None, f"Couldn't reach the forge, where videos are cut: {err}."
+        except ValueError as err:
+            return None, f"Couldn't read the forge's answer: {err}."
+
+    def _send(cid: str, body: dict, got: dict, what: str, name: str, key: str, caption: str, again: bool) -> str:
+        since = datetime.now(timezone.utc) - timedelta(minutes=SAME_SEND_MINUTES)
+        if not again:
+            if unsure.get(key, since) > since:
+                return _maybe(what, "a moment ago")
+            try:
+                if ledger.last(owner_person_id, key, since) is not None:
+                    return f"ALREADY SENT: {what} just went to his Discord DM. To send another copy, call with again=true."
+            except Exception as err:       # a record we can't read never blocks a send he asked for
+                log.warning("send_video_clip: couldn't read the record of sends (%s)", type(err).__name__)
+        over = f"more than the {max_bytes / 1024 ** 2:g} MB Discord takes from me"
+        for last in (False, True):         # LAST: a smaller one still, only when Discord itself said "too big"
+            if got.get("too_big"):
+                return (f"NOT SENT: {what} is {over}, and so is a smaller version. Tell him, and offer a shorter part, or "
+                        "the same part in pieces.")
+            try:
+                r = http.get(f"{root}/clips/{cid}/{got['file']}", headers=headers)
+                if r.status_code != 200 or len(r.content) != got["bytes"]:
+                    return f"NOT SENT: the forge made it, but it didn't come across whole ({_one(_err(r))})."
+            except httpx.HTTPError as err:
+                return f"NOT SENT: the forge made it, but it didn't come across whole ({err})."
+            try:
+                deliver("discord", name, r.content, caption)
+            except Exception as err:
+                status = getattr(err, "status", None)
+                log.warning("send_video_clip: Discord didn't take it (%s, HTTP %s, %d bytes)", type(err).__name__,
+                            status, got["bytes"])
+                if status == 413:          # Discord's own limit is lower than the one we have
+                    over = f"more than Discord takes from me (it refused {_mb(got['bytes'])})"
+                    if last or "still" in body:
+                        return f"NOT SENT: {what} is {over}. Tell him, and offer a shorter part."
+                    got, bad = _cut(cid, {**body, "max_bytes": got["bytes"] // 2})
+                    if bad:
+                        return f"NOT SENT: {what} is {over}, and a smaller version couldn't be made: {bad}"
+                    continue
+                if getattr(err, "nothing_left", False):
+                    return f"NOT SENT: Discord didn't open his DM ({err or type(err).__name__}), so nothing went. Try again in a moment."
+                if status >= 500 if status else isinstance(err, httpx.TransportError) and may_have_gone(err):
+                    unsure[key] = datetime.now(timezone.utc)
+                    return _maybe(what, "while sending")
+                return f"NOT SENT: Discord wouldn't take it ({err or type(err).__name__})."
+            log.info("send_video_clip: a clip went to his Discord DM (%d bytes)", got["bytes"])
+            unsure.pop(key, None)
+            try:
+                ledger.record(owner_person_id, FileSend(datetime.now(timezone.utc), key, name, got["bytes"], "discord"),
+                              _thread())
+            except Exception as err:       # he has it either way; only the record is missing
+                log.warning("send_video_clip: sent, but the record of it failed (%s)", type(err).__name__)
+            said = f"SENT: {what} ({_mb(got['bytes'])}) is in his Discord DM."
+            if got.get("ran_outside_the_video"):
+                said += f" You asked for more than there is: the video runs from 0:00 to {_mmss(got['duration'], got['duration'] <= 120)}."
+            if got.get("smaller"):
+                said += (f" At full quality it was {over}, so this is a smaller version ({got['width']}x{got['height']}). "
+                         "Tell him.")
+            asked = _mmss(body.get("still", 0), True)
+            if "still" in body and asked != _mmss(got["at"], True):
+                said += (f" He asked for {asked}: " + (
+                    "the picture ends before that, so this is its last one." if got.get("picture_had_ended") else
+                    "the picture only begins later, so this is its first one." if got["at"] > body["still"] else
+                    "this one came up earlier and was still showing then.") + " Tell him.")
+            return said
+
+    def _maybe(what: str, when: str) -> str:
+        return (f"MAY HAVE GONE: the connection to Discord broke {when}, so {what} may or may not be in his DM. Tell him "
+                "that and ask him to look; send it again (again=true) only if he says it isn't there.")
+
+    return send_video_clip

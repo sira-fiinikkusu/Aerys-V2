@@ -105,6 +105,29 @@ _JUST_QUIET = timedelta(seconds=60)
 _PHONE_READING_OLD_S = 120.0
 _PHONE_CONFIRM_TRIES = 5
 _PHONE_CONFIRM_S = 10.0          # the whole wait for Spotify to say it started, slow reads included
+#: Where a tool call's `library` argument rides (only the tool people with their own account get has one).
+_LIBRARY_KEY = "music_library"
+#: What the tool says about people with their own Spotify, added to its description only where someone has one.
+_OWN_ACCOUNTS_NOTE = """
+
+        Some people at home have their own Spotify here, and the tool knows who is asking: their play, play_next,
+        add_to_queue, more_like_this, my_playlists and my_taste use THEIR library and never fall back to his by
+        themselves. "Something I like" from them: look at my_playlists or my_taste first, then play from that.
+        library: leave empty. Only when the tool said their own Spotify didn't work AND they said yes to his
+            instead (or they ask for his music in so many words): library="house" plays from his, as for anyone
+            at home. The answer then says it came from Chris's library: say that too.
+        """
+#: The words `library` may carry, whatever small words are around them ("chris's library", "the house").
+_HOUSE_WORDS = frozenset({"house", "his", "chris", "owner"})
+_OWN_WORDS = frozenset({"", "own", "mine", "my", "your", "yours", "their", "theirs", "her", "hers"})
+_LIBRARY_FILLER = frozenset({"the", "s", "library", "spotify", "account", "music", "own"})
+#: How what plays from his library for someone who has their own begins, ahead of "Done:", so it is said out loud
+#: (as NO_LIBRARY is); service._ONE_LOOP_MUSIC_DONE knows both.
+FROM_HOUSE = {"play": "Playing from Chris's library:", "queue": "Queued from Chris's library:"}
+#: What she is told when someone's own Spotify can't be used: his library is offered, never played by itself.
+_ASK_HOUSE = ("Ask whether to play it from Chris's library instead; only on a yes, ask again with "
+              'library="house".')
+_NOT_PLAYED = f"Nothing was played. Say that plainly in a few words. {_ASK_HOUSE}"
 _PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+")
 
 _SEARCH_LIMIT = 5
@@ -374,6 +397,7 @@ def build_music_tool(
     phone_spotify_player: str = "",
     phone_spotify_source: str = "",
     sleep=time.sleep,
+    accounts: dict[str, tuple[str, str]] | None = None,
 ):
     """Close over the config and return the LangChain tool object.
 
@@ -390,18 +414,41 @@ def build_music_tool(
     playlist there, while Spotify on the phone is reachable (it drops off a while after its last use).
     owner_person_id: whose library this is. Reading it back (my_playlists, my_taste) follows D47's
     rule for his own things: him, in a room only he reads. Playing music needs no such check.
+    accounts: person_id -> (their Music Assistant username, their Spotify source's instance id). What such a person
+    asks for is searched, read and played as that user; everyone else, him included, is untouched. Empty = the tool,
+    its description, its arguments and everything it sends are what they were.
     """
+    accounts = {str(p): a for p, a in (accounts or {}).items() if str(p) != str(owner_person_id or "")}
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=15.0)
     allowed = sorted(set(players.values()) | ({default_player} if default_player else set()))
 
-    library_cache: dict[str, tuple[float, list[dict]]] = {}
+    # One entry per kind of thing and per library: "" is his (the house's), else the username it was read as.
+    library_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
     library_lock = Lock()
 
-    def _library(media_type: str, page_size: int, ttl: float = _LIBRARY_TTL) -> list[dict]:
+    def _own(config: RunnableConfig | None) -> tuple[str, str] | None:
+        """(username, instance id) when the one asking has their own Spotify here; None = his library, as always."""
+        return None if _from_house(config) else _account(config)
+
+    def _account(config: RunnableConfig | None) -> tuple[str, str] | None:
+        return accounts.get(str(identity_from_config(config).get("user_id") or "")) if accounts else None
+
+    def _from_house(config: RunnableConfig | None) -> bool:
+        """Someone with their own Spotify said yes to his library for this one."""
+        return (((config or {}).get("configurable") or {}).get(_LIBRARY_KEY) == "house"
+                and _account(config) is not None)
+
+    def _as(own: tuple[str, str] | None) -> dict:
+        """The part of a Music Assistant action that says whom it is for; nothing at all for his."""
+        return {"username": own[0]} if own else {}
+
+    def _library(media_type: str, page_size: int, ttl: float = _LIBRARY_TTL,
+                 own: tuple[str, str] | None = None) -> list[dict]:
+        key = (own[0] if own else "", media_type)
         with library_lock:
-            cached = library_cache.get(media_type)
+            cached = library_cache.get(key)
             if cached is not None and time.monotonic() < cached[0]:
                 return cached[1]
             items: list[dict] = []
@@ -411,7 +458,7 @@ def build_music_tool(
                     f"{base}/api/services/music_assistant/get_library?return_response",
                     headers=headers,
                     json={"config_entry_id": config_entry_id, "media_type": media_type,
-                          "limit": page_size, "offset": offset, "order_by": "name"},
+                          "limit": page_size, "offset": offset, "order_by": "name", **_as(own)},
                 )
                 response.raise_for_status()
                 data = response.json()
@@ -425,18 +472,181 @@ def build_music_tool(
                 offset += len(page)
                 if offset >= 10000:
                     raise ValueError("library pagination limit reached")
-            library_cache[media_type] = (time.monotonic() + ttl, items)
+            library_cache[key] = (time.monotonic() + ttl, items)
             return items
 
-    def _playlists() -> list[dict]:
-        return _library("playlist", _LIBRARY_PAGE_SIZE)
+    def _playlists(own: tuple[str, str] | None = None) -> list[dict]:
+        return _library("playlist", _LIBRARY_PAGE_SIZE, own=own)
 
-    def _saved(media_type: str) -> list[dict]:
+    def _saved(media_type: str, own: tuple[str, str] | None = None) -> list[dict]:
         # ~2,200 saved songs live: five 0.2 s pages, so a longer cache than playlists.
-        return _library(media_type, _SAVED_PAGE_SIZE, _SAVED_TTL)
+        return _library(media_type, _SAVED_PAGE_SIZE, _SAVED_TTL, own)
+
+    def _liked(playlist: dict) -> bool:
+        return _name_key(str(playlist.get("name") or "")).startswith("liked songs")
+
+    # The last comparison that could be made, per account: "" = kept apart, else why theirs can't be used.
+    compared: dict[str, str] = {}
+
+    def _own_trouble(own: tuple[str, str]) -> str:
+        """"" when this person's own library is there and is theirs alone, else why not (said to them: "your").
+
+        Home Assistant's answers never say which account a library item came from; Music Assistant keeps the two apart
+        by who each source is shared with. Every Spotify account brings its own Liked Songs playlist, so a Liked Songs
+        that both sides see means one account is open to the other's, and a list with nothing of its own means theirs
+        isn't connected. Either way, what would play may be his."""
+        try:
+            mine = _playlists(own)
+        except (httpx.HTTPError, ValueError) as e:
+            if (isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 400
+                    and "username" in e.response.text.lower()):
+                log.warning("music: Music Assistant doesn't know the user of someone's own account")
+                return "your own Spotify isn't set up on the house speakers yet."
+            log.warning("music: someone's own library couldn't be read (%s)", type(e).__name__)
+            return "your own Spotify couldn't be read just now."
+        try:
+            house = _playlists()
+        except (httpx.HTTPError, ValueError) as e:
+            # His being down says nothing about theirs. The last comparison stands; without one, his music could be in
+            # their list and nobody would know.
+            log.warning("music: the house library couldn't be read, to compare someone's own (%s)", type(e).__name__)
+            return compared.get(own[0], "Chris's library couldn't be read just now, so I couldn't check that yours "
+                                        "is kept apart from it.")
+        mine_all, house_all = ({p.get("uri") for p in side} for side in (mine, house))
+        both_liked = {p.get("uri") for p in mine if _liked(p)} & house_all
+        was = compared.get(own[0])
+        if both_liked:
+            compared[own[0]] = "your own Spotify isn't kept apart from Chris's on the house speakers yet."
+            if was != compared[own[0]]:          # once, not at every ask
+                log.error("music: MUSIC ACCOUNTS NOT KEPT APART: %d Liked Songs playlist(s) seen from both sides. Their "
+                          "own requests are refused until each Spotify source in Music Assistant is shared only with the "
+                          "people it is for (docs/operations/household-spotify.md). The owner's are left alone.",
+                          len(both_liked))
+        elif mine_all <= house_all:
+            compared[own[0]] = "your own Spotify isn't connected to the house speakers yet."
+        else:
+            compared[own[0]] = ""
+            return ""
+        # Looked at again next time: connecting an account, or fixing who sees it, shows within a minute or two.
+        with library_lock:
+            for side in (own[0], ""):
+                library_cache.pop((side, "playlist"), None)
+        return compared[own[0]]
+
+    def _his_playlists() -> list[dict]:
+        """His playlists to pick from by name. Someone's source left open to everyone puts theirs in his list, and two
+        "Liked Songs" match neither; theirs step aside for his own of the same kind, as long as it can be told which
+        is whose (his isn't in their list)."""
+        lists = _playlists()
+        if not accounts or sum(map(_liked, lists)) < 2:
+            return lists
+        try:
+            theirs = {p.get("uri") for a in accounts.values() for p in _playlists(a)}
+        except (httpx.HTTPError, ValueError):
+            return lists
+        his = [p for p in lists if p.get("uri") not in theirs]
+        names = {_name_key(str(p.get("name") or "")) for p in his}
+        if not any(_liked(p) for p in his):
+            return lists
+        return [p for p in lists if p.get("uri") not in theirs
+                or not (_liked(p) or _name_key(str(p.get("name") or "")) in names)]
+
+    def _no_play(trouble: str) -> str:
+        # His library is no help when it is the one that can't be read.
+        return (f"Not done: {trouble} Nothing was played. Say that plainly in a few words."
+                + ("" if trouble.startswith("Chris's") else f" {_ASK_HOUSE}"))
+
+    def _theirs(hit, own: tuple[str, str]) -> bool:
+        """A search hit this person's account can answer for: never one another account of the same service returned."""
+        scheme = str(hit.get("uri") or "").split("://", 1)[0] if isinstance(hit, dict) else ""
+        return bool(scheme) and (scheme == own[1] or scheme.split("--", 1)[0] != own[1].split("--", 1)[0])
+
+    def _signed_out(own: tuple[str, str]) -> bool:
+        """Does their Spotify answer nothing at all? Asked only after something of theirs didn't work. The minute in
+        the words keeps Music Assistant from answering out of its memory of an earlier look."""
+        try:
+            words = f"love songs {int(time.time() // 60) % 1000}"
+            r = http.post(f"{base}/api/services/music_assistant/search?return_response", headers=headers,
+                          json={"config_entry_id": config_entry_id, "name": words,
+                                "media_type": ["playlist", "track"], "limit": 1, **_as(own)}, timeout=LOOK_TIMEOUT_S)
+            r.raise_for_status()
+            found = (r.json() or {}).get("service_response") or {}
+            return not any(str(h.get("uri") or "").startswith(own[1] + "://")
+                           for hits in found.values() if isinstance(hits, list) for h in hits if isinstance(h, dict))
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return False                # no answer about it is not an answer
+
+    _SIGNED_OUT = "your own Spotify isn't answering; it may need signing in again in Music Assistant."
+
+    def _openable(uri: str, attrs: dict, own: tuple[str, str] | None) -> str:
+        """The address of the song that is on, as the one asking can open it, or "" when it can't be found for them.
+
+        A song someone else started carries THEIR account ("spotify--<theirs>://track/x") or their library. Music
+        Assistant won't open that for anyone else, and Home Assistant then plays the first thing it finds for the
+        address read as a name (source 2.11.1 / 2026.12.2), so it must never be sent. Track ids are the catalogue's,
+        the same for everyone."""
+        scheme, _, rest = uri.partition("://")
+        domain = scheme.split("--", 1)[0]
+        if not accounts:
+            return uri
+        if own and domain == own[1].split("--", 1)[0]:
+            return f"{own[1]}://{rest}"
+        if not own and scheme in {a[1] for a in accounts.values()}:
+            return f"{domain}://{rest}"                 # the plain service: whichever account this user may use
+        if scheme == "library":
+            try:
+                if uri in {t.get("uri") for t in _saved("track", own)}:
+                    return uri
+                if not own and not any(uri in {t.get("uri") for t in _saved("track", a)} for a in accounts.values()):
+                    return uri                          # nobody else's either: as always
+            except (httpx.HTTPError, ValueError):
+                if not own:
+                    return uri
+        elif not own or scheme != "spotify_connect":
+            return uri                                  # a radio station, a file: not an account's
+        title, artist = str(attrs.get("media_title") or ""), f" {_name_key(str(attrs.get('media_artist') or ''))} "
+        if not title or not artist.strip():
+            return ""
+        try:
+            r = http.post(f"{base}/api/services/music_assistant/search?return_response", headers=headers,
+                          json={"config_entry_id": config_entry_id, "name": f"{title} {artist.strip()}",
+                                "media_type": ["track"], "limit": _SEARCH_LIMIT, **_as(own)})
+            r.raise_for_status()
+            hits = ((r.json() or {}).get("service_response") or {}).get("tracks")
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return ""
+        for hit in hits if isinstance(hits, list) else []:
+            if (isinstance(hit, dict) and hit.get("uri") and _name_key(str(hit.get("name") or "")) == _name_key(title)
+                    and any(f" {a} " in artist for a in _artist_keys(hit)) and (not own or _theirs(hit, own))):
+                return str(hit["uri"])
+        return ""
 
     if dj_store is not None:
         dj_store.saved_tracks = lambda: _saved("track")
+        if accounts:
+            dj_store.saved_tracks_for = lambda person: _saved("track", accounts[person]) if person in accounts else []
+
+    def _listener(change: str, player: str, *args):
+        """dj.py's note of whose music a speaker plays (someone's own is judged by their own saved songs, and what she
+        says about it is kept in their thread, not his). None when nobody has an account, or it can't be reached."""
+        if dj_store is None or not accounts:
+            return None
+        from aerys_v2 import dj
+        try:
+            return getattr(dj, change)(dj_store, player, *args)
+        except Exception:
+            log.warning("DJ listener unavailable")
+            return None
+
+    def _mark_listener(player: str, own: tuple[str, str] | None, config: RunnableConfig | None):
+        """Only for what replaces the queue. add_to_queue and play_next leave the mark alone on purpose: a queue is
+        whoever's started it, and so is every song put in it."""
+        return _listener("set_listener", player, str(identity_from_config(config).get("user_id")) if own else "")
+
+    def _did_not_start(player: str, before, state: dict | None) -> None:
+        """The play isn't on: what is still on belongs to whom it did before; a quiet speaker is nobody's."""
+        still_on = (state or {}).get("state") in (*_SOUNDING, "paused")
+        _listener("put_back", player, before if still_on else None)
 
     def _mark_command(player):
         if dj_store is not None:
@@ -445,10 +655,20 @@ def build_music_tool(
             except Exception:
                 log.warning("DJ command activity unavailable")
 
-    def _library_read_refusal(config: RunnableConfig) -> str | None:
+    def _library_read_refusal(config: RunnableConfig, own: tuple[str, str] | None = None) -> str | None:
         from aerys_v2.rooms import NOT_HIM, SHARED, his_private_read
 
         conf = (config or {}).get("configurable") or {}
+        if own:
+            # The rule for his, with them in his place: a voice she's sure of, a room only they read.
+            verdict = his_private_read(conf.get("identity") or {}, str(conf.get("thread_id") or ""),
+                                       str(identity_from_config(config).get("user_id")))
+            if verdict is None:
+                return None
+            if verdict == SHARED:
+                return ("Not here: your playlists and taste stay out of rooms others can read. "
+                        "Ask me in a DM, or by voice.")
+            return "Not done: I'm not sure who is asking, so that library stays private. Ask again, or in a DM."
         verdict = his_private_read(conf.get("identity") or {}, str(conf.get("thread_id") or ""),
                                    owner_person_id)
         if verdict is None:
@@ -481,6 +701,9 @@ def build_music_tool(
 
     def _his_write_refusal(config: RunnableConfig) -> str | None:
         """D53 writes (likes, library, playlists, shuffle) are his alone."""
+        if _own(config):
+            return ("Not done: saving to your own Spotify isn't possible from here yet, and nothing went into Chris's. "
+                    "The heart in your Spotify app does it.")
         verdict = _his_alone(config)
         if verdict is None:
             return None
@@ -697,21 +920,27 @@ def build_music_tool(
         from aerys_v2.state import HOUSEHOLD_VOICE_ID
 
         library_ok = str(identity_from_config(config).get("user_id") or "") != HOUSEHOLD_VOICE_ID
+        own = _own(config)
+        if own and (trouble := _own_trouble(own)):
+            return _no_play(trouble)
         try:
             # A library outage must not disable the existing global search.
             if not library_ok:
                 pass
             elif wanted in {"", "playlist"}:
-                hit = _library_match(what, _playlists())
+                hit = _library_match(what, _playlists(own) if own else _his_playlists())
                 if hit:
                     results = {"playlists": [hit]}
             if library_ok and results is None and wanted in {"", "track", "artist"}:
-                tracks = _saved("track")
-                artists = _saved("artist") if wanted != "track" else []
+                tracks = _saved("track", own)
+                artists = _saved("artist", own) if wanted != "track" else []
                 if wanted != "track":                     # an artist he only has songs of counts too (T-21)
                     artists = artists + _artists_of(tracks, artists)
                 saved = _saved_match(what, tracks if wanted != "artist" else [], artists)
         except (httpx.HTTPError, ValueError) as e:
+            if own:
+                log.warning("music: someone's own library couldn't be read (%s)", type(e).__name__)
+                return _no_play("your own Spotify couldn't be read just now.")
             log.warning("music: his library couldn't be read (%s); searching the public catalogue", type(e).__name__)
             results = saved = None
             no_library = NO_LIBRARY
@@ -733,6 +962,7 @@ def build_music_tool(
                         "config_entry_id": config_entry_id,
                         "name": what,
                         "limit": _SEARCH_LIMIT,
+                        **_as(own),
                     },
                 )
                 r.raise_for_status()
@@ -741,6 +971,9 @@ def build_music_tool(
                 if not saved:
                     return f"Searching for music FAILED — Home Assistant said: {e}. Nothing was played."
                 results = {}
+        if own:
+            results = {category: [hit for hit in hits if _theirs(hit, own)]
+                       for category, hits in (results or {}).items() if isinstance(hits, list)}
         if not library_ok:
             # Music Assistant's search covers his library as well as the providers (Codex 12/05 r2): for the household
             # tier keep only hits a public catalog returned, by URI, plus the library copy of an artist, album or track
@@ -781,6 +1014,8 @@ def build_music_tool(
         # so a failed exact play still falls through like any other ask.
         first = spotify_exact + ([(saved[0], saved[1])] if spotify_exact and saved else [])
         candidates = first + [c for c in exact + others if c not in first]
+        if not candidates and own and _signed_out(own):
+            return _no_play(_SIGNED_OUT)
         if not candidates:
             return (f"I couldn't find anything matching '{what}' on Spotify."
                     + (" His library couldn't be read just now, so it wasn't looked for there." if no_library else ""))
@@ -1122,8 +1357,13 @@ def build_music_tool(
             except Exception:
                 return "DJ control failed; the setting was not confirmed."
 
+        own = _own(config)
+        if own and op in ("recently_played", "queue"):
+            # Music Assistant's own connection signs in as one user, his: it can only ever read back his listening.
+            return ("Not done: what you've played, or a whole queue, can't be read back for you from here yet. "
+                    "up_next reads the next song.")
         if op in ("my_playlists", "my_taste", "recently_played", "queue"):
-            refusal = _library_read_refusal(config)
+            refusal = _library_read_refusal(config, own)
             if refusal:
                 return refusal
 
@@ -1153,12 +1393,17 @@ def build_music_tool(
                 ma.call("playlists_create_playlist", name=name)
             except MusicAssistantError as e:
                 return f"Making the playlist FAILED — Music Assistant said: {e}."
-            library_cache.pop("playlist", None)          # so add_to_playlist finds it right away
+            library_cache.pop(("", "playlist"), None)    # so add_to_playlist finds it right away
             return f"{WRITE_OK_PREFIX} made the playlist {name}."
+
+        if own and op in ("my_playlists", "my_taste") and (trouble := _own_trouble(own)):
+            return f"Not done: {trouble} So there's nothing of yours to read back; say that plainly."
+        if own and op == "more_like_this" and (trouble := _own_trouble(own)):
+            return _no_play(trouble)
 
         if op == "my_playlists":
             try:
-                items = _playlists()
+                items = _playlists(own)
             except (httpx.HTTPError, ValueError) as e:
                 return _unread(e, "your playlists")
             names = [str(p.get("name") or "?") for p in items
@@ -1167,16 +1412,16 @@ def build_music_tool(
 
         if op == "my_taste":
             try:
-                tracks, playlists = _saved("track"), _playlists()
+                tracks, playlists = _saved("track", own), _playlists(own)
             except (httpx.HTTPError, ValueError) as e:
-                return _unread(e, "his library")
+                return _unread(e, "your library" if own else "his library")
             counts: dict[str, int] = {}
             for t in tracks:
                 for a in t.get("artists") or []:
                     if a.get("name"):
                         counts[str(a["name"])] = counts.get(str(a["name"]), 0) + 1
             top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:_TASTE_TOP]
-            return (f"His library: {len(tracks)} saved songs, {len(playlists)} playlists.\n"
+            return (f"{'Your own' if own else 'His'} library: {len(tracks)} saved songs, {len(playlists)} playlists.\n"
                     "Most-saved artists: " + (", ".join(f"{n} ({c})" for n, c in top) or "none") + ".\n"
                     "Playlists: " + (", ".join(str(p.get("name")) for p in playlists[:_TASTE_PLAYLISTS]) or "none")
                     + (" …" if len(playlists) > _TASTE_PLAYLISTS else "") + ".")
@@ -1257,6 +1502,8 @@ def build_music_tool(
                     return (f"{SENT_UNCONFIRMED_PREFIX} {op} sent, but {_shows(player, state)}. Say that, not that it "
                             "worked.")
                 if op == "resume" or _moved(state, "last_changed", since - _JUST_QUIET) is not False:
+                    if op == "resume":
+                        _listener("resume_listener", player)
                     return f"{WRITE_OK_PREFIX} {op} sent to {_friendly(player)}."
                 # This speaker was quiet before the stop, so it stopped nothing: the music he hears is elsewhere
                 # (the room that asked is a guess; a speaker he named is not).
@@ -1348,13 +1595,23 @@ def build_music_tool(
                     return "No current playing track with a usable URI; cannot start similar-track radio."
             except (httpx.HTTPError, ValueError, TypeError, AttributeError) as e:
                 return _failed(e, "starting similar-track radio")
+            uri = _openable(str(uri), attrs, own)
+            if not uri:
+                where = "your own Spotify" if own else "Chris's"
+                return (f"Not done: the song that's on was started from someone else's library, and I couldn't find the "
+                        f"same one on {where}, so nothing changed. Say that plainly.")
             try:
                 r = http.post(f"{base}/api/services/music_assistant/play_media", headers=headers,
-                              json={"entity_id": player, "media_id": uri, "media_type": "track", "radio_mode": True})
+                              json={"entity_id": player, "media_id": uri, "media_type": "track", "radio_mode": True,
+                                    **_as(own)})
                 r.raise_for_status()
             except httpx.HTTPError as e:
+                if may_have_gone(e):
+                    _mark_listener(player, own, config)
                 return _not_done(e, "starting similar-track radio")
-            return f"{WRITE_OK_PREFIX} similar-track radio started on {_friendly(player)}. Keep the spoken confirmation to a few words."
+            _mark_listener(player, own, config)
+            lead = f"{FROM_HOUSE['play']} " if _from_house(config) else ""
+            return f"{lead}{WRITE_OK_PREFIX} similar-track radio started on {_friendly(player)}. Keep the spoken confirmation to a few words."
 
         if op == "now_playing":
             try:
@@ -1391,13 +1648,17 @@ def build_music_tool(
             return found
         what, candidates, no_library = found
         lead = f"{no_library} " if no_library else ""
+        whose = ""
+        if _from_house(config):
+            lead = f"{FROM_HOUSE['play' if op == 'play' else 'queue']} {lead}"
+            whose = " It's from Chris's library: say that too."
         tried: list[str] = []
         last_error = ""
         for item, chosen_type in candidates[:4]:
             name, uri = _item_line(item)
             if not uri:
                 continue
-            attempts = [{"entity_id": player, "media_id": uri, "media_type": chosen_type}]
+            attempts = [{"entity_id": player, "media_id": uri, "media_type": chosen_type, **_as(own)}]
             if op != "play":
                 attempts[0]["enqueue"] = "next" if op == "play_next" else "add"
             one_song = chosen_type == "track" and op == "play"
@@ -1422,10 +1683,12 @@ def build_music_tool(
                     if may_have_gone(e):
                         # 12/24: no answer is a maybe, and a maybe is never followed by a second song.
                         if op != "play":
-                            return _maybe(e, f"{name} for the queue on {_friendly(player)}")
+                            return _maybe(e, f"{name} for the queue on {_friendly(player)}") + whose
+                        before = _mark_listener(player, own, config)
                         took, state = _took(player, "play", since, item, chosen_type)
                         if not took:
-                            return _maybe(e, name) + f" Right now {_shows(player, state)}."
+                            _did_not_start(player, before, state)
+                            return _maybe(e, name) + f" Right now {_shows(player, state)}." + whose
                         _mark_command(player)
                         return (f"{lead}{WRITE_OK_PREFIX} playing {name} on {_friendly(player)}. The answer was slow, so "
                                 "only this was sent, nothing after it. Keep the spoken confirmation to a few words.")
@@ -1447,18 +1710,49 @@ def build_music_tool(
                         note = (" (the similar tracks after it may or may not have been added)" if may_have_gone(e)
                                 else " (just the song — similar-tracks radio wasn't available)")
                 if op == "play":
+                    before = _mark_listener(player, own, config)
                     # 12/24: a 200 is not music in the room (a speaker that is off answers 200 too).
                     took, state = _took(player, "play", since, item, chosen_type)
                     if not took:
+                        _did_not_start(player, before, state)
+                        # A speaker that is off or gone explains the silence by itself.
+                        silent = state is not None and state["state"] not in ("off", "standby")
+                        out = own and silent and _signed_out(own)
                         return (f"{SENT_UNCONFIRMED_PREFIX} {name} was sent, but {_shows(player, state)}. Say it was "
                                 "sent and what the speaker shows, not that it's playing."
-                                + (f" {no_library}" if no_library else ""))
+                                + (f" {no_library}" if no_library else "") + whose
+                                + (f" Say why, too: {_SIGNED_OUT} {_ASK_HOUSE}" if out else ""))
                 verb = "playing" if op == "play" else "queued next" if op == "play_next" else "queued"
                 return (f"{lead}{WRITE_OK_PREFIX} {verb} {name} on {_friendly(player)}.{note} "
                         "Keep the spoken confirmation to a few words; no explanation, offers or questions.")
         return (
             f"Starting music on {_friendly(player)} FAILED — Home Assistant said: {last_error}. "
             f"Tried: {'; '.join(tried) or what}."
+            + ((f" Say why, too: {_SIGNED_OUT}" if _signed_out(own) else "") + f" {_NOT_PLAYED}" if own else "")
         )
 
-    return music
+    if not accounts:
+        return music
+
+    # Someone here has their own Spotify: the same tool with one more argument, the only way back to his library.
+    @tool("music", description=music.description + _OWN_ACCOUNTS_NOTE)
+    def music_with_accounts(
+        operation: str,
+        query: str = "",
+        media_type: str = "",
+        target: str = "",
+        playlist: str = "",
+        library: str = "",
+        config: RunnableConfig = None,
+    ) -> str:
+        """The music tool, for a house where someone has their own account."""
+        conf = dict((config or {}).get("configurable") or {})
+        said = {w for w in _name_key(library).split() if w not in _LIBRARY_FILLER}
+        conf[_LIBRARY_KEY] = "house" if said and said <= _HOUSE_WORDS else ""
+        if said and not said <= _HOUSE_WORDS and not said <= _OWN_WORDS and _account(config):
+            return (f"Not done: '{library}' isn't a library I know. The values are: empty (their own Spotify) or "
+                    '"house" (Chris\'s, only after they said yes to it).')
+        return music.func(operation, query, media_type, target, playlist,
+                          config={**(config or {}), "configurable": conf})
+
+    return music_with_accounts

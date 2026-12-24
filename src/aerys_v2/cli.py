@@ -484,6 +484,11 @@ def main() -> None:
             from aerys_v2.followups import followups_for, start_followups
 
             start_followups(followups_for(settings, reach_desk))
+            # What she found in her own time and wrote "For Chris" (12/24, his "sure"): brought to him
+            # through the desk, written only. Off unless WORLDWEAVE_TELLS is set.
+            from aerys_v2.findings import findings_for, start_findings
+
+            start_findings(findings_for(settings, reach_desk))
             # Her own wake-ups (D40/D41): what she set herself to check later runs here, one
             # unattended action turn each on the wake graph, results through the desk. Off unless
             # WAKEUPS is set.

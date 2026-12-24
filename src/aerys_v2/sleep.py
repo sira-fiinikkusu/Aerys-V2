@@ -566,7 +566,9 @@ short note in your own words. You asked for it to work this way.
 Below are his turns from that day, what you answered, the tools that ran (each with ok or error, and what each
 answered, trimmed, when that was kept), and code notes where a check flagged a reply. In among them, at
 their times, is what you told him without being asked: your morning brief, your evening heads-up, a welcome
-home, a heads-up about his mail. Your last few notes come first, so you can tell a real pattern from a habit of
+home, a heads-up about his mail. What you wrote in your own time that day (your sittings, your time with his
+notes) stands there too: how things sat with you then, not something that happened between you and him, and nothing
+to mark. Your last few notes come first, so you can tell a real pattern from a habit of
 looking for one. The older ones were written to an older shape, which had you check everything you said and end
 with a "Pattern:" line about your slips: that was asked of you then and isn't any more.
 
@@ -677,7 +679,7 @@ REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome
                "wakeup": "wake-up you'd set yourself", "follow-up": "check-back he'd asked for",
                "room_climate": "note about a room at home", "storm_watch": "storm heads-up",
                "overnight": "note of what came in while he slept", "kael_note": "word to him after a note from Kael",
-               "ticket_notice": "note about a ticket with Kael"}
+               "ticket_notice": "note about a ticket with Kael", "finding": "word to him about something you found"}
 #: What each kind of unasked message is handed before she writes it (12/06: 27 of 34 details her reflection called
 #: unbacked were backed, most by these facts, which the reflection never saw). Kinds only, never the facts themselves:
 #: where his phone stopped stays out of the reflection's text and the database.
@@ -697,6 +699,7 @@ REACH_BASIS = {
     "overnight": "the notes held for him overnight",
     "kael_note": "Kael's note on your line",
     "ticket_notice": "the ticket itself",
+    "finding": "the line you wrote for him in your own time",
 }
 
 #: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).
@@ -704,6 +707,8 @@ KAEL_NOTES_SQL = """\
 SELECT created_at, note FROM v2_kael_notes
 WHERE thread_id = %(thread)s AND created_at >= %(since)s AND created_at < %(until)s ORDER BY created_at
 """
+SITTINGS_SQL = ("SELECT taken_at, sitting, paragraph FROM v2_world WHERE person_id = %(person_id)s::uuid "
+                "AND taken_at >= %(since)s AND taken_at < %(until)s AND btrim(paragraph) <> '' ORDER BY taken_at")
 PREVIOUS_SQL = """\
 SELECT day, note FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day < %(day)s
 ORDER BY day DESC LIMIT %(n)s
@@ -887,6 +892,26 @@ def day_kael_notes(v2_conn, person_id: str, day: date) -> list[dict]:
     return [{"at": r[0], "note": r[1]} for r in rows if r and r[0] is not None and str(r[1] or "").strip()]
 
 
+def day_sittings(v2_conn, person_id: str, day: date) -> list[dict]:
+    """What she wrote in her own time that day (#302; Chris 12/13 15:39, once the first week was over: "yes 2 and 3 are
+    great"): her sittings and her time with his notes. A read that fails costs only these lines."""
+    start, end = day_window(day)
+    try:
+        with _fenced(v2_conn):
+            rows = v2_conn.execute(SITTINGS_SQL, {"person_id": person_id, "since": start, "until": end}).fetchall()
+    except Exception:  # noqa: BLE001
+        log.warning("sleep: couldn't read what she wrote in her own time; the note goes without it", exc_info=True)
+        return []
+    return [{"at": r[0], "sitting": r[1], "paragraph": r[2]} for r in rows]
+
+
+def _sitting_entry(s: dict) -> str:
+    at = s["at"].astimezone(EASTERN).strftime("%H:%M")
+    what = "with his notes" if s["sitting"] == "notes" else f"your {s['sitting']} sitting"
+    # fenced like the rest: it can repeat a headline or a line of his notes
+    return f"{at} (your own time, {what}) You wrote, for yourself:" + _fence(str(s["paragraph"]).strip(), "  ")
+
+
 def _reach_entry(r: dict) -> str:
     at = r["at"].astimezone(EASTERN).strftime("%H:%M")
     where = str(r.get("surface") or "").lower()
@@ -905,7 +930,7 @@ def _reach_entry(r: dict) -> str:
 
 
 def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (), day: date | None = None,
-               kael: list[dict] = ()) -> str:
+               kael: list[dict] = (), sittings: list[dict] = ()) -> str:
     lines = []
     if previous:
         lines.append("Your last notes, newest first:")
@@ -925,6 +950,8 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
     timed = []                        # (when, entry, its talk alone): his turns and what she told him unasked, in one time order
     for r in reached:
         timed.append((r["at"], _reach_entry(r), None))
+    for own in sittings:
+        timed.append((own["at"], _sitting_entry(own), None))
     for k in kael:
         at = k["at"].astimezone(EASTERN).strftime("%H:%M")
         timed.append((k["at"], f"{at} (a note from Kael on your line, read by you):"
@@ -1052,6 +1079,7 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
         looked = turns or promises is not None
         reached = day_reachouts(v2, day) if looked else []
         kael = day_kael_notes(v2, person_id, day) if looked else []
+        sittings = day_sittings(v2, person_id, day) if turns else []
     if turns and mem_db is not None:
         try:
             with mem_db() as mem:
@@ -1060,8 +1088,8 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
             log.warning("sleep: the memory database couldn't be read for her recall", exc_info=True)
 
     def look_at_promises() -> tuple[str, bool]:
-        """(her lines, did the pass run). The day alone, never her earlier notes: a note of hers saying "I did it" is
-        not a record that she did."""
+        """(her lines, did the pass run). The day alone, never her earlier notes nor what she wrote in her own time: a
+        note of hers saying "I did it" is not a record that she did."""
         if promises is None:
             return "", True
         try:
@@ -1083,7 +1111,7 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
                                                  "turns": 0, "model": model_name})
         log.info("sleep: %s on %s; her promises were looked at", "the note was there" if owed else "no turns", day)
         return {"status": "exists" if owed else "quiet"}
-    told = transcript(turns, previous, reached, day=day, kael=kael)
+    told = transcript(turns, previous, reached, day=day, kael=kael, sittings=sittings)
     weekly = _quietly(standing, "reading her standing promises", day)
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
                           HumanMessage(content=told + (f"\n\n{weekly}" if weekly else ""))])
