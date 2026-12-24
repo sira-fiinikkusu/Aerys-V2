@@ -39,10 +39,6 @@ class FakePool:
     def close(self):
         self.closed = True
 
-    @staticmethod
-    def check_connection(conn):  # the sentinel we assert on
-        return None
-
 
 @pytest.fixture(autouse=True)
 def _reset():
@@ -52,9 +48,10 @@ def _reset():
 
 
 def _patch(monkeypatch, saver_factory=None):
-    """Swap ConnectionPool + PostgresSaver at their import sites."""
+    """Swap ConnectionPool + her saver at their import sites."""
     import psycopg_pool
-    import langgraph.checkpoint.postgres as lg_pg
+
+    import aerys_v2.thread_cache as thread_cache
 
     monkeypatch.setattr(psycopg_pool, "ConnectionPool", FakePool)
 
@@ -66,7 +63,7 @@ def _patch(monkeypatch, saver_factory=None):
         def setup(self):
             self.setup_called = True
 
-    monkeypatch.setattr(lg_pg, "PostgresSaver", saver_factory or FakeSaver)
+    monkeypatch.setattr(thread_cache, "CachedSaver", saver_factory or FakeSaver)
 
 
 def test_no_database_url_still_yields_in_memory(monkeypatch):
@@ -80,13 +77,15 @@ def test_no_database_url_still_yields_in_memory(monkeypatch):
 def test_pool_carries_the_liveness_check(monkeypatch):
     """★ THE REGRESSION GUARD. Without `check`, the pool hands back the same
     dead connection forever and a NAS blip becomes a multi-hour outage."""
+    from aerys_v2.kept_db import still_there
+
     _patch(monkeypatch)
     settings = Settings(anthropic_api_key="sk-test", database_url="postgresql://u:p@host/db")  # type: ignore[arg-type]
     with factory.checkpointer_for(settings):
         pass
 
     pool = FakePool.instances[0]
-    assert pool.kwargs["check"] is FakePool.check_connection, (
+    assert pool.kwargs["check"] is still_there, (
         "the pool MUST validate a connection before handing it out"
     )
 

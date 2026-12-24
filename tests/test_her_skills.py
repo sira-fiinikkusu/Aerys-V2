@@ -254,6 +254,7 @@ def test_factory_owner_guest_and_off_prompts(monkeypatch):
 def test_store_lifecycle_and_explicit_setup(monkeypatch):
     from unittest.mock import MagicMock
     import aerys_v2.skills as skills
+    from aerys_v2.kept_db import still_there
     import psycopg_pool
     import langgraph.store.postgres
     from psycopg.rows import dict_row
@@ -269,7 +270,7 @@ def test_store_lifecycle_and_explicit_setup(monkeypatch):
         assert skills.store_for(settings) is skills.store_for(settings)
         pool_cls.assert_called_once_with(
             conninfo=settings.database_url, min_size=1, max_size=1,
-            check=pool_cls.check_connection,
+            check=still_there,
             kwargs={'autocommit': True, 'prepare_threshold': 0, 'row_factory': dict_row}, open=False)
         pool_cls.return_value.open.assert_called_once_with(wait=True, timeout=3)
         store_cls.return_value.setup.assert_not_called()

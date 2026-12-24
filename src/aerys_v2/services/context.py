@@ -20,9 +20,7 @@ handing it back — the fence lives here, not in memory.format_memory_context,
 because the trust-boundary framing only makes sense at the point of injection.
 """
 
-import json
 import logging
-import urllib.request
 import uuid
 from contextvars import ContextVar
 from typing import Any
@@ -187,30 +185,41 @@ def _household_block(conn: Any, person_id: str, vector, household: tuple, shown:
         return ""
 
 
+_HTTP: dict = {}
+KEPT_ANSWER_S = 5.0         # the service answers in well under a second; a kept connection whose path died says nothing at all
+
+
+def _http(httpx):
+    """One client for the whole process; its connection stays open between messages (httpx lets go after 5 seconds by itself)."""
+    client = _HTTP.get(httpx.Client)
+    if client is None:
+        client = _HTTP.setdefault(httpx.Client, httpx.Client(limits=httpx.Limits(keepalive_expiry=600.0)))
+    return client
+
+
 def embedder_from_settings(settings: Any) -> Embedder | None:
     """Build the real embed seam from Settings, or None when unconfigured.
 
     Mirrors memory.openrouter_embedder (the n8n "Generate Embedding" node) but
-    honors embeddings_base_url, so any OpenAI-compatible /embeddings host works.
-    stdlib urllib on purpose — same zero-dependency choice as memory.py; offline
-    tests inject a fake Embedder and never reach this function.
+    honors embeddings_base_url, so any OpenAI-compatible /embeddings host works. One connection is kept open (#350: a new
+    one for every message cost about 75 ms); offline tests inject a fake Embedder and never reach this function.
     """
     if settings.embeddings_api_key is None:
         return None
     api_key = settings.embeddings_api_key.get_secret_value()
     base_url = settings.embeddings_base_url.rstrip("/")
 
-    def embed(text: str) -> list[float]:
-        request = urllib.request.Request(
-            f"{base_url}/embeddings",
-            data=json.dumps({"model": EMBED_MODEL, "input": text}).encode(),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-        )
-        with urllib.request.urlopen(request, timeout=30.0) as resp:
-            payload = json.load(resp)
-        return payload["data"][0]["embedding"]
+    import httpx
 
-    return embed
+    http = _http(httpx)
+
+    def fetch(text: str) -> list[float]:
+        ask = {"json": {"model": EMBED_MODEL, "input": text}, "headers": {"Authorization": f"Bearer {api_key}"}}
+        try:
+            r = http.post(f"{base_url}/embeddings", timeout=KEPT_ANSWER_S, **ask)
+        except httpx.TransportError:             # the kept connection was closed or went silent: once more, on one of its own
+            r = httpx.post(f"{base_url}/embeddings", timeout=30.0, **ask)
+        r.raise_for_status()
+        return r.json()["data"][0]["embedding"]
+
+    return fetch

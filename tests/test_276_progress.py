@@ -58,7 +58,7 @@ def test_a_later_progress_replaces_the_line_and_an_ended_or_stale_run_is_not_rea
     assert store.running_for(OWNER, NOW) == []
 
 
-def test_the_postgres_store_reads_only_his_fresh_unended_rows():
+def test_the_postgres_store_reads_only_his_fresh_unended_rows(monkeypatch):
     asked = []
 
     class Conn:
@@ -72,6 +72,7 @@ def test_the_postgres_store_reads_only_his_fresh_unended_rows():
 
     store = hp.PostgresProgressStore("unused")
     store._connect = lambda: Conn()
+    monkeypatch.setattr(hp, "reading", lambda url: Conn())
     store.running_for(OWNER, NOW)
     sql, params = asked[-1]
     assert "v2_home_notices" in sql and params["person_id"] == OWNER and params["fresh"] == hp.FRESH

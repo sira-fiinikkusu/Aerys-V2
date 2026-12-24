@@ -42,9 +42,11 @@ def _postgres_store(database_url, timeout):
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
 
+    from aerys_v2.kept_db import still_there
+
     pool = ConnectionPool(
         conninfo=database_url, min_size=1, max_size=1,
-        check=ConnectionPool.check_connection,
+        check=still_there,
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         open=False,
     )
