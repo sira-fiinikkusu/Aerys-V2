@@ -116,7 +116,7 @@ def test_people_named_by_tool_are_added_on_next_pass(memo, new_person, monkeypat
                 calls[name] += 1
                 rows = [(f"{name} likes puzzles", None, datetime(2026, 1, 1, tzinfo=timezone.utc))]
             return SimpleNamespace(fetchall=lambda: rows)
-    def connect(*args):
+    def connect(*args, **kwargs):
         calls["connect"] += 1
         return Conn()
     monkeypatch.setattr(psycopg, "connect", connect)

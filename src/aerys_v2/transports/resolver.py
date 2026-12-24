@@ -102,12 +102,9 @@ def db_resolver(
     from this function at all.
     """
     if connect is None:
-        import psycopg
-
-        def connect(url):
-            # A person is waiting on this: a stalled database means "a stranger" after a few seconds, never minutes (#350).
-            # tcp_user_timeout: the same when the database host vanishes after answering.
-            return psycopg.connect(url, connect_timeout=5, tcp_user_timeout=5000, options="-c statement_timeout=5000")
+        # A person is waiting on this: a stalled database means "a stranger" after a few seconds, never minutes (#350; its
+        # time limits are kept_db.OPTIONS).
+        from aerys_v2.kept_db import reading as connect
 
     # The last good answer per platform account (12/24): a five-second stall made her meet him as a stranger, on a stray
     # thread she then forgot. Same account, same person, so nothing is guessed; an account never seen still goes cold.

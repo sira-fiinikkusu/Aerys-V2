@@ -38,6 +38,7 @@ from zoneinfo import ZoneInfo
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from aerys_v2.kept_db import reading
 from aerys_v2.test_bodies import patterns_for
 from aerys_v2.tickets import TEXT_SURFACES, ask_surface  # ask_surface re-exported for callers
 
@@ -614,11 +615,7 @@ def family_notes_fn_for(settings) -> Callable[[dict], str] | None:
         if str(identity.get("user_id") or "") != owner:
             return ""
         try:
-            with psycopg.connect(
-                database_url, connect_timeout=5,
-                options="-c statement_timeout=5000",
-            ) as conn:
-                conn.read_only = True
+            with reading(database_url) as conn:
                 rows = conn.execute(_FAMILY_SQL, (FAMILY_LIMIT,)).fetchall()
         except Exception:
             log.warning("family notes read failed; continuing without",

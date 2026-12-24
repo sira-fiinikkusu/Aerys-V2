@@ -347,7 +347,7 @@ def test_her_turns_reach_a_sitting_through_one_door_only():
     hits = subprocess.run(["grep", "-rlE", "--include=*.py", "worldweave|v2_world", str(src)], capture_output=True, text=True).stdout.split()
     assert {Path(h).name for h in hits} == {"worldweave.py", "config.py", "__main__.py", "mood.py"}, hits
     door = (src / "mood.py").read_text().split('"""', 2)[2]
-    assert "conn.read_only = True" in door and not any(w in door for w in ("INSERT", "UPDATE", "DELETE", "aerys_v2.worldweave"))
+    assert "with reading(" in door and not any(w in door for w in ("INSERT", "UPDATE", "DELETE", "aerys_v2.worldweave"))
     body = (src / "worldweave.py").read_text().split('"""', 2)[2]      # the code, not the module's own explanation
     for forbidden in ("from aerys_v2.service import ask", "v2_turns", "INSERT INTO memories", "reach_out", "send_message"):
         assert forbidden not in body, forbidden
