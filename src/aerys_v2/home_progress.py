@@ -20,6 +20,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from aerys_v2.kept_db import reading
 from aerys_v2.desk_signals import STALE_AFTER, WORKING     # her desktop's own rule for "still going"
 
 log = logging.getLogger(__name__)
@@ -129,8 +130,7 @@ class PostgresProgressStore:
             conn.commit()
 
     def _read(self, person_id: str | None, now: datetime) -> list[Progress]:
-        with self._connect() as conn:
-            conn.read_only = True
+        with reading(self.database_url) as conn:
             rows = conn.execute(_RUNNING_SQL, {"now": now, "fresh": FRESH, "person_id": person_id,
                                                "ended": list(RUN_ENDED), "stale": STALE_AFTER,
                                                "going": list(WORKING)}).fetchall()

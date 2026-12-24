@@ -17,6 +17,7 @@ import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
 
+from aerys_v2.kept_db import reading
 from aerys_v2.vault_reach import surface_of
 
 log = logging.getLogger(__name__)
@@ -43,12 +44,10 @@ def mood_fn_for(settings) -> Callable[[str], str] | None:
     """person_id -> the block's text, or "" (nothing fresh, or the read failed). None while the switch is off."""
     if not getattr(settings, "worldweave_mood", False) or settings.database_url is None:
         return None
-    import psycopg
 
     def mood(person_id: str) -> str:
         try:
-            with psycopg.connect(settings.database_url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 row = conn.execute(MOOD_SQL, {"person_id": person_id, "hours": FRESH_HOURS}).fetchone()
         except Exception as e:  # noqa: BLE001 -- the type only: a connect error can carry the address
             log.warning("mood read failed (%s); the turn goes on without it", type(e).__name__)

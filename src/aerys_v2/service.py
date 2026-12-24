@@ -2406,11 +2406,6 @@ def _action_history_seed(
             exc_info=True,
         )
         prior = []
-    # A tool call she typed out as text isn't shown back to the hands or the voice either; her tags stay (the callers
-    # that drop them do it themselves).
-    from aerys_v2.factory import _untag_own_replies
-
-    prior = _untag_own_replies(prior, tags=False)
     reading = ""
     if escalated and prior and getattr(prior[-1], "type", "") == "ai":
         # Escalated text turn: the chat invoke already checkpointed BOTH this
@@ -2435,6 +2430,11 @@ def _action_history_seed(
     if relay_reply is not None and relay_reply not in prior:
         at = len(prior) - 1 if escalated and prior and isinstance(prior[-1], HumanMessage) else len(prior)
         prior = [*prior[:at], relay_reply, *prior[at:]]
+    # A tool call she typed out as text isn't shown back to the hands or the voice either; her tags stay (the callers
+    # that drop them do it themselves). After the cut (#350): cleaning all 3,400 of his messages took 18 ms, these 200 one.
+    from aerys_v2.factory import _untag_own_replies
+
+    prior = _untag_own_replies(prior, tags=False)
     current_checkpointed = escalated and prior and getattr(prior[-1], "type", "") == "human"
     if specialist and str(getattr(graph, "action_context", "requests") or "").strip().lower() == "full":
         return _full_action_seed(graph, prior, text, identity, current_checkpointed=current_checkpointed,

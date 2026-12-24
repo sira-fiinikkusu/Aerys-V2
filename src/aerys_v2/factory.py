@@ -31,6 +31,7 @@ from aerys_v2.anthropic_model import build_metered_model
 from aerys_v2.config import Settings
 from aerys_v2.house_names import NAMES, wife_or
 from aerys_v2.history import prompt_with_context, window_messages
+from aerys_v2.kept_db import reading
 from aerys_v2.router import DEFAULT_TIER, HANDOFF_MARKER, normalize_tier
 from aerys_v2.mood import mood_fn_for, mood_for_turn
 from aerys_v2.state import ChatState, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
@@ -91,10 +92,12 @@ def checkpointer_for(settings: Settings):
     overnight — discovered only because the daily loop ran a real turn instead
     of trusting a health endpoint.
 
-    `check=ConnectionPool.check_connection` is the fix: the pool validates a
-    connection before handing it out and transparently discards a dead one for
-    a fresh connection. The failure becomes a sub-millisecond reconnect instead
-    of an outage that needs a person.
+    `check=` is the fix: the pool validates a connection before handing it out
+    and transparently discards a dead one for a fresh connection. (kept_db's
+    still_there, not psycopg_pool's own check_connection: that one waits for
+    ever on a server that takes the question and never answers it, 12/24.)
+    The failure becomes a sub-millisecond reconnect instead of an outage that
+    needs a person.
 
     Fail-fast on boot is DELIBERATELY preserved: `pool.open(wait=True)` raises
     if Postgres is unreachable at startup, exactly as `from_conn_string` did. A
@@ -103,9 +106,11 @@ def checkpointer_for(settings: Settings):
     if settings.database_url is None:
         yield InMemorySaver()
         return
-    from langgraph.checkpoint.postgres import PostgresSaver
     from psycopg.rows import dict_row
     from psycopg_pool import ConnectionPool
+
+    from aerys_v2.kept_db import still_there
+    from aerys_v2.thread_cache import CachedSaver
 
     pool = ConnectionPool(
         conninfo=settings.database_url,
@@ -113,7 +118,7 @@ def checkpointer_for(settings: Settings):
         max_size=CHECKPOINT_POOL_MAX,
         # The self-heal. Without this the pool would hand back the same dead
         # connection forever, which is the bug this whole docstring is about.
-        check=ConnectionPool.check_connection,
+        check=still_there,
         # PostgresSaver requires all three: it manages its own transactions,
         # reads rows as dicts, and prepared statements must not be cached
         # across pooled connections (langgraph's own pooling guidance).
@@ -122,7 +127,7 @@ def checkpointer_for(settings: Settings):
     )
     pool.open(wait=True, timeout=settings.checkpoint_pool_open_timeout_s)
     try:
-        saver = PostgresSaver(pool)
+        saver = CachedSaver(pool)            # PostgresSaver, with the newest checkpoint of a thread kept in memory
         saver.setup()
         yield saver
     finally:
@@ -168,7 +173,7 @@ def health_probe_for(checkpointer: BaseCheckpointSaver) -> Callable[[], None] | 
     def probe() -> None:
         """Raises on an unreachable/wedged store; returns None when healthy."""
         # timeout= bounds the WAIT FOR A CONNECTION, which is the part that hangs
-        # when the pool is exhausted or Postgres stopped answering. check_connection
+        # when the pool is exhausted or Postgres stopped answering. still_there
         # (wired above) does the liveness validation and swaps out a dead connection
         # transparently, so reaching the SELECT already proves the store is live.
         with pool.connection(timeout=HEALTH_PROBE_TIMEOUT_S) as conn:
@@ -261,8 +266,7 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
         # through to the profile visibility gates; defaults 'public' (fail-closed
         # / least disclosure) — the owner's private channels opt in explicitly.
         try:
-            with psycopg.connect(settings.memories_database_url) as conn:
-                conn.read_only = True
+            with reading(settings.memories_database_url) as conn:
                 if household:
                     # #344: only ever passed when the turn opened the household shelf (household_shelf_args)
                     return build_context(
@@ -283,8 +287,7 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
         # on voice she "suddenly doesnt remember [a friend]"). Same fences as context_fn.
         from aerys_v2.services.people_memory import people_memory_block
         try:
-            with psycopg.connect(settings.memories_database_url) as conn:
-                conn.read_only = True
+            with reading(settings.memories_database_url) as conn:
                 return people_memory_block(conn, person_id, window_text, privacy_context)
         except Exception:
             log.warning("people-memory context failed for person %s", person_id, exc_info=True)
@@ -301,8 +304,7 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
                 def connection():
                     nonlocal conn
                     if conn is None:
-                        conn = stack.enter_context(psycopg.connect(settings.memories_database_url))
-                        conn.read_only = True
+                        conn = stack.enter_context(reading(settings.memories_database_url))
                     return conn
 
                 def roster():
@@ -1221,12 +1223,7 @@ def gaps_reader_for(settings: Settings) -> Callable[[], str] | None:
 
     def read() -> str:
         try:
-            with psycopg.connect(
-                settings.database_url,
-                connect_timeout=5,
-                options="-c statement_timeout=5000",
-            ) as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 rows = read_gaps(conn, limit=None)
             # Owner report 2026-07-25: /gaps kept showing gaps Kael had already
             # closed. The owner view is the ACTIVE board; resolved/declined rows
@@ -1603,12 +1600,7 @@ def room_context_fn_for(settings: Settings) -> RoomContextFn | None:
 
     def room(channel_id: str, channel: str) -> str:
         try:
-            with psycopg.connect(
-                settings.database_url,
-                connect_timeout=5,
-                options="-c statement_timeout=5000",
-            ) as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 rows = conn.execute(
                     ROOM_TURNS_SQL,
                     {"channel_id": channel_id, "channel": channel, "limit": limit},
@@ -1725,12 +1717,7 @@ def portable_context_fn_for(settings: Settings) -> PortableContextFn | None:
 
     def portable(person_id: str) -> str:
         try:
-            with psycopg.connect(
-                settings.database_url,
-                connect_timeout=5,
-                options="-c statement_timeout=5000",
-            ) as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 rows = conn.execute(
                     PORTABLE_TURNS_SQL,
                     {"person_id": person_id, "limit": limit, "test_bodies": test_bodies,
@@ -4221,8 +4208,7 @@ def _voice_room_reader_for(settings: Settings):
 
     def voice_room(channel_id: str) -> str:
         try:
-            with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 rows = conn.execute(
                     VOICE_ROOM_TURNS_SQL,
                     {"channel_id": channel_id, "limit": limit, "minutes": minutes},
@@ -4266,8 +4252,7 @@ def house_room_fn_for(settings: Settings, legacy=None):
                   "all_lines": scope in (HOUSE_SCOPE, PLACE_SCOPE),
                   "since_s": None if since_s is None else float(since_s)}
         try:
-            with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
-                conn.read_only = True
+            with reading(settings.database_url) as conn:
                 rows = conn.execute(HOUSE_ROOM_TURNS_SQL, params).fetchall()
             return format_house_room(rows, place_of, names)
         except Exception:
@@ -4287,8 +4272,7 @@ def house_room_fn_for(settings: Settings, legacy=None):
         params = {"devices": [device_id], "minutes": minutes, "limit": 40,
                   "all_lines": False,       # only what was said here in a shared posture, whoever asks
                   "since_s": None if since_s is None else float(since_s)}
-        with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
-            conn.read_only = True
+        with reading(settings.database_url) as conn:
             rows = conn.execute(HOUSE_ROOM_TURNS_SQL, params).fetchall()
         return (format_house_room(rows, place_of, names, acts=True),
                 any(someone_elses(r, identity.get("user_id")) for r in rows))
@@ -4666,8 +4650,10 @@ def build_graph(
         # on. Telling her not to copy a pattern is weaker than not showing her one.
         # The checkpoint keeps the literal record; this is only what she is SHOWN,
         # the same seam that already redacts private history above.
-        messages = _untag_own_replies(messages, tags=not is_voice_turn(
-            identity, ((config or {}).get("configurable") or {}).get("thread_id", "")))
+        # Only the part the window below can keep (#350): cleaning all 3,400 of his messages took 18 ms a turn.
+        shown = history_window_messages if 0 < history_window_messages < len(messages) else len(messages)
+        messages = [*messages[:len(messages) - shown], *_untag_own_replies(messages[len(messages) - shown:], tags=not is_voice_turn(
+            identity, ((config or {}).get("configurable") or {}).get("thread_id", "")))]
         # Capability overlay, anti-UNDERclaim direction: the soul was written for a
         # brain that couldn't see its own memory. This one can — telling her stops
         # replies like "that won't survive this session" (heard live, voice, 7/3).
