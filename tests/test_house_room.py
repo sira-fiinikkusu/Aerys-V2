@@ -473,7 +473,8 @@ def test_the_house_read_sql_is_pinned_exactly():
     """Privacy review 12/21: an exact pin, so a mutation like '... OR TRUE' in a fence clause fails here. (The query
     also ran read-only against the live NAS through psycopg; there is no Postgres in this suite.)"""
     assert HOUSE_ROOM_TURNS_SQL == """\
-SELECT channel_id, display_name, person_id, platform_identity, input_text, emitted_reply, degraded, created_at
+SELECT channel_id, display_name, person_id, platform_identity, input_text, emitted_reply, degraded, created_at,
+       raw_reply, classifier_intent, tool_calls
 FROM v2_turns
 WHERE channel = 'voice' AND channel_id = ANY(%(devices)s)
   AND created_at > NOW() - make_interval(mins => %(minutes)s)

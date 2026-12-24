@@ -1369,7 +1369,7 @@ def _invoke_action_graph(action_graph: object, messages: list, config: dict, *, 
 #: #330: the longest a room line's short line waits for her judgment (she takes 2 to 4 s; HA gives up at 15).
 AMBIENT_LEAD_S = 6.0
 #: Not yet a sign that a room line was for her: doing nothing, and looking in her own memory while she decides.
-STILL_JUDGING = frozenset({"no_action", "search_memory", "search_history"})
+STILL_JUDGING = frozenset({"no_action", "search_memory", "search_history", "recap_recent"})
 
 
 def _with_callback(config: dict, handler: object) -> dict:

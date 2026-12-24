@@ -1485,9 +1485,10 @@ def recall_tools_for(settings: Settings) -> list:
                                                sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
                                                shared_surfaces=shared))
         # #304 beat 9: her recap read from the record (same reader and fences as search_history)
+        house = house_room_fn_for(settings) if settings.voice_house_room else None
         tools.append(build_recap_recent_tool(turns_db, test_bodies=patterns_for(settings),
                                              sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
-                                             shared_surfaces=shared))
+                                             shared_surfaces=shared, room_recap=getattr(house, "recap", None)))
     return tools
 
 
@@ -4236,8 +4237,28 @@ def house_room_fn_for(settings: Settings, legacy=None):
             log.warning("house room read failed; continuing without", exc_info=True)
             return ""
 
+    def recap(identity: dict) -> tuple[str, bool]:
+        """(this room's lines with what she did, whether somebody else's words are in them), for her recap on a voice
+        turn in a shared place. The same fence as the block (read_scope): never more than the caller may read there."""
+        from aerys_v2.house_room import read_scope, someone_elses
+
+        device_id = str(identity.get("device_id") or "")
+        if device_id not in devices:
+            return "", False
+        _scope, since_s = read_scope(identity, _OWNER_ID)
+        minutes = settings.voice_house_recap_minutes or settings.voice_house_shared_minutes
+        params = {"devices": [device_id], "minutes": minutes, "limit": 40,
+                  "all_lines": False,       # only what was said here in a shared posture, whoever asks
+                  "since_s": None if since_s is None else float(since_s)}
+        with psycopg.connect(settings.database_url, connect_timeout=3) as conn:
+            conn.read_only = True
+            rows = conn.execute(HOUSE_ROOM_TURNS_SQL, params).fetchall()
+        return (format_house_room(rows, place_of, names, acts=True),
+                any(someone_elses(r, identity.get("user_id")) for r in rows))
+
     house_room.house_room = True
     house_room.legacy = legacy
+    house_room.recap = recap
     return house_room
 
 
