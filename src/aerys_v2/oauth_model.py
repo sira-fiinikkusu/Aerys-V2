@@ -26,6 +26,7 @@ per turn. To keep the latency of a warm client anyway:
 
 import asyncio
 import atexit
+import concurrent.futures
 import contextlib
 import logging
 import hashlib
@@ -81,6 +82,7 @@ class PlanRefused(OAuthBackendError):
 # stalled 78 s on a warm client).
 MCP_SERVER = "lc"
 MCP_PREFIX = f"mcp__{MCP_SERVER}__"
+REFRESH_LIMIT_S = 20.0          # a warm-up (warm_heads.py) that takes longer than this is stopped
 _FORCE_TOOL_LINE = "[System instructions] You MUST call one of the provided tools before answering."
 _RESULTS_FINAL_LINE = ("[System instructions] The tool results above are final: those exact calls already ran, "
                        "do not repeat an identical call. If the request needs a further, different tool call "
@@ -452,6 +454,7 @@ class _WarmClient:
         self._spare_task = None       # the background connect in flight, if any
         self._lock = threading.Lock()  # one turn at a time per pool — household-sized
         self.spawns = 0               # audit: processes started
+        self._refreshing = None       # a warm-up on its way: a person's turn stops it (_first)
         atexit.register(self.close)   # the pre-connected spare must not outlive the process
 
     # ---- plumbing -------------------------------------------------------------
@@ -589,6 +592,10 @@ class _WarmClient:
 
     async def _take(self):
         """A fresh connected client for THIS turn: the spare if ready, else connect now."""
+        if self._spare is None:
+            # Connect as a spare, not inside this turn: when the turn is stopped meanwhile (a warm-up somebody speaks
+            # into), the process that is half up is there for whoever comes next, and he doesn't start from nothing.
+            self._prewarm()
         if self._spare_task is not None and not self._spare_task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self._spare_task), timeout=self.turn_timeout_s / 2)
@@ -708,17 +715,37 @@ class _WarmClient:
             return None
         try:
             self._turn_gate = None
-            _text_out, _calls, meta = self._run(self._turn(prompt), 20.0)
-            return dict((meta or {}).get("usage") or {})
+            self._refreshing = going = asyncio.run_coroutine_threadsafe(self._turn(prompt), self._loop)
+            try:
+                return dict((going.result(REFRESH_LIMIT_S)[2] or {}).get("usage") or {})
+            except concurrent.futures.CancelledError:
+                return None             # a turn came (_first)
+            finally:
+                self._refreshing = None
+                going.cancel()          # past its limit: never leave a reader alive
+        finally:
+            self._lock.release()
+
+    def _first(self) -> None:
+        """A person's turn never waits behind a warm-up: the one on this pool, if any, stops now."""
+        if (going := getattr(self, "_refreshing", None)) is not None:
+            going.cancel()
+
+    @contextlib.contextmanager
+    def _mine(self):
+        """The pool for a person's turn. It keeps looking while it waits: a warm-up can slip in between two turns."""
+        self._first()
+        while not self._lock.acquire(timeout=0.02):
+            self._first()
+        try:
+            yield
         finally:
             self._lock.release()
 
     def ask(self, prompt) -> tuple[str, list[dict], dict]:
-        import concurrent.futures
-
         from aerys_v2 import speculation
 
-        with self._lock:
+        with self._mine():
             # The turn's speculation gate, read by _turn on the pool's loop (its own context there is the loop's).
             # One turn at a time per pool (this lock), so the attribute is this turn's.
             self._turn_gate = speculation.current()
@@ -755,7 +782,7 @@ class _WarmClient:
 
         if not getattr(self, "partial", False):
             raise OAuthBackendError("ask_stream needs a partial pool")
-        with self._lock:
+        with self._mine():
             for attempt in (1, 2):
                 if attempt == 1:
                     speculation.check()             # an abandoned voice run is never asked
@@ -1164,7 +1191,12 @@ class ClaudeOAuthChatModel(BaseChatModel):
         """Ask with our cache breakpoint. If the API refuses a cache_control (a CLI that
         adds breakpoints of its own could push a request past the API's four), ask once
         more without ours: the same text, just uncached (Gemini review, 2026-09-28)."""
+        from aerys_v2.warm_heads import looking
+
         ladder = _mark_ladder(blocks)
+        if (seen := looking()) is not None:     # a warm-up only wants to know what would be sent: nothing is
+            seen.append((self, ladder[0]))
+            return "."
         refused: list[list[dict]] = []
         for attempt in ladder[:-1]:
             try:
@@ -1190,7 +1222,8 @@ class ClaudeOAuthChatModel(BaseChatModel):
             try:
                 usage = (out[2] or {}).get("usage") or {}
                 kept = sum(int(usage.get(k) or 0) for k in ("cache_read_input_tokens", "cache_creation_input_tokens"))
-                warm_heads.note((_schema_key(self.model, self.bound_tools),), blocks, pool.refresh, kept)
+                warm_heads.note((_schema_key(self.model, self.bound_tools),), blocks, pool.refresh, kept,
+                                pool.partial)
             except Exception:  # noqa: BLE001
                 log.warning("warm head: not noted", exc_info=True)
 

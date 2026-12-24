@@ -919,3 +919,138 @@ def test_what_she_was_told_is_kept_in_her_own_conversation():
                     send=lambda token, to, text, silent: sent.append(text), discord_id=lambda person: 222)(
         MEMBER_ID, "again", False)                       # the message went; a failed note never sends it twice
     assert len(sent) == 2
+
+
+# --- #335: a job that goes on without the Claude plan is told once --------------------------------------------
+
+GOES_ON = ("The Claude plan is used up until 3 AM, so I'm going on with the free model on your job at home "
+           '("build the unit converter"). A second model reads the work before I call it done.')
+
+
+def goes_on(run="run-1", thread="thread-1", tell=GOES_ON, at=DAY):
+    return {"run_id": run, "thread_id": thread, "status": "progress",
+            "metadata": {"line": tell or "Plan 2/5 done.", "done": 0, "total": 0, "blocked": 0,
+                         **({"tell": tell, "at": at.timestamp()} if tell else {})}}
+
+
+def going(home, *, whose="chris", asked_on=None):
+    from aerys_v2.home_progress import MemoryProgressStore
+
+    n = home.notices
+    n.progress, n.progress_owner, n.owner = MemoryProgressStore(), {"thread-1": whose, "thread-2": whose}.get, "chris"
+    n.asked_on = (lambda notice: asked_on) if asked_on else None
+    return n.progress
+
+
+def test_a_job_that_goes_on_without_the_plan_is_told_once_in_the_home_servers_words():
+    home = Home()
+    lines = going(home)
+    c, auth = client(home), {"Authorization": f"Bearer {TOKEN}"}
+    for _ in range(2):                                                  # the home server's outbox may send it again
+        r = c.post("/home-notice", json=goes_on(), headers=auth)
+        assert (r.status_code, r.json()["notice"]) == (202, "progress")
+    assert home.world.spoken == [] and home.world.texts == [], "the home server isn't kept waiting while it is said"
+    home.desk.tick()
+    home.clock["now"] += timedelta(days=2)
+    home.notices.receive(goes_on())
+    home.desk.tick()
+    assert str(home.world.spoken + home.world.texts).count("going on with the free model") == 1
+    assert home.fetched == [] and home.notices.store.rows == {}, "no notice, no turn: the job is still going"
+    assert [r.line for r in lines.running(home.clock["now"])] == [GOES_ON], "and she can say so when he asks"
+
+
+def test_at_night_it_is_quiet_text_where_he_asked_for_the_job():
+    home = Home(now=NIGHT)
+    going(home, asked_on="discord")
+    home.notices.receive(goes_on())
+    home.desk.tick()
+    (row,) = home.desk.store.rows.values()
+    assert row.status == "sent" and row.text_to == "discord" and row.text_only and home.world.spoken == []
+
+
+def test_an_ordinary_progress_line_and_a_members_job_are_told_to_nobody():
+    home = Home()
+    going(home)
+    home.notices.receive(goes_on(tell=None))
+    going(home, whose="sam")
+    home.notices.receive(goes_on())
+    home.notices.receive(goes_on(thread="nobody-knows"))
+    assert home.desk.store.rows == {}
+
+
+def test_a_desk_that_cannot_write_it_down_leaves_it_with_the_home_server():
+    home = Home()
+    going(home)
+    real, home.desk.store.add_new = home.desk.store.add_new, lambda *a, **k: (_ for _ in ()).throw(ConnectionError("db"))
+    c = TestClient(client(home).app, raise_server_exceptions=False)
+    assert c.post("/home-notice", json=goes_on(), headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 500
+    home.desk.store.add_new = real
+    home.notices.receive(goes_on())
+    assert len(home.desk.store.rows) == 1
+
+
+def test_each_job_and_each_thing_about_one_job_is_told():
+    """Two jobs the plan stopped, and one of them the free model then couldn't do: three things, each once."""
+    home = Home(now=NIGHT)
+    going(home, asked_on="discord")
+    stuck = "The free model couldn't go on with your job at home."
+    for _ in range(2):
+        home.notices.receive(goes_on())
+        home.notices.receive(goes_on(run="run-2", tell=stuck))
+        home.notices.receive(goes_on(run="run-9", thread="thread-2", tell="Your other job waits."))
+    home.desk.tick()
+    said = [r.headline for r in home.desk.store.rows.values()]
+    assert said == [GOES_ON, stuck, "Your other job waits."] and len(home.world.texts) == 3
+
+
+@pytest.mark.parametrize("status, over", [("success", True), ("error", True), ("timeout", True), ("cancelled", True),
+                                          ("check_in", True), ("interrupted", False)])
+def test_what_he_has_not_heard_when_the_job_is_over_is_taken_back(status, over):
+    """The desk still held "I'm going on with the free model" when the job ended. A run his change replaced ends nothing."""
+    home = Home(now=NIGHT)
+    going(home, asked_on="discord")
+    home.notices.receive(goes_on())
+    home.notices.receive(goes_on(run="run-8", thread="thread-2", tell="Your other job waits."))
+    home.notices.receive(note(status, run="run-3"))
+    home.desk.tick()
+    said = [text for _, text, _ in home.world.texts]
+    assert said == ([] if over else [GOES_ON]) + ["Your other job waits."]
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_words_that_come_in_after_the_job_is_over_are_not_said_nor_kept(late):
+    """Sent again after the end: told as news, and shown as what a finished job is doing now. A job he changed after its
+    first end is a job that is going again."""
+    home = Home()
+    lines = going(home)
+    home.notices.receive(note("success", run="run-3"))
+    written = home.clock["now"] + timedelta(minutes=-5 if late else 5)
+    home.clock["now"] += timedelta(minutes=6)
+    assert home.notices.receive(goes_on(at=written)) == ("late" if late else "progress")
+    assert (home.desk.store.rows == {}) is late and (lines.running(home.clock["now"]) == []) is late
+    assert home.notices.receive(goes_on(tell=None)) == "progress", "an ordinary line is as before"
+
+
+def test_a_desk_that_cannot_take_it_back_never_costs_the_done_notice():
+    home = Home()
+    going(home)
+    home.desk.store.withdraw_under = lambda *a: (_ for _ in ()).throw(ConnectionError("db"))
+    assert home.notices.receive(note("success", run="run-3")) == "new" and home.notices.wake.is_set()
+
+
+def test_the_postgres_desk_takes_back_only_what_still_waits_under_that_job():
+    from aerys_v2.reach import PostgresReachStore
+
+    asked = []
+
+    class Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, sql, params=None):
+            asked.append((sql, params))
+            return SimpleNamespace(fetchone=lambda: (1,))
+    store = PostgresReachStore("unused")
+    store._connect = lambda: Conn()
+    assert store.withdraw_under("home-job:t:goes-on:", DAY, "over") is True
+    (sql, params), = asked
+    assert "starts_with(dedupe_key, %s)" in sql and "status = 'queued'" in sql and params == ("over", DAY, "home-job:t:goes-on:")

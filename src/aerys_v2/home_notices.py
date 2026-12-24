@@ -60,6 +60,8 @@ METADATA_BYTES = 4096
 #: "Repor…" read as her answer being cut off).
 ABOUT_CHARS = 160
 RESULT_CHARS = 1500
+#: The home server's own few sentences about a job that goes on without the plan (#335).
+TELL_CHARS = 600
 #: T-25 (11/18): his text copy carries her whole report, a failed job's too (Chris, 11/11); the Discord sender
 #: splits it into messages. It was still cut at 6,000 characters with only a "…" until 12/24: nobody asked for that.
 EASTERN = ZoneInfo("America/New_York")
@@ -216,6 +218,15 @@ class Returns:
 CLOSE_TRIES = 5
 #: The notices that end a job (a check-in pauses it; an interrupted run was replaced by a newer one).
 ENDED = ("success", "error", "cancelled", "timeout")
+#: The ones after which a job doesn't go on by itself.
+OVER = (*ENDED, "check_in")
+#: Above every notice's id: MemoryNoticeStore.previous(thread, LAST_ID) is that thread's newest.
+LAST_ID = 2**62
+
+
+def going_on_key(thread_id: str) -> str:
+    """The desk's keys for one job's "it goes on" lines start with this; the run that stopped follows."""
+    return f"home-job:{thread_id}:goes-on:"
 
 
 @dataclass
@@ -491,13 +502,56 @@ class HomeNotices:
             from aerys_v2.home_progress import receive_progress
             if self.progress is None:
                 return "ignored"
-            return receive_progress(payload, self.progress, self.progress_owner, self.clock())
+            if self._over_since(payload):
+                return "late"
+            kept = receive_progress(payload, self.progress, self.progress_owner, self.clock())
+            if kept == "progress":
+                self._tell_going_on(payload)
+            return kept
         fields = parse(payload)
         new = self.store.add(fields, self.clock())
         log.info("home notice: run %s %s (%s)", fields["run_id"], fields["status"], "new" if new else "duplicate")
         if new:
             self.wake.set()
+            if fields["status"] in OVER:
+                try:            # what he hasn't been told yet about it going on isn't true any more
+                    self.desk.store.withdraw_under(going_on_key(fields["thread_id"]), self.clock(), "the job is over")
+                except Exception:
+                    log.warning("home notice for run %s: couldn't take back what the desk still held about it",
+                                fields["run_id"], exc_info=True)
         return "new" if new else "duplicate"
+
+    def _over_since(self, payload) -> bool:
+        """Words about a job that goes on (metadata.tell, written at metadata.at) which come in after that job has ended or
+        asks him: too late to be said, or kept as what it is doing now."""
+        meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        at, thread_id = meta.get("at"), payload.get("thread_id")
+        if not meta.get("tell") or type(at) not in (int, float) or not isinstance(thread_id, str):
+            return False
+        last = self.store.previous(thread_id.strip(), LAST_ID)
+        late = (last is not None and last.status in OVER and last.received_at is not None
+                and last.received_at.timestamp() > at)
+        if late:
+            log.info("home progress: words about run %s came after its job was over; dropped", payload.get("run_id"))
+        return late
+
+    def _tell_going_on(self, payload) -> None:
+        """#335: one thing about a job that is still going is told, once: the Claude plan stopped it and it goes on with
+        the free local model, or waits (the words are the home server's own, in metadata.tell). It only goes on the desk's
+        list here, so the home server isn't kept waiting while it is said; an error leaves the notice with the home server,
+        which sends it again. The run is the key: sent twice, it is told once, and each of a job's own is told."""
+        words = clip_report((payload.get("metadata") or {}).get("tell"), TELL_CHARS)
+        if not words or self.desk is None:
+            return
+        run_id, thread_id = payload["run_id"].strip(), payload["thread_id"].strip()
+        if self.owner and str(self.progress_owner(thread_id)) != self.owner:
+            return                                  # never a household member's job on his desk
+        text_to = self._text_to(Notice(id=0, run_id=run_id, thread_id=thread_id, status="progress"))
+        row = self.desk.store.add_new(ReachEvent(
+            source=SOURCE, topic=TOPIC, headline=words, owed=True, dedupe_key=going_on_key(thread_id) + run_id,
+            text_only=text_to is not None, text_to=text_to), self.clock(), status="queued",
+            reason="a job at home goes on without the plan", not_before=None)
+        log.info("home progress: run %s goes on without the plan; %s", run_id, "he is told" if row else "already told")
 
     def _headline(self, notice: Notice, job: Job) -> str:
         job = replace(job, task=plain_task(job.task))       # never the brain's own rewrite request (#276)
