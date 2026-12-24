@@ -4,7 +4,8 @@ import pytest
 from aerys_v2 import warm_heads
 from aerys_v2.warm_heads import ASK, HeadKeeper, KEPT_S, REFRESH_AFTER_S
 
-HEAD = {"type": "text", "text": "h" * 50_000, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+HERS = {"cache_read_input_tokens": 32_293, "cache_creation_input_tokens": 2_029}      # a real voice action, 12/23 20:35: 11,201 letters of opening
+HEAD = {"type": "text", "text": "h" * 11_201, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
 TURN = [HEAD, {"type": "text", "text": "his words"}]
 
 
@@ -19,8 +20,8 @@ class Rig:
         self.sent.append(blocks)
         return {"cache_read_input_tokens": 30000}
 
-    def turn(self, key="a", blocks=TURN):
-        self.keeper.note((key,), blocks, self.ask)
+    def turn(self, key="a", blocks=TURN, kept=34_322):
+        self.keeper.note((key,), blocks, self.ask, kept)
 
     def after(self, seconds):
         self.now += seconds
@@ -65,7 +66,7 @@ def test_it_stops_when_nobody_has_talked_to_her_for_long():
 
 def test_a_failure_is_dropped_and_never_tried_again_until_a_turn():
     rig = Rig()
-    rig.keeper.note(("a",), TURN, lambda blocks: 1 / 0)
+    rig.keeper.note(("a",), TURN, lambda blocks: 1 / 0, 34_322)
     assert rig.after(REFRESH_AFTER_S + 1) == 0 and rig.after(60) == 0
     rig.turn()
     assert rig.after(REFRESH_AFTER_S + 1) == 1
@@ -77,22 +78,32 @@ def test_a_turn_during_a_failed_refresh_is_kept():
     def fails_while_he_talks(blocks):
         rig.turn()
         raise RuntimeError("busy")
-    rig.keeper.note(("a",), TURN, fails_while_he_talks)
+    rig.keeper.note(("a",), TURN, fails_while_he_talks, 34_322)
     rig.after(REFRESH_AFTER_S + 1)
     assert rig.after(REFRESH_AFTER_S + 1) == 1
 
 
-@pytest.mark.parametrize("blocks", [[], [HEAD], [{**HEAD, "text": "short"}, {"type": "text", "text": "x"}],
-                                    [{"type": "text", "text": "h" * 50_000}, {"type": "text", "text": "x"}]])
-def test_only_a_long_marked_opening_is_worth_it(blocks):
+@pytest.mark.parametrize("blocks,kept", [([], 34_322), ([HEAD], 34_322),                     # nothing after the opening
+                                         ([{"type": "text", "text": "h" * 11_201}, TURN[1]], 34_322),     # not marked
+                                         ([{**HEAD, "text": "h" * 6_161}, TURN[1]], 2_765),             # a small helper call
+                                         (TURN, 0)])                                                    # the service kept nothing
+def test_only_a_marked_opening_the_service_holds_a_lot_for_is_worth_it(blocks, kept):
     rig = Rig()
-    rig.turn(blocks=blocks)
+    rig.turn(blocks=blocks, kept=kept)
     assert rig.after(REFRESH_AFTER_S + 1) == 0
+
+
+@pytest.mark.parametrize("letters,kept", [(9_342, 30_557), (11_201, 34_322), (15_446, 33_986)])
+def test_every_real_opening_of_hers_counts(letters, kept):
+    """The sizes of 12/23. The first version wanted 40,000 letters, so it never kept one of them and said nothing."""
+    rig = Rig()
+    rig.turn(blocks=[{**HEAD, "text": "h" * letters}, TURN[1]], kept=kept)
+    assert rig.after(REFRESH_AFTER_S + 1) == 1
 
 
 def test_only_the_newest_few_are_kept():
     rig = Rig()
-    for n in range(7):
+    for n in range(warm_heads.MAX_HEADS + 3):
         rig.now += 1
         rig.turn(blocks=[{**HEAD, "text": HEAD["text"] + str(n)}, TURN[1]])
     assert rig.after(REFRESH_AFTER_S + 1) == warm_heads.MAX_HEADS
@@ -144,12 +155,12 @@ def real_model(monkeypatch, refresh, asked):
     class Pool:
         def ask(self, blocks):
             asked.append(blocks)
-            return "Hi.", [], {}
+            return "Hi.", [], {"usage": HERS}
 
         def ask_stream(self, blocks):
             asked.append(blocks)
             yield "Hi."
-            yield "Hi.", [], {}
+            yield "Hi.", [], {"usage": HERS}
 
         def __init__(self, partial):
             self.partial = partial
@@ -163,7 +174,7 @@ def real_model(monkeypatch, refresh, asked):
 def her_prompt():
     from langchain_core.messages import AIMessage, HumanMessage
     from aerys_v2.history import prompt_with_context
-    return prompt_with_context("her soul " + "s" * 50_000, [HumanMessage(content="earlier"), AIMessage(content="yes"),
+    return prompt_with_context("her soul " + "s" * 11_000, [HumanMessage(content="earlier"), AIMessage(content="yes"),
                                                            HumanMessage(content="PRIVATE WORDS")], "PRIVATE MEMORY", instructions="style")
 
 
@@ -207,3 +218,16 @@ def test_off_is_nothing_at_all_and_it_needs_the_trailing_layout(monkeypatch):
     assert made() is None and not warm_heads.on()
     assert made(warm_heads=True, prompt_context_trailing=False) is None and not warm_heads.on()
     assert made(warm_heads=True, prompt_context_trailing=True) is not None and warm_heads.on()
+
+
+@pytest.mark.parametrize("out", [None, "ok", ("Hi.", [], None), ("Hi.", [], {"usage": {"cache_read_input_tokens": "?"}})])
+def test_nothing_odd_in_the_bookkeeping_costs_her_the_turn(monkeypatch, out):
+    from aerys_v2.factory import TURN_FLAGS
+    monkeypatch.setattr(warm_heads, "_KEEPER", Rig().keeper)
+    model = real_model(monkeypatch, lambda partial, blocks: {}, [])
+    token = TURN_FLAGS.set(set())
+    try:
+        model._note_head(TURN, type("P", (), {"refresh": None})(), out)
+    finally:
+        TURN_FLAGS.reset(token)
+    assert warm_heads._KEEPER._heads == {}
