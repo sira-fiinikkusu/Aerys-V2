@@ -76,6 +76,9 @@ HOME_GRAPH_ID = "hands"
 #: the same home machine, folder and rails, with that one job on a local model. Off unless home_job_local.
 HOME_LOCAL_AGENT = HOME_LOCAL
 HOME_LOCAL_GRAPH_ID = "hands-local"
+#: Sent with every message about a job while home_job_local is on: her home server can't see this switch, and a job the
+#: Claude plan stopped may only go on with the local model while it is (home/server.py LOCAL_HEADER, #335).
+LOCAL_HEADER = {"X-Home-Local": "1"}
 #: Environment keys the LangGraph SDK would send to her home machine as x-api-key.
 SDK_KEY_ENV = ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
 #: What a turn loads: EVERY unfinished job (so none can become unreachable), up to MAX_TASKS
@@ -145,7 +148,11 @@ HOME_JOBS_OVERLAY = HOME_JOBS_WAKE_OVERLAY + (
 #: Said only while the local agent is there to be named.
 HOME_LOCAL_OVERLAY = (
     " A long job that isn't urgent and can check its own work, or one he asks to run locally, can go to subagent_type "
-    "\"home_local\" instead: the same machine on a free local model."
+    "\"home_local\" instead: the same machine on a free local model. If your Claude plan runs out during a job at home, "
+    "that job goes on by itself on the local model, or waits for whichever of the two is back first. He is told when that "
+    "happens, and your usual model reads the local work before the job counts as done, so don't start it again (when the plan is out for "
+    "days, the report comes first and says nobody else has read it yet). For a job that must stay on "
+    "your usual model, put the line \"Usual model only\" on its own in it."
 )
 
 
@@ -432,7 +439,7 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
         "description": HOME_DESCRIPTION,
         "graph_id": HOME_GRAPH_ID,
         "url": url,
-        "headers": {"Authorization": f"Bearer {token}"},
+        "headers": {"Authorization": f"Bearer {token}", **(LOCAL_HEADER if local else {})},
         "notify_parent": False,              # "I'm done" is the done-notice's job (Stage 3)
         "update_strategy": "interrupt",      # D11: a change adjusts the running job in flight
     }

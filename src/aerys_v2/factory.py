@@ -247,6 +247,7 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
     import psycopg
 
     from aerys_v2.services.context import build_context, embedder_from_settings
+    from aerys_v2.warm_heads import looking
 
     if getattr(settings, "household_shelf", False):
         _household_on(settings)          # #344: the shelf's roster before the first turn (off: never touched)
@@ -265,6 +266,8 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
         # connect itself. privacy_context ('private' DM / 'public' room) rides
         # through to the profile visibility gates; defaults 'public' (fail-closed
         # / least disclosure) — the owner's private channels opt in explicitly.
+        if looking() is not None:
+            return ""       # only her opening is being made again (warm_heads.py): nothing to look up, no embedding paid
         try:
             with reading(settings.memories_database_url) as conn:
                 if household:

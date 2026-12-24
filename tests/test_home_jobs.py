@@ -87,6 +87,7 @@ class HomeServer:
         body = json.loads(request.content or b"{}") if request.content else {}
         path = request.url.path.strip("/").split("/")
         self.calls.append((request.method, request.url.path, body))
+        self.switch = request.headers.get("x-home-local")          # what this message says of the local model (#335)
         if request.method == "POST" and path == ["threads"]:
             tid = f"t-{len(self.threads) + 1}"
             self.threads[tid] = {"thread_id": tid, "metadata": body.get("metadata") or {}, "status": "idle",
@@ -1073,6 +1074,22 @@ def test_a_local_job_is_her_home_machine_on_the_local_engine(home):
     assert b.jobs.overlay.endswith(HOME_LOCAL_OVERLAY)
     b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
     assert home.created("run")[-1][2]["assistant_id"] == HOME_GRAPH_ID, "an ordinary job is as before"
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_her_home_machine_is_told_whether_the_local_model_may_step_in(home, local):
+    """#335: it can't see her switch, and a job the Claude plan stopped may only go on locally while it is on. Every way a
+    job gets a message says it: a start, a change, and one she made while the switch stood otherwise."""
+    b = Box(local=local)
+    want = "1" if local else None
+    b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
+    assert home.created("run")[-1][2]["assistant_id"] == HOME_GRAPH_ID and home.switch == want
+    (task_id,) = b.ledger.load(OWNER)
+    other = Box(local=not local)
+    other.ledger.save(OWNER, b.ledger.load(OWNER))
+    other.turn([call("update_async_task", {"task_id": task_id, "message": "Blue."}), AIMessage(content="ok")], TEXT)
+    assert len(home.created("run")) == 2 and home.switch == (None if local else "1"), "the next message says it as it is now"
+    assert ("Usual model only" in b.jobs.overlay) is local
 
 
 def test_off_she_isnt_offered_it_and_nothing_starts(home):

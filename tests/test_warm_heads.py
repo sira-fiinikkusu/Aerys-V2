@@ -197,17 +197,153 @@ def test_a_persons_turn_is_kept_warm_through_its_own_pool_with_the_opening_only(
         assert "PRIVATE" in str(asked) and "PRIVATE" not in str(blocks)
 
 
+def real_pool(monkeypatch, takes):
+    """The real pool and its loop; only what the CLI process does is replaced: TAKES seconds per prompt."""
+    import asyncio
+    from aerys_v2.oauth_model import _WarmClient
+
+    said = []
+
+    async def turn(self, prompt, on_text=None):
+        try:
+            await asyncio.sleep(takes[prompt])
+        except asyncio.CancelledError:
+            said.append(f"{prompt} stopped")
+            raise
+        said.append(prompt)
+        return "ok", [], {"usage": {"cache_read_input_tokens": 9}}
+    monkeypatch.setattr(_WarmClient, "_turn", turn)
+    return _WarmClient("m", partial=True), said
+
+
 def test_the_real_pool_never_waits_behind_or_holds_up_a_turn(monkeypatch):
+    pool, said = real_pool(monkeypatch, {"warm-up": 0})
+    with pool._lock:
+        assert pool.refresh("warm-up") is None and said == []
+    assert pool.refresh("warm-up") == {"cache_read_input_tokens": 9} and said == ["warm-up"]
+    assert not pool._lock.locked()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_turn_stops_the_warm_up_that_is_on_its_pool(monkeypatch, stream):
+    """After a restart a warm-up can take seconds, and somebody may speak just then: he never waits for it."""
+    import threading
+    import time
+    pool, said = real_pool(monkeypatch, {"warm-up": 15, "his words": 0})
+    got = []
+    warm = threading.Thread(target=lambda: got.append(pool.refresh("warm-up")))
+    warm.start()
+    while pool._refreshing is None:
+        time.sleep(0.01)
+    time.sleep(0.05)
+    began = time.monotonic()
+    out = list(pool.ask_stream("his words"))[-1] if stream else pool.ask("his words")
+    assert out[0] == "ok" and time.monotonic() - began < 3
+    warm.join(3)
+    assert got == [None] and said == ["warm-up stopped", "his words"] and not pool._lock.locked()
+
+
+def test_a_warm_up_past_its_limit_is_stopped(monkeypatch):
+    import concurrent.futures
+    import time
+    from aerys_v2 import oauth_model
+    assert oauth_model.REFRESH_LIMIT_S <= 20
+    monkeypatch.setattr(oauth_model, "REFRESH_LIMIT_S", 0.1)
+    pool, said = real_pool(monkeypatch, {"warm-up": 15})
+    with pytest.raises(concurrent.futures.TimeoutError):
+        pool.refresh("warm-up")
+    end = time.monotonic() + 3
+    while not said and time.monotonic() < end:
+        time.sleep(0.01)
+    assert said == ["warm-up stopped"] and not pool._lock.locked()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_warm_up_that_slips_in_between_two_turns_is_stopped_too(monkeypatch, stream):
+    """The review, 12/24: somebody waits behind another's turn, and the warm-up takes the pool the moment that one lets go."""
+    import threading
+    import time
+    pool, said = real_pool(monkeypatch, {"warm-up": 15, "his words": 0})
+    real, waiting, warm_has_it = pool._lock, threading.Event(), threading.Event()
+
+    class Handed:
+        """Another person's turn is on the pool; when it lets go, the warm-up gets it first, as the scheduler may choose."""
+        def acquire(self, blocking=True, timeout=-1):
+            if threading.current_thread() is not his:
+                return real.acquire(blocking, timeout) if blocking else real.acquire(False)
+            waiting.set()
+            if not warm_has_it.wait(None if timeout < 0 else timeout):
+                return False
+            return real.acquire(True, timeout)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def __enter__(self):
+            return self.acquire()
+
+        def __exit__(self, *a):
+            real.release()
+    pool._lock = Handed()
+    out, got = [], []
+    his = threading.Thread(target=lambda: out.append(
+        list(pool.ask_stream("his words"))[-1] if stream else pool.ask("his words")))
+    his.start()
+    assert waiting.wait(5)                  # he looked for a warm-up, there was none, and he waits
+    warm = threading.Thread(target=lambda: got.append(pool.refresh("warm-up")))
+    warm.start()
+    while pool._refreshing is None:
+        time.sleep(0.005)
+    warm_has_it.set()
+    his.join(5)
+    assert out and out[0][0] == "ok", "he stands behind a warm-up"
+    warm.join(3)
+    assert got == [None] and said[-1] == "his words" and not real.locked()
+
+
+def test_a_process_that_was_starting_when_he_spoke_is_his(monkeypatch):
+    """The review, 12/24: he spoke 0.95 s into a start of 1 s, it was thrown away, and he waited for one from the beginning."""
+    import asyncio
     import threading
     from aerys_v2.oauth_model import _WarmClient
-    pool = _WarmClient.__new__(_WarmClient)
-    pool._lock, ran = threading.Lock(), []
-    monkeypatch.setattr(_WarmClient, "_turn", lambda self, prompt: prompt)
-    monkeypatch.setattr(_WarmClient, "_run", lambda self, coro, timeout=None: ran.append(timeout) or ("ignored", [], {"usage": {"cache_read_input_tokens": 9}}))
-    with pool._lock:
-        assert pool.refresh(["x"]) is None and ran == []
-    assert pool.refresh(["x"]) == {"cache_read_input_tokens": 9} and ran == [20.0]
-    assert not pool._lock.locked()
+    started, asked, thrown = [], [], []
+    first_begun, may_finish = threading.Event(), threading.Event()
+
+    class Client:
+        def __init__(self, number):
+            self.number = number
+
+        async def query(self, prompt, session_id=None):
+            asked.append((self.number, prompt))
+
+        async def receive_response(self):
+            for nothing in ():
+                yield nothing
+
+    async def connect(self):
+        started.append(Client(len(started) + 1))
+        mine = started[-1]
+        first_begun.set()
+        while not may_finish.is_set():
+            await asyncio.sleep(0.01)
+        return mine, "/nowhere"
+
+    async def discard(self, entry, *, interrupt=False):
+        thrown.append(entry[0].number)
+    monkeypatch.setattr(_WarmClient, "_connect", connect)
+    monkeypatch.setattr(_WarmClient, "_discard", discard)
+    pool, got = _WarmClient("m"), []
+    warm = threading.Thread(target=lambda: got.append(pool.refresh("warm-up")))
+    warm.start()
+    assert first_begun.wait(20)                     # it is starting, for the warm-up
+    his = threading.Thread(target=lambda: pool.ask("his words"))
+    his.start()                                     # and now he speaks
+    warm.join(20)
+    assert got == [None]
+    may_finish.set()
+    his.join(20)
+    assert asked == [(1, "his words")], "the very process that was starting answers him, and the warm-up was never sent"
+    assert 1 not in thrown[:-1] and len(started) == 2, "his, and the next one's"
 
 
 def test_off_is_nothing_at_all_and_it_needs_the_trailing_layout(monkeypatch):

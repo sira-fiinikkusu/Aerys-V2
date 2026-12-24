@@ -443,6 +443,7 @@ class ReachStore(Protocol):
     def recently_sent(self, dedupe_key: str, since: datetime) -> bool: ...
     def decided(self, dedupe_key: str, since: datetime) -> bool: ...
     def withdraw(self, dedupe_key: str, now: datetime, reason: str = ...) -> bool: ...
+    def withdraw_under(self, prefix: str, now: datetime, reason: str) -> bool: ...
     def statuses(self, dedupe_key: str) -> set: ...
     def rows_for(self, dedupe_key: str) -> list[Reach]: ...
     def carried(self, dedupe_key: str, since: datetime) -> str | None: ...
@@ -511,6 +512,11 @@ class MemoryReachStore:
         for r in hit:
             r.status, r.reason = "dropped", reason
         return bool(hit)
+
+    def withdraw_under(self, prefix, now, reason):
+        """withdraw() for every key that starts with this prefix."""
+        keys = {r.dedupe_key for r in self.rows.values() if (r.dedupe_key or "").startswith(prefix)}
+        return any([self.withdraw(key, now, reason) for key in keys])
 
     def statuses(self, dedupe_key):
         """What became of every record under this key (empty if there's none)."""
@@ -686,6 +692,13 @@ class PostgresReachStore:
                 "UPDATE v2_reachouts SET status = 'dropped', reason = %s, updated_at = %s "
                 "WHERE dedupe_key = %s AND status = 'queued' RETURNING id",
                 (reason, now, dedupe_key)).fetchone() is not None
+
+    def withdraw_under(self, prefix, now, reason):
+        with self._connect() as conn:
+            return conn.execute(
+                "UPDATE v2_reachouts SET status = 'dropped', reason = %s, updated_at = %s "
+                "WHERE starts_with(dedupe_key, %s) AND status = 'queued' RETURNING id",
+                (reason, now, prefix)).fetchone() is not None
 
     def statuses(self, dedupe_key):
         with self._connect() as conn:
