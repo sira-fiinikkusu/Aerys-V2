@@ -5,7 +5,8 @@ the model's own confirmed=true. Now the outside guard (outside_guard.py) asks, o
 runs:
   1. the mail matches the NEWEST draft she showed in this thread (draft_email, recorded here as a digest);
   2. that draft was shown before his latest message (a newer message from him exists);
-  3. his latest message is a plain yes (plain_yes: a yes or a send word, with at most a few courtesy words);
+  3. his latest message is a yes to it (says_yes: plain_yes's own words at once, else Jev's judgement; a yes with a
+     change in it is never one);
   4. the draft is claimed atomically, under a per-thread lock that recording also takes, and only while it is
      still the newest (shown -> sending), so two processes or two calls never send it, or an older draft, twice.
 After the send: 'Sent:' marks it sent; a DEFINITE refusal before or by the server (PRE_SEND, below) puts it back to
@@ -30,14 +31,19 @@ FRESH = timedelta(hours=24)
 STALE = timedelta(minutes=10)
 
 #: Words that say "send it" on their own.
-_CORE = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "alright", "all right", "send", "send it", "send that",
+_CORE = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "alright", "all right", "absolutely", "definitely", "of course",
+         "send", "send it", "send that", "send this", "just send it", "send that one", "send that email", "send the draft",
+         "send it off", "go ahead and send that", "go ahead and send the email",
          "send the email", "send the mail", "send it now", "go ahead", "go ahead and send it", "go for it", "do it",
          "ship it", "please send", "please send it", "send it please", "yes send it", "yes send", "yes please",
          "yes go ahead", "ok send it", "okay send it", "sure send it", "yeah send it", "yep send it",
          "yes do it", "yeah go ahead", "yep go ahead", "sure go ahead", "ok go ahead"}
-#: Words that may come before (praise) or after (courtesy), never alone.
-_BEFORE = ("looks good", "sounds good", "that works", "that's good", "thats good", "perfect", "great", "good", "nice")
-_AFTER = ("please", "thanks", "thank you", "now", "thx", "ty")
+#: Words that may stand around those (praise, courtesy, her name), never alone.
+_AROUND = ("looks good", "looks great", "that looks good", "that looks great", "it looks good", "sounds good", "that works",
+           "that's good", "thats good", "that's great", "that's perfect", "perfect", "great", "good", "nice", "love it",
+           "please", "thanks", "thank you", "now", "thx", "ty", "aerys")
+#: A thumbs-up and its kind, with a skin tone or not, says no more than the words beside it.
+_CHEER = re.compile("[\U0001F44D\U0001F44C\u2705\U0001F642\U0001F60A\U0001F389\u2764\U0001F64F\U0001F3FB-\U0001F3FF\uFE0F]")
 
 
 def digest(to: str, subject: str, body: str) -> str:
@@ -51,21 +57,92 @@ def digest(to: str, subject: str, body: str) -> str:
 
 
 def plain_yes(text: str) -> bool:
-    """His whole message says send it: a core yes or send phrase, optionally after praise and before courtesy
-    words, each a whole word. Courtesy or praise alone ("thanks", "looks good") is not a yes."""
-    t = " ".join(re.sub(r"[!.,;:]+", " ", str(text or "").lower().replace("’", "'")).split())
-    if not t or len(t) > 60:
+    """His whole message says send it: nothing but yes and send phrases (_CORE, at least one) and the words that may
+    stand around them (12/24: in any order, so "Yes, that looks good. Send it." is one). Courtesy or praise alone
+    ("thanks", "looks good") is not a yes, and any other word makes it not a plain one."""
+    t = " ".join(re.sub(r"[!.,;:]+", " ", _CHEER.sub(" ", str(text or "").lower().replace("’", "'"))).split())
+    return len(t) <= 100 and _PLAIN.fullmatch(t) is not None
+
+
+def _any(words) -> str:
+    return "(?:" + "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) + ")"
+
+
+_PLAIN = re.compile(rf"(?:{_any(_CORE | set(_AROUND))} )*{_any(_CORE)}(?: {_any(_CORE | set(_AROUND))})*")
+
+#: Words that touch the mail, its time or its terms: never asked about, always a no (the draft he saw is what goes).
+_CHANGE = re.compile(r"\?|\d|\b(?:but|except|instead|change|edit|fix|make|add|remove|drop|cut|cc|bcc|only|unless|until|if|when"
+                     r"|once|after|before|later|tomorrow|tonight|wait|hold|not|don'?t|no|nope|nah|never|first|also|too|and"
+                     r"|to(?! (?:go|send)\b)|with|without)\b", re.I)
+#: Jev's judgement for a yes in other words (12/24), through the bounded call that asks "was that for me?"
+#: (addressed_check.AddressedCheck). Only a near-certain yes counts; no answer in time is no yes, as before.
+YES_QUESTION_ID = "yes_send_it"
+YES_QUESTIONS = {
+    YES_QUESTION_ID: {
+        "type": "noul",
+        "instructions": ("The assistant showed him the exact draft of an email. `she_said` is the end of her last message "
+                         "to him and `heard` is his answer to it. Does he say yes, send that email exactly as it is?"),
+        "criteria": {
+            "true": "He tells the assistant to send it, or plainly agrees to sending it, and asks for no change at all "
+                    "(for example 'yep, that one is ready to go', 'fire away', 'you can mail that').",
+            "false": "Anything else: he wants any change to it, names a condition or another time, asks something, only "
+                     "praises it, says yes to another question she asked in `she_said`, talks about something else, or "
+                     "it isn't clear (for example 'yes, make it Friday', 'I like it', 'who is that for').",
+        },
+    }
+}
+YES_ABOVE = 0.8        # 12/24, 17 lines on the real judge with her real last line: every yes 0.81 to 0.96, all else 0.50 or less
+_NOT_AT_HAND = "(her last message to him is not at hand)"
+_judge = None
+
+
+def install_judge(judge) -> None:
+    global _judge
+    _judge = judge
+
+
+def judge_for(settings):
+    from aerys_v2.addressed_check import AddressedCheck, check_for
+
+    check = check_for(settings)                 # None without its key: the plain words alone, as before
+    return AddressedCheck(check.client, questions=YES_QUESTIONS, question_id=YES_QUESTION_ID) if check else None
+
+
+def her_last_words(messages, said: str) -> str:
+    """The last line of what she said to him before the message SAID ("" when it isn't there): what his yes answers. Only
+    that line: the draft above it stays here."""
+    from aerys_v2.channels.own_words import own_words
+
+    def words(m) -> str:
+        c = getattr(m, "content", "")
+        return c if isinstance(c, str) else "\n".join(
+            str(b.get("text") or "") for b in c or () if isinstance(b, dict) and b.get("type") == "text")
+
+    said, at = str(said or "").strip(), None
+    for i, m in enumerate(messages or ()):
+        if getattr(m, "type", "") == "human" and said and said in own_words(words(m)):
+            at = i
+    for m in reversed(list(messages or ())[:at or 0]):
+        if getattr(m, "type", "") == "ai" and words(m).strip():
+            return words(m).strip().splitlines()[-1].strip()[-200:]
+    return ""
+
+
+def says_yes(text: str, she_said: str = "") -> bool:
+    """Is his message a yes to the draft he was shown? The plain words at once; anything that could be a change is a
+    no; the rest is Jev's call, with the end of what she last said to him (12/24: "yep, have at it" may answer something
+    she asked after the draft)."""
+    if plain_yes(text):
+        return True
+    said = str(text or "").strip().replace("’", "'")
+    if _judge is None or not said or len(said) > 200 or _CHANGE.search(said):     # a long message says more than yes
         return False
-    changed = True
-    while changed:
-        changed = False
-        for w in _AFTER:
-            if t.endswith(" " + w):
-                t, changed = t[: -len(w) - 1].strip(), True
-        for w in _BEFORE:
-            if t.startswith(w + " "):
-                t, changed = t[len(w) + 1:].strip(), True
-    return t in _CORE
+    try:
+        chance = _judge(said, she_said or _NOT_AT_HAND, "")
+    except Exception:
+        log.warning("G3: the yes check failed; not a yes", exc_info=True)
+        return False
+    return chance is not None and chance >= YES_ABOVE
 
 
 #: The mail tool's words for a send that certainly did not happen (checked before it, or refused by the server).
@@ -91,12 +168,15 @@ class EmailDrafts:
             connect = psycopg.connect
         self.connect = connect
 
+    def _c(self):
+        return self.connect(self.url, connect_timeout=5, options="-c statement_timeout=5000")
+
     @staticmethod
     def _lock(c, thread_id):
         c.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("v2_email_drafts:" + str(thread_id),))
 
     def record(self, thread_id: str, mail_digest: str, human_id: str) -> None:
-        with self.connect(self.url, connect_timeout=5) as c:
+        with self._c() as c:
             self._lock(c, thread_id)
             c.execute("INSERT INTO v2_email_drafts (thread_id, digest, human_id) VALUES (%s, %s, %s)",
                       (str(thread_id), mail_digest, str(human_id or "")))
@@ -105,7 +185,7 @@ class EmailDrafts:
         """(id, digest, human_id, state, fresh, recent) of the newest draft in the thread, or None. A stale claim (a
         crash between claim and finish) is marked failed first. recent: its state changed within STALE (fence 18: a
         draft sent that recently is never sent again; an older sent one may be, to a known recipient)."""
-        with self.connect(self.url, connect_timeout=5) as c:
+        with self._c() as c:
             c.execute("UPDATE v2_email_drafts SET state = 'failed', state_at = now() "
                       "WHERE thread_id = %s AND state = 'sending' AND state_at < now() - %s", (str(thread_id), STALE))
             row = c.execute("SELECT id, digest, human_id, state, created_at > now() - %s, state_at > now() - %s "
@@ -115,7 +195,7 @@ class EmailDrafts:
 
     def claim(self, draft_id: int, thread_id: str) -> bool:
         """shown -> sending, only while it is still the newest draft in its thread (under the thread's lock)."""
-        with self.connect(self.url, connect_timeout=5) as c:
+        with self._c() as c:
             self._lock(c, thread_id)
             row = c.execute("UPDATE v2_email_drafts SET state = 'sending', state_at = now() "
                             "WHERE id = %s AND state = 'shown' AND thread_id = %s AND id = "
@@ -125,7 +205,7 @@ class EmailDrafts:
 
     def finish(self, draft_id: int, state: str) -> None:
         assert state in ("sent", "failed", "shown")
-        with self.connect(self.url, connect_timeout=5) as c:
+        with self._c() as c:
             c.execute("UPDATE v2_email_drafts SET state = %s, state_at = now() WHERE id = %s AND state = 'sending'",
                       (state, draft_id))
 

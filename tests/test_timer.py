@@ -109,6 +109,24 @@ ERROR_RESP = {
         ("2 hours and a half", 9000),
         ("1 hour and a quarter", 4500),
         ("5 minutes and a half", 330),
+        # 12/24: read as another length, or not at all, until every word had to count
+        ("1/2 hour", 1800),
+        ("half hour", 1800),
+        ("a half hour", 1800),
+        ("an hour and a quarter", 4500),
+        ("an hour and fifteen minutes", 4500),
+        ("2 1/2 hours", 9000),
+        ("2½ hours", 9000),
+        ("two and a half hours", 9000),
+        ("three quarters of an hour", 2700),
+        ("a quarter of an hour", 900),
+        ("1 minute and a half hour", 1860),
+        ("twenty minutes", 1200),
+        ("forty-five seconds", 45),
+        ("5-minute", 300),
+        ("a 5 minute timer", 300),
+        ("1 hour 30", 5400),
+        ("1 hour, 30 minutes, and 15 seconds", 5415),
     ],
 )
 def test_parse_duration_recognizes_natural_forms(text, expected):
@@ -125,7 +143,9 @@ def test_parse_duration_ignores_article_glued_inside_a_word(text):
     assert parse_duration(text) is None
 
 
-@pytest.mark.parametrize("text", ["", "   ", "banana", "soon", "0 minutes", "0"])
+@pytest.mark.parametrize("text", ["", "   ", "banana", "soon", "0 minutes", "0",
+                                  # something left over is asked about, never dropped (12/24)
+                                  "10 to 15 minutes", "1-2 minutes", "5 minutes 30", "an hour or so", "20 minutes less"])
 def test_parse_duration_returns_none_when_no_duration(text):
     assert parse_duration(text) is None
 
@@ -221,15 +241,15 @@ def test_cancel_on_device_hits_native_cancel_intent():
     ha = FakeHA()
     out = make_tool(ha).invoke({"action": "cancel"}, cfg("dev-pe"))
     assert out.startswith(WRITE_OK_PREFIX)
-    [(method, path, body)] = ha.requests
-    assert (method, path) == ("POST", "/api/intent/handle")
+    (_, _, look), (method, path, body), *_ = ha.requests           # it looks at what is running first (12/24)
+    assert look["name"] == "HassTimerStatus" and (method, path) == ("POST", "/api/intent/handle")
     assert body == {"name": "HassCancelTimer", "data": {}, "device_id": "dev-pe"}
 
 
 def test_cancel_with_name_passes_name_slot():
     ha = FakeHA()
     make_tool(ha).invoke({"action": "cancel", "name": "pasta"}, cfg("dev-pe"))
-    assert ha.requests[0][2]["data"] == {"name": "pasta"}
+    assert ha.requests[1][2]["data"] == {"name": "pasta"}
 
 
 def test_cancel_no_matching_timer_relays_ha_error():
@@ -247,7 +267,8 @@ def test_cancel_no_device_no_fallback_is_honest():
     ha = FakeHA()
     out = make_tool(ha).invoke({"action": "cancel"}, cfg(None))
     assert "no device timer" in out or "which voice device" in out
-    assert ha.requests == []
+    # 12/24: it looks at what is running first (this fake house doesn't say), and changes nothing
+    assert [b["name"] for _, _, b in ha.requests] == ["HassTimerStatus"]
 
 
 def test_cancel_no_device_with_fallback_cancels_generic_helper():
@@ -255,7 +276,8 @@ def test_cancel_no_device_with_fallback_cancels_generic_helper():
     out = make_tool(ha, fallback_entity="timer.aerys_fallback").invoke(
         {"action": "cancel"}, cfg(None)
     )
-    [(method, path, body)] = ha.requests
+    look, (method, path, body) = ha.requests
+    assert look[2]["name"] == "HassTimerStatus"          # 12/24: a timer on a speaker would be the one he means
     assert (method, path) == ("POST", "/api/services/timer/cancel")
     assert body == {"entity_id": "timer.aerys_fallback"}
     assert "background timer" in out
@@ -264,7 +286,7 @@ def test_cancel_no_device_with_fallback_cancels_generic_helper():
 # ---- robustness: unknown action + never-raise -----------------------------------
 
 def test_unknown_action_is_honest_string():
-    out = make_tool(FakeHA()).invoke({"action": "pause", "duration": "5 minutes"}, cfg("dev-pe"))
+    out = make_tool(FakeHA()).invoke({"action": "snooze", "duration": "5 minutes"}, cfg("dev-pe"))
     assert "Unknown timer action" in out
 
 
@@ -348,8 +370,8 @@ class StripRecorder:
     def __init__(self):
         self.calls: list[tuple] = []
 
-    def __call__(self, seconds, desc="", label=""):
-        self.calls.append((seconds, desc, label))
+    def __call__(self, seconds, desc="", label="", device=""):
+        self.calls.append((seconds, desc, label, device))
 
 
 def make_tool_with_strip(ha: FakeHA, strip):
@@ -365,7 +387,7 @@ def test_start_success_mirrors_to_the_panel_strip():
     ha, strip = FakeHA(), StripRecorder()
     tool = make_tool_with_strip(ha, strip)
     tool.invoke({"action": "start", "duration": "5 minutes", "name": "pasta"}, cfg("dev-1"))
-    assert strip.calls == [(300, "5 minutes", "pasta")]
+    assert strip.calls == [(300, "5 minutes", "pasta", "dev-1")]
 
 
 def test_start_failure_never_touches_the_strip():
@@ -379,7 +401,7 @@ def test_cancel_success_clears_the_strip():
     ha, strip = FakeHA(), StripRecorder()
     tool = make_tool_with_strip(ha, strip)
     tool.invoke({"action": "cancel"}, cfg("dev-1"))
-    assert strip.calls == [(None, "", "")]
+    assert strip.calls == [(None, "", "", "dev-1")]
 
 
 def test_raising_strip_never_breaks_the_timer_turn():

@@ -229,11 +229,12 @@ def test_write_records_outbox_insert_then_succeeded_update():
 def test_ha_failure_marks_outbox_failed():
     db = FakeDB()
     make_tool(FakeHA(fail_services=True), db).invoke(
-        {"operation": "turn_off", "entity_id": "light.desk"}
+        {"operation": "turn_on", "entity_id": "light.desk"}
     )
     [(_, update_params)] = db.updates()
     status, receipt_json, error, _ = update_params
-    assert status == "failed" and receipt_json is None and "503" in error
+    # 12/24: after an error the device itself is asked; this one shows nothing done
+    assert status == "failed" and json.loads(receipt_json) == {"seen_done": [], "failed": ["light.desk"]} and "503" in error
 
 
 def test_refused_write_never_touches_outbox():
@@ -319,7 +320,8 @@ def test_search_filters_unavailable_unless_nothing_else_matches():
         ha_state("sensor.car_b", "42", friendly="Car B", unit="%"),
     ])
     out = tool.invoke({"query": "car"})
-    assert "sensor.car_b" in out and "sensor.car_a" not in out  # dead one filtered
+    # the dead one is no reading of its own, only named as not reporting (12/24: it was left out unsaid)
+    assert out.splitlines() == ["sensor.car_b | Car B | 42 %", "Not reporting right now (1): sensor.car_a"]
     # ALL dead: not a listing but a verdict the model can relay (9/04: listing them
     # sent a small model into a read/search loop until the recursion rail)
     tool, _ = make_search([
@@ -341,14 +343,14 @@ def test_get_state_on_unavailable_entity_says_not_reporting():
     assert out["state"] == "unavailable" and "do not retry" in out["note"]
 
 
-def test_search_caps_at_30_matches():
+def test_search_never_cuts_the_matches():
     # 9/04: 15 cut the garage off a "temperature" search (8 rooms x temp+humidity
-    # + Stickies) and she named the wrong warmest room.
+    # + Stickies) and she named the wrong warmest room. 12/24: 30 hid the 31st the same way.
     tool, _ = make_search(
         [ha_state(f"light.room_{i:02d}", "on", friendly=f"Room {i:02d}") for i in range(45)]
     )
     lines = tool.invoke({"query": "room"}).splitlines()
-    assert len(lines) == 30
+    assert len(lines) == 45
 
 
 def test_search_truncates_long_states():

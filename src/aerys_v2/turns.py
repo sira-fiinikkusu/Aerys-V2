@@ -208,6 +208,7 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     # the receipt's uncertain flag keeps its delivery unknown (never "not sent").
     ("may have gone: the connection", "connection_broke_mid_send"),
     ("failed — home assistant", "ha_write_failed"),  # home_control write POST failed
+    ("failed — music assistant", "music_failed"),    # music: its own connection said no
     ("home assistant has no entity named", "no_entity"),  # home_control write can't-fulfil
     ("home assistant is unreachable", "unreachable"),     # home_control / search read
     ("vision service is unreachable", "unreachable"),     # media analyze_image
@@ -221,6 +222,32 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     ("came back malformed", "malformed_response"),
     ("returned a malformed response", "malformed_response"),
     ("i couldn't read the calendar", "calendar_read_failed"),   # calendar_edit: a read it needed before writing
+)
+
+#: The same, for the tools whose answers can begin with somebody else's words (a mail's subject, a caller's quote):
+#: these must BEGIN the answer, so no such words can pass for a failure (12/24: the web, his mail, hers, the calendar,
+#: videos and her messages broke without the gap log hearing of it). A refusal, a wrong argument or something that
+#: isn't there is not a failure. tests/test_readthrough_1224_tools.py runs each tool's real words through here.
+_TOOL_FAILURE_STARTS: tuple[tuple[str, str], ...] = (
+    ("reading the page failed: the reading service is unreachable", "unreachable"),
+    ("reading the page failed: the reading service returned", "page_read_failed"),
+    ("couldn't read his email: google's mail service failed", "mail_failed"),
+    ("email search failed:", "mail_failed"),
+    ("email read failed:", "mail_failed"),
+    ("not sent: the mail server is unreachable", "unreachable"),
+    ("not sent: i couldn't check the recipient", "people_records_unreadable"),
+    ("not drafted: token refresh", "mail_failed"),
+    ("not drafted: google rejected", "mail_failed"),
+    ("not drafted: draft creation", "mail_failed"),
+    ("the calendar is unreachable right now", "calendar_read_failed"),
+    ("couldn't get a transcript for video", "transcript_failed"),
+    ("couldn't reach the forge", "unreachable"),
+    ("not sent: discord couldn't be reached", "unreachable"),
+    ("not sent: the message record is unavailable", "message_record_failed"),
+    ("not sent: i could not check the person or approval", "people_records_unreadable"),
+    ("not sent: i can't check who that is right now", "people_records_unreadable"),
+    ("not passed on: i could not confirm the desk took it", "relay_failed"),
+    ("not saved: i couldn't reach my people records", "people_records_unreadable"),
 )
 
 # When a tool genuinely RAISES (status=='error') the ToolNode-caught exception
@@ -292,6 +319,9 @@ def classify_tool_result(content: str, status: object) -> str | None:
     low = _first_line(content)
     for needle, error_class in _TOOL_FAILURE_SIGNALS:
         if needle in low:
+            return error_class
+    for start, error_class in _TOOL_FAILURE_STARTS:
+        if low.lstrip().startswith(start):
             return error_class
     return None
 

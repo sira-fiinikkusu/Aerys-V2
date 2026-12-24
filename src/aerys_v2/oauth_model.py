@@ -100,6 +100,16 @@ def _text(content: Any) -> str:
     return str(content)
 
 
+def _system_text(content: Any) -> str:
+    """Her soul and rules as TEXT. The skills layer (LangChain's middleware) hands a system message on as a LIST of text
+    blocks; str() of that sent the model one line of raw Python, every line break a written-out \\n, on every turn on the
+    plan from 11/14 to 12/24 (found by the read-through). The blocks bring their own blank lines, so they join as is."""
+    if isinstance(content, str):
+        return content
+    return "".join(b if isinstance(b, str) else str(b.get("text") or "") for b in content
+                   if isinstance(b, str) or (isinstance(b, dict) and b.get("type", "text") == "text"))
+
+
 # Gemini review 2026-09-20 (blocker): the flattened prompt is ONE user message, so text
 # that came from a user, a tool or a web page could open a line with "User:", "Aerys:"
 # or "[System instructions]" and impersonate the transcript. Every such line inside
@@ -241,7 +251,7 @@ def _flatten_parts(messages: list[BaseMessage], *, force_tool: bool = False):
     clean = _clean_untrusted if sectioned else _neutralize
     for m in messages:
         if isinstance(m, SystemMessage):
-            system_parts.append(str(m.content))
+            system_parts.append(_system_text(m.content))
         elif isinstance(m, HumanMessage):
             last_human = len(lines)
             content = m.content

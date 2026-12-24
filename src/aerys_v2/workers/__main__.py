@@ -99,6 +99,24 @@ def _household_args(settings: Settings) -> dict:
     return {"household": configure(settings)}
 
 
+_broken_passes = 0
+
+
+def _pass_that_speaks(settings: Settings, *, live: bool) -> None:
+    """One pass of the loop. The stall alarm sits at the end of a pass that FINISHES; one that broke (credit used up, a
+    key refused, one odd group) was a line in a log, hour after hour, while nothing new was remembered (12/24)."""
+    global _broken_passes
+    try:
+        _run_once(settings, live=live)
+        _broken_passes = 0
+    except Exception as e:
+        _broken_passes += 1
+        log.error("extraction pass broke (%d in a row)", _broken_passes, exc_info=True)
+        if _stall_alarm is not None and _broken_passes in (STALL_PASSES, STALL_PASSES * 4, STALL_PASSES * 8):
+            _stall_alarm(f"[aerys-extractor] her memory pass broke {_broken_passes} times in a row ({type(e).__name__}); "
+                         "nothing new is remembered until it runs again.")
+
+
 def _run_once(settings: Settings, *, live: bool = False) -> dict:
     """One pass: shadow staging by default, or prod triage when --live."""
     import psycopg
@@ -113,14 +131,15 @@ def _run_once(settings: Settings, *, live: bool = False) -> dict:
     sealed_rooms = frozenset(
         c.strip() for c in settings.discord_sealed_channel_ids.split(",") if c.strip()
     )
-    with psycopg.connect(settings.memories_database_url) as source_conn:
+    bounded = {"connect_timeout": 10, "options": "-c statement_timeout=120000"}     # a hung read blocked every later pass
+    with psycopg.connect(settings.memories_database_url, **bounded) as source_conn:
         source_conn.read_only = True
-        with psycopg.connect(settings.database_url) as staging_conn:
+        with psycopg.connect(settings.database_url, **bounded) as staging_conn:
             if live:
                 # A THIRD connection to the SAME url as source_conn — read_only
                 # is a per-connection posture, so writing to prod `memories`
                 # needs its own connection object, never source_conn itself.
-                with psycopg.connect(settings.memories_database_url) as prod_write_conn:
+                with psycopg.connect(settings.memories_database_url, **bounded) as prod_write_conn:
                     summary = run_live_extraction(
                         source_conn,
                         staging_conn,
@@ -328,12 +347,12 @@ def _extraction_main(settings: Settings, args: argparse.Namespace) -> int:
     scheduler = BlockingScheduler(timezone="UTC")
     _add_interval_job(
         scheduler,
-        lambda: _run_once(settings, live=args.live),
+        lambda: _pass_that_speaks(settings, live=args.live),
         minutes=settings.extraction_interval_minutes,
     )
     log.info("extraction loop armed (%s): every %s min",
               "live" if args.live else "shadow", settings.extraction_interval_minutes)
-    _run_once(settings, live=args.live)  # fire immediately, then settle into the interval
+    _pass_that_speaks(settings, live=args.live)  # fire immediately, then settle into the interval
     scheduler.start()  # blocks until SIGINT/SIGTERM
     return 0
 
@@ -447,6 +466,31 @@ def _email_watch_once(settings: Settings, notify_fn) -> dict:
     return stats
 
 
+#: Kael hears after an hour of failed checks, then about twice a day (one check is EMAIL_POLL_SECONDS, 3 minutes).
+MAIL_FAILS = (20, 240, 480)
+_mail_fails = 0
+
+
+def _email_watch_tick(settings: Settings, notify_fn, alarm: Callable[[str], None] | None) -> None:
+    """One check that never fails in silence (12/24 read-through): a refused password or a dead line was one log
+    warning every 3 minutes, and "new mail" simply stopped."""
+    global _mail_fails
+    try:
+        stats = _email_watch_once(settings, notify_fn)
+        ok, why = stats.get("ok") is not False, str(stats.get("error") or "")
+    except Exception as e:
+        log.warning("email watch: the check itself failed", exc_info=True)
+        ok, why = False, type(e).__name__
+    if ok:
+        if _mail_fails >= MAIL_FAILS[0] and alarm is not None:
+            alarm(f"[aerys-email] her mail watcher works again, after {_mail_fails} failed checks.")
+        _mail_fails = 0
+        return
+    _mail_fails += 1
+    if _mail_fails in MAIL_FAILS and alarm is not None:
+        alarm(f"[aerys-email] her mail watcher has failed {_mail_fails} checks in a row, so new mail isn't announced: {why[:200]}")
+
+
 def _email_notify_for(settings: Settings):
     """Through the reach-out desk when the owner's switch is on (board #176), else the
     direct DM as before. A switch that can't be honoured (no owner) says so and DMs."""
@@ -497,11 +541,12 @@ def _email_watch_main(settings: Settings, args: argparse.Namespace) -> int:
     # Seconds cadence (not the minutes seam) — mail pings want the 3-minute
     # default, and run_once already catches everything, so a failed pass just
     # waits for the next tick. Same no-next_run_time rule as _add_interval_job.
-    scheduler.add_job(lambda: _email_watch_once(settings, notify_fn),
+    alarm = kael_desk_alarm_for(settings)
+    scheduler.add_job(lambda: _email_watch_tick(settings, notify_fn, alarm),
                       "interval", seconds=settings.email_poll_seconds)
     log.info("email watch loop armed: every %ss on %s",
              settings.email_poll_seconds, settings.email_address)
-    _email_watch_once(settings, notify_fn)  # immediate T0 pass, then the interval
+    _email_watch_tick(settings, notify_fn, alarm)  # immediate T0 pass, then the interval
     scheduler.start()  # blocks until SIGINT/SIGTERM
     return 0
 
@@ -581,11 +626,10 @@ def _signals_main(settings: Settings, args: argparse.Namespace) -> int:
         return 2
     import psycopg
 
-    from ..factory import owner_room_names_for
     from .signals import format_report, run_signals, should_speak
 
     # The names his own account answers to on a platform. If a room line carries one
-    # of these as a speaker, identity resolution was bypassed somewhere.
+    # of these as a speaker, identity resolution was bypassed somewhere. None typed: run_signals reads his own.
     aliases = args.alias or []
 
     with psycopg.connect(settings.database_url) as turns_conn:
@@ -601,6 +645,8 @@ def _signals_main(settings: Settings, args: argparse.Namespace) -> int:
                 retired_openings=[r.strip() for r
                                   in (settings.signal_retired_openings or "").split(",")
                                   if r.strip()],
+                portable_limit=settings.portable_context_limit,
+                portable_max_age_days=int(getattr(settings, 'portable_context_max_age_days', 0) or 0),
                 test_bodies=test_body_patterns(settings))
         finally:
             if memories_conn is not None:
@@ -661,7 +707,7 @@ def _sleep_main(settings: Settings, args) -> int:
     from datetime import date, datetime
 
     from aerys_v2.reach import EASTERN
-    from aerys_v2.sleep import _connector, day_turns, judge_for, reflect, run_tidy, tidy, transcript
+    from aerys_v2.sleep import _connector, day_turns, judge_for, reflector_for, run_tidy, tidy, transcript
 
     owner = str(settings.owner_person_id or "")
     v2_db, mem_db = _connector(settings.database_url), _connector(settings.memories_database_url)
@@ -687,7 +733,6 @@ def _sleep_main(settings: Settings, args) -> int:
         day = date.fromisoformat(args.reflect)
         from aerys_v2.factory import build_model, load_soul
         from aerys_v2.services.recall_search import sealed_ids_from
-        from aerys_v2.sleep import gap_filer_for
         from aerys_v2.test_bodies import patterns_for
 
         kw = dict(test_bodies=patterns_for(settings), sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids))
@@ -709,8 +754,7 @@ def _sleep_main(settings: Settings, args) -> int:
                                                   HumanMessage(content=transcript(turns, previous))])
             print(f"--- her note for {day} (dry run, {len(turns)} turns) ---\n{_reply_text(reply).strip()}")
         else:
-            print(reflect(v2_db, owner, day, model=build_model(settings), soul=load_soul(settings.soul_file_path),
-                          model_name=settings.model, file_gap=gap_filer_for(v2_db), **kw))
+            print(reflector_for(settings, v2_db, mem_db)(day))
     return 0
 
 

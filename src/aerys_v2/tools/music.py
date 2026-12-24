@@ -25,6 +25,7 @@ Successful writes return WRITE_OK_PREFIX. Voice confirmations for music-only
 successful turns are capped in service.py; reads and failures remain informative.
 """
 
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import re
 import threading
@@ -37,7 +38,9 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.state import identity_from_config, is_voice_turn
-from aerys_v2.tools.home_control import WRITE_OK_PREFIX
+from aerys_v2.tools.home_control import (
+    CLOCK_SLACK, LOOK_TIMEOUT_S, MAY_HAVE_GONE, NOOP_OK_PREFIX, WRITE_OK_PREFIX, may_have_gone,
+)
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +90,17 @@ _PHONE_SEEN_BUDGET_S = 5.0          # the whole wait, slow reads included; one r
 #: silent, and the honesty judge backs "I paused it". With this prefix she speaks, and the judge is told the
 #: command was sent and that its effect is not confirmed (service._ONE_LOOP_MUSIC_SENT, honesty_judge.this_turn).
 SENT_UNCONFIRMED_PREFIX = "Sent, not confirmed:"
+#: How an answer begins when his library couldn't be read, so what plays came from the public catalogue (12/24). It
+#: comes before "Done:", so she says it out loud; service._ONE_LOOP_MUSIC_DONE knows it.
+NO_LIBRARY = "His library couldn't be read, so this came from the public catalogue."
+#: What a room's speaker must show for each act to count as done, and the waits before each look at it (12/24). A play
+#: takes a moment to start sounding; 4.3 s in all stays under the 6 s a quiet voice turn has.
+_SPEAKER_WAITS_S = {"play": (0.0, 0.5, 0.8, 1.2, 1.8), "resume": (0.0, 0.5, 0.8, 1.2),
+                    "pause": (0.0, 0.5, 1.0), "stop": (0.0, 0.5, 1.0)}
+_SOUNDING = ("playing", "buffering")
+_SPEAKER_LOOKS_S = 6.0           # all the looks after one act together, slow answers included
+#: A speaker that went quiet this shortly before a stop was the one he meant: hearing him say it can already pause it.
+_JUST_QUIET = timedelta(seconds=60)
 #: A reading older than this is said to be old, in minutes, whenever she refuses on the strength of it.
 _PHONE_READING_OLD_S = 120.0
 _PHONE_CONFIRM_TRIES = 5
@@ -322,8 +336,6 @@ def phone_session(attributes: dict, op: str) -> tuple[str, str] | str:
 
 def _reading_age_note(state: dict, now: float | None = None) -> str:
     """' (That reading is N minutes old.)' when the phone's media reading is old, else ''."""
-    from datetime import datetime, timezone
-
     # last_reported first: Home Assistant moves it whenever the phone reports, changed or not; last_updated only
     # moves when the reading changes, so a long song would look old while the phone is reporting every few seconds.
     stamp = state.get("last_reported") or state.get("last_updated") or state.get("last_changed")
@@ -556,6 +568,76 @@ def build_music_tool(
         # speech, no extra HTTP round-trip on the hot path.
         return entity.split(".", 1)[-1].replace("_", " ")
 
+    def _speaker(player: str) -> dict | None:
+        """One quick look at a speaker: its state, or None when it can't be read or isn't there."""
+        try:
+            r = http.get(f"{base}/api/states/{player}", headers=headers, timeout=LOOK_TIMEOUT_S)
+            r.raise_for_status()
+            state = r.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(state, dict) or state.get("state") in (None, "unavailable", "unknown"):
+            return None
+        return state
+
+    def _moved(state: dict, key: str, since: datetime) -> bool | None:
+        """Did this reading change after `since`? None when it doesn't say."""
+        try:
+            return datetime.fromisoformat(str(state[key]).replace("Z", "+00:00")) >= since - CLOCK_SLACK
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def _took(player: str, op: str, since: datetime, item: dict | None = None, kind: str = "") -> tuple[bool, dict | None]:
+        """(does the speaker show it, its last reading): looked at after the act, until it shows it or the looks run
+        out. For a play, "playing" alone is not enough: the song that was already on would pass for the new one."""
+        state, give_up = None, time.monotonic() + _SPEAKER_LOOKS_S
+        for wait in _SPEAKER_WAITS_S[op]:
+            if time.monotonic() >= give_up:
+                break
+            if wait:
+                sleep(wait)
+            state = _speaker(player)
+            if state is None or (state["state"] in _SOUNDING) != (op in ("play", "resume")):
+                continue
+            if op != "play":
+                return True, state
+            attrs = state.get("attributes") if isinstance(state.get("attributes"), dict) else {}
+            title, want = _play_norm(attrs.get("media_title")), _play_norm((item or {}).get("name"))
+            if kind == "track" and title and want:
+                if want in title or title in want or attrs.get("media_content_id") == (item or {}).get("uri"):
+                    return True, state
+            elif _moved(state, "last_updated", since) is not False:
+                return True, state
+        return False, state
+
+    def _shows(player: str, state: dict | None) -> str:
+        """What a speaker is doing, in words, for an act it doesn't show."""
+        if state is None:
+            return f"{_friendly(player)} can't be read (it may be switched off or offline)"
+        title = (state.get("attributes") or {}).get("media_title") if state["state"] == "playing" else None
+        return f"{_friendly(player)} shows {state['state']}" + (f' "{title}"' if title else "")
+
+    def _playing_now(besides: str = "") -> list[str]:
+        """Which of the speakers she may work are playing."""
+        return [e for e in allowed if e != besides and (_speaker(e) or {}).get("state") == "playing"]
+
+    def _maybe(e: Exception, what: str) -> str:
+        """An act that left and got no answer: never a failure, never a yes."""
+        return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after {what} was sent, so it may or may "
+                "not have happened. Say that, and don't send it again unasked.")
+
+    def _failed(e: Exception, what: str) -> str:
+        """The words turns.py records as a failure (12/24)."""
+        who = "Home" if isinstance(e, httpx.HTTPError) else "Music"
+        return f"{what[:1].upper()}{what[1:]} FAILED — {who} Assistant said: {e}."
+
+    def _unread(e: Exception, what: str) -> str:
+        return _failed(e, f"couldn't read {what}: that")
+
+    def _not_done(e: Exception, what: str) -> str:
+        """A write to Home Assistant that broke: a failure, or a maybe when it may have gone."""
+        return _maybe(e, what) if may_have_gone(e) else _failed(e, what)
+
     def _resolve_target(target: str, config: RunnableConfig, quieting: bool = False) -> str:
         """Player entity for this turn, or an honest error string (callers
         distinguish by the 'media_player.' prefix)."""
@@ -587,14 +669,7 @@ def build_music_tool(
         if quieting:
             # No room to go by (a wake-up, a typed message): stop the one allowed speaker that is
             # actually playing. 11/15: the stop was meant for the bedroom satellite, not the default.
-            playing = []
-            for entity in allowed:
-                try:
-                    r = http.get(f"{base}/api/states/{entity}", headers=headers)
-                    if r.status_code == 200 and r.json().get("state") == "playing":
-                        playing.append(entity)
-                except (httpx.HTTPError, ValueError):
-                    continue
+            playing = _playing_now()
             if len(playing) == 1:
                 return playing[0]
             if len(playing) > 1:
@@ -609,13 +684,14 @@ def build_music_tool(
         )
 
     def _what_to_play(query: str, media_type: str, config: RunnableConfig):
-        """(what he asked for, the candidates to try in order) for a play request: his own library first,
-        then search. A plain string when there is nothing to try (said to her as it is)."""
+        """(what he asked for, the candidates to try in order, NO_LIBRARY or "") for a play request: his own library
+        first, then search. A plain string when there is nothing to try (said to her as it is)."""
         what = query.strip()
         if not what:
             return "Tell me what to play — an artist, song, album, or playlist name."
         wanted = media_type.strip().lower()
         results = saved = None
+        no_library = ""
         # The household tier (owner 12/05 20:57) plays from the public catalog only: a voice nobody could place never
         # reaches his library, not even by playing from it ("my favorites" would name and play his playlist).
         from aerys_v2.state import HOUSEHOLD_VOICE_ID
@@ -635,8 +711,10 @@ def build_music_tool(
                 if wanted != "track":                     # an artist he only has songs of counts too (T-21)
                     artists = artists + _artists_of(tracks, artists)
                 saved = _saved_match(what, tracks if wanted != "artist" else [], artists)
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as e:
+            log.warning("music: his library couldn't be read (%s); searching the public catalogue", type(e).__name__)
             results = saved = None
+            no_library = NO_LIBRARY
         if saved:
             # Exact spelling is his; "sounds the same" is his only when he SAID it (voice can't spell).
             # A typed ask keeps its spelling: a near saved name still yields to an exact catalog one.
@@ -661,7 +739,7 @@ def build_music_tool(
                 results = (r.json() or {}).get("service_response") or {}
             except (httpx.HTTPError, ValueError) as e:
                 if not saved:
-                    return f"Music search is unreachable right now ({e})."
+                    return f"Searching for music FAILED — Home Assistant said: {e}. Nothing was played."
                 results = {}
         if not library_ok:
             # Music Assistant's search covers his library as well as the providers (Codex 12/05 r2): for the household
@@ -704,8 +782,9 @@ def build_music_tool(
         first = spotify_exact + ([(saved[0], saved[1])] if spotify_exact and saved else [])
         candidates = first + [c for c in exact + others if c not in first]
         if not candidates:
-            return f"I couldn't find anything matching '{what}' on Spotify."
-        return what, candidates
+            return (f"I couldn't find anything matching '{what}' on Spotify."
+                    + (" His library couldn't be read just now, so it wasn't looked for there." if no_library else ""))
+        return what, candidates, no_library
 
     def _speaker_named(target: str) -> str | None:
         """The speaker whose whole name IS what he said (or its entity id), else None: 'headphones' or
@@ -798,7 +877,7 @@ def build_music_tool(
         try:
             player = _spotify_player()
         except (httpx.HTTPError, ValueError) as e:
-            return f"I couldn't reach Spotify's player ({e}), so nothing was sent."
+            return _failed(e, "I couldn't reach Spotify's player, so nothing was sent: that")
         before = (player or {}).get("attributes") if isinstance((player or {}).get("attributes"), dict) else {}
         sources = before.get("source_list")
         # What Spotify had on before she asked, wherever it was and playing or not: picking the phone can
@@ -810,7 +889,8 @@ def build_music_tool(
         found = _what_to_play(query, media_type, config)
         if isinstance(found, str):
             return found
-        what, candidates = found
+        what, candidates, no_library = found
+        lead = f"{no_library} " if no_library else ""
         last_error = ""
         for item, kind in candidates[:4]:
             if kind not in _PHONE_PLAY_TYPES or not isinstance(item, dict):
@@ -865,7 +945,7 @@ def build_music_tool(
                 # Playing on the phone is not enough: it has to be THIS, not the song that was already on.
                 this = on_now == link if kind == "track" else bool(on_now) and on_now != was
                 if now.get("state") == "playing" and attrs.get("source") == phone_spotify_source and this:
-                    return (f"{WRITE_OK_PREFIX} playing {name} on his phone. "
+                    return (f"{lead}{WRITE_OK_PREFIX} playing {name} on his phone. "
                             "Keep the confirmation to a few words; no explanation, offers or questions.")
             return (f"{SENT_UNCONFIRMED_PREFIX} sent {name} to his phone, but Spotify hasn't said it started yet. "
                     "Say it was sent, not that it's playing.")
@@ -898,7 +978,7 @@ def build_music_tool(
             r.raise_for_status()
             state = r.json()
         except (httpx.HTTPError, ValueError) as e:
-            return f"I couldn't read the phone's media ({e}), so nothing was sent."
+            return _failed(e, "I couldn't read the phone's media, so nothing was sent: that")
         if not isinstance(state, dict) or state.get("state") in (None, "unavailable", "unknown"):
             return "I can't see anything playing on the phone right now, so nothing was sent."
         found = phone_session(state.get("attributes"), op)
@@ -917,7 +997,7 @@ def build_music_tool(
             )
             r.raise_for_status()
         except httpx.HTTPError as e:
-            return f"The {op} on the phone FAILED — Home Assistant said: {e}."
+            return _not_done(e, f"the {op} on the phone")
         about = f" ({_app_name(package)}" + (f": {title}" if title and op in ("pause", "resume", "stop") else "") + ")"
         # A push to the phone: Home Assistant accepted it, the phone hasn't confirmed anything. For a pause,
         # resume or stop, read the phone again until its own reading shows the change, and say which it was.
@@ -972,11 +1052,11 @@ def build_music_tool(
             drop "from my list" / "from my liked songs".
         dj: query on|off; owner only. Off lasts until 06:00 local.
         like: save a song to his favorites (query = the song; empty = the one playing).
-        add_to_library: save a song to his library (same as like for which song).
         recently_played: what he's played lately (his private rooms only).
         queue: the songs coming up on this speaker (Music Assistant's queue).
-        new_playlist: make a playlist; query is its name.
         add_to_playlist: add a song (query; empty = the one playing) to the playlist named in playlist.
+        Making a new playlist and adding a song to his library aren't possible through Music
+            Assistant right now: say so; like and add_to_playlist (one he already has) do work.
         my_playlists: list library playlist names; optional query filters names.
         my_taste: read his library at a glance (top saved artists, playlists).
         play_next: resolve query like play and queue it next, without interrupting.
@@ -1012,7 +1092,8 @@ def build_music_tool(
         After music starts, name it in a few words of your own; vary the wording.
         At most one short sentence, no explaining, no offers, no questions;
         any question waits until the user asks. Never claim a change unless
-        the tool reply confirms it.
+        the tool reply confirms it. "Sent, not confirmed" and "MAY HAVE GONE" are
+        said as they are, in as many words as that takes.
         """
         op = operation.strip().lower().replace(" ", "_")
 
@@ -1059,7 +1140,7 @@ def build_music_tool(
             try:
                 items = parse(ma.call("metadata_recently_played", limit=10)) or []
             except MusicAssistantError as e:
-                return f"Couldn't read what he's played lately ({e})."
+                return _unread(e, "what he's played lately")
             lines = [_song_line(i) for i in items if isinstance(i, dict) and "/track/" in str(i.get("uri") or "")]
             return "Recently played:\n" + "\n".join(lines) if lines else "Nothing played recently."
 
@@ -1071,7 +1152,7 @@ def build_music_tool(
             try:
                 ma.call("playlists_create_playlist", name=name)
             except MusicAssistantError as e:
-                return f"Making the playlist FAILED ({e})."
+                return f"Making the playlist FAILED — Music Assistant said: {e}."
             library_cache.pop("playlist", None)          # so add_to_playlist finds it right away
             return f"{WRITE_OK_PREFIX} made the playlist {name}."
 
@@ -1079,7 +1160,7 @@ def build_music_tool(
             try:
                 items = _playlists()
             except (httpx.HTTPError, ValueError) as e:
-                return f"Couldn't read your playlists ({e})."
+                return _unread(e, "your playlists")
             names = [str(p.get("name") or "?") for p in items
                      if _name_key(query) in _name_key(str(p.get("name") or ""))]
             return "Your playlists:\n" + "\n".join(names) if names else "No matching library playlists."
@@ -1088,7 +1169,7 @@ def build_music_tool(
             try:
                 tracks, playlists = _saved("track"), _playlists()
             except (httpx.HTTPError, ValueError) as e:
-                return f"Couldn't read his library ({e})."
+                return _unread(e, "his library")
             counts: dict[str, int] = {}
             for t in tracks:
                 for a in t.get("artists") or []:
@@ -1130,7 +1211,7 @@ def build_music_tool(
                     return f"{WRITE_OK_PREFIX} added {song} to {target_list.get('name')}."
                 ma.call("media_add_to_favorites" if op == "like" else "media_add_to_library", uri=uri)
             except (MusicAssistantError, httpx.HTTPError, ValueError) as e:
-                return f"That didn't save ({e})."
+                return _failed(e, "that didn't save: it")
             return f"{WRITE_OK_PREFIX} {'liked' if op == 'like' else 'added to his library:'} {song}."
 
         if op == "queue":
@@ -1138,7 +1219,7 @@ def build_music_tool(
             try:
                 brief = _queue_brief(player, 10)
             except (MusicAssistantError, httpx.HTTPError, ValueError) as e:
-                return f"Couldn't read the queue ({e})."
+                return _unread(e, "the queue")
             items = (brief or {}).get("items") or []
             names = [_song_line(i.get("media_item") or i) if isinstance(i, dict) else str(i) for i in items]
             if not names:
@@ -1148,21 +1229,48 @@ def build_music_tool(
 
         # ---- transport controls (plain media_player services) ----------------
         if op in _TRANSPORT_OPS:
-            service = _TRANSPORT_OPS[op]
-            if op in {"next", "previous", "resume"}:
-                _mark_command(player)
-            try:
-                r = http.post(
-                    f"{base}/api/services/media_player/{service}",
-                    headers=headers,
-                    json={"entity_id": player},
-                )
-                r.raise_for_status()
-            except httpx.HTTPError as e:
-                return f"The {op} on {_friendly(player)} FAILED — Home Assistant said: {e}."
-            if op in {"next", "previous", "resume"}:
-                _mark_command(player)
-            return f"{WRITE_OK_PREFIX} {op} sent to {_friendly(player)}."
+            named = bool(exact_speaker or target.strip())
+            while True:
+                if op in {"next", "previous", "resume"}:
+                    _mark_command(player)
+                since, no_answer = datetime.now(timezone.utc), None
+                try:
+                    r = http.post(
+                        f"{base}/api/services/media_player/{_TRANSPORT_OPS[op]}",
+                        headers=headers,
+                        json={"entity_id": player},
+                    )
+                    r.raise_for_status()
+                except httpx.HTTPError as e:
+                    if op not in _SPEAKER_WAITS_S or not may_have_gone(e):
+                        return _not_done(e, f"the {op} on {_friendly(player)}")
+                    no_answer = e
+                if op in {"next", "previous", "resume"}:
+                    _mark_command(player)
+                if op not in _SPEAKER_WAITS_S:
+                    return f"{WRITE_OK_PREFIX} {op} sent to {_friendly(player)}."
+                # 12/24: a 200 is not a stopped speaker; look at it.
+                took, state = _took(player, op, since)
+                if not took:
+                    if no_answer is not None:
+                        return _maybe(no_answer, f"the {op}") + f" Right now {_shows(player, state)}."
+                    return (f"{SENT_UNCONFIRMED_PREFIX} {op} sent, but {_shows(player, state)}. Say that, not that it "
+                            "worked.")
+                if op == "resume" or _moved(state, "last_changed", since - _JUST_QUIET) is not False:
+                    return f"{WRITE_OK_PREFIX} {op} sent to {_friendly(player)}."
+                # This speaker was quiet before the stop, so it stopped nothing: the music he hears is elsewhere
+                # (the room that asked is a guess; a speaker he named is not).
+                playing = [] if named else _playing_now(besides=player)
+                if not playing:
+                    return (f"{NOOP_OK_PREFIX} nothing was playing on {_friendly(player)}"
+                            + ("." if named else " or any other speaker."))
+                if len(playing) > 1:
+                    return (f"Nothing was playing on {_friendly(player)}. Music is playing on more than one other speaker "
+                            f"({', '.join(_friendly(e) for e in playing)}); which one?")
+                player, named = playing[0], True
+                if autonomous(identity_from_config(config)) and (
+                        autonomy_blocked(player) or autonomy_blocked(_friendly(player))):
+                    return NOT_ON_ITS_OWN
 
         if op == "volume":
             raw = query.strip().rstrip("%")
@@ -1182,7 +1290,7 @@ def build_music_tool(
                 )
                 r.raise_for_status()
             except httpx.HTTPError as e:
-                return f"Setting volume on {_friendly(player)} FAILED — Home Assistant said: {e}."
+                return _not_done(e, f"setting volume on {_friendly(player)}")
             return f"{WRITE_OK_PREFIX} volume on {_friendly(player)} set to {level}%."
 
         if op in {"shuffle", "repeat"}:
@@ -1204,14 +1312,14 @@ def build_music_tool(
                     else:
                         ma.call("queue_set_repeat", queue_id=str(brief["queue_id"]), repeat_mode=value)
                 except (MusicAssistantError, httpx.HTTPError, ValueError) as e:
-                    return f"Setting {op} FAILED ({e})."
+                    return _failed(e, f"setting {op}")
                 return f"{WRITE_OK_PREFIX} {op} set to {value} on {_friendly(player)}."
             try:
                 r = http.post(f"{base}/api/services/media_player/{op}_set", headers=headers,
                               json={"entity_id": player, op: value == "on" if op == "shuffle" else value})
                 r.raise_for_status()
             except httpx.HTTPError as e:
-                return f"Setting {op} FAILED ({e})."
+                return _not_done(e, f"setting {op}")
             return f"{WRITE_OK_PREFIX} {op} set to {value} on {_friendly(player)}."
 
         if op == "up_next":
@@ -1226,7 +1334,7 @@ def build_music_tool(
                     return f"No next item reported on {_friendly(player)}."
                 name, _ = _item_line(item.get("media_item") or item)
             except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as e:
-                return f"Couldn't read the queue ({e})."
+                return _unread(e, "the queue")
             return f"Up next: {name}. Home Assistant exposes only the next item, not the rest of the queue."
 
         if op == "more_like_this":
@@ -1238,11 +1346,14 @@ def build_music_tool(
                 uri = attrs.get("media_content_id") or attrs.get("uri")
                 if state.get("state") != "playing" or not uri:
                     return "No current playing track with a usable URI; cannot start similar-track radio."
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError) as e:
+                return _failed(e, "starting similar-track radio")
+            try:
                 r = http.post(f"{base}/api/services/music_assistant/play_media", headers=headers,
                               json={"entity_id": player, "media_id": uri, "media_type": "track", "radio_mode": True})
                 r.raise_for_status()
-            except (httpx.HTTPError, ValueError, TypeError, AttributeError) as e:
-                return f"Starting similar-track radio FAILED ({e})."
+            except httpx.HTTPError as e:
+                return _not_done(e, "starting similar-track radio")
             return f"{WRITE_OK_PREFIX} similar-track radio started on {_friendly(player)}. Keep the spoken confirmation to a few words."
 
         if op == "now_playing":
@@ -1251,7 +1362,7 @@ def build_music_tool(
                 r.raise_for_status()
                 data = r.json()
             except (httpx.HTTPError, ValueError) as e:
-                return f"Couldn't read {_friendly(player)} — Home Assistant said: {e}."
+                return _unread(e, _friendly(player))
             attrs = data.get("attributes") or {}
             state = data.get("state")
             if state != "playing":
@@ -1271,14 +1382,15 @@ def build_music_tool(
                 f"Unknown operation '{operation}'. Valid operations: play, pause, "
                 "resume, stop, next, previous, volume, now_playing, my_playlists, "
                 "my_taste, play_next, add_to_queue, up_next, shuffle, repeat, more_like_this, dj, "
-                "like, add_to_library, recently_played, queue, new_playlist, add_to_playlist."
+                "like, recently_played, queue, add_to_playlist."
             )
 
         # ---- play: search Music Assistant, then queue the top hit ------------
         found = _what_to_play(query, media_type, config)
         if isinstance(found, str):
             return found
-        what, candidates = found
+        what, candidates, no_library = found
+        lead = f"{no_library} " if no_library else ""
         tried: list[str] = []
         last_error = ""
         for item, chosen_type in candidates[:4]:
@@ -1298,6 +1410,7 @@ def build_music_tool(
             for payload in attempts:
                 if op == "play":
                     _mark_command(player)
+                since = datetime.now(timezone.utc)
                 try:
                     r = http.post(
                         f"{base}/api/services/music_assistant/play_media",
@@ -1306,6 +1419,16 @@ def build_music_tool(
                     )
                     r.raise_for_status()
                 except httpx.HTTPError as e:
+                    if may_have_gone(e):
+                        # 12/24: no answer is a maybe, and a maybe is never followed by a second song.
+                        if op != "play":
+                            return _maybe(e, f"{name} for the queue on {_friendly(player)}")
+                        took, state = _took(player, "play", since, item, chosen_type)
+                        if not took:
+                            return _maybe(e, name) + f" Right now {_shows(player, state)}."
+                        _mark_command(player)
+                        return (f"{lead}{WRITE_OK_PREFIX} playing {name} on {_friendly(player)}. The answer was slow, so "
+                                "only this was sent, nothing after it. Keep the spoken confirmation to a few words.")
                     last_error = str(e)
                     tried.append(f"{name} ({chosen_type}{', radio' if payload.get('radio_mode') else ''})")
                     continue
@@ -1320,10 +1443,18 @@ def build_music_tool(
                         r = http.post(f"{base}/api/services/music_assistant/play_media", headers=headers,
                                       json={**payload, "enqueue": "add", "radio_mode": True})
                         r.raise_for_status()
-                    except httpx.HTTPError:
-                        note = " (just the song — similar-tracks radio wasn't available)"
+                    except httpx.HTTPError as e:
+                        note = (" (the similar tracks after it may or may not have been added)" if may_have_gone(e)
+                                else " (just the song — similar-tracks radio wasn't available)")
+                if op == "play":
+                    # 12/24: a 200 is not music in the room (a speaker that is off answers 200 too).
+                    took, state = _took(player, "play", since, item, chosen_type)
+                    if not took:
+                        return (f"{SENT_UNCONFIRMED_PREFIX} {name} was sent, but {_shows(player, state)}. Say it was "
+                                "sent and what the speaker shows, not that it's playing."
+                                + (f" {no_library}" if no_library else ""))
                 verb = "playing" if op == "play" else "queued next" if op == "play_next" else "queued"
-                return (f"{WRITE_OK_PREFIX} {verb} {name} on {_friendly(player)}.{note} "
+                return (f"{lead}{WRITE_OK_PREFIX} {verb} {name} on {_friendly(player)}.{note} "
                         "Keep the spoken confirmation to a few words; no explanation, offers or questions.")
         return (
             f"Starting music on {_friendly(player)} FAILED — Home Assistant said: {last_error}. "

@@ -46,7 +46,7 @@ def test_discord_runner_wires_context_fn(monkeypatch, relay_on):
     monkeypatch.setenv("MESSAGES_AS_HERSELF", str(relay_on).lower())
     import aerys_v2.kael_line as line
     import aerys_v2.tools.pass_to_chris as relay
-    desk_calls, guest_calls = [], []
+    desk_calls, guest_calls, stack_calls = [], [], []
     monkeypatch.setattr(line, "reach_desk_for", lambda *a: pytest.fail("soak must not build a delivery desk"))
     monkeypatch.setattr(relay, "relay_queue_for", lambda s: (desk_calls.append(s.messages_as_herself)
                         or ("QUEUE" if s.messages_as_herself else None)))
@@ -62,7 +62,7 @@ def test_discord_runner_wires_context_fn(monkeypatch, relay_on):
     monkeypatch.setattr(factory, "deep_gate_for", lambda s: "DEEPGATE")
     monkeypatch.setattr(factory, "turn_recorder_for", lambda s: "RECORDER")
     monkeypatch.setattr(factory, "action_allowlist_for", lambda s: "ALLOW")
-    monkeypatch.setattr(factory, "action_stack_for", lambda s, soul, **kw: ("ROUTER", "ACTION"))
+    monkeypatch.setattr(factory, "action_stack_for", lambda s, soul, **kw: (stack_calls.append(kw) or ("ROUTER", "ACTION")))
     # The seam under test: build_graph must receive context_fn_for(settings), the
     # SAME long-term memory wiring --serve has.
     monkeypatch.setattr(factory, "context_fn_for", lambda s: "CTXFN")
@@ -101,7 +101,7 @@ def test_discord_runner_wires_context_fn(monkeypatch, relay_on):
     class FakeDiscordClient:
         def __init__(self, *, ask_fn, resolve_fn, allowed_guild_id=None,
                      allowed_channel_ids=frozenset(), sealed_channel_ids=frozenset(),
-                     sealed_dm_users=None, open_channel_ids=frozenset()):
+                     sealed_dm_users=None, open_channel_ids=frozenset(), known_dm_ids=None, undelivered=None, answered=None):
             self.open_channel_ids = open_channel_ids
             self.ask_fn = ask_fn
             self.resolve_fn = resolve_fn
@@ -120,6 +120,7 @@ def test_discord_runner_wires_context_fn(monkeypatch, relay_on):
 
     assert desk_calls == [relay_on]
     assert guest_calls[0]["reach_desk"] == ("QUEUE" if relay_on else None)
+    assert stack_calls[0]["reach_desk"] == guest_calls[0]["reach_desk"]    # 12/24: the household's side gets it too
     assert len(made) == 1
     assert made[0].run_token == "dev-bot-token"
     # The regression guard: context_fn is threaded from context_fn_for(settings)
@@ -140,6 +141,6 @@ def test_discord_runner_wires_context_fn(monkeypatch, relay_on):
         "context_trailing": False,
         # #182: her hands see the conversation by default (ACTION_CONTEXT=full, 40 / voice 12).
         "action_context": "full",
-        "action_context_messages": 40,
-        "voice_action_context_messages": 12,
+        "action_context_messages": 200,
+        "voice_action_context_messages": 200,
     }

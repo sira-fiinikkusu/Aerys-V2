@@ -48,9 +48,9 @@ def message(n):
         async def __aexit__(self, *a): pass
     sent = []
 
-    async def send(text):
+    async def send(text, nonce=None):
         sent.append(text)
-    return SimpleNamespace(author=SimpleNamespace(id=5, bot=False), guild=None, mentions=[], content=str(n), sent=sent,
+    return SimpleNamespace(id=n, author=SimpleNamespace(id=5, bot=False), guild=None, mentions=[], content=str(n), sent=sent,
                            channel=SimpleNamespace(id=7, typing=Typing, send=send))
 
 
@@ -59,8 +59,11 @@ def client(monkeypatch, resolve, ask):
     monkeypatch.setattr(discord_gateway, "normalize", lambda m, self_id: SimpleNamespace(text=m.content))
     me = SimpleNamespace(user=SimpleNamespace(id=1), _guild_id=None, _channel_ids=frozenset(), _open_ids=frozenset(),
                          _sealed_ids=frozenset(), _sealed_dms={}, _resolve=resolve, _ask=ask, _resolving=asyncio.Lock(),
-                         loop=asyncio.get_running_loop())
-    return lambda m: discord_gateway.AerysDiscordClient.on_message(me, m)
+                         loop=asyncio.get_running_loop(), _taken=set(), _undelivered=None)
+    door = discord_gateway.AerysDiscordClient
+    for name in ("_why_not", "_answer", "_send"):
+        setattr(me, name, getattr(door, name).__get__(me))
+    return lambda m: door.on_message(me, m)
 
 
 def test_a_slow_database_does_not_freeze_her_discord_and_messages_stay_in_order(monkeypatch):
@@ -91,7 +94,7 @@ def test_a_slow_database_does_not_freeze_her_discord_and_messages_stay_in_order(
 def test_telegram_looks_up_who_is_talking_the_same_way():
     import inspect
     from aerys_v2.transports import telegram_gateway
-    for gateway in (discord_gateway.AerysDiscordClient.on_message, telegram_gateway.AerysTelegramClient._on_message):
+    for gateway in (discord_gateway.AerysDiscordClient._answer, telegram_gateway.AerysTelegramClient._on_message):
         source = inspect.getsource(gateway)
         assert "async with self._resolving" in source and "asyncio.to_thread(self._resolve, event)" in source
 

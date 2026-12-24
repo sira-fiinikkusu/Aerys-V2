@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from aerys_v2.tickets import OPEN, OUTBOX_LIMIT, UPDATE_LIMIT, label, parse_id
+from aerys_v2.tickets import OPEN, label, parse_id
 
 log = logging.getLogger(__name__)
 
@@ -105,12 +105,7 @@ def build_kael_tickets_tool(store, send, *, clock=None):
             if t.status not in OPEN:
                 return (f"NOT DONE: {label(tid)} is closed ({_STATE.get(t.status, t.status)}). "
                         "For something new, send it with message_kael.")
-            if len(words) > UPDATE_LIMIT:
-                return f"NOT DONE: keep an update under {UPDATE_LIMIT:,} characters; split it or send the gist."
             text = f"update: {words}"
-            if len(t.outbox or "") + 1 + len(text) > OUTBOX_LIMIT:
-                return (f"NOT DONE: {label(tid)} already has a lot waiting to reach Kael (his line "
-                        "hasn't taken it yet). Wait until it goes through, or keep this shorter.")
             t, accepted = store.from_her(tid, text, now())
             if not accepted:
                 return f"NOT DONE: {label(tid)} couldn't take more right now; nothing was added."

@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
+from aerys_v2.services.memory import house_day, without_key
+
 log = logging.getLogger(__name__)
 
 PERSON_SCOPE, HOUSEHOLD_SCOPE = "person", "household"
@@ -377,17 +379,18 @@ def read_allowed(row: dict) -> bool:
     return not _keyword(str(row.get("content") or ""))
 
 
-def shelf_text(content: object) -> str:
+def shelf_text(content: object, key_label: object = None) -> str:
     """The fact alone: an extractor row is 'key: value -- context (date)', and the author's context line (their own
     conversational moment) is never shown on the shelf. Mirrors extraction._value_text_from_content."""
     text = " ".join(str(content or "").split())
-    value = text.split(": ", 1)[-1] if ": " in text else text
+    key = str(key_label or "").strip()
+    value = without_key(text, key) if key else (text.split(": ", 1)[-1] if ": " in text else text)
     value = value.split(" -- ", 1)[0]
     return re.sub(r" \([^()]*\)$", "", value).strip()
 
 
-def _display(content: str) -> str:
-    return shelf_text(content)
+def _display(content: str, key_label: object = None) -> str:
+    return shelf_text(content, key_label)
 
 
 def _age_days(created_at: datetime, now: datetime) -> int:
@@ -412,13 +415,13 @@ def format_household(rows: Iterable[dict], *, household: Household | None = None
         if not read_allowed(row):
             log.warning("household shelf: dropped row %s at the read check", row.get("id"))
             continue
-        display = " ".join(_display(str(content)).split())
+        display = " ".join(_display(str(content), row.get("key_label")).split())
         key = display.lower()
         if not display or key in seen or (key and key in already):
             continue
         seen.add(key)
         created = row.get("created_at")
-        when = (f" ({created.date().isoformat()}, {_age_days(created, now)}d ago)"
+        when = (f" ({house_day(created)}, {_age_days(created, now)}d ago)"
                 if isinstance(created, datetime) else "")
         lines.append(f"* {display} (from {hh.name_of(row.get('person_id'))}){when}")
         if shown is not None and row.get("id") is not None:

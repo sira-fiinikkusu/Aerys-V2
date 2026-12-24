@@ -489,7 +489,7 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         return None
     import httpx
 
-    from .speaker_redirect import speaker_redirect_for
+    from .speaker_redirect import must_answer, speaker_redirect_for
     from .keep_listening import ToggleReader, mark_opened
 
     base = settings.ha_base_url.rstrip("/")
@@ -498,6 +498,10 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
     display_map = satellite_map_from(settings.ha_display_followups)
     redirect = speaker_redirect_for(settings)
     toggle = ToggleReader(settings)
+
+    def reopens(device_id: str | None) -> bool:
+        """Whether a question of hers on this device opens its microphone again, so he can answer her."""
+        return bool(device_id and device_id in satellite_map and toggle.enabled())
 
     def route(text: str, device_id: str | None, *, chime: bool = False) -> str | None:
         # chime (D93, his 11/22 20:21): her UNSOLICITED lines open with HA's chime, which wakes a speaker that
@@ -525,8 +529,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
                     r.raise_for_status()
                     mark_opened(device_id)
 
-                return redirect.say(device_id, text, then=reopen)
-            return redirect.say(device_id, text)        # "hushed" when he had stopped her there, else None
+                return redirect.say(device_id, text, then=reopen, sure=True)
+            return redirect.say(device_id, text, sure=True)        # "hushed" when he had stopped her there, else None
         if device_id and device_id in satellite_map:
             from .speaker_redirect import held
 
@@ -555,7 +559,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
             # (owner ask 2026-08-08). Harmless no-op if the device is asleep —
             # the exchange that prompted it kept it awake.
             domain, _, service = display_map[device_id].partition(".")
-            r = httpx.post(
+            r = must_answer(
+                httpx.post,
                 f"{base}/api/services/{domain}/{service}",
                 headers=headers,
                 json={"message": read},
@@ -564,7 +569,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         else:
             # Phone / unmapped -> fire the event the Myo app listens for. No entity
             # reaches a headless phone satellite; the app turns this into speech.
-            r = httpx.post(
+            r = must_answer(
+                httpx.post,
                 f"{base}/api/events/aerys_followup",
                 headers=headers,
                 json={"text": text},
@@ -574,6 +580,7 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         if open_mic:
             mark_opened(device_id)
 
+    route.reopens = reopens
     return route
 
 
@@ -925,58 +932,9 @@ class LocalFailoverModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=msg)])
 
 
-# Resolved lazily so the default-off dev/CI path never imports the CLI package and
-# tests can swap the class (monkeypatch aerys_v2.factory.CLI_MODEL_CLASS).
-CLI_MODEL_CLASS: type | None = None
-
-
 CLI_BLOCKED = ("MODEL_BACKEND=cli is blocked (2026-09-20 review): langchain-claude-cli resumes a CLI "
                "session by prefix or thread_id and carries the previous turn's context into a turn "
                "whose context changed. Use MODEL_BACKEND=oauth (+ OAUTH_TOOL_BACKEND=oauth for tools).")
-
-
-def _cli_model(settings: Settings, model_name: str, *, max_tokens: int, timeout_s: float):
-    """A chat model on the Max subscription via the Claude Code CLI (langchain-claude-cli).
-
-    BLOCKED at every call site (CLI_BLOCKED) until upstream can run a fresh
-    session per turn on a warm client; kept so the wiring and tests survive.
-
-    Tools bind normally (the package defers execution to LangChain). auth="oauth"
-    (its default) strips ANTHROPIC_API_KEY from the subprocess, the same trap
-    oauth_model.py guards, so a stray key can never redirect the billing. The
-    CLI caches its own prefix; cache_prefix breakpoints are not needed here.
-    """
-    global CLI_MODEL_CLASS
-    cls = CLI_MODEL_CLASS
-    if cls is None:
-        from langchain_claude_cli import ChatClaudeCli
-
-        cls = CLI_MODEL_CLASS = ChatClaudeCli
-    return cls(
-        model=model_name,
-        persistent=settings.cli_persistent,
-        max_tokens=max_tokens,
-        timeout=timeout_s,
-        max_retries=0,  # the failover wrappers decide what a failure means
-    )
-
-
-def prewarm_cli_model(model: object) -> None:
-    """One tiny turn on a daemon thread so the first user turn is warm (10 s → 2 s).
-
-    Fail-open: a failed prewarm only means the first real turn pays the spawn.
-    """
-    import threading
-
-    def run():
-        from langchain_core.messages import HumanMessage
-
-        try:
-            model.invoke([HumanMessage(content="ok")])
-        except Exception as exc:  # noqa: BLE001 — prewarm must never take the process down
-            log.warning("cli prewarm failed (%s); first turn will spawn the CLI", type(exc).__name__)
-
-    threading.Thread(target=run, name="cli-prewarm", daemon=True).start()
 
 
 def build_model(settings: Settings, *, timeout_s: float = 60.0) -> BaseChatModel:
@@ -1052,16 +1010,6 @@ def tier_models_for(settings: Settings, *, timeout_s: float = 60.0) -> dict[str,
 
     if settings.model_backend == "cli":
         raise RuntimeError(CLI_BLOCKED)
-    if False:  # pragma: no cover — kept for when upstream is safe to enable
-        models = {
-            tier: _maybe_failover(settings, _cli_model(settings, name, max_tokens=4096, timeout_s=timeout_s), timeout_s)
-            for tier, name in (("fast", settings.tier_fast_model), ("standard", settings.tier_standard_model),
-                               ("deep", settings.tier_deep_model))
-        }
-        if settings.cli_persistent and settings.cli_prewarm:
-            prewarm_cli_model(models["standard"])
-        return models
-
     def api_model(name: str) -> BaseChatModel:
         return _maybe_failover(
             settings,
@@ -1279,7 +1227,7 @@ def gaps_reader_for(settings: Settings) -> Callable[[], str] | None:
                 options="-c statement_timeout=5000",
             ) as conn:
                 conn.read_only = True
-                rows = read_gaps(conn)
+                rows = read_gaps(conn, limit=None)
             # Owner report 2026-07-25: /gaps kept showing gaps Kael had already
             # closed. The owner view is the ACTIVE board; resolved/declined rows
             # stay in the table (and the workers `gaps` CLI still shows all).
@@ -1416,7 +1364,8 @@ def memory_key_labeler_for(settings: Settings):
 
     model = ChatAnthropic(model=settings.tier_fast_model,
         api_key=settings.anthropic_api_key.get_secret_value(),
-        max_tokens=512, timeout=20, max_retries=0,
+        # 2048: the model thinks first, and at 512 the answer itself could be cut off (12/24). Nobody waits for it.
+        max_tokens=2048, timeout=20, max_retries=0,
         **({"temperature": 0} if accepts_temperature(settings.tier_fast_model) else {}))
 
     def llm(system, user):
@@ -1508,6 +1457,20 @@ WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s AND deleted_
 """
 
 
+#: A kept fact whose label came later: its row with when it was LAST said (said again, only updated_at moves; review 12/24:
+#: dated by the first time, words he had just repeated lost to a fact from in between), and any later row under the label.
+MOVING_ROW_SQL = """\
+SELECT id, GREATEST(created_at, COALESCE(updated_at, created_at)) AS last_said FROM memories
+WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s AND content = %(fact)s AND deleted_at IS NULL
+ORDER BY 2 DESC LIMIT 1
+"""
+LATER_ROW_SQL = """\
+SELECT 1 FROM memories
+WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s AND deleted_at IS NULL AND created_at > %(said_at)s
+LIMIT 1
+"""
+
+
 def remember_writer_for(settings: Settings):
     """The house back end of the remember tool: triage_memory over the prod memories DB.
 
@@ -1531,7 +1494,7 @@ def remember_writer_for(settings: Settings):
         import psycopg
 
         from aerys_v2.services.memory import embedding_to_pgvector
-        from aerys_v2.workers.extraction import TRIAGE_RETIRE_SQL, triage_memory
+        from aerys_v2.workers.extraction import TRIAGE_RETIRE_SQL, canonical_key, is_append_key, triage_memory
 
         from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
 
@@ -1564,6 +1527,23 @@ def remember_writer_for(settings: Settings):
                 for row in conn.execute(SUPERSEDE_SELECT_SQL, {"person_id": record["person_id"],
                                                                "key_label": record["key_label"]}).fetchall():
                     conn.execute(TRIAGE_RETIRE_SQL, {"old_id": row[0], "person_id": record["person_id"]})
+            said_at, moving = datetime.now(timezone.utc).isoformat(), None
+            if record.get("moves"):
+                # Its label came after the fact was kept (relabel below): the same fact is written under the label by the
+                # rules every write follows, and the row it was kept in is retired in the same transaction. Not when that
+                # row is gone or changed since (she was told to forget it, or it was corrected). When a LATER fact already
+                # holds the label (another process got there first), the older words never replace it: they are retired,
+                # as they would have been had their label come in time.
+                moving = conn.execute(MOVING_ROW_SQL, {"person_id": record["person_id"], "key_label": record["moves"],
+                                                       "fact": record["fact"]}).fetchone()
+                if moving is None:
+                    return "gone"
+                said_at, target = moving[1].isoformat(), canonical_key(record["key_label"], record["fact"])
+                if not is_append_key(target) and conn.execute(LATER_ROW_SQL, {
+                        "person_id": record["person_id"], "key_label": target, "said_at": moving[1]}).fetchone():
+                    conn.execute(TRIAGE_RETIRE_SQL, {"old_id": moving[0], "person_id": record["person_id"]})
+                    conn.commit()
+                    return "retired: a later fact holds that label"
             action = triage_memory(
                 conn,
                 person_id=record["person_id"],
@@ -1575,7 +1555,7 @@ def remember_writer_for(settings: Settings):
                 embedding=embedding,
                 source_platform=record["source_platform"],
                 privacy_level=record["privacy_level"],
-                created_at=datetime.now(timezone.utc).isoformat(),
+                created_at=said_at,
                 channel=record.get("channel"),
                 # D105: what she read before keeping it travels with the fact (recall marks it).
                 category=[f"trust:{record['trust']}", str(record.get("origin") or "remember")]
@@ -1590,9 +1570,15 @@ def remember_writer_for(settings: Settings):
             if supersede and action in ("skipped", "held"):
                 conn.rollback()               # the old words stay rather than leaving nothing
                 return action
+            if moving is not None:
+                if action not in ("insert", "update", "replace"):
+                    conn.rollback()
+                    return action
+                conn.execute(TRIAGE_RETIRE_SQL, {"old_id": moving[0], "person_id": record["person_id"]})
             conn.commit()
         return action
 
+    writer.relabel = lambda record, label: writer({**record, "key_label": label, "moves": record["key_label"]})
     return writer
 
 
@@ -1636,7 +1622,7 @@ def room_context_fn_for(settings: Settings) -> RoomContextFn | None:
 
 
 #: Every account the owner speaks from on a platform, mapped to the name the rest of
-#: her context already calls him. Read ONCE at startup.
+#: her context already calls him. Read at startup and every few minutes after (LiveRoomReader.keep_fresh).
 OWNER_ROOM_NAMES_SQL = """\
 SELECT pi.platform_user_id, p.display_name
 FROM platform_identities pi
@@ -1662,7 +1648,8 @@ def room_names_for(settings: Settings, platform: str = "discord") -> dict:
     she said she could not see it: the line was in front of her under a name she did not
     know was his. Linked people now read by their canonical name, the way their turns do.
     Keyed on the ACCOUNT id, never a display name; people nobody linked keep the name they
-    chose. Resolved once at startup, fail-open to {} like owner_room_names_for.
+    chose. Read at startup and again every few minutes (LiveRoomReader.keep_fresh), fail-open to {} like
+    owner_room_names_for.
     """
     if settings.memories_database_url is None:
         return {}
@@ -1788,7 +1775,7 @@ def content_privacy_fn_for(settings: Settings) -> ContentPrivacyFn | None:
         settings,
         model=settings.tier_fast_model,
         api_key=settings.anthropic_api_key,  # SecretStr — unwrapped only by the client
-        max_tokens=4,          # one word: "public" or "private"
+        max_tokens=600,        # one word, but Haiku 5.5 may think first: at 4 the thinking ate the word (= "private")
         timeout=15.0,
         max_retries=1,
     )
@@ -2001,6 +1988,14 @@ VOICE_ACK_OVERLAY = (
     "they can't answer a question from you, so don't ask one, except for an unknown recipient. If the "
     "wording looks slightly off or self-contradictory ('one' heard as 'on'), do the reading that fits what "
     "you already said. "
+    + _VOICE_ACTION_REST.replace("{after}", " after that acknowledgment")
+)
+#: 12/24: with keep-listening on, a question of hers opens this speaker's microphone again (since 11/11), so "they can't
+#: answer you" was untrue there and she guessed where she could have asked.
+VOICE_ACK_OPEN_OVERLAY = (
+    "This command arrived by voice and you have already said, out loud: {ack!r}. If the wording looks slightly off or "
+    "self-contradictory ('one' heard as 'on'), do the reading that fits what you already said. When two readings are "
+    "really both likely and the wrong one would be a nuisance, ask one short question instead: they can answer you here. "
     + _VOICE_ACTION_REST.replace("{after}", " after that acknowledgment")
 )
 #: #330 (12/23): the same turn when it may have been said to someone else. There her first line is held until she reaches
@@ -2332,9 +2327,7 @@ def build_api_tool_model(settings: Settings, tools: list, *, timeout_s: float = 
 
     "api"/"oauth"/"local" backends: metered ChatAnthropic primary, tools bound —
     the oauth/SDK backend is chat-only and cannot drive a LangChain tool loop.
-    "cli" backend with cli_tool_backend="cli": the CLI client on the subscription,
-    tools bound the same way (it defers execution to our graph); voice keeps the
-    metered model while cli_voice_backend="api", selected per call by surface.
+    "cli" backend: blocked (CLI_BLOCKED).
     local_fallback_url arms a local tool lifeboat for connection failures and 5xx.
     """
     if settings.model_backend == "cli":
@@ -2348,14 +2341,6 @@ def build_api_tool_model(settings: Settings, tools: list, *, timeout_s: float = 
         voice = _build_tool_model(settings, tools, timeout_s=timeout_s, backend="api")
         return SurfaceSplitToolModel(text, voice)
     return _build_tool_model(settings, tools, timeout_s=timeout_s, backend="api")
-
-
-#: The tool lifeboat's tools (Chris 2026-10-26: "house controls only honestly makes sense. general
-#: web related tools would be unavailable anyways if she cant reach her API"). All 23 tool schemas
-#: were ~6k of the lifeboat's 10.5k-token prompt; these are the ones that work with the internet down.
-LIFEBOAT_TOOLS = frozenset({
-    "home_control", "search_entities", "timer", "control_alarm", "sticky_note", "manage_list", "no_action",
-})
 
 
 def _build_tool_model(settings: Settings, tools: list, *, timeout_s: float, backend: str) -> object:
@@ -2383,8 +2368,6 @@ def _build_tool_model(settings: Settings, tools: list, *, timeout_s: float, back
             from aerys_v2.oauth_model import ClaudeOAuthChatModel
 
             return ClaudeOAuthChatModel(model=model_name, turn_timeout_s=settings.oauth_turn_timeout_s)
-        if backend == "cli":
-            return _cli_model(settings, model_name, max_tokens=1024, timeout_s=timeout_s)
         return build_metered_model(
             settings,
             model=model_name,
@@ -2530,7 +2513,9 @@ def _action_prompt_builder(
         thread = ((config or {}).get("configurable") or {}).get("thread_id", "")
         if spoken_ack:
             unsure = identity.get("voice") and identity.get("heard_elsewhere") is True and not is_lens_surface(identity)
-            ack_block = "\n\n" + (VOICE_UNSURE_OVERLAY if unsure else VOICE_ACK_OVERLAY.format(ack=spoken_ack))
+            can_answer = (config.get("configurable") or {}).get("mic_reopens") is True
+            ack_block = "\n\n" + (VOICE_UNSURE_OVERLAY if unsure else
+                                  (VOICE_ACK_OPEN_OVERLAY if can_answer else VOICE_ACK_OVERLAY).format(ack=spoken_ack))
             if identity.get("voice"):
                 ack_block += ambient_action_block(identity)
         elif identity.get("voice"):
@@ -2576,10 +2561,9 @@ def _action_prompt_builder(
         # D79: a one-loop conversation gets her full memory, as the chat node did (Codex 11/20 #2).
         memory_fn = conversational_context_fn if (one_loop and conversational_context_fn is not None) else context_fn
         if memory_fn is not None:
-            latest = next(
-                (m for m in reversed(messages) if getattr(m, "type", "") == "human"),
-                None,
-            )
+            # HIS message, not the honesty gate's correction behind it (12/24: the lookup searched on the correction).
+            latest = next((m for m in reversed(messages) if _his_message(m)), None) or next(
+                (m for m in reversed(messages) if getattr(m, "type", "") == "human"), None)
             query_text = ""
             if latest is not None:
                 content = latest.content
@@ -2894,6 +2878,9 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 # A room speaker's timers, written where a wall screen reads them
                 # (None unless both the entity and the devices are configured).
                 mirror=_timer_mirror_for(settings),
+                # A room name stands for its speaker (12/24), for someone who types.
+                speakers=satellite_map_from(settings.ha_satellite_map),
+                room_of=_shared_timer_helper(settings, "rooms", lambda: satellite_room_fn_for(settings)),
             )
         )
         # WEATHER (2026-07-19, the town-in-Switzerland incident): local weather
@@ -3254,6 +3241,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
             from aerys_v2.their_words import their_words_for
             tools.append(build_remember_tool(remember_writer, key_labeler=memory_key_labeler_for(settings),
+                                             relabel=getattr(remember_writer, "relabel", None),
                                              their_words=their_words_for(settings),
                                              owner_person_id=settings.owner_person_id,
                                              **({"household_shelf": _household_on(settings),
@@ -3279,11 +3267,12 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             tools.append(build_contact_tool(contacts, owner_person_id=owner,
                                             owner_names=lambda: contacts.names_of(owner)))
 
-    if guest:
-        from aerys_v2.tools.pass_to_chris import relay_for, build_pass_to_chris_tool, build_relay_status_tool
-        relay = relay_for(settings, reach_desk)
-        if relay is not None:
-            tools.extend([build_pass_to_chris_tool(relay), build_relay_status_tool(relay)])
+    # D33 for the household too (12/24): someone on the house list has this graph, and their "tell Chris" had no tool.
+    from aerys_v2.tools.pass_to_chris import relay_for, build_pass_to_chris_tool, build_relay_status_tool
+    relay = relay_for(settings, reach_desk)
+    if relay is not None:
+        tools.extend([build_pass_to_chris_tool(relay), build_relay_status_tool(relay)])
+        if guest:
             from aerys_v2.tools.report_to_kael import build_report_to_kael_tool, reports_for
             tools.append(build_report_to_kael_tool(reports_for(settings, relay)))
 
@@ -3514,7 +3503,7 @@ def _action_engine(settings: Settings, tools: list) -> tuple[object, Callable[..
     return build_agent_tool_models(settings, tools), build_action_graph
 
 
-def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContextFn | None = None, portable_context_fn: PortableContextFn | None = None) -> tuple | None:
+def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContextFn | None = None, portable_context_fn: PortableContextFn | None = None, *, reach_desk=None) -> tuple | None:
     """Wire the whole TOOLS block from Settings: (router, action_graph), or None.
 
     Arms when ANY tool half exists — ha_token (home) and/or embeddings_api_key
@@ -3522,7 +3511,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     ask() runs chat-only, exactly as before the TOOLS block existed — backward
     compatible by construction.
     """
-    tools = action_tools_for(settings)
+    tools = action_tools_for(settings, reach_desk=reach_desk)
     if not tools:
         return None
     from aerys_v2.router import router_for
@@ -3574,6 +3563,11 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     from aerys_v2 import email_drafts as _ed
     _ed.install(_ed.EmailDrafts(settings.database_url) if settings.email_draft_gate and settings.database_url else None,
                 required=settings.email_draft_gate)
+    try:
+        _ed.install_judge(_ed.judge_for(settings) if settings.email_draft_gate else None)
+    except Exception:
+        log.warning("G3: couldn't build the yes check; only the plain words count as a yes", exc_info=True)
+        _ed.install_judge(None)
     if settings.email_draft_gate:
         log.info("G3 email draft gate armed | table %s", "reachable by url" if settings.database_url else "MISSING: clean sends refused")
     # Fence item 18 (Chris 12/14): who she has already emailed with his yes (email_sent.py; migration 041). No
@@ -3630,10 +3624,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
             and settings.owner_person_id is not None):
         from aerys_v2.wakeups import ReturnGate, return_middleware, return_tools
 
-        from aerys_v2.tools.show_card import wake_copy
-
-        # a job's return is a turn she starts herself: her cards only while he is in the office (his 12/02 ruling)
-        return_list = wake_copy(return_tools(tools), settings)
+        return_list = list(return_tools(tools))
         return_models, _ = _action_engine(settings, return_list)
         action_graph.return_graph = build(
             return_models, soul, return_list,
@@ -3683,10 +3674,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     if getattr(settings, "wakeups", False) and settings.database_url and settings.owner_person_id is not None:
         from aerys_v2.wakeups import WakeGate, wake_middleware, wake_tools
 
-        from aerys_v2.tools.show_card import wake_copy
-
-        # her cards on a wake-up only while he is in the office (his 12/02 ruling)
-        wake_list = wake_copy(wake_tools(tools), settings)
+        wake_list = wake_tools(tools)
         wake_models, _ = _action_engine(settings, wake_list)
         # The wake overlay names only the tools this graph holds. Since 12/14 a wake turn holds her searches
         # whenever her main graph does, and then carries the same line about what she brings up herself; with
@@ -4146,8 +4134,9 @@ def satellite_room_fn_for(settings: Settings):
     """device_id -> the Home Assistant area (room) that satellite is in, lower case, or None.
 
     Only the satellites in HA_SATELLITE_MAP are looked up (the allowlist; a device id must be 32 hex characters, so
-    nothing else can reach the template). One small template call per satellite, then remembered for the life of
-    the process; a failed or empty answer is retried after FAIL_RETRY_S. Fail-open: None means "room unknown", and
+    nothing else can reach the template). One small template call per satellite, then remembered and read again in the
+    background every few minutes (12/24: a speaker moved to another room kept its old one until a restart); a read that
+    fails keeps the last good answer, and one that never had any is retried after FAIL_RETRY_S. Fail-open: None means "room unknown", and
     the presence block then says home/away only on voice, as it has since 10/03.
     """
     import re
@@ -4164,6 +4153,7 @@ def satellite_room_fn_for(settings: Settings):
     failed: dict[str, float] = {}
     lock = threading.Lock()    # one lookup per satellite even when two turns start at once (review 12/12)
     FAIL_RETRY_S = 300.0
+    from aerys_v2.services.live_room import REREAD_S, start_every
 
     def satellite_room(device_id) -> str | None:
         device_id = str(device_id or "")
@@ -4177,6 +4167,20 @@ def satellite_room_fn_for(settings: Settings):
             return known[device_id]
         if time.monotonic() - failed.get(device_id, -1e9) < FAIL_RETRY_S:
             return None
+        room = _ask_ha(device_id)
+        if room is None:
+            failed[device_id] = time.monotonic()
+            return None
+        if not known:
+            start_every(reread, REREAD_S, "satellite-rooms")
+        known[device_id] = room
+        return room
+
+    def reread() -> None:
+        for device_id in list(known):
+            known[device_id] = _ask_ha(device_id) or known[device_id]
+
+    def _ask_ha(device_id: str) -> str | None:
         try:
             import httpx
 
@@ -4185,11 +4189,7 @@ def satellite_room_fn_for(settings: Settings):
             room = " ".join(r.text.split()).lower() if r.status_code == 200 else ""
         except Exception:  # noqa: BLE001 -- ambient colour, never a reason to fail a turn
             room = ""
-        if room and room not in ("none", "unknown") and len(room) <= 40:
-            known[device_id] = room
-            return room
-        failed[device_id] = time.monotonic()
-        return None
+        return room if room and room not in ("none", "unknown") and len(room) <= 40 else None
 
     return satellite_room
 
@@ -4599,8 +4599,8 @@ def build_graph(
     history_window_messages: int = 200,
     context_trailing: bool = False,
     action_context: str = "requests",
-    action_context_messages: int = 40,
-    voice_action_context_messages: int = 12,
+    action_context_messages: int = 200,
+    voice_action_context_messages: int = 200,
     guest_overlay_fn=None,
     mood_fn=None,
 ) -> object:
@@ -4902,6 +4902,6 @@ def action_context_kwargs(settings) -> dict:
     VOICE_ACTION_CONTEXT_MESSAGES)."""
     return {
         "action_context": str(getattr(settings, "action_context", "full") or "full"),
-        "action_context_messages": int(getattr(settings, "action_context_messages", 40)),
-        "voice_action_context_messages": int(getattr(settings, "voice_action_context_messages", 12)),
+        "action_context_messages": int(getattr(settings, "action_context_messages", 200)),
+        "voice_action_context_messages": int(getattr(settings, "voice_action_context_messages", 200)),
     }

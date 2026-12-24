@@ -114,7 +114,7 @@ _DEVICE_WORDS = (
 _MEDIA_MARKERS = (
     "cdn.discordapp.com/attachments",   # signed Discord CDN attachment URLs
     "media.discordapp.net",             # Discord's other CDN host
-    "youtube.com/watch", "youtu.be/",   # video links -> youtube_summary
+    "youtube.com/watch", "youtu.be/", "youtube.com/shorts/", "youtube.com/live/",   # video links -> youtube_summary
     ".pdf", ".docx",                    # document extensions -> read_document
     "look at this", "what's in this", "whats in this",
     "read this file", "this image", "this picture", "this screenshot",
@@ -125,7 +125,7 @@ _MEDIA_MARKERS = (
 # video links, documents, and explicit document/video asks.
 _NON_IMAGE_MEDIA_MARKERS = (
     "cdn.discordapp.com/attachments", "media.discordapp.net",
-    "youtube.com/watch", "youtu.be/", ".pdf", ".docx",
+    "youtube.com/watch", "youtu.be/", "youtube.com/shorts/", "youtube.com/live/", ".pdf", ".docx",
     "read this file", "this video", "this pdf", "this document",
 )
 

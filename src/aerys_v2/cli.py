@@ -302,7 +302,7 @@ def main() -> None:
             router = action_graph = guest_action_graph = household_action_graph = None
             stack = action_stack_for(
                 settings, soul, room_context_fn=room_context,
-                portable_context_fn=portable_context)
+                portable_context_fn=portable_context, reach_desk=reach_desk)
             if stack is not None:
                 router, action_graph = stack
                 guest_action_graph = guest_action_graph_for(settings, soul, room_context_fn=room_context,
@@ -325,6 +325,12 @@ def main() -> None:
             # phone -> aerys_followup event (the Myo app speaks it). Owns delivery
             # over speak_fn/satellite_for when armed (ha_token set).
             followup_router = followup_router_for(settings)
+            # A spoken answer the speaker refused goes to them as text (12/24): never "let me check" and then nothing.
+            from aerys_v2 import service as _service
+            from aerys_v2.home_notices import tell_member_for
+            from aerys_v2.reach import unheard_for
+
+            _service.UNHEARD = unheard_for(settings, reach_desk, tell_member=tell_member_for(settings))
             # Gap #48: full-text ink push around upstream ESPHome's 500-byte
             # voice-event cap (function-level import — only --serve voices).
             from aerys_v2.factory import display_push_for
@@ -444,7 +450,7 @@ def main() -> None:
             # Same one-daemon, --serve-only doctrine: the transports must not each tap.
             from aerys_v2.checkins import start_checkins
 
-            if start_checkins(settings) is not None:
+            if start_checkins(settings, desk=reach_desk) is not None:
                 log.info("kael check-ins armed | every 60s")
             # Kael tickets (board #176): resend, remind Kael, tell the owner, relay answers.
             if start_tickets(settings, graph, ticket_wake, desk=reach_desk) is not None:
@@ -598,6 +604,7 @@ def main() -> None:
         room_context = LiveRoomReader(fallback=room_context_fn_for(settings),
                                       speaker_names=room_names_for(settings),
                                       owner_ids=owner_room_names_for(settings))
+        room_context.keep_fresh(lambda: room_names_for(settings), lambda: owner_room_names_for(settings))
         # Board #12: her portable turns, read back into the house body, so
         # "1 identity, 1 memory" holds in BOTH directions.
         portable_context = portable_context_fn_for(settings)
@@ -610,6 +617,9 @@ def main() -> None:
 
         def contact_overlay(config):
             conf = (config or {}).get('configurable') or {}
+            who = (conf.get('identity') or {}).get('user_id')
+            if who and who in (action_allowlist_for(settings) or ()):
+                return ""           # the household's own graph has message_kael, not the guests' report line
             text = guest_report_overlay(contact_relay, conf.get('identity') or {}, conf.get('thread_id', ''))
             return text + "\n" if text else ""
 
@@ -639,7 +649,7 @@ def main() -> None:
         router = action_graph = guest_action_graph = None
         stack = action_stack_for(
             settings, soul, room_context_fn=room_context,
-            portable_context_fn=portable_context)
+            portable_context_fn=portable_context, reach_desk=relay_desk)
         if stack is not None:
             router, action_graph = stack
             guest_action_graph = guest_action_graph_for(settings, soul, room_context_fn=room_context,
@@ -669,6 +679,9 @@ def main() -> None:
         sealed_ids = frozenset(
             int(c) for c in settings.discord_sealed_channel_ids.split(",") if c.strip()
         )
+        from aerys_v2.reach import unheard_for
+        from aerys_v2.transports.resolver import known_discord_accounts_for, turn_on_record_for
+
         client = AerysDiscordClient(
             ask_fn=lambda text, identity, thread: ask(
                 graph, text, identity=identity, thread_id=thread,
@@ -692,6 +705,9 @@ def main() -> None:
             open_channel_ids=frozenset(
                 int(c) for c in settings.discord_open_channel_ids.split(",") if c.strip()
             ),
+            known_dm_ids=known_discord_accounts_for(settings),
+            answered=turn_on_record_for(settings),
+            undelivered=unheard_for(settings, relay_desk, lead="My answer didn't go out the first time. Here it is:"),
         )
         # Slash commands (the n8n 03-02/04-03 + CF-worker chain, ported): attach
         # only when the identity DB and a guild are both wired — the interactions
@@ -715,6 +731,7 @@ def main() -> None:
                 gaps_fn=gaps_reader_for(settings),
                 owner_person_id=settings.owner_person_id,
                 telegram_notify=telegram_notify_for(settings),
+                keep_person_ids=_house_ids(settings),
                 **_household_kw(settings),
             )
             log.info("slash commands attached (guild %s)", settings.discord_guild_id)
@@ -837,6 +854,14 @@ def main() -> None:
         chat_ids = frozenset(
             int(c) for c in settings.telegram_chat_ids.split(",") if c.strip()
         )
+        # /link, the same one Discord has (12/24): it needs the people database.
+        link_fn = None
+        if settings.memories_database_url is not None:
+            from aerys_v2.factory import prod_rw_conn_factory_for
+            from aerys_v2.transports.discord_link import link_door
+
+            link_fn = link_door(prod_rw_conn_factory_for(settings), "telegram",
+                                (settings.owner_person_id, *_house_ids(settings)))
         client = AerysTelegramClient(
             ask_fn=lambda text, identity, thread: ask(
                 graph, text, identity=identity, thread_id=thread,
@@ -854,6 +879,7 @@ def main() -> None:
             ),
             resolve_fn=resolve,
             allowed_chat_ids=chat_ids,
+            link_fn=link_fn,
         )
         # aiogram's run() is a coroutine (unlike discord.py's blocking run()), so
         # the CLI owns the event loop here via asyncio.run.
@@ -884,6 +910,11 @@ def main() -> None:
     log.info(
         "aerys-v2 has stopped gracefully"
     )  # once we get here, we know the shutdown signal was received and we can exit cleanly
+
+
+def _house_ids(settings) -> tuple:
+    """The household members named for house control: like the owner's, their record stays in any /link."""
+    return tuple(p.strip() for p in (getattr(settings, "house_control_person_ids", "") or "").split(",") if p.strip())
 
 
 def _household_kw(settings) -> dict:

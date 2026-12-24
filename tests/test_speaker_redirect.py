@@ -83,7 +83,7 @@ def test_followup_router_sends_office_followups_to_the_desk(monkeypatch):
         def handles(self, d):
             return d == OFFICE
 
-        def say(self, d, t):
+        def say(self, d, t, sure=False):
             said.append((d, t))
 
     monkeypatch.setattr(sr, "speaker_redirect_for", lambda _s: Fake())
@@ -131,7 +131,7 @@ def test_callback_waits_for_play_on_background_thread():
     assert len(threads) == 2 and threads[0] == threads[1] != threading.get_ident()
 
 
-def test_callback_failure_is_debug_only(caplog):
+def test_callback_failure_is_logged_never_raised(caplog):
     import logging
 
     def handle(request):
@@ -148,4 +148,4 @@ def test_callback_failure_is_debug_only(caplog):
     )
     with caplog.at_level(logging.DEBUG, logger="aerys_v2.speaker_redirect"):
         speaker.say("sat", "Ready?", then=then)
-    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)
+    assert any(r.levelno == logging.WARNING and r.exc_info for r in caplog.records)

@@ -16,8 +16,13 @@ Fail closed, everywhere: anything but an explicit Approve from HIS Discord accou
 fresh at every tap, never remembered) before the request expires is not an approval. A click from
 anyone else changes nothing; a second click changes nothing; a click after the expiry changes
 nothing; a database that can't be read means "not approved". The decision is one compare-and-set
-UPDATE, so two clicks can never both win. The DM is claimed before it's sent, so it's never sent
-twice, and whatever the DM shows is corrected until it matches the record.
+UPDATE, so two clicks can never both win. The DM is claimed before it's sent, so it isn't sent
+twice (a claim left by a gateway that stopped is posted again: a second card is harmless, only the
+first tap counts), and whatever the DM shows is corrected until it matches the record.
+
+What he approves is what goes, so he is shown all of it (12/24): a long text goes as several
+messages, and the buttons come only after the last of them. Nothing is cut and nothing is refused
+for its length.
 
 What he's approving (summary, detail) is the private part: never logged.
 """
@@ -38,8 +43,9 @@ log = logging.getLogger(__name__)
 STATUSES = ("pending", "approved", "declined", "expired", "withdrawn")
 DEFAULT_FOR = timedelta(days=1)       # was 30 minutes (Kael's); his #324 answer 10: an ask he doesn't see in time shouldn't die
 LONGEST_FOR = timedelta(days=7)
-SUMMARY_CHARS = 300
-DETAIL_CHARS = 1200
+SUMMARY_CHARS = 300                       # the card's heading and the phone's notification; the detail is always whole
+CARD_CHARS = 1990                         # one Discord message (2,000)
+PART_CHARS = 1800                         # each message of a longer card
 POLL_S = 5
 PING_RETRY_AFTER = timedelta(minutes=1)   # a request whose HA ping didn't land is pinged again
 SHOW_FOR = timedelta(days=7)              # a decided DM that won't take its edit stops being retried
@@ -118,6 +124,20 @@ class MemoryApprovalStore:
             return False
         r.message_id = token
         return True
+
+    def free_claims(self, now):
+        """12/24: when a gateway starts, a card claimed but on record as sent nowhere was cut off between the two
+        (there is one gateway, and it has claimed nothing yet). It is posted again, or it would never have been."""
+        freed = 0
+        for r in self.rows.values():
+            if r.status == "pending" and r.expires_at > now and str(r.message_id or "").startswith(CLAIM) and not r.channel_id:
+                r.message_id, freed = None, freed + 1
+        for key, post in list(self.posts.items()):
+            if (self.rows[key[0]].status == "pending" and str(post.get("message_id") or "").startswith(CLAIM)
+                    and not post.get("channel_id")):
+                del self.posts[key]
+                freed += 1
+        return freed
 
     def posted(self, approval_id, token, channel_id, message_id):
         r = self.rows.get(approval_id)
@@ -255,9 +275,19 @@ class PostgresApprovalStore:
                          "AND approvers IS NULL AND message_id IS NULL AND expires_at > %s ORDER BY id", (now,))
 
     def claim(self, approval_id, token):
-        """Before the DM goes: one gateway, one DM, ever (a claim left by a failed record stays)."""
+        """Before the DM goes: one gateway, one DM (a claim left by a failed record stays until a restart)."""
         return self._one("UPDATE v2_approvals SET message_id = %s WHERE id = %s AND message_id IS NULL "
                          "RETURNING id", (token, approval_id)) is not None
+
+    def free_claims(self, now):
+        """See MemoryApprovalStore.free_claims: cards a stopped gateway claimed and never recorded as sent."""
+        with self._connect() as conn:
+            freed = conn.execute("UPDATE v2_approvals SET message_id = NULL WHERE status = 'pending' AND expires_at > %s "
+                                 "AND message_id LIKE 'posting:%%' AND channel_id IS NULL", (now,)).rowcount
+            freed += conn.execute("DELETE FROM v2_approval_posts p USING v2_approvals a WHERE a.id = p.approval_id "
+                                  "AND a.status = 'pending' AND a.expires_at > %s AND p.message_id LIKE 'posting:%%' "
+                                  "AND p.channel_id IS NULL", (now,)).rowcount
+        return freed
 
     def posted(self, approval_id, token, channel_id, message_id):
         return self._one("UPDATE v2_approvals SET message_id = %s, channel_id = %s "
@@ -340,7 +370,9 @@ class Approvals:
         """Ask him. The same key twice is one request. Raises if the request can't be written: a
         caller that can't ask can't go ahead. The HA ping is tried now and retried by the gateway."""
         kind = " ".join(str(kind or "").split())[:60]
-        summary = " ".join(str(summary or "").split())[:SUMMARY_CHARS]
+        summary = " ".join(str(summary or "").split())
+        if len(summary) > SUMMARY_CHARS:
+            summary = summary[:SUMMARY_CHARS - 1].rstrip() + "…"
         if not kind or not summary:
             raise ValueError("an approval needs a kind and a summary")
         if expires_in <= timedelta(0) or expires_in > LONGEST_FOR:
@@ -350,7 +382,7 @@ class Approvals:
             if not approvers or any(not x.isdigit() for x in approvers):
                 raise ValueError("approvers must be nonempty Discord ids")
         now = self.clock()
-        row, created = self.store.request(kind, summary, str(detail or "")[:DETAIL_CHARS], now, now + expires_in,
+        row, created = self.store.request(kind, summary, str(detail or ""), now, now + expires_in,
                                           key or f"{kind}:{uuid.uuid4().hex}", approvers=approvers)
         if created:
             ping(self.store, self.notify, row, now)
@@ -475,14 +507,47 @@ def approvals_for(settings) -> Approvals | None:
 # --- the button (the Discord gateway: the soak container) ---------------------------------
 
 
-def message_text(a: Approval) -> str:
+def split_whole(text: str, limit: int = PART_CHARS) -> list[str]:
+    """The text in pieces of at most `limit`, cut after a line break or a space where there is one. Joined
+    together they are exactly the text: what he approves is what goes."""
+    parts, rest = [], text
+    while len(rest) > limit:
+        cut = max(rest.rfind("\n", limit // 2, limit), rest.rfind(" ", limit // 2, limit)) + 1
+        cut = cut or limit
+        parts.append(rest[:cut])
+        rest = rest[cut:]
+    return [*parts, rest]
+
+
+def message_parts(a: Approval) -> list[str]:
+    """His card as the messages it takes: one as a rule; a long text in several, and then the last, which the
+    buttons go on, saying they stand for all of it."""
     when = int(a.expires_at.timestamp())
     body = f"**Aerys needs your OK** ({a.kind})\n{a.summary}"
     if a.detail:
         body += f"\n\n{a.detail}"
     # A card can now live a day (12/14): past a few hours the bare clock time would read as today's.
     style = "t" if a.expires_at - a.requested_at <= timedelta(hours=6) else "f"
-    return (body + f"\n\nAnswer by <t:{when}:{style}> (<t:{when}:R>); no answer is a no.")[:1990]
+    answer_by = f"Answer by <t:{when}:{style}> (<t:{when}:R>); no answer is a no."
+    if len(body) + len(answer_by) + 2 <= CARD_CHARS:
+        return [f"{body}\n\n{answer_by}"]
+    parts = [p for p in split_whole(body) if p.strip()]           # Discord refuses a message of only blanks
+    return [*parts, f"**That is all of it** ({len(parts)} messages above, {a.kind}). Your answer is for the whole of it.\n\n"
+                    f"{answer_by}"]
+
+
+async def send_card(a: Approval, post: Callable, view: Callable, went: dict):
+    """Post his card: post(text) for each message, post(text, view=...) for the last. Returns that last message
+    (the buttons; its id is the one recorded). Until every part is out there is nothing to tap. went keeps how many
+    parts of a card are out, so a try after a failure goes on from there instead of repeating them."""
+    key = (a.id, a.recipient)
+    *parts, last = message_parts(a)
+    for n, text in enumerate(parts[went.get(key, 0):], went.get(key, 0) + 1):
+        await post(text)
+        went[key] = n
+    message = await post(last, view=view(a))
+    went.pop(key, None)
+    return message
 
 
 def outcome_text(a: Approval) -> str:
@@ -635,19 +700,26 @@ def attach_approvals(client, *, store, owner_id: Callable[[], int | None], notif
 
     async def send(a: Approval) -> tuple[str, str]:  # pragma: no cover - live only
         user = (client.get_user(int(a.recipient)) or await client.fetch_user(int(a.recipient))) if a.recipient else await owner_user()
-        message = await user.send(message_text(a), view=buttons(a))
+        message = await send_card(a, user.send, buttons, went)
         return str(message.channel.id), str(message.id)
 
     async def edit(a: Approval, text: str) -> None:  # pragma: no cover - live only (edit_dm is tested)
         await edit_dm(client, a, text)
 
     unrecorded: dict = {}                        # DMs sent whose record failed, retried each pass
+    went: dict = {}                              # how much of a card in several messages is out (send_card)
 
     async def poller() -> None:  # pragma: no cover - thin loop over poll_once
         await client.wait_until_ready()
         log.info("approval buttons armed | every %ss", poll_s)
+        started = False
         while not client.is_closed():
             try:
+                if not started:                  # before this gateway claims anything itself
+                    freed = await asyncio.to_thread(store.free_claims, datetime.now(timezone.utc))
+                    started = True
+                    if freed:
+                        log.warning("approvals: %d card(s) cut off by a restart; posted again", freed)
                 await poll_once(store, send=send, edit=edit, notify=notify, now=datetime.now(timezone.utc),
                                 unrecorded=unrecorded)
             except Exception:

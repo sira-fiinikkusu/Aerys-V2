@@ -120,7 +120,9 @@ def warning_key(props: dict, message_id: str) -> str:
     return message_id
 
 
-ALERT_EVERY_TICKS = 10     # 10 min at the 60s base tick
+ALERT_EVERY_TICKS = 1      # every minute (12/24: it was ten, and a tornado warning can be all of ten minutes)
+DARK_AFTER_POLLS = 30      # half an hour without an answer: he hears that she can't see warnings
+FORGET_AFTER_POLLS = 60    # answers in a row without a warning before it counts as over
 OUTLOOK_EVERY_TICKS = 360  # 6 h — NHC issues four outlooks a day
 
 #: "Formation chance through 7 days...medium...60 percent." (also matches
@@ -251,6 +253,8 @@ class StormWatcher:
         # Countdowns start at 0 so both polls run once immediately at startup.
         self._alert_countdown = 0
         self._outlook_countdown = 0
+        self._dark_polls = 0
+        self._missing: dict[str, int] = {}      # a warning said, and how many answers in a row were without it
 
     def _notify(self, notice: StormNotice) -> None:
         """The legs (the phone, and Discord when there's no desk), then the desk."""
@@ -263,8 +267,20 @@ class StormWatcher:
         try:
             data = self._fetch_json(ALERTS_URL.format(point=self._point))
         except Exception:
-            log.debug("alert poll failed (harmless)", exc_info=True)
+            self._dark_polls += 1
+            if self._dark_polls in (1, DARK_AFTER_POLLS) or self._dark_polls % 360 == 0:
+                log.warning("storm watch: the weather service didn't answer (%d in a row)", self._dark_polls, exc_info=True)
+            if self._dark_polls == DARK_AFTER_POLLS:
+                self._notify(StormNotice(
+                    kind="dark", key=f"storm:dark:{int(time.time() // 86400)}", title="Weather warnings: no signal",
+                    spoken="The weather service isn't answering me, so I can't see storm warnings right now.",
+                    message=("The weather service hasn't answered for half an hour, so I can't see tornado or storm warnings "
+                             "right now. Your phone's own alerts still work. I keep trying every minute."),
+                    image_url=RADAR_IMAGE_URL))
             return
+        if self._dark_polls >= DARK_AFTER_POLLS:
+            log.warning("storm watch: the weather service answers again")
+        self._dark_polls = 0
         current: set[str] = set()
         for feature in data.get("features", []):
             props = feature.get("properties", {}) or {}
@@ -303,10 +319,12 @@ class StormWatcher:
                 title=f"⚠️ {event}", spoken=f"Heads up: the weather service has a {event} out for here.",
                 message=message, image_url=RADAR_IMAGE_URL))
         # Every current id is now either old news or just delivered; dropping
-        # expired ids keeps the set from growing across a whole season.
-        self._seen_alerts = current
+        # expired ids keeps the set from growing across a whole season. 12/24: only once it has been gone for an
+        # hour: the service sometimes answers with an empty list, and the warning's return paged him again.
+        self._missing = {a: self._missing.get(a, 0) + 1 for a in self._seen_alerts - current}
+        self._seen_alerts = current | {a for a, n in self._missing.items() if n <= FORGET_AFTER_POLLS}
         if self._store is not None:
-            self._store.replace_alerts(current)
+            self._store.replace_alerts(self._seen_alerts)
 
     # -- tier ①: outlook bands + new named storms (fail-open) --------------
     def poll_outlook(self) -> None:
@@ -318,13 +336,13 @@ class StormWatcher:
             try:
                 text = _strip_pre(self._fetch_text(TWO_FALLBACK_URL))
             except Exception:
-                log.debug("outlook fallback failed (harmless)", exc_info=True)
+                log.warning("storm watch: neither copy of the tropical outlook could be read", exc_info=True)
         if text:
             self._check_outlook(text)
         try:
             storms = self._fetch_json(STORMS_URL)
         except Exception:
-            log.debug("current-storms fetch failed (harmless)", exc_info=True)
+            log.warning("storm watch: the current-storms list couldn't be read", exc_info=True)
             return
         self._check_new_storms(storms)
 
@@ -441,14 +459,9 @@ def _legs_for(settings) -> tuple[Callable, Callable]:
                 "Authorization": f"Bearer {settings.ha_token.get_secret_value()}"
             },
             timeout=10.0,
-        )
+        ).raise_for_status()       # a renamed phone answers 404: that isn't delivered (12/24)
 
     return discord_leg, phone_leg
-
-
-def _deliver_for(settings) -> Callable[[str, str, str], None]:
-    """Both legs, composed (no desk: today's delivery, unchanged)."""
-    return compose_legs(*_legs_for(settings))
 
 
 #: What each kind of storm message is to the desk (reach.py). A WARNING for the home

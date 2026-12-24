@@ -50,9 +50,10 @@ class HA:
             attrs = {"source_list": self.sources, "source": self.old_source, "media_content_id": self.old_id}
             return httpx.Response(self.player_status, json={"state": "playing" if self.old_id else "idle", "attributes": attrs})
         if path.startswith("/api/services/music_assistant/play_media"):
+            self.room = "playing"                  # the room's speaker starts, as the real one does
             return httpx.Response(200, json=[])
         if path.startswith("/api/states/media_player."):
-            return httpx.Response(200, json={"state": "idle", "attributes": {}})
+            return httpx.Response(200, json={"state": getattr(self, "room", "idle"), "attributes": {}})
         if path == "/api/services/music_assistant/search":
             return httpx.Response(200, json={"service_response": self.search})
         if path == "/api/services/music_assistant/get_library":

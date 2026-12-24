@@ -109,13 +109,25 @@ def db_resolver(
             # tcp_user_timeout: the same when the database host vanishes after answering.
             return psycopg.connect(url, connect_timeout=5, tcp_user_timeout=5000, options="-c statement_timeout=5000")
 
+    # The last good answer per platform account (12/24): a five-second stall made her meet him as a stranger, on a stray
+    # thread she then forgot. Same account, same person, so nothing is guessed; an account never seen still goes cold.
+    known: dict[tuple, Any] = {}
+
     def resolve(event: Any) -> Identity:
+        account = (getattr(event, "platform", None), getattr(event, "platform_user_id", None))
         try:
             with connect(memories_database_url) as conn:
                 conn.read_only = True
                 row = resolve_identity(conn, event.platform, event.platform_user_id)
+            if row is not None:
+                known[account] = row
+            else:
+                known.pop(account, None)
             return identity_from_lookup(row, event)
         except Exception:
+            if account in known:
+                log.warning("identity resolve failed for %s:%s; going by the last good answer", *account, exc_info=True)
+                return identity_from_lookup(known[account], event)
             log.warning(
                 "identity resolve failed for %s:%s — resolving cold",
                 getattr(event, "platform", "?"),
@@ -125,3 +137,45 @@ def db_resolver(
             return identity_from_lookup(None, event)
 
     return resolve
+
+
+TURN_ON_RECORD_SQL = """\
+SELECT 1 FROM v2_turns
+WHERE person_id::text = %(person)s AND channel IN ('discord_dm', 'guild') AND created_at >= %(since)s
+  AND (input_text = ANY(%(words)s::text[])
+       OR EXISTS (SELECT 1 FROM unnest(%(words)s::text[]) w WHERE w <> '' AND right(input_text, length(w) + 1) = E'\\n' || w))
+LIMIT 1
+"""
+
+
+def turn_on_record_for(settings: Any, *, connect: Callable[..., Any] | None = None) -> Callable[..., bool] | None:
+    """(person, the words, when they were written) -> did she take a turn on them? For discord_gateway.catch_up."""
+    url = getattr(settings, "database_url", None)
+    if not url:
+        return None
+
+    def read(person: str, words: list[str], written_at: Any) -> bool:
+        import psycopg
+        from datetime import timedelta
+
+        with (connect or psycopg.connect)(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
+            return conn.execute(TURN_ON_RECORD_SQL, {"person": person, "words": [w for w in words if w],
+                                                     "since": written_at - timedelta(minutes=1)}).fetchone() is not None
+
+    return read
+
+
+def known_discord_accounts_for(settings: Any, *, connect: Callable[..., Any] | None = None) -> Callable[[], list[int]] | None:
+    """The Discord accounts of people she knows: whose DMs are looked at after a restart (discord_gateway.catch_up)."""
+    url = getattr(settings, "memories_database_url", None)
+    if not url:
+        return None
+
+    def read() -> list[int]:
+        import psycopg
+
+        with (connect or psycopg.connect)(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
+            rows = conn.execute("SELECT platform_user_id FROM platform_identities WHERE platform = 'discord'").fetchall()
+        return [int(r[0]) for r in rows if str(r[0]).isdigit()]
+
+    return read

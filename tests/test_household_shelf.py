@@ -302,7 +302,7 @@ def test_the_shelf_never_shows_the_authors_context_line():
 
     _on()
     content, _ = _compose_content({"key_label": "pet.cat.names", "value_text": "The cats are Alpha and Beta",
-                                   "context": "came up while she talked about her sister's visit"}, "Dec 1")
+                                   "context": "came up while she talked about her sister's visit", "event_date": "Dec 1"})
     block, _, _ = _build([], [_shelf(1, content, "pet.cat.names")])
     shelf = block.partition(HOUSEHOLD_HEAD)[2]
     assert "* The cats are Alpha and Beta (from Chris)" in shelf

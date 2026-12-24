@@ -20,7 +20,7 @@ from aerys_v2.approvals import (
     edit_dm,
     PING_RETRY_AFTER,
     handle_click,
-    message_text,
+    message_parts,
     on_tap,
     outcome_text,
     owner_id_for,
@@ -204,11 +204,11 @@ def test_every_gateway_start_registers_the_buttons_again():
 def test_the_message_says_what_and_until_when():
     d = Desk()
     aid = d.approvals.request("message", "First message to Sam · Discord: sam_42", detail="Hey Sam, Chris asked me to say hi.")
-    text = message_text(d.store.rows[aid])
+    (text,) = message_parts(d.store.rows[aid])                              # one message, as before
     assert "Sam · Discord: sam_42" in text and "Hey Sam" in text and "no answer is a no" in text
     assert f"<t:{int((NOW + timedelta(days=1)).timestamp())}:f>" in text    # a day, not 30 minutes, and dated (12/14)
     short = d.approvals.request("message", "Quick one", detail="x", expires_in=timedelta(minutes=30))
-    assert f"<t:{int((NOW + timedelta(minutes=30)).timestamp())}:t>" in message_text(d.store.rows[short])
+    assert f"<t:{int((NOW + timedelta(minutes=30)).timestamp())}:t>" in message_parts(d.store.rows[short])[0]
 
 
 def test_the_owner_is_looked_up_fresh_at_every_tap():
@@ -479,3 +479,141 @@ def test_multiple_approvers_first_tap_wins_and_all_posts_update():
     assert {channel for channel, _ in edited} == set(sent)
     assert all("Approved" in text for _, text in edited)
     assert d.store.get(aid).status == "approved"
+
+
+# --- 12/24: a long text is shown whole, in several messages, the buttons after the last -----------------------
+
+MAIL = ("Hi Sam,\n\n" + "\n\n".join(
+    f"{n}. About the garden bed on the {side} side: the beans came up well this year, the tomatoes less so, and I "
+    f"would move them where they get more sun. Chris measured it at {n + 3} feet, so two rows fit."
+    for n, side in enumerate(["north", "south", "east", "west"] * 5, 1)) + "\n\nThank you,\nAerys")
+
+
+class Dm:
+    """His Discord DM: what was posted, with which buttons; `fails` names the posts (by count) that don't go."""
+
+    def __init__(self, fails=()):
+        self.posts, self.tries, self.fails = [], 0, set(fails)
+
+    async def send(self, text, view=None):
+        self.tries += 1
+        if self.tries in self.fails:
+            raise ConnectionError("discord away")
+        assert text.strip() and len(text) <= 2000                              # what Discord takes
+        self.posts.append((text, view))
+        return SimpleNamespace(channel=SimpleNamespace(id=5), id=100 + len(self.posts))
+
+
+def gateway(d, dm):
+    from aerys_v2.approvals import send_card
+
+    went = {}
+
+    async def send(a):
+        m = await send_card(a, dm.send, lambda row: ("buttons", row.id), went)
+        return str(m.channel.id), str(m.id)
+
+    async def edit(a, text):
+        dm.edited = (a.message_id, text)
+
+    return lambda now=NOW: asyncio.run(poll_once(d.store, send=send, edit=edit, now=now))
+
+
+def test_a_long_mail_is_shown_whole_with_the_buttons_on_the_last_message():
+    d, dm = Desk(), Dm()
+    assert len(MAIL) > 3500
+    aid = d.approvals.request("email", "Send email to sam@example.net", detail=f"To: sam@example.net\n\n{MAIL}")
+    assert d.store.rows[aid].detail.endswith(MAIL)                             # the record holds every word
+    assert gateway(d, dm)()["posted"] == 1
+    *text, (last, view) = dm.posts
+    assert len(text) >= 3 and all(v is None for _, v in text) and view == ("buttons", aid)
+    assert MAIL in "".join(t for t, _ in text)                                 # exactly the text, nothing lost at a cut
+    assert "That is all of it" in last and f"{len(text)} messages" in last and "no answer is a no" in last
+    row = d.store.rows[aid]
+    assert row.message_id == str(100 + len(dm.posts)) and row.channel_id == "5"      # the one with the buttons
+    handle_click(d.store, aid, True, OWNER, OWNER, NOW)
+    gateway(d, dm)()
+    assert dm.edited == (row.message_id, outcome_text(row))
+
+
+def test_a_long_card_cut_off_goes_on_where_it_stopped_and_never_shows_buttons_early():
+    d, dm = Desk(), Dm(fails={3})
+    d.approvals.request("email", "Send email to sam@example.net", detail=MAIL)
+    run = gateway(d, dm)
+    assert run()["posted"] == 0 and len(dm.posts) == 2 and all(v is None for _, v in dm.posts)
+    assert d.store.rows[1].message_id is None                                  # nothing to tap, and it's tried again
+    assert run()["posted"] == 1
+    texts = [t for t, _ in dm.posts]
+    assert len(set(texts)) == len(texts) and MAIL in "".join(texts[:-1])       # no part twice, none missing
+
+
+def test_the_cut_is_lossless_whatever_the_text_is():
+    from aerys_v2.approvals import split_whole
+
+    for text in ("x" * 5000, "word " * 2000, "line\n" * 1500, "  spaced   out\n\n\n" * 400, "", "short", "é🙂 " * 1500):
+        parts = split_whole(text)
+        assert "".join(parts) == text and all(len(p) <= 1800 for p in parts)
+
+
+def test_a_card_a_stopped_gateway_claimed_but_never_sent_is_posted_after_the_restart():
+    """12/24: the mark stayed, nothing tried again, and his phone said to tap a button that wasn't there."""
+    d, dm = Desk(), Dm()
+    aid = d.approvals.request("job", "Start the plane tracker")
+    each = d.approvals.request("job", "For either of them", approvers=["1", "2"])
+    done = d.approvals.request("job", "Already posted")
+    assert d.store.claim(aid, "posting:old") and d.store.claim_post(each, "1", "posting:old")
+    assert d.store.claim(done, "posting:t") and d.store.posted(done, "posting:t", "5", "77")
+    run = gateway(d, dm)
+    assert run()["posted"] == 1                                                # only the other approver's card
+    assert d.store.free_claims(NOW) == 2
+    assert run()["posted"] == 2 and d.store.free_claims(NOW) == 0
+    assert d.store.rows[aid].message_id and d.store.rows[done].message_id == "77"
+
+
+def test_the_gateway_frees_old_claims_once_before_it_claims_anything():
+    class Client:
+        def __init__(self):
+            self.passes = 0
+            self.loop = SimpleNamespace(create_task=lambda coro: setattr(self, "poller", coro))
+
+        async def setup_hook(self):
+            pass
+
+        def add_dynamic_items(self, *items):
+            pass
+
+        async def wait_until_ready(self):
+            pass
+
+        def is_closed(self):
+            self.passes += 1
+            return self.passes > 3
+
+    calls = []
+
+    class Store(MemoryApprovalStore):
+        def free_claims(self, now):
+            calls.append("free")
+            if calls.count("free") == 1:
+                raise ConnectionError("database away")
+            return super().free_claims(now)
+
+        def expire(self, now):
+            calls.append("poll")
+            return super().expire(now)
+
+    client = Client()
+    attach_approvals(client, store=Store(), owner_id=lambda: OWNER, poll_s=0)
+
+    async def go():
+        await client.setup_hook()
+        await client.poller
+
+    asyncio.run(go())
+    assert calls == ["free", "free", "poll", "poll"]                           # a failed look is made again first
+
+
+def test_a_heading_that_is_cut_says_so():
+    d = Desk()
+    d.approvals.request("home job", "Start a home job, asked by voice: " + "build the planner " * 40, detail="whole")
+    assert d.store.rows[1].summary.endswith("…") and len(d.store.rows[1].summary) == 300

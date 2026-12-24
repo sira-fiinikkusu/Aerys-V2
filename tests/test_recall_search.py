@@ -302,10 +302,10 @@ def test_the_tools_take_no_identity_room_or_privacy_arguments():
     mem = build_search_memory_tool(db(Conn()))
     hist = history_tool(Conn())
     assert set(mem.args) == {"query"}
-    assert set(hist.args) == {"query", "since", "until", "limit"}
+    assert set(hist.args) == {"query", "since", "until", "limit", "turn"}
     # What the model is actually shown: the same, and nothing it could name a person or room with.
     assert set(mem.tool_call_schema.model_json_schema()["properties"]) == {"query"}
-    assert set(hist.tool_call_schema.model_json_schema()["properties"]) == {"query", "since", "until", "limit"}
+    assert set(hist.tool_call_schema.model_json_schema()["properties"]) == {"query", "since", "until", "limit", "turn"}
 
 
 def _through_a_tool_node(tool, args, identity):
@@ -566,11 +566,11 @@ def test_a_failed_embedding_leaves_the_word_match():
     assert [r["id"] for r in rows] == ["a"] and len(conn.calls) == 1
 
 
-def test_memory_lines_are_bounded_and_strip_their_key():
+def test_memory_lines_are_whole_and_strip_their_key():
     row = as_mem(mem("interest.music: " + "x" * 2000))
     out = rs.format_memories([row], "music", rs.scope_for(dm()))
     line = out.split("\n")[1]
-    assert line.startswith("- 2026-11-03 · xxx") and len(line) < rs.MEMORY_LINE_CAP + 40
+    assert line.startswith("- 2026-11-03 · xxx") and line.count("x") == 2000
 
 
 def test_search_words_drop_filler():

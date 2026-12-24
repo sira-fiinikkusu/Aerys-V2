@@ -42,6 +42,18 @@ def test_a_failed_fetch_says_so_and_adds_no_image():
     assert out[0].content == [{"type": "text", "text": f"hi {NOT_LOADED}"}]
 
 
+def test_pictures_too_big_together_say_which_she_has_not_seen(monkeypatch):
+    """12/24 review: ten big photos made one request the API refuses, and she saw none of them."""
+    monkeypatch.setattr(images, "MAX_TOTAL_BYTES", len(PNG) * 2)
+    urls = [URL.replace("image.png", f"{n}.png") for n in "abc"]
+    out = inline_current_images([HumanMessage(content="\n".join(urls))], fetch=lambda url: ("image/png", PNG))
+    text, *pictures = out[0].content
+    assert len(pictures) == 2 and text["text"] == f"{ATTACHED}\n{ATTACHED}\n{images.DIDNT_FIT}"
+    out = images.with_turn_images([("image/png", PNG)] * 3, inline_current_images, [HumanMessage(content="[a photo] look")])
+    text, *pictures = out[0].content
+    assert len(pictures) == 2 and "1 more came with it that you have NOT seen" in text["text"]
+
+
 def test_only_discord_images_are_ever_fetched():
     asked = []
     for text in ("https://evil.example/attachments/x.png", "http://cdn.discordapp.com/attachments/1/2/a.png",
@@ -51,11 +63,11 @@ def test_only_discord_images_are_ever_fetched():
     assert asked == []
 
 
-def test_at_most_four_images_and_types_come_from_the_bytes():
+def test_every_image_of_a_message_is_tried_and_types_come_from_the_bytes():
     many = " ".join(f"https://cdn.discordapp.com/attachments/1/{i}/p.png" for i in range(6))
     seen = []
     inline_current_images([HumanMessage(content=many)], fetch=lambda url: seen.append(url))
-    assert len(seen) == images.MAX_IMAGES
+    assert len(seen) == 6          # it was the first four; the others were "didn't load" (12/24)
     assert media_type_of(PNG) == "image/png" and media_type_of(b"\xff\xd8\xff\xe0") == "image/jpeg"
     assert media_type_of(b"RIFF\x00\x00\x00\x00WEBPVP8") == "image/webp" and media_type_of(b"<html>") is None
 

@@ -125,7 +125,7 @@ def test_the_main_graph_gets_it_only_with_the_switch_and_no_other_graph_does(mon
 
     box = gate_box()
     monkeypatch.setattr(hands, "hands_gate_for", lambda s: box.gate)
-    monkeypatch.setattr(factory, "action_tools_for", lambda s: [home_control])
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [home_control])
     monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
         GenericFakeChatModel(messages=iter([AIMessage(content="ok")])), factory.build_action_graph))
     url = "postgresql://u:p@localhost:1/aerys_v2"

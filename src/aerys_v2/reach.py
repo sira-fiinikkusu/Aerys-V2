@@ -70,7 +70,7 @@ log = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
 URGENCIES = ("routine", "timely", "safety")
-BUDGET_MIN, BUDGET_MAX = 0, 8
+BUDGET_MIN, BUDGET_MAX = 0, 8          # 8 and 4 are the table's own CHECKs (migrations 016, 020), not his words
 CHECKINS_MIN, CHECKINS_MAX = 0, 4      # unasked check-ins a day he's said he wants (followups.py)
 #: A topic he can mute that covers others: "stop checking up on me" mutes every unasked check-in.
 MUTE_COVERS = {"follow-ups": ("appointments", "to-dos")}
@@ -78,14 +78,13 @@ DEDUPE_WINDOW = timedelta(hours=24)
 BUSY_RETRY = timedelta(minutes=1)
 FAIL_BACKOFF = (timedelta(minutes=1), timedelta(minutes=2), timedelta(minutes=5),
                 timedelta(minutes=10), timedelta(minutes=30))
-GIVE_UP_AFTER = 8                     # failed attempts before a NON-owed item is given up
 FOLLOW_THROUGH_FOR = timedelta(hours=1)
+CHECK_IN_SOURCE = "check-in"           # her unasked check-ins (followups.py)
+LATE_MORNING_H = 12                    # one the night holds lives at least until then
 NAP_RECHECK = timedelta(minutes=2)     # a nap-held message is looked at again this often
 NAP_GRACE = timedelta(seconds=10)      # clock skew only: replies are judged by when his turn STARTED
 NAP_DEFAULT = timedelta(hours=1)
-NAP_MAX = timedelta(hours=3)
 COMPANY_DEFAULT = timedelta(hours=6)  # "people are over" ends on its own if he forgets to say they left
-COMPANY_MAX = timedelta(hours=24)
 ROOM_WAIT = timedelta(minutes=1)      # a message pinned to a room he isn't in is looked at again this often
 DETAIL_FOR = timedelta(days=3)        # a spoken message whose detail never went keeps trying this long
 TICK_S = 30
@@ -118,6 +117,38 @@ class ReachEvent:
     basis: str = ""                   # #291: the facts it was built from, for her nightly reflection (kept 14 days)
 
 
+UNHEARD_LEAD = "You asked me out loud, and the speaker didn't take my answer. Here it is:"
+
+
+def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNHEARD_LEAD):
+    """(identity, words) -> True when a spoken answer the speaker refused went as text to the person who asked (12/24).
+    Him: queued on his desk, owed, text only (its own tick delivers it). A household member: their own DM. A voice that
+    was only his by default, or nobody she knows: False, for a private answer must not reach the wrong person."""
+    import uuid
+
+    from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY
+
+    owner = str(getattr(settings, "owner_person_id", "") or "")
+    clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def bring(identity: dict, words: str) -> bool:
+        person = str((identity or {}).get("user_id") or "")
+        if not person or not (words or "").strip() or identity.get(VOICE_OWNER_ASSUMED_KEY):
+            return False
+        if person == owner and desk is not None:
+            now = clock()
+            desk.store.add_new(ReachEvent(source="answer", topic="answers", headline=lead, detail=words, urgency="timely",
+                                          owed=True, text_only=True, dedupe_key=f"unheard:{uuid.uuid4().hex}"),
+                               now, status="queued", reason="the speaker didn't take it", not_before=now)
+            return True
+        if person != owner and tell_member is not None:
+            tell_member(person, f"{lead}\n\n{words}", False)
+            return True
+        return False
+
+    return bring
+
+
 def basis_of(text_of, facts) -> str:
     """#291: the facts a message was built from, as text, for her nightly reflection; "" if that fails (it must never
     cost the message)."""
@@ -147,17 +178,51 @@ def text_copy(headline: str, detail: str) -> str:
     return (headline or "") + (f"\n\n{detail}" if detail else "")
 
 
-def told_quietly(rows: Iterable) -> list:
+def told_quietly(rows: Iterable, replied_since: Callable[[datetime], bool] | None = None) -> list:
     """What went as quiet text that a spoken brief may mention: never a text_only message (email
     stays out of the room), except her overnight note (D74), which only says how many came in; and never
-    an answer she had already told him herself (#341)."""
+    an answer she had already told him herself (#341); and never a question of hers he has written back since (12/23,
+    her own note to Kael: the brief said she'd asked him something he had answered two hours before)."""
+    def settled(r) -> bool:
+        if replied_since is None or "?" not in str(r.headline or "") or r.delivered_at is None:
+            return False
+        try:
+            return replied_since(r.delivered_at) is True
+        except Exception:
+            log.warning("reach: couldn't tell whether he had answered; the brief may mention it", exc_info=True)
+            return False
+
     return [r for r in rows if (not r.text_only or r.source == OVERNIGHT_SOURCE)
-            and getattr(r, "reason", "") != TOLD_IN_PART]
+            and getattr(r, "reason", "") != TOLD_IN_PART and not settled(r)]
+
+
+def stamped(row) -> str:
+    """A held note as she (and he) reads it: when it happened, then what it said (D56: a note is how things
+    stood then)."""
+    at = getattr(row, "created_at", None)
+    when = f"({at.astimezone(EASTERN).strftime('%-I:%M %p')}) " if isinstance(at, datetime) else ""
+    return when + str(row.headline)
+
+
+#: What she says about a moment ("the sunroom is at 88", "a Tornado Warning is out for here"): when it could only go hours
+#: later, it says when it was so (review 12/24; nothing is given up any more, so it can come after a long outage).
+OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch"})
+OLD_AFTER = timedelta(hours=2)
+
+
+def said_since(row, now: datetime) -> str:
+    at = getattr(row, "created_at", None)
+    if getattr(row, "source", "") not in OF_ITS_MOMENT or not isinstance(at, datetime) or now - at < OLD_AFTER:
+        return ""
+    then, today = at.astimezone(EASTERN), now.astimezone(EASTERN).date()
+    day = "" if then.date() == today else "yesterday, " if then.date() == today - timedelta(days=1) else f"{then:%A}, "
+    return f"From {day}{then.strftime('%-I:%M %p')}: "
 
 
 def overnight_lines(held: list) -> str:
-    """Her overnight note's text part: each held item, its detail under it (written, never said)."""
-    return "\n".join(f"- {r.headline}" + (f"\n  {r.detail}" if r.detail else "") for r in held)
+    """Her overnight note's text part: each held item with its time (12/24: last night's "the sunroom is at 88" read as
+    now), its detail under it (written, never said)."""
+    return "\n".join(f"- {stamped(r)}" + (f"\n  {r.detail}" if r.detail else "") for r in held)
 
 
 def overnight_headline(n: int) -> str:
@@ -395,7 +460,7 @@ class ReachStore(Protocol):
     def set_prefs(self, prefs: Prefs, now: datetime, change: str, words: str) -> None: ...
 
 
-MARKABLE = {"status", "not_before", "reason", "surface", "silent", "spoken_at", "dm_at",
+MARKABLE = {"status", "expires_at", "not_before", "reason", "surface", "silent", "spoken_at", "dm_at",
             "delivered_at", "acked_at", "attempts"}
 
 
@@ -489,7 +554,7 @@ class MemoryReachStore:
                        and r.delivered_at and r.delivered_at >= since), key=lambda r: r.id)
 
     def sent_since(self, since):
-        return sum(1 for r in self.rows.values() if r.status == "sent" and r.source != "relay" and not r.owed and not r.brief
+        return sum(1 for r in self.rows.values() if r.status == "sent" and r.source not in ("relay", "email_watch", "storm_watch") and not r.owed and not r.brief
                    and r.urgency != "safety" and r.delivered_at and r.delivered_at >= since)
 
     def due(self, now):
@@ -671,7 +736,10 @@ class PostgresReachStore:
     def sent_since(self, since):
         with self._connect() as conn:
             return conn.execute(
-                "SELECT count(*) FROM v2_reachouts WHERE status = 'sent' AND source <> 'relay' AND NOT owed AND NOT brief "
+                # his word (D36, 11/12): "the cap is just her spontaneous reach outs". Mail and storm notices are the outside
+                # world's, like a relay: a day with much mail used up her five (12/24).
+                "SELECT count(*) FROM v2_reachouts WHERE status = 'sent' AND source NOT IN ('relay', 'email_watch', 'storm_watch') "
+                "AND NOT owed AND NOT brief "
                 "AND urgency <> 'safety' AND delivered_at >= %s", (since,)).fetchone()[0]
 
     def due(self, now):
@@ -784,6 +852,8 @@ class Deliverer:
         # just before anything is sent (Codex 11/19: an expiry checked against an older reading lets
         # a note out after its items were freed).
         self.expired: Callable[[Reach], bool] = lambda row: False
+        # Set by the desk: how a message that waited long begins, "" for one that didn't (OF_ITS_MOMENT).
+        self.since: Callable[[Reach], str] = lambda row: ""
         # #325 (Chris 12/15 19:51, on her own ask): a SAFETY warning is said on every working speaker in the
         # house, not only in the room he is in. house() -> the device ids of all of them (empty: off); muted(id)
         # -> that speaker is turned all the way down or muted, so a warning there would be silent.
@@ -874,6 +944,9 @@ class Deliverer:
         voiced right now, the rest of the house hears it on a thread of its own; nothing there can change or
         delay what he got."""
         told: dict = {}
+        since = self.since(row)
+        if since:
+            row = replace(row, headline=since + row.headline)
         out = self._deliver_him(row, decision, told)
         if (decision.breaks_through and not row.text_only and decision.voice != "reroute"
                 and out.status not in ("away", "expired", "wait", "recheck")):
@@ -946,8 +1019,8 @@ class Deliverer:
                 return Delivery("sent", where.kind, texted=True)
         except Exception as e:
             log.warning("reach: delivery via %s failed (%s)", where.kind, type(e).__name__)
-            if spoken and decision.breaks_through:   # the speaker failed: safety goes as text, now
-                return self._text_now(body, decision)
+            if spoken:      # the speaker failed: it goes as text, now (12/24: only safety did; the rest was tried on
+                return self._text_now(body, decision)       # the same dead speaker for hours, and then dropped)
             return Delivery("failed", where.kind)
         # Spoken. The detail goes as text; if THAT fails the message still reached him (it is
         # never spoken twice): the watcher's follow-through sends the detail later.
@@ -963,13 +1036,13 @@ class Deliverer:
 
 
     def _text_now(self, body: str, decision: Decision) -> Delivery:
-        """Safety that couldn't be said: one text attempt (a retry is the desk's, never a
+        """What couldn't be said aloud: one text attempt (a retry is the desk's, never a
         second send here: a text whose answer timed out may have landed)."""
         try:
             self.text(self.text_surface, body, decision.silent)
             return Delivery("sent", self.text_surface, texted=True)
         except Exception as e:
-            log.warning("reach: safety couldn't be said, and the text failed too (%s)", type(e).__name__)
+            log.warning("reach: it couldn't be said, and the text failed too (%s)", type(e).__name__)
             return Delivery("failed", self.text_surface)
 
 
@@ -1030,6 +1103,7 @@ class ReachDesk:
         deliverer.may_speak = self._may_speak
         deliverer.expired = lambda row: (row.expires_at is not None and not row.owed
                                          and self.clock() >= _utc(row.expires_at))
+        deliverer.since = lambda row: said_since(row, self.clock())
         deliverer.safety_voice = lambda row: self.safety_voice_at_night or not self.quiet(self.clock())
 
     def _may_speak(self, row: Reach) -> bool:
@@ -1306,6 +1380,14 @@ class ReachDesk:
         except Exception:
             log.warning("reach %s: delivered, but recording it failed; only the record is retried", rid)
 
+    @staticmethod
+    def _through_the_night(item, d: Decision, now: datetime) -> datetime | None:
+        """The expiry of a check-in the night holds: never before the morning it waits for (12/24: one about his evening
+        expired at 01:15, held until he was up, so an evening at home was never asked about)."""
+        if item.source != CHECK_IN_SOURCE or item.expires_at is None or not d.reason.startswith("night:"):
+            return item.expires_at
+        return max(_utc(item.expires_at), next_local(now, LATE_MORNING_H), _utc(d.not_before or now) + timedelta(hours=1))
+
     def record_held(self, event: ReachEvent, reason: str):
         """D70: a follow-up held before it reached the desk (a tool-less turn that claimed an act) goes on
         the record as dropped, with her words and why, so it is never silent."""
@@ -1327,6 +1409,8 @@ class ReachDesk:
                 # a caller retrying the same item (a ticket relay whose own record failed) has
                 # been heard, not refused.
                 return "duplicate" if d.reason == "already sent" else "dropped"
+            if d.action == "queue":
+                event = replace(event, expires_at=self._through_the_night(event, d, now))
             # Written BEFORE any attempt: a crash mid-delivery leaves it queued, never lost.
             row = self.store.add(event, now, status="queued", reason=d.reason,
                                  not_before=d.not_before if d.action == "queue" else None)
@@ -1357,7 +1441,8 @@ class ReachDesk:
                 self._carrier_ended(row, now)
                 return "dropped"
             if d2.action == "queue":
-                self.store.mark(row.id, now, not_before=d2.not_before, reason=d2.reason)
+                self.store.mark(row.id, now, not_before=d2.not_before, reason=d2.reason,
+                                expires_at=self._through_the_night(row, d2, now))
                 return "queued"
             return self._attempt(row, d2, now, rechecked=True)
         if result.status == "sent":
@@ -1380,12 +1465,9 @@ class ReachDesk:
         if result.status == "away":
             self.store.mark(row.id, now, not_before=now + ROOM_WAIT, reason=f"waits for him in the {row.room}")
             return "queued"
+        # Never given up (12/24: a message somebody asked her to pass on was dropped after two hours without Discord, and
+        # neither of them heard). What has its own expiry ends there (tick); the rest is tried every half hour.
         attempts = row.attempts + 1
-        if attempts >= GIVE_UP_AFTER and not row.owed:
-            self.store.mark(row.id, now, status="failed", attempts=attempts, reason="couldn't reach you")
-            self._carrier_ended(row, now)
-            log.warning("reach %s (%s): gave up after %d attempts", row.id, row.source, attempts)
-            return "dropped"
         backoff = FAIL_BACKOFF[min(attempts - 1, len(FAIL_BACKOFF) - 1)]
         self.store.mark(row.id, now, not_before=now + backoff, attempts=attempts,
                         reason=f"delivery failed; retrying in {int(backoff.total_seconds() // 60)} min")
@@ -1421,7 +1503,8 @@ class ReachDesk:
                     self._carrier_ended(row, now)
                     out["dropped"] += 1
                 elif d.action == "queue":
-                    self.store.mark(row.id, now, not_before=d.not_before, reason=d.reason)
+                    self.store.mark(row.id, now, not_before=d.not_before, reason=d.reason,
+                                    expires_at=self._through_the_night(row, d, now))
                     out["queued"] += 1
                 else:
                     told = self._told_meanwhile(row)

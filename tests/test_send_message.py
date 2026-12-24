@@ -1,3 +1,4 @@
+import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -77,16 +78,79 @@ def test_unlisted_ambiguity_and_missing():
     assert not b.approval_store.rows and not sent
 
 
-def test_failure_recorded_and_not_retried():
+def raises(error):
+    def fail(*a):
+        raise error
+    return fail
+
+
+@pytest.mark.parametrize('error', [TimeoutError('private server response'), ConnectionResetError('private'),
+                                   RuntimeError('discord dm status 500 private'),
+                                   urllib.error.HTTPError('u', 502, 'private', {}, None)])
+def test_a_break_that_may_have_gone_is_said_so_and_not_retried_at_once(error):
+    """12/24: it was called "Not sent", which the honesty check reads as "it didn't go"."""
+    from datetime import timedelta
+    from aerys_v2.service import _one_loop_outcome
     b, sender, sent, ledger = setup()
     confirm(b, sender)
-    def fail(*a):
-        raise RuntimeError('private server response')
-    sender.deliver = fail
+    works, sender.deliver = sender.deliver, raises(error)
     out = call(sender, 'second')
-    assert out.startswith('Not sent:') and 'private' not in out
+    assert out.startswith('MAY HAVE GONE:') and 'private' not in out and _one_loop_outcome(out) == 'uncertain'
+    assert ledger.rows[-1]['status'] == 'pending'
+    sender.deliver = works
+    assert 'already went' in call(sender, 'second')
+    ledger.rows[-1]['time'] -= timedelta(minutes=11)
+    assert call(sender, 'second').startswith('Sent:')
+
+
+@pytest.mark.parametrize('error', [urllib.error.URLError(ConnectionRefusedError(111, 'refused')),
+                                   urllib.error.URLError(OSError(113, 'no route to host')),
+                                   urllib.error.HTTPError('u', 403, 'Forbidden', {}, None)])
+def test_a_message_that_certainly_did_not_go_can_be_sent_again_at_once(error):
+    b, sender, sent, ledger = setup()
+    confirm(b, sender)
+    works, sender.deliver = sender.deliver, raises(error)
+    out = call(sender, 'second')
+    assert out.startswith('Not sent: Discord') and 'nothing went' in out
     assert ledger.rows[-1]['status'] == 'failed'
-    assert 'already' in call(sender, 'second')
+    sender.deliver = works
+    assert call(sender, 'second').startswith('Sent:') and sent[-1][1] == 'second\n-Aerys'
+
+
+RECIPE = '\n\n'.join(f'Step {i}: ' + 'fold the flour in slowly and keep the bowl cold. ' * 6 for i in range(1, 16))
+
+
+def test_a_long_message_goes_whole_as_several():
+    """12/24: she was told to shorten it, though the sender splits a long text by itself (T-25)."""
+    b, sender, sent, ledger = setup()
+    confirm(b, sender)
+    sent.clear()
+    assert 4000 < len(RECIPE) < 6000
+    assert call(sender, RECIPE).startswith('Sent:')
+    assert len(sent) == 3 and all(len(text) <= 1990 for _, text in sent)
+    assert ' '.join(' '.join(text for _, text in sent).split()) == ' '.join((RECIPE + '\n-Aerys').split())
+    assert [r['status'] for r in ledger.rows] == ['ok', 'ok']
+    pin = sender.pin_recipient('sam', RECIPE, TEXT, OWNER_THREAD)
+    assert pin['text'] == RECIPE.strip()
+
+
+@pytest.mark.parametrize('error,word', [(urllib.error.URLError(OSError('down')), 'did not'), (TimeoutError(), 'may not have')])
+def test_a_long_message_that_broke_off_says_how_far_it_got(error, word):
+    from aerys_v2.service import _one_loop_done_kinds
+    b, sender, sent, ledger = setup()
+    confirm(b, sender)
+    sent.clear()
+    def second_fails(address, text):
+        if len(sent) == 1:
+            sent.append('broke')
+            raise error
+        sent.append((address, text))
+    sender.deliver = second_fails
+    out = call(sender, RECIPE)
+    assert out.startswith('Not all sent: the first 1 of 3 messages reached them') and word in out
+    assert 'What is missing starts at: "Step ' in out
+    assert sent[2][1].startswith("(The rest of this didn't come through.") and len(sent) == 3     # they are told too
+    assert not _one_loop_done_kinds('send_message', {}, out)
 
 
 @pytest.mark.parametrize('identity,thread', [({'user_id': 'guest'}, OWNER_THREAD), (TEXT, 'kael:test')])
@@ -101,12 +165,6 @@ def test_other_platforms(platform):
     b, sender, sent, ledger = setup()
     out = sender.send('sam', 'hello', platform, TEXT, OWNER_THREAD, ())
     assert out.startswith('Not sent:') and 'send_email' in out and 'Telegram' in out
-
-
-def test_long_message_refused_before_button():
-    b, sender, sent, ledger = setup()
-    assert call(sender, 'x' * 1990).startswith('Not sent:')
-    assert not b.approval_store.rows
 
 
 @pytest.mark.parametrize('same_pass', [False, True])
@@ -191,15 +249,16 @@ def test_factory_tool_and_executor_wired_and_guest_absent(monkeypatch):
     assert not {'send_message', 'messages_sent'} & {t.name for t in action_tools_for(s)}
 
 
-def test_reservation_failure_prevents_network_and_finish_failure_never_claims_sent():
+def test_reservation_failure_prevents_network_and_a_finish_failure_is_still_sent():
     b, sender, sent, ledger = setup()
     confirm(b, sender)
     ledger.reserve = lambda *a: (_ for _ in ()).throw(RuntimeError())
     assert call(sender, 'new').startswith('Not sent:') and len(sent) == 1
     sender.ledger = MessageSends()
     sender.ledger.finish = lambda *a: (_ for _ in ()).throw(RuntimeError())
-    assert call(sender, 'new').startswith('Not sent:') and len(sent) == 2
-    assert call(sender, 'new').startswith('Not sent:') and len(sent) == 2
+    # 12/24: Discord took it, so it is sent, whatever the record does; the same words still don't go twice at once
+    assert call(sender, 'new').startswith('Sent:') and len(sent) == 2
+    assert call(sender, 'new').startswith('Not sent: these exact words already went') and len(sent) == 2
 
 
 def test_parallel_direct_calls_send_once():
@@ -235,7 +294,7 @@ def test_approved_failure_is_failed_once_and_never_noted_as_sent():
     b, sender, sent, ledger = setup()
     def fail(*args):
         sent.append('attempt')
-        raise OSError('private response')
+        raise urllib.error.URLError(OSError('private response'))
     sender.deliver = fail
     assert 'Waiting' in call(sender)
     b.tap()
@@ -315,7 +374,7 @@ def test_postgres_commit_failure_prevents_delivery(monkeypatch):
     assert not sent
 
 
-def test_owner_direct_and_recent_window_with_pending_fail_closed():
+def test_owner_direct_and_the_ten_minutes_for_sent_and_pending():
     from datetime import timedelta
     b, sender, sent, ledger = setup()
     b.gate.people = lambda *a: [dict(person_id=OWNER, name='Owner', address='placeholder-id')]
@@ -324,9 +383,10 @@ def test_owner_direct_and_recent_window_with_pending_fail_closed():
     ledger.rows[0]['time'] -= timedelta(minutes=11)
     assert call(sender, to='owner').startswith('Sent:')
     ledger.rows[-1]['status'] = 'pending'
-    ledger.rows[-1]['time'] -= timedelta(days=1)
     assert call(sender, to='owner').startswith('Not sent:')
     assert len(sent) == 2
+    ledger.rows[-1]['time'] -= timedelta(minutes=11)     # 12/24: a pending one held the same words for ever
+    assert call(sender, to='owner').startswith('Sent:')
 
 
 def test_unsure_voice_to_a_confirmed_contact_waits_for_his_tap():

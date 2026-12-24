@@ -36,14 +36,17 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-SUMMARY_LIMIT = 200   # matches the miner's EXCERPT_LIMIT — one line, not an essay
-DETAIL_LIMIT = 600    # the diagnosis column carries the longer description
+#: Room, not a rule (12/24 read-through): her report used to be cut at 200 and 600 letters without a word, while the
+#: tool answered "Logged". A longer first line goes on into the details; the board takes 60,000 letters.
+SUMMARY_LIMIT = 200
+DETAIL_LIMIT = 20_000
 
 # Parent-row upsert, self-reported lane. how_often is stored directly (1, +1 on
 # refile) — NOT the miner's derived-from-examples count: self-reports have no
 # turn-keyed example rows, and the disjoint 'self::' fingerprint space means the
 # two how_often disciplines never meet on the same row.
 LOG_GAP_SQL = """\
+WITH was AS (SELECT status FROM v2_capability_requests WHERE fingerprint = %(fingerprint)s)
 INSERT INTO v2_capability_requests
   (fingerprint, signal_kind, origin_class, summary, origin_trust,
    required_tier, how_often, diagnosis, first_seen_at, last_seen_at)
@@ -54,9 +57,21 @@ ON CONFLICT (fingerprint) DO UPDATE SET
    how_often    = v2_capability_requests.how_often + 1,
    last_seen_at = now(),
    updated_at   = now(),
+   -- 12/24: what was closed as built and is reported again is broken again: back to open, and onto the board anew.
+   status       = CASE WHEN v2_capability_requests.status = 'built' THEN 'open' ELSE v2_capability_requests.status END,
+   board_issue  = CASE WHEN v2_capability_requests.status = 'built' THEN NULL ELSE v2_capability_requests.board_issue END,
    diagnosis    = COALESCE(NULLIF(EXCLUDED.diagnosis, ''), v2_capability_requests.diagnosis)
-RETURNING id, how_often
+RETURNING id, how_often, (SELECT status FROM was)
 """
+
+
+def fit(summary: str, details: str = "") -> tuple[str, str]:
+    """(one line, everything else): a summary that doesn't fit its line goes whole into the details."""
+    line, more = " ".join((summary or "").split()), " ".join((details or "").split())
+    if len(line) > SUMMARY_LIMIT:
+        more = f"{line} {more}".strip()
+        line = line[:SUMMARY_LIMIT - 1].rsplit(" ", 1)[0].rstrip() + "…"
+    return line, more[:DETAIL_LIMIT]
 
 
 def _fingerprint(summary: str) -> str:
@@ -102,8 +117,7 @@ def build_log_gap_tool(conn_factory: Callable[[], Any]):
                 "NOT LOGGED: log_gap needs a real one-line summary of the gap — "
                 "ask the owner what to file if it isn't clear."
             )
-        clean = clean[:SUMMARY_LIMIT]
-        detail_clean = " ".join((details or "").split())[:DETAIL_LIMIT]
+        clean, detail_clean = fit(clean, details)
         try:
             with conn_factory() as conn:
                 row = conn.execute(
@@ -121,6 +135,13 @@ def build_log_gap_tool(conn_factory: Callable[[], Any]):
                 "Tell the owner the write failed so it isn't silently lost."
             )
         gap_id, how_often = row[0], row[1]
+        was = row[2] if len(row) > 2 else None
+        if was == "built":
+            return (f"Logged: gap #{gap_id} had been closed as fixed, so this puts it back on the board as broken again "
+                    f"(reported {how_often}x).")
+        if was in ("rejected", "wont_fix"):
+            return (f"Noted on gap #{gap_id} (reported {how_often}x), but that one was closed as not to be done, so nobody "
+                    "is working on it. If it matters again, tell Kael with message_kael.")
         if how_often > 1:
             return (
                 f"Logged — this one's already on the board as gap #{gap_id}; "

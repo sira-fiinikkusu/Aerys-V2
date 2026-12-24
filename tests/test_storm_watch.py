@@ -189,7 +189,8 @@ def test_alert_dedup_and_prune_across_polls():
     # a1 expires, then REISSUES under the same id after pruning: it is new
     # news again (the prune bounds memory; NWS reuses nothing within life).
     calls["alerts"] = {"features": []}
-    w.poll_alerts()
+    for _ in range(61):                 # an hour without it (12/24: one empty answer is not the end of a warning)
+        w.poll_alerts()
     calls["alerts"] = {"features": [alert_feature("a1", "Hurricane Watch")]}
     w.poll_alerts()
     assert len(rec.sent) == 2
@@ -229,7 +230,25 @@ def test_tick_runs_both_polls_at_startup_then_spaces_them():
     assert len(rec.sent) == 2           # both polls fired on the first tick
     calls["alerts"] = {"features": [alert_feature("a1", "Tornado Warning"),
                                     alert_feature("a2", "Hurricane Warning")]}
-    w.tick()                            # tick 2 — neither countdown elapsed
+    w.tick()                            # the outlook waits its six hours; a warning is seen the next minute (12/24)
+    assert len(rec.sent) == 3 and "Hurricane Warning" in rec.sent[-1][0]
+
+
+def test_one_empty_answer_never_makes_an_old_warning_news_again():
+    """12/24 review: with a look every minute, a warning missing from one answer paged his phone again on the next."""
+    rec = Recorder()
+    w, calls = make_watcher(rec)
+    there, empty = {"features": [alert_feature("a1", "Tornado Warning")]}, {"features": []}
+    for answer in (there, empty, there, empty, empty, there):
+        calls["alerts"] = answer
+        w.poll_alerts()
+    assert len(rec.sent) == 1
+    calls["alerts"] = empty
+    for _ in range(61):
+        w.poll_alerts()
+    assert w._seen_alerts == set()
+    calls["alerts"] = there
+    w.poll_alerts()
     assert len(rec.sent) == 2
 
 

@@ -239,6 +239,7 @@ SELECT id, summary, diagnosis, proposal, origin_class, signal_kind, how_often,
        status, board_issue
 FROM v2_capability_requests
 WHERE status = 'open' AND board_issue IS NULL
+  AND (signal_kind = 'self_reported' OR %(include_mined)s)
 ORDER BY how_often DESC, last_seen_at DESC
 LIMIT %(limit)s
 """
@@ -261,7 +262,7 @@ def run_publish(conn, *, board, limit: int = PER_RUN_LIMIT,
     columns = ('id', 'summary', 'diagnosis', 'proposal', 'origin_class', 'signal_kind',
                'how_often', 'status', 'board_issue')
     rows = [dict(zip(columns, row))
-            for row in conn.execute(UNPUBLISHED_SQL, {'limit': limit * 2}).fetchall()]
+            for row in conn.execute(UNPUBLISHED_SQL, {'limit': limit * 2, 'include_mined': include_mined}).fetchall()]
 
     def mark(gap_id, number):
         conn.execute(MARK_SQL, {'issue': number, 'id': gap_id})

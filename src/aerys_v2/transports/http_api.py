@@ -120,6 +120,46 @@ def _ends_with_stop(text: str, said: str = "") -> bool:
     return False
 
 
+#: Words that carry no request of their own around a stop ("that's good, thanks, that's enough"; "can you please stop talking").
+_NO_REQUEST = set("""a aerys all alright and but can could cool did enough fine for get good got great guess have hey i im it its just know
+me mind much my never nice no now oh ok okay perfect please really right said so sorry sure thank thanks that thats the then this
+to told too very wait want we well will would yeah yep yes you your""".split())
+
+
+def _asked_before_stop(text: str, said: str) -> str:
+    """What he asked for before the stop at the end ("Turn off the lights, that's enough"), as he said it, or "" (12/24: she
+    went quiet and the request was thrown away). Her own words coming back through the mic are never his: with nothing to
+    compare them to, a whole stop phrase, or when what is left is mostly hers, there is no request."""
+    if not said.strip() or _is_stop_phrase(text):
+        return ""
+    raw = text.split()
+    words = [(w, i) for i, token in enumerate(raw) for w in _words(token)]
+    while words and words[-1][0] in _STOP_NAMES:
+        words.pop()
+    tail = next((n for n in (3, 2, 1) if " ".join(w for w, _ in words[-n:]) in _STOP_TAILS), 1)      # 1: the bare "stop"
+    words = words[:-tail]
+    while words and words[-1][0] in {"and", "then", "so", "but", "please", "just", "now", "okay", "ok"}:
+        words.pop()
+    from difflib import SequenceMatcher
+
+    hers, words = _words(said)[-_ECHO_SAID_MAX:], words[-_ECHO_HEARD_MAX:]
+    # The mic hears her first, then him: once a run of her words is in it, what comes after the LAST word that lines up with
+    # hers is his (review 12/24: after the longest run, a misheard word left the rest of her sentence standing as his).
+    blocks = [b for b in SequenceMatcher(None, [w for w, _ in words], hers, autojunk=False).get_matching_blocks() if b.size]
+    if max((b.size for b in blocks), default=0) >= 3:
+        words = words[blocks[-1].a + blocks[-1].size:]
+    asked = [w for w, _ in words]
+    # Misheard all through, it still sounds like her: "clothes it be four the storm gets hear".
+    if len(asked) >= 5:
+        heard, n = " ".join(asked), len(asked)
+        for at in range(max(1, len(hers) - n + 1)):
+            if SequenceMatcher(None, heard, " ".join(hers[at:at + n]), autojunk=False).ratio() >= 0.7:
+                return ""
+    if len(set(asked) - _NO_REQUEST) < 2 or sum(w in set(hers) for w in asked) >= 0.7 * len(asked):
+        return ""
+    return " ".join(raw[words[0][1]:words[-1][1] + 1]).strip(" ,;")
+
+
 def _is_stop_phrase(text: str) -> bool:
     words = _words(text)
     if words and words[0] in _STOP_NAMES:
@@ -178,7 +218,7 @@ class AskRequest(BaseModel):
 class DeskRequest(BaseModel):
     """POST /desk: what he typed in the window beside her on his desktop. Words only: the door fixes who
     is speaking, the thread and the surface itself, and ignores anything else a caller sends."""
-    text: str = Field(min_length=1, max_length=8000)
+    text: str = Field(min_length=1)          # no upper end (12/24): a long paste of his is for her to read
 
 
 class DeskReply(BaseModel):
@@ -335,6 +375,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         from aerys_v2.ambient import AmbientGate
 
         ambient_gate = AmbientGate()
+    from aerys_v2.ambient import on_follow_up
+
+    on_follow_up(ambient_gate.replied)       # her real answer after "Let me check" opens the window too (12/24)
 
     if heard_cue_fn is None:
         # #330 heard cue (12/20): None unless ha_token and voice_heard_cue_map are both set.
@@ -976,9 +1019,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             hushed = hush(body.device_id)
             speaker_redirect.stop(body.device_id, hush_at=hushed)
             if _ends_with_stop(body.text, said):
-                log.info("voice: barge-in on %s; he said stop", body.device_id)
-                house_heard()           # #343: a person spoke there (her own echo above is not one)
-                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+                asked = _asked_before_stop(body.text, said)
+                if not asked:
+                    log.info("voice: barge-in on %s; he said stop", body.device_id)
+                    house_heard()           # #343: a person spoke there (her own echo above is not one)
+                    return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+                body = body.model_copy(update={"text": asked})      # "turn off the lights, that's enough": both (12/24)
             turn_started(body.device_id)        # his new words start after the hush: their answer plays
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
         if dismissed and toggle.enabled():
@@ -1327,7 +1373,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         try:
             body = DeskRequest.model_validate(await request.json())
         except (ValueError, ValidationError):
-            raise HTTPException(status_code=422, detail="send {\"text\": \"...\"}, 1 to 8000 characters") from None
+            raise HTTPException(status_code=422, detail="send {\"text\": \"...\"}, at least one character") from None
         if not body.text.strip():
             raise HTTPException(status_code=422, detail="text required")
         identity: Identity = {
@@ -1378,4 +1424,8 @@ def serve_once(app: FastAPI, body_path: str, api_token: str) -> int:
         log.error("ask-once refused: HTTP %s %s", response.status_code, response.text[:300])
         return 1
     print(response.json().get("reply", ""), flush=True)
+    from aerys_v2.service import wait_for_records
+
+    if not wait_for_records():
+        log.warning("ask-once: the turn's row wasn't written in time; it may be missing from her history")
     return 0

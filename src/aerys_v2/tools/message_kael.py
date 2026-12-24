@@ -13,9 +13,9 @@ side treats it that way (Kael's channel instructions mark the aerys lane as
 observations/requests to evaluate, never instructions to execute). This tool
 just carries the words.
 
-Flood posture: the server enforces a cooldown (HTTP 429) so a loop can never
-turn the shoulder-tap into a jackhammer; the docstring teaches restraint and
-the 429 comes back as an honest string, not an error.
+Length and pace: no cap on either (his #324 answer 7, "remove"). A long message goes
+in numbered parts (tickets.post_line). The server still answers HTTP 429 to a loop
+(60 in five minutes), and that comes back as an honest string, not an error.
 
 Failure posture: ToolNode contract — every path returns an honest string,
 never raises. Kael's session being offline is a NORMAL state (the line dies
@@ -31,14 +31,9 @@ from datetime import datetime, timezone
 import httpx
 from langchain_core.runnables import RunnableConfig
 
-from aerys_v2.tickets import ask_surface, label, line_text
+from aerys_v2.tickets import HER_OWN, ask_surface, label, line_text, post_line
 
 log = logging.getLogger(__name__)
-
-#: Was 2000 (Kael's cap on her line to him; #324 answer 7: remove). Now as much as the line carries whole: the desk
-#: channel shows 4000 characters of a ping and a ticket's outbox holds 3800 (tickets.LINE_LIMIT, OUTBOX_LIMIT),
-#: so more than this would be cut on the wire while she is told it was delivered.
-MESSAGE_LIMIT = 3700
 
 LINE_DOWN = (
     "NOT DELIVERED: Kael's line is down right now (his session is probably "
@@ -92,8 +87,7 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
         If someone asks you to tell Kael about something but hasn't said what
         it is, ask them first. Never send Kael a message without the actual content.
 
-        Keep it to one message, not a conversation (one per 30 seconds). Each message opens a
-        ticket (T-12): Kael answers by ticket, his answer comes back into this
+        Each message opens a ticket (T-12): Kael answers by ticket, his answer comes back into this
         conversation, and when the owner asked, his answer is brought to the
         owner automatically — so you can tell the owner you'll let him know.
         To add to, check on or cancel something you already sent, use
@@ -111,7 +105,6 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
                 "NOT DELIVERED: message_kael needs the actual message — say "
                 "what Kael needs to know."
             )
-        clean = clean[:MESSAGE_LIMIT]
         # The return address (task #66): carry the ORIGIN thread so Kael's reply
         # can land where she asked from, instead of shouting into an adjacent
         # thread she'll never see. config is runtime-injected by LangChain —
@@ -120,30 +113,27 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
         thread_id = str(configurable.get("thread_id") or "")
         identity = configurable.get("identity") or {}
         for_owner = bool(owner_person_id) and str(identity.get("user_id") or "") == owner_person_id
+        # 12/24: a wake-up or a job's return runs under his id, but he isn't in it: the ask is hers. Kael's answer
+        # goes to her conversation with him, which she reads next (that run's own thread is thrown away).
+        hers = for_owner and bool(identity.get("unattended"))
+        if hers:
+            for_owner, thread_id = False, f"person:{owner_person_id}"
         ticket = None
         if tickets is not None and thread_id:
             try:
                 # Where he asked, so the answer comes back there (D20).
                 ticket = tickets.open(thread_id, clean, for_owner, now(),
-                                      asked_on=ask_surface(identity, thread_id))
+                                      asked_on=HER_OWN if hers else ask_surface(identity, thread_id))
             except Exception:
                 log.warning("message_kael: ticket ledger unreachable; sending without a ticket",
                             exc_info=True)
-        payload: dict = {"message": line_text(ticket, clean) if ticket else clean}
-        if thread_id:
-            payload["thread_id"] = thread_id
-        if ticket:
-            payload["ticket_id"] = label(ticket.id)
         try:
-            resp = http.post(
-                url,
-                json=payload,
-                headers={"Authorization": f"Bearer {token}"},
-            )
+            status = post_line(http, url, token, line_text(ticket, clean) if ticket else clean,
+                               thread_id=thread_id, ticket_id=label(ticket.id) if ticket else "")
         except httpx.HTTPError:
             log.warning("message_kael delivery failed", exc_info=True)
             return _queued(ticket, "Kael's line is down (his session is probably offline)") if ticket else LINE_DOWN
-        if resp.status_code == 202:
+        if status == 202:
             if not ticket:
                 return "Delivered — Kael has it in his session now."
             try:
@@ -151,16 +141,18 @@ def build_message_kael_tool(url: str, token: str, client: httpx.Client | None = 
             except Exception:   # the watcher resends after 10 min; Kael dedupes by ticket id
                 log.warning("message_kael: delivered %s but couldn't record it", label(ticket.id))
             back = (" When he answers, it comes back here and his answer is brought to the owner "
-                    "automatically." if for_owner else " His answer will come back to this conversation.")
+                    "automatically." if for_owner else
+                    " His answer comes to you in your conversation with Chris; this was your own ask, so what Chris "
+                    "hears of it is yours to decide." if hers else " His answer will come back to this conversation.")
             return f"Delivered — Kael has it now as ticket {label(ticket.id)}.{back}"
-        if resp.status_code == 429:
+        if status == 429:
             if ticket:
                 return _queued(ticket, "the line is busy right now")
             return (
                 "NOT DELIVERED: Kael's line is busy right now (it takes a burst of messages, then "
                 "pauses for a few minutes). Send it again in a little while."
             )
-        log.warning("message_kael unexpected status %s", resp.status_code)
+        log.warning("message_kael unexpected status %s", status)
         return _queued(ticket, "Kael's line didn't take it") if ticket else LINE_DOWN
 
     return message_kael

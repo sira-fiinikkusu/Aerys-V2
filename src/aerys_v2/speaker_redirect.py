@@ -120,6 +120,22 @@ def parse_targets(raw: str) -> dict[str, str]:
     return out
 
 
+class NoAnswer(RuntimeError):
+    """Nothing came back, and nothing was playing yet."""
+
+
+def must_answer(post: Callable, *args, **kwargs):
+    """POST, for a step where no answer in time means it did NOT happen. While a speaker is playing, no answer means she is
+    still talking (service._deliver_followup counts a ReadTimeout as said); making the voice, an event and a written
+    screen are not that (12/24: the voice maker hung, and her lost answer was recorded as said)."""
+    import httpx
+
+    try:
+        return post(*args, **kwargs)
+    except httpx.ReadTimeout as e:
+        raise NoAnswer("no answer in time") from e
+
+
 class SpeakerRedirect:
     def __init__(self, *, ha_base_url: str, ha_token: str, engine: str, voice: str, language: str,
                  targets: dict[str, str], speaker_token: str, client=None, async_send: bool = True) -> None:
@@ -175,9 +191,12 @@ class SpeakerRedirect:
             log.debug("speaker redirect stop failed (harmless)", exc_info=True)
             return False
 
-    def say(self, device_id: str | None, text: str, *, then: Callable[[], None] | None = None) -> str | None:
+    def say(self, device_id: str | None, text: str, *, then: Callable[[], None] | None = None,
+            sure: bool = False) -> str | None:
         """Returns "hushed" when he had stopped her there since this turn began and the words stayed
-        unsaid (the caller marks the turn's row); None otherwise."""
+        unsaid (the caller marks the turn's row); None otherwise. SURE (12/24): made and handed to the speaker before
+        this returns, and a failure is raised, so the caller can bring the words another way. Without it (the first line
+        of a reply, on the hot path) it goes on its own thread and a failure is only logged."""
         if not self.handles(device_id) or not (text or "").strip():
             return None
         since = _since()
@@ -185,16 +204,19 @@ class SpeakerRedirect:
             log.info("speaker redirect: hushed on %s since this turn began; not saying it", device_id)
             return "hushed"
         note_said(device_id, text)
-        if self._async:
+        if sure:
+            self._say(device_id, text, then, since, sure=True)
+        elif self._async:
             threading.Thread(target=self._say, args=(device_id, text, then, since), daemon=True).start()
         else:
             self._say(device_id, text, then, since)
 
     def _say(self, device_id: str, text: str, then: Callable[[], None] | None = None,
-             since: float | None = None) -> None:
+             since: float | None = None, sure: bool = False) -> None:
         since = time.time() if since is None else since
+        given = False
         try:
-            r = self._client.post(
+            r = must_answer(self._client.post,
                 f"{self._ha}/api/tts_get_url",
                 headers=self._ha_headers,
                 json={"engine_id": self._engine, "message": _MARKDOWN.sub("", text),
@@ -208,10 +230,14 @@ class SpeakerRedirect:
                                   json={"url": url, "since": since, **({"wait": True} if then is not None else {})},
                                   timeout=130.0 if then is not None else 5.0)
             p.raise_for_status()
+            given = True
             if then is not None and p.json().get("played") is True:
                 then()
         except Exception:
-            log.debug("speaker redirect failed (harmless)", exc_info=True)
+            log.warning("speaker redirect failed%s", " after she had spoken" if given else ": her words weren't played",
+                        exc_info=True)
+            if sure and not given:
+                raise
 
 
 def speaker_redirect_for(settings) -> SpeakerRedirect | None:

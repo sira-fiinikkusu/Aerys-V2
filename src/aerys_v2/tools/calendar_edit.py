@@ -65,7 +65,8 @@ WRITE_OK_PREFIX = "Done:"
 NOT_SEEN_PREFIX = "Accepted, not seen yet:"
 MAY_HAVE_GONE = "MAY HAVE GONE: the connection"      # service.MAY_HAVE_GONE and turns' failure signal read this
 CREATE_EVENT, UPDATE_EVENT = 1, 4                     # Home Assistant's CalendarEntityFeature bits
-LOOK_AHEAD_DAYS = 31                                  # where a change looks for the event when no day is given
+#: Where a change looks for the event when no day is given: the next month, then (12/24) the year after it.
+LOOK_AHEAD_DAYS = (31, 366)
 DEFAULT_LENGTH = timedelta(hours=1)                   # a timed event given no end
 LISTED_MAX = 8
 MAYBE_HOLD_MIN = 10                                   # a write that may have gone (or wasn't seen yet) holds its twin
@@ -483,9 +484,17 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         rows = _read(entity, start, end)
         if rows is None:
             return f"Not done: {READ_FAILED} to check it isn't already there. Nothing was added."
-        if any(_same_title(ev.get("summary"), summary) and _same_time((_ev_span(ev) or (None,))[0], start)
-               for ev in rows):
-            return f"Already on the {label} calendar: {summary}, {say_span(start, end)}. Nothing was added."
+        there = next((ev for ev in rows if _same_title(ev.get("summary"), summary)
+                      and _same_time((_ev_span(ev) or (None,))[0], start)), None)
+        if there is not None:
+            # 12/24: what the calendar holds, not what was asked for: the end, place or notes may be others.
+            asked = {**({"end": end} if end_text.strip() else {}), **({"where": where.strip()} if where.strip() else {}),
+                     **({"notes": notes.strip()} if notes.strip() else {})}
+            other, loc = _missing(there, asked), _norm(there.get("location"))
+            return (f"Already on the {label} calendar: {summary}, {say_span(*_ev_span(there))}"
+                    + (f", at {loc}" if loc else "") + ". Nothing was added."
+                    + (f" But not as asked ({say_span(start, end)}): what differs is {' and '.join(other)}. Say so; action "
+                       "change puts it right." if other else ""))
         body: dict[str, Any] = {"entity_id": entity, "summary": summary}
         if isinstance(start, datetime):
             s, e = _send_pair(start, end)
@@ -578,39 +587,43 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         if on is not None:
             first = datetime.combine(on, time(0), EASTERN)
             last = datetime.combine(on + timedelta(days=1), time(0), EASTERN)
-            where_looked = f"on {_fmt_d(on)}"
+            looks = [(first, last, f"on {_fmt_d(on)}")]
         else:
             first = now().astimezone(UTC)
-            last = first + timedelta(days=LOOK_AHEAD_DAYS)
-            where_looked = f"in the next {LOOK_AHEAD_DAYS} days"
+            looks = [(first, first + timedelta(days=n), f"in the next {n} days") for n in LOOK_AHEAD_DAYS]
         hits: list[tuple[str, dict]] = []
-        titles: set[str] = set()
-        for entity in ([named] if named else list(entities)):
-            try:
-                rows = _events(entity, first, last)
-            except httpx.TransportError as e:
-                return (f"Not done: Home Assistant is unreachable right now ({type(e).__name__}), so I couldn't "
-                        "find the event. Nothing was changed.")
-            except Exception as e:
-                return (f"Not done: {READ_FAILED} ({_label(entity)}) to find the event ({type(e).__name__}), so "
-                        "I won't guess. Nothing was changed.")
-            for ev in rows:
-                span = _ev_span(ev)
-                if span is None:
-                    continue
-                titles.add(_norm(ev.get("summary")))
-                if not _same_title(ev.get("summary"), name):
-                    continue
-                if on is not None and not _starts_on(span, on):
-                    continue                                    # began another day and runs into this one
-                if at is not None and not _same_time(span[0], at):
-                    continue
-                hits.append((entity, ev))
+        titles: dict[str, None] = {}                        # in the order found: the nearest stretch first
+        for first, last, where_looked in looks:
+            for entity in ([named] if named else list(entities)):
+                try:
+                    rows = _events(entity, first, last)
+                except httpx.TransportError as e:
+                    return (f"Not done: Home Assistant is unreachable right now ({type(e).__name__}), so I couldn't "
+                            "find the event. Nothing was changed.")
+                except Exception as e:
+                    return (f"Not done: {READ_FAILED} ({_label(entity)}) to find the event ({type(e).__name__}), so "
+                            "I won't guess. Nothing was changed.")
+                for ev in rows:
+                    span = _ev_span(ev)
+                    if span is None:
+                        continue
+                    titles.setdefault(_norm(ev.get("summary")))
+                    if not _same_title(ev.get("summary"), name):
+                        continue
+                    if on is not None and not _starts_on(span, on):
+                        continue                                    # began another day and runs into this one
+                    if at is not None and not _same_time(span[0], at):
+                        continue
+                    hits.append((entity, ev))
+            if hits:
+                break                       # the nearer stretch has it
         if not hits:
-            listed = sorted(t for t in titles if t)[:LISTED_MAX]
+            listed = [t for t in titles if t]
+            more = f" (and {len(listed) - LISTED_MAX} more)" if len(listed) > LISTED_MAX else ""
+            listed = listed[:LISTED_MAX]
             where_cal = f"the {_label(named)} calendar" if named else "his calendars"
             return (f"Not found: nothing called '{name}' starts on {where_cal} {where_looked}."
-                    + (f" What is there: {'; '.join(listed)}." if listed else "") + " Nothing was changed.")
+                    + (f" What is there: {'; '.join(listed)}{more}." if listed else "") + " Nothing was changed.")
         if any(ev.get("rrule") or ev.get("recurrence_id") for _, ev in hits):
             # a weekly series shows as several events of one title: said as what it is, not as "which day"
             return (f"Not done: '{name}' repeats, and a change from here would move every one of them. Nothing "
@@ -733,7 +746,7 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         notes: anything else to keep with the event.
         event: for change, the event's title as the calendar shows it now.
         day: for change, the day it starts on now ("2026-12-20"), so the right one is found. Left empty,
-          the next 31 days are searched.
+          the next one with that title is looked for, up to a year ahead.
         event_start: for change, when two events with that title start the same day: the time this one
           starts now ("15:00").
 

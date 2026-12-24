@@ -21,12 +21,6 @@ log = logging.getLogger(__name__)
 DEFAULT = "ember,home,duplex-test"   # duplex-test: live-voice test sessions (Chris 12/16 22:20, "A works")
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
-#: The SQL each reader adds (named or positional parameter): a portable turn of a test body
-#: never counts. A turn with no channel id is unaffected.
-CLAUSE_NAMED = "NOT (COALESCE({col}::text, '') LIKE ANY(%(test_bodies)s::text[]))"
-CLAUSE_POSITIONAL = "NOT (COALESCE({col}::text, '') LIKE ANY(%s::text[]))"
-
-
 #: Always a test body, whatever the setting says: the door marks these turns itself (test_session), so a
 #: PORTABLE_TEST_BODIES override can never let them through (Gemini review 12/16).
 ALWAYS = ("duplex-test",)

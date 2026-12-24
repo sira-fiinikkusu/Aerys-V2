@@ -62,9 +62,8 @@ def test_without_his_words_nothing_opens():
 def test_the_words_are_hers_and_his_and_add_no_limit_of_their_own():
     b = I.INTRO_BLOCK
     for part in ("you're Aerys and Chris built you", "not an app he opens", "you tell the truth about what you did",
-                 "friends and acquaintances", "never family or health", "present, not perfect",
-                 "if you have recap_recent, call it first", "say so then and there",
-                 "stop there and let him answer", "not a clarifying question", "if your recap is done",
+                 "nothing is scripted and there is no list to get through", "never family or health", "present, not perfect",
+                 "have recap_recent, call it first", "say so then and there",
                  "you have keep_listening, turn it on"):
         assert part in b, part
     assert "guess" not in b.lower()

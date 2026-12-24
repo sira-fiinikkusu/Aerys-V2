@@ -29,12 +29,13 @@ import queue
 import threading
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
-from aerys_v2.services.location_guard import location_memory_blocked, LOCATION_REFUSAL
+from aerys_v2.services.location_guard import LOCATION_TURN, location_memory_blocked, LOCATION_REFUSAL
 from aerys_v2.services.secret_guard import (CHECK_DOWN_REFUSAL, SECRET_REFUSAL, memory_secret_kind,
                                             owner_asked_to_keep_this, owner_may_lift, refusal_text)
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
@@ -276,6 +277,28 @@ def _bounded_label(labeler, fact):
     return label
 
 
+#: One at a time, in the order the facts were kept, so a corrected fact's label never lands before the old one's.
+_LABELS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-label")
+
+
+def _label_later(labeler, relabel, record, places) -> None:
+    """The fact is kept already, under its hash key; when the labeler answers, its row moves to that label by the ordinary
+    rules (12/24: the label had two seconds, and one that came late left the fact under a key no correction could ever
+    replace). No answer: it stays where it is, kept. places: what the turn had read of where he is, so a label that
+    comes later is checked as one that came in time."""
+    LOCATION_TURN.set(places)                # this thread's own context, one label at a time
+    try:
+        label = labeler(record["fact"])
+        if not isinstance(label, str) or not re.fullmatch(KEY_LABEL_PATTERN, label):
+            raise ValueError("invalid memory key label")
+        if memory_secret_kind(label):
+            log.warning("remember: the generated label carried a secret; the fact stays under its hash key")
+            return
+        log.info("remember: the label came; the move to it: %s", relabel(record, label))
+    except Exception as exc:  # noqa: BLE001 -- the fact itself is kept
+        log.warning("remember: no label for a kept fact (%s); it stays under its hash key", type(exc).__name__)
+
+
 #: D105: set ONLY by outside_guard.action_executor, from the card that was tapped (never by a turn): the
 #: code-owned names of what she read before asking to keep this (a web page, an email...). Recorded on the fact
 #: so recall can say where it came from; it never changes whose words it is.
@@ -464,11 +487,19 @@ def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str 
 
     if not owner_person_id or not isinstance(identity, dict):
         return False
+    from aerys_v2.hands_gate import MEMBER, MEMBER_VOICE
+    from aerys_v2.services.household import current
+
     if (identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake"
             or identity.get("home_job_return")):
         return False
     if str(thread or "").strip().lower().startswith("kael:") or (said is not None and not str(said).strip()):
         return False
+    person = str(identity.get("user_id") or "")
+    if person != str(owner_person_id) and current().is_member(person):
+        # 12/24: his word (item 23) was about the rule itself, "remove it ... she is family", and it was still standing
+        # for the rest of the household: their own typing, or a voice matched to them by name, tells her places too.
+        return asker(identity, thread, owner_person_id, members={person: ""}) in (MEMBER, MEMBER_VOICE)
     who = asker(identity, thread, owner_person_id)
     return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
 
@@ -491,8 +522,11 @@ HOUSEHOLD_KEPT = "(on the household shelf: everyone in the household may hear it
 
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
                         owner_person_id: str | None = None, household_shelf: bool = False,
-                        privacy_judge: Callable[[str], str] | None = None):
-    """their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
+                        privacy_judge: Callable[[str], str] | None = None,
+                        relabel: Callable[[dict, str], str] | None = None):
+    """relabel(record, label), when the back end can move a row (the house's writer.relabel): the fact is kept at once and
+    its label follows in the background (_label_later). Without it (a portable body) the label comes first, briefly waited for.
+    their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
     words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
     owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep).
     household_shelf (#344): arm the household argument (off: the tool exactly as before).
@@ -519,9 +553,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         don't keep it. Keep the lasting taste behind it instead, if one was
         said ("always buys oat creamer").
 
-        Places: when Chris himself is the one talking to you, a place he tells
-        you may be kept (write where he was as where he was, with the date). It
-        is kept private. In anyone else's turn a place is not kept.
+        Places: a place that Chris or someone else of the household tells you
+        in their own turn may be kept (write where they were as where they
+        were, with the date). It is kept private. In a guest's turn it is not.
 
         ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
@@ -570,7 +604,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         try:
             if key_labeler is None:
                 raise ValueError("memory key labeler is not configured")
-            label = _bounded_label(key_labeler, text)
+            # For the household shelf the label is judged too, so it is waited for, as before.
+            label = key_label_for(text) if relabel is not None and not household_wish else _bounded_label(key_labeler, text)
         except Exception:
             log.warning("remember: key labeling failed; using stable hash key")
             label = key_label_for(text)
@@ -642,6 +677,8 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         if action == "skipped":
             return "Nothing was kept: the fact did not pass memory checks. State a specific fact."
         if action in ("insert", "update", "replace"):
+            if relabel is not None and key_labeler is not None and label == key_label_for(text):
+                _LABELS.submit(_label_later, key_labeler, relabel, record, LOCATION_TURN.get())
             return f"{KEPT_PREFIX} {text} {note}" if note else f"{KEPT_PREFIX} {text}"
         log.warning("remember: writer returned an unknown action %r", action)
         return NOT_KEPT

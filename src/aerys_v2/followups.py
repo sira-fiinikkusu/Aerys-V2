@@ -32,7 +32,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta, timezone
 from typing import Callable
 
-from aerys_v2.reach import EASTERN, ReachEvent, muted_topics
+from aerys_v2.reach import CHECK_IN_SOURCE, EASTERN, ReachEvent, muted_topics
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ PLAN_EVERY = timedelta(minutes=15)
 APPT_AFTER = timedelta(minutes=30)        # "how'd it go?" no sooner than this after it ended...
 APPT_WITHIN = timedelta(hours=3)          # ...and not once it ended longer ago than this
 APPT_FROM_HOUR = 6                        # an event that started before 06:00 local isn't asked about
-CHECKIN_FOR = timedelta(hours=4)          # an unasked check-in that can't go by then is dropped, not aged
+CHECKIN_FOR = timedelta(hours=4)          # an unasked check-in that can't go by then is dropped, not aged (the night doesn't count: reach.py)
 PLAN_GRACE = timedelta(hours=1)           # check in this long after the time he said
 PLAN_HORIZON = timedelta(days=14)
 PLAN_CONFIDENCE = 0.8
@@ -63,6 +63,8 @@ UNASKED = ("appointment", "plan")
 #: A check-in a welcome-home hello holds (welcome.py): 'skipped' with this reason (and its arrival)
 #: until the hello is said. It counts toward the day's check-ins like a raised one.
 HELLO_KEPT = "kept for the welcome-home hello"
+#: ...and its reason once a hello asked it ('raised' then; its own check-in was withdrawn from the desk).
+HELLO_ASKED = "asked in the welcome-home hello"
 #: Taken while the day's unasked check-ins are counted and one is reserved, by the runner here and
 #: by the welcome-home hello: the two can't both take the last one (one brain process runs both).
 #: A promise of HERS that only he can say is settled (#337, her design 12/22: "I ask him instead of assuming"). A
@@ -73,7 +75,7 @@ TOPIC = {"asked": "follow-ups", "appointment": "appointments", "plan": "to-dos"}
 #: The unasked check-ins' topics: questions with their own life here, never folded into a brief or
 #: the welcome-home hello as something that "came in" (they go on their own).
 CHECK_IN_TOPICS = (TOPIC["appointment"], TOPIC["plan"])
-SOURCE = {"asked": "follow-up", "appointment": "check-in", "plan": "check-in"}
+SOURCE = {"asked": "follow-up", "appointment": CHECK_IN_SOURCE, "plan": CHECK_IN_SOURCE}
 _HOLD = re.compile(r"^\W*hold\W*$", re.IGNORECASE)
 
 
@@ -122,9 +124,11 @@ def _day_start(now: datetime) -> datetime:
 
 
 class MemoryFollowupStore:
-    """In-process store (tests, dev boxes). Same semantics as the Postgres one."""
+    """In-process store (tests, dev boxes). Same semantics as the Postgres one. lost(id): the desk's own record says that
+    check-in never reached him (the Postgres one reads v2_reachouts itself)."""
 
-    def __init__(self):
+    def __init__(self, lost: Callable[[int], bool] | None = None):
+        self.lost = lost or (lambda fid: False)
         self.rows: dict[int, FollowUp] = {}
         self.state: dict[str, str] = {}
         self._next = 1
@@ -181,8 +185,9 @@ class MemoryFollowupStore:
 
     def raised_since(self, since):
         """Unasked check-ins counted against the day: the ones the desk has, and the ones reserved
-        for it (a failed record never makes room for one more)."""
+        for it (a failed record never makes room for one more). Not one the desk dropped later: he never heard it."""
         return sum(1 for r in self.rows.values() if r.kind in UNASKED
+                   and not (r.status == "raised" and r.reason != HELLO_ASKED and self.lost(r.id))
                    and (r.status in ("handing", "raised") or (r.status == "skipped" and r.reason.startswith(HELLO_KEPT)))
                    and r.updated_at and r.updated_at >= since)
 
@@ -287,9 +292,12 @@ class PostgresFollowupStore:
 
     def raised_since(self, since):
         with self._connect() as conn:
-            return conn.execute("SELECT count(*) FROM v2_followups WHERE kind IN ('appointment', 'plan') "
-                                "AND (status IN ('handing', 'raised') OR (status = 'skipped' AND starts_with(reason, %s))) "
-                                "AND updated_at >= %s", (HELLO_KEPT, since)).fetchone()[0]
+            return conn.execute("SELECT count(*) FROM v2_followups f WHERE f.kind IN ('appointment', 'plan') "
+                                "AND (f.status IN ('handing', 'raised') OR (f.status = 'skipped' AND starts_with(f.reason, %s))) "
+                                "AND f.updated_at >= %s AND NOT (f.status = 'raised' AND f.reason <> %s AND COALESCE(("
+                                "SELECT r.status FROM v2_reachouts r WHERE r.dedupe_key = 'followup:' || f.id "
+                                "ORDER BY r.id DESC LIMIT 1), 'sent') IN ('dropped', 'failed'))",
+                                (HELLO_KEPT, since, HELLO_ASKED)).fetchone()[0]
 
     def get_state(self, key):
         with self._connect() as conn:

@@ -56,6 +56,8 @@ TOKEN = "home-api-token"
 TEXT = {"user_id": OWNER, "display_name": "Chris", "platform": "discord", "channel_kind": "dm"}
 STRONG = {"user_id": OWNER, "display_name": "Chris", "voice": True,
           "speaker": {"id": "chris", "confidence": 0.82, "demoted": False}}
+UNSURE = {"user_id": OWNER, "display_name": "Chris", "voice": True,
+          "speaker": {"id": "unknown", "confidence": 0.31, "demoted": False}}
 GUEST = {"user_id": "someone-else", "display_name": "Sam", "platform": "discord", "channel_kind": "guild"}
 
 
@@ -265,9 +267,15 @@ def test_a_job_started_on_one_of_his_surfaces_is_found_from_another(home):
     assert "t-1" in listed and "No tracked" not in listed
 
 
-def test_his_voice_waits_for_his_button_and_the_job_runs_once_after_approve(home):
+def test_his_own_voice_on_a_strong_match_starts_a_job_with_no_button(home):
     b = Box()
-    out, _ = b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], STRONG,
+    b.turn([call("start_async_task", START), AIMessage(content="Started.")], STRONG, thread=VOICE_THREAD)
+    assert len(home.created("run")) == 1 and not b.pinged and list(b.ledger.load(OWNER)) == ["t-1"]
+
+
+def test_a_voice_she_isnt_sure_of_waits_for_his_button_and_the_job_runs_once_after_approve(home):
+    b = Box()
+    out, _ = b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE,
                     thread=VOICE_THREAD)
     (said,) = tool_texts(out)
     assert "Waiting for Chris" in said
@@ -283,6 +291,25 @@ def test_his_voice_waits_for_his_button_and_the_job_runs_once_after_approve(home
     assert b.notes and "has started" in b.notes[-1][1]
     assert b.jobs.watcher.tick() == {"done": 0, "failed": 0, "dropped": 0}   # never twice
     assert len(home.created("run")) == 1
+
+
+def test_a_job_he_typed_on_discord_and_then_approved_remembers_where_he_asked(home):
+    """12/24: the watcher started it without writing that down, so "I'm done" came out of a speaker (D20)."""
+    b = Box()
+    v = b.jobs.gate.home_job(TEXT, DM_THREAD, "start_async_task", START, tainted=("read_email",))
+    assert not v.go
+    (row,) = b.actions.waiting()
+    b.tap(row.approval_id)
+    assert b.jobs.watcher.tick()["done"] == 1
+    assert b.ledger.asked_on("t-1") == "discord"
+
+
+def test_the_same_job_typed_while_its_card_waits_still_retires_the_card(home):
+    # where he asked is not part of what he asked: the queued twin is found from another surface
+    b = Box()
+    b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
+    b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
+    assert b.actions.waiting() == [] and len(home.created("run")) == 1
 
 
 def test_a_change_mid_job_interrupts_the_running_job_on_the_same_thread(home):
@@ -303,7 +330,7 @@ def test_a_change_by_voice_waits_for_his_button_then_adjusts_the_job(home):
     b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
     (task_id,) = b.ledger.load(OWNER)
     out, _ = b.turn([call("update_async_task", {"task_id": task_id, "message": "Make it blue."}),
-                     AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+                     AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     assert "Waiting for Chris" in tool_texts(out)[0]
     (row,) = b.actions.waiting()
     # his button names the job the change is for (his jobs are loaded before the gate decides)
@@ -322,10 +349,6 @@ def test_cancelling_his_job_stops_it_on_her_home_body(home):
     b.turn([call("cancel_async_task", {"task_id": task_id}), AIMessage(content="Stopped.")], TEXT, text="stop it")
     assert home.runs["r-1"]["status"] == "interrupted"
     assert b.ledger.load(OWNER)[task_id]["status"] == "cancelled"
-
-
-UNSURE = {"user_id": OWNER, "display_name": "Chris", "voice": True,
-          "speaker": {"id": "unknown", "confidence": 0.31, "demoted": False}}
 
 
 def test_a_stop_from_a_voice_she_isnt_sure_of_waits_for_his_button_then_stops_the_job_once(home):
@@ -399,7 +422,7 @@ def test_the_home_tools_are_offered_only_with_the_middleware(home):
 
 def test_a_failed_launch_after_his_ok_is_told_honestly(home, monkeypatch):
     b = Box()
-    b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+    b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     (row,) = b.actions.waiting()
     b.tap(row.approval_id)
     home.handler = lambda request: httpx.Response(503, json={"detail": "down"})
@@ -535,13 +558,13 @@ def test_the_action_stack_mounts_home_jobs_on_the_new_loop_only_when_armed(home,
 # --- Codex review 1 (11/09) --------------------------------------------------------------------
 
 
-def test_listing_home_as_read_only_never_lets_his_voice_start_it_directly(home):
+def test_listing_home_as_read_only_never_lets_an_unsure_voice_start_it_directly(home):
     b = Box()
     b.jobs = build_home_jobs(url=HOME_URL, token=TOKEN, ledger=b.ledger, owner_person_id=OWNER,
                              gate_factory=lambda ex: HandsGate(b.approvals, b.actions, owner_person_id=OWNER,
                                                                people=None, executors=ex,
                                                                read_only_agents=(HOME_AGENT,), clock=lambda: NOW))
-    out, _ = b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+    out, _ = b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     assert "Waiting for Chris" in tool_texts(out)[0] and home.created("run") == []
 
 
@@ -582,7 +605,7 @@ def test_a_check_and_a_change_at_the_same_moment_never_leave_a_stale_run_on_reco
 def test_when_his_jobs_cant_be_read_nothing_starts(home):
     b = Box()
 
-    def down(owner):
+    def down(owner, named=None):
         raise RuntimeError("db down")
 
     b.ledger.load = down
@@ -625,7 +648,7 @@ def test_the_sdks_error_text_never_reaches_the_logs_or_his_record(home, caplog):
         out, _ = b.turn([call("start_async_task", START), AIMessage(content="Couldn't.")], TEXT)
     assert marker not in caplog.text
     b2 = Box()
-    b2.turn([call("start_async_task", START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+    b2.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     (row,) = b2.actions.waiting()
     b2.tap(row.approval_id)
     with caplog.at_level("DEBUG"):
@@ -1091,7 +1114,7 @@ def test_the_setting_reaches_the_tools_and_no_project_is_her_own_agent():
 
 def test_by_voice_it_waits_for_his_button_like_any_home_job(home):
     b = Box(local=True, read_only=("home_local", "home"))
-    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Asked him.")], STRONG, thread=VOICE_THREAD)
+    b.turn([call("start_async_task", LOCAL_START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     assert home.created("run") == [], "it can write, so it's never the read-only exception"
     (row,) = b.actions.waiting()
     assert "on the local model" in str(b.approval_store.__dict__), "the button says which engine"
@@ -1121,3 +1144,33 @@ def test_a_household_member_cant_start_his_or_take_the_name(home):
     for taken in ("home_local", "hands-local"):
         with pytest.raises(ValueError):
             home_job_member_map(SimpleNamespace(home_job_members=f"{MEMBER}={taken}", owner_person_id=OWNER))
+
+
+def test_a_finished_job_can_be_changed_by_its_id_however_old_it_is(home):
+    """12/24: after three days "change the planner you built last week" met "no such task"."""
+    b = Box()
+    b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
+    (task_id,) = b.ledger.load(OWNER)
+    old = {**b.ledger.rows[task_id][1], "status": "success", "created_at": "2026-10-01T10:00:00Z",
+           "last_updated_at": "2026-10-02T10:00:00Z"}
+    b.ledger.rows[task_id] = (OWNER, old)
+    assert b.ledger.load(OWNER) == {}                                # the list stays short
+    out, _ = b.turn([call("update_async_task", {"task_id": f" {task_id} ", "message": "Make the header blue."}),
+                     AIMessage(content="Changed.")], TEXT, text="make last week's planner blue")
+    assert any("Updated async subagent" in t for t in tool_texts(out)) and len(home.created("run")) == 2
+    # by an unsure voice, once he tapped: the same job is found
+    b.ledger.rows[task_id] = (OWNER, old)
+    b.turn([call("update_async_task", {"task_id": task_id, "message": "Make it green."}), AIMessage(content="Asked.")],
+           UNSURE, thread=VOICE_THREAD)
+    (row,) = b.actions.waiting()
+    b.tap(row.approval_id)
+    assert b.jobs.watcher.tick()["done"] == 1
+
+
+def test_naming_someone_elses_job_never_loads_it():
+    from aerys_v2.home_jobs import MemoryHomeTaskLedger
+
+    ledger = MemoryHomeTaskLedger(clock=lambda: NOW)
+    ledger.save(OWNER, {"t-his": {"task_id": "t-his", "thread_id": "t-his", "status": "success",
+                                  "last_updated_at": "2026-10-02T10:00:00Z"}})
+    assert ledger.load("someone-else", "t-his") == {} and list(ledger.load(OWNER, "t-his")) == ["t-his"]

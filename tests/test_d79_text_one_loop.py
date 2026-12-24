@@ -835,7 +835,9 @@ def armed():
         mp.setattr(kael_line, "family_notes_fn_for", lambda settings: None)
         mp.setattr(action_loop, "build_agent_tool_models", lambda settings, tools: action_loop.AgentToolModels(
             Rec(), (Rec(), True), (Rec(), True)))
-        _, graph = factory.action_stack_for(Settings(_env_file=None, **ARMED), soul="SOUL")
+        from aerys_v2.tools.pass_to_chris import relay_queue_for
+        whole = Settings(_env_file=None, **ARMED)
+        _, graph = factory.action_stack_for(whole, soul="SOUL", reach_desk=relay_queue_for(whole))
     return SimpleNamespace(graph=graph, log=log, script=script,
                            names=set(graph.nodes["tools"].bound.tools_by_name))
 
@@ -1197,6 +1199,22 @@ def test_every_bound_tool_says_what_it_did(armed):
 
     assert not armed.names - set(WORDS) - SILENT
     assert JOB_LOOKS <= armed.names
+
+
+def test_the_words_for_a_relay_a_calendar_search_and_a_timer_look():
+    """12/24: a queued relay is not a delivered one, a calendar search says what was searched, and asking what runs is a look."""
+    from aerys_v2.honesty_judge import WORDS
+    from aerys_v2.service import _one_loop_call_kinds
+    from aerys_v2.turns import classify_tool_result
+
+    assert "not yet delivered" in WORDS["pass_to_chris"]({"message": "call me"})
+    assert WORDS["calendar_events"]({}) == "read his calendar for 7 day(s)"
+    assert WORDS["calendar_events"]({"from_date": "2027-03-01", "to_date": "2027-03-31", "find": "dentist"}) == (
+        "read his calendar from 2027-03-01 to 2027-03-31, for events with 'dentist'")
+    assert _one_loop_call_kinds("timer", {"action": "status"}) == {"read"}
+    assert _one_loop_call_kinds("timer", {"action": "start"}) == {"device"}
+    assert classify_tool_result("That didn't save: it FAILED — Music Assistant said: no.", None) == "music_failed"
+    assert classify_tool_result("Sent, not confirmed: the kitchen shows idle.", None) is None
 
 
 def test_the_request_shape():

@@ -47,19 +47,21 @@ STATUSES = ("success", "error", "cancelled", "interrupted", "timeout", "check_in
 TEXT_SURFACES = ("discord", "telegram")
 SOURCE, TOPIC = "home-job", "jobs"
 TICK_S = 30
-DETAIL_TRIES = 3            # passes that try to read the job's details before going without them
+DETAIL_TRIES = 3            # passes that try to read the job's details before he hears they can't be read yet
+#: 12/24: after that the notice stays open and its details are asked for again, first after RETRY_FIRST, then
+#: twice as long each time, never longer than RETRY_MOST apart. A report is never given up on.
+RETRY_FIRST, RETRY_MOST = timedelta(minutes=1), timedelta(minutes=15)
+#: With household members, a notice nobody is on record for (the job couldn't be written down) goes to Chris's
+#: desk after this long; it used to wait for good (12/24).
+UNOWNED_AFTER = timedelta(minutes=10)
 ID_CHARS = 200
 METADATA_BYTES = 4096
-TASK_CHARS = 300
 #: The job, as the headline names it: its first sentence, never a word cut mid-way (Chris, 11/11:
 #: "Repor…" read as her answer being cut off).
 ABOUT_CHARS = 160
 RESULT_CHARS = 1500
-#: A job that didn't finish: its report goes in full as text, like a finished one's (Chris, 11/11).
-ERROR_CHARS = 1500
-#: T-25 (11/18): his text copy carries her whole report (her Wordle write-up stopped at "The main…");
-#: the Discord sender splits it into messages. A bound stays, so a runaway report can't flood him.
-TEXT_REPORT_CHARS = 6000
+#: T-25 (11/18): his text copy carries her whole report, a failed job's too (Chris, 11/11); the Discord sender
+#: splits it into messages. It was still cut at 6,000 characters with only a "…" until 12/24: nobody asked for that.
 EASTERN = ZoneInfo("America/New_York")
 _HOLD = re.compile(r"^\W*hold\W*$", re.IGNORECASE)
 #: "Ever", for the desk's ledger: a job's notice is told once, however late a retry comes.
@@ -86,7 +88,6 @@ HOME_JOB_PROMPT = (
 #: A household member's finished job (D19 rule 4): told to her, as text in her own DM, never at his
 #: desk or in his rooms. Fixed words around her job's own report; a job that didn't finish says PLAIN's.
 MEMBER_DONE = "Your job at home is done{about}."
-MEMBER_REPORT_CHARS = 1500
 #: Her DM failing again and again (blocked, no Discord id): after this many tries it's marked, never
 #: sent forever.
 MEMBER_TRIES = 6
@@ -99,6 +100,13 @@ PLAIN = {
     "timeout": "That job at home ran out of time before it finished{about}.",
     "cancelled": "That job at home was stopped before it finished{about}.",
 }
+
+#: 12/24: a job's end he hears of before its report could be read (after DONE or PLAIN's line). The report follows.
+DONE = "A job at home is done."
+UNREAD = (" Its report can't be read yet, because the home machine isn't answering. It follows as soon as it can.")
+GONE = " Its report can't be read any more: the home machine no longer has that job."
+#: The run ended, and he (or she) has already asked for more on the same job: that run's notice carries the report.
+NEWER = " There is already a newer request on the same job; its report will say how it went."
 
 
 # --- a job reports back to HER (board #276; home_job_her_turn) -----------------------------------------
@@ -148,8 +156,16 @@ RETURN_SHOW = ("If the report names an end picture (picture_file, a path like .t
                "want to see how it ended, lean toward showing him: put it up with show_card first, a picture "
                "piece {\"t\": \"picture\", \"file\": <that path>} on a \"page\" card (the big one). It's never required; "
                "what you say stays the same.\n")
-#: How much of a report she is given, and so how much is screened: the screen reads exactly this text.
-RETURN_REPORT_CHARS = 6000
+#: How much of a report goes into one screening. She is given the whole report, and all of it is screened: a longer
+#: one in pieces, each with the end of the one before, so an order across a cut is still read whole (12/24).
+SCREEN_CHARS, SCREEN_OVERLAP = 6000, 240
+#: On the notice while her turn on it runs, written before the turn starts: after a restart she is told that it was
+#: cut off, instead of doing everything a second time as if it were new (12/24).
+TURN_STARTED = "her own turn started"
+RETURN_CUT_OFF = (
+    "You already began this turn once, and a restart cut it off before he was told anything. Some of what you meant "
+    "to do may be done already: look first (your lists, your timers, the jobs at home, what you have written down) "
+    "and only do what is still missing.\n")
 #: How long her turn may take before the old line goes instead (nobody is standing waiting).
 RETURN_WALL_S = 300.0
 #: The correction sent to her home body when a report reads as if it gives her orders. It opens by
@@ -222,6 +238,7 @@ class Job:
     task: str = ""
     result: str = ""
     error: str = ""
+    newer: bool = False         # a newer run is on the job's thread, so this run's own words can't be told apart
 
 
 #: Her notes to herself in a job's report ("Note to self: ..."), to the end of that paragraph. They're
@@ -250,17 +267,23 @@ def clip(text, n: int) -> str:
     return flat if len(flat) <= n else flat[: n - 1].rstrip() + "…"
 
 
-def clip_report(text, n: int) -> str:
-    """A report for his text copy: its line breaks kept (her lists stay lists), at most n characters,
-    cut at a word and marked when cut."""
+def clip_report(text, n: int | None = None) -> str:
+    """A report for his text copy: its line breaks kept (her lists stay lists), whole, or with n at most n
+    characters, cut at a word and marked when cut."""
     lines = [" ".join(line.split()) for line in str(text or "").splitlines()]
     kept = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    if len(kept) <= n:
+    if n is None or len(kept) <= n:
         return kept
     cut = kept[: n - 1]
     if not (cut[-1:].isspace() or kept[n - 1].isspace()) and (" " in cut or "\n" in cut):
         cut = cut.rsplit(None, 1)[0]          # never half a word
     return cut.rstrip() + "…"
+
+
+def screen_pieces(report: str) -> list[str]:
+    """The report as the screen reads it: whole, or in pieces of SCREEN_CHARS that overlap."""
+    step = SCREEN_CHARS - SCREEN_OVERLAP
+    return [report[at:at + SCREEN_CHARS] for at in range(0, max(1, len(report) - SCREEN_OVERLAP), step)]
 
 
 def about(task) -> str:
@@ -331,6 +354,11 @@ class MemoryNoticeStore:
         r = self.rows[notice_id]
         r.handled_at, r.outcome = now, outcome
 
+    def turn_started(self, notice_id: int) -> None:
+        r = self.rows[notice_id]
+        if r.handled_at is None:
+            r.outcome = TURN_STARTED
+
     def previous(self, thread_id: str, before_id: int) -> Notice | None:
         earlier = [r for r in self.rows.values() if r.thread_id == thread_id and r.id < before_id]
         return max(earlier, key=lambda r: r.id) if earlier else None
@@ -387,6 +415,11 @@ class PostgresNoticeStore:
             conn.execute("UPDATE v2_home_notices SET handled_at = %s, outcome = %s WHERE id = %s",
                          (now, outcome, notice_id))
 
+    def turn_started(self, notice_id):
+        with self._connect() as conn:
+            conn.execute("UPDATE v2_home_notices SET outcome = %s WHERE id = %s AND handled_at IS NULL",
+                         (TURN_STARTED, notice_id))
+
     def previous(self, thread_id: str, before_id: int) -> Notice | None:
         with self._connect() as conn:
             row = conn.execute(f"SELECT {self.COLUMNS} FROM v2_home_notices WHERE thread_id = %s AND id < %s "
@@ -441,6 +474,7 @@ class HomeNotices:
         # next looks. Tried after the telling, never before it: a slow lock must not hold his notice up.
         self.close_record = close_record
         self._to_close: dict = {}           # notice id -> (notice, tries so far)
+        self._later: dict = {}              # notice id -> when its details are asked for again
         # #276: a finished job reports back to her (None: the old line, as before). What was decided
         # for a notice is kept while it is open, so a desk that didn't take it is offered the same
         # words again and her turn is never run twice for one report.
@@ -471,7 +505,13 @@ class HomeNotices:
         if notice.status != "success":
             return PLAIN[notice.status].format(about=f": {task}" if task else "",
                                                hours=(max(1, round((notice.metadata.get("seconds_used") or 0) / 3600))
-                                                      if notice.status == "check_in" else 0))
+                                                      if notice.status == "check_in" else 0)
+                                               ) + (NEWER if job.newer and notice.status != "check_in" else "")
+        if job.newer:
+            return DONE + NEWER
+        if not str(job.result or "").strip():
+            # Nothing to tell from: never words made up around an empty report (12/24).
+            return f"Done at home: {task}. It came back without a report." if task else f"{DONE} It came back without a report."
         text = ""
         if self.compose is not None:
             try:
@@ -579,9 +619,12 @@ class HomeNotices:
         if not str(job.result or "").strip():
             return None                              # no report could be read: the old way
         job = replace(job, task=plain_task(job.task))
-        report = clip_report(job.result, RETURN_REPORT_CHARS)
+        report = clip_report(job.result)
         try:
-            verdict, scores = self.returns.screen(report)
+            read = [self.returns.screen(piece) for piece in screen_pieces(report)]
+            verdicts, scores = [v for v, _ in read], [x for _, got in read for x in got]
+            # One order anywhere is enough; a piece that couldn't be read is never clean.
+            verdict = next((v for v in ("instructions", "unknown", *verdicts) if v != "clean" and v in verdicts), "clean")
         except Exception as e:
             log.warning("home notice %s: the report screen failed (%s)", notice.id, type(e).__name__)
             verdict, scores = "unknown", []
@@ -619,12 +662,14 @@ class HomeNotices:
             text, did, how = "", [], "her own turn"
             spoken = self._text_to(notice) is None      # no text surface on record: it may be said aloud
             marks: list = []
+            as_it_was = replace(notice)                 # its outcome still says whether an earlier try was cut off
+            self.store.turn_started(notice.id)          # before the turn; if it can't be written, the next pass
             try:
                 if verdict == "clean":
                     from aerys_v2.job_chain import screened_clean
 
                     screened_clean(notice.run_id)           # only a report read as clean opens the follow-up pass
-                got = self.returns.turn(notice, job, report, spoken)
+                got = self.returns.turn(as_it_was, job, report, spoken)
                 text, did, marks = got[0], got[1], (list(got[2]) if len(got) > 2 else [])
             except Exception as e:
                 log.warning("home notice %s: her own turn failed (%s); the old line goes", notice.id,
@@ -641,7 +686,7 @@ class HomeNotices:
                 # The side call, or the plain line: never silence. Not her own words, and marked so.
                 text = self._notice(self._headline(notice, job))
             log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
-            detail = clip_report(job.result, TEXT_REPORT_CHARS)
+            detail = clip_report(job.result)
             if did:
                 detail = (detail + "\n\n" if detail else "") + "In the house: " + " ".join(str(d) for d in did)
             plan = (text, detail, how)
@@ -705,6 +750,15 @@ class HomeNotices:
                 self._to_close[n.id] = (n, 0)
 
     def _tell(self, seen, out: dict) -> None:
+        """Each on its own: one that breaks waits, and never holds up the news of the others (12/24)."""
+        for notice in seen:
+            try:
+                self._tell_these([notice], out)
+            except Exception:
+                log.warning("home notice %s: telling it broke; retried next pass", notice.id, exc_info=True)
+                out["waiting"] += 1
+
+    def _tell_these(self, seen, out: dict) -> None:
         for notice in seen:
             now = self.clock()
             if notice.status == "interrupted":
@@ -719,6 +773,9 @@ class HomeNotices:
                     log.warning("home notice %s: couldn't read whose job it is; it waits", notice.id, exc_info=True)
                     out["waiting"] += 1
                     continue
+                if not who and self.owner and notice.received_at is not None and now - notice.received_at >= UNOWNED_AFTER:
+                    log.warning("home notice %s: on nobody's record after %s; it goes to his desk", notice.id, UNOWNED_AFTER)
+                    who = self.owner
                 if not (who and who == self.owner):         # his desk only on a positive match
                     if not who or self.tell_member is None:
                         if notice.id not in self._held:
@@ -728,30 +785,12 @@ class HomeNotices:
                         out["waiting"] += 1
                         continue
                     member = who
-            job = Job()
-            if self.fetch is not None:
-                try:
-                    job = self.fetch(notice) or Job()
-                    # A failed job's report goes in full now (11/11): her notes to herself come out of it too.
-                    job = replace(job, result=without_working_notes(job.result), error=without_working_notes(job.error))
-                except Exception as e:
-                    if notice.attempts + 1 < DETAIL_TRIES:
-                        self.store.tried(notice.id)
-                        log.warning("home notice %s: couldn't read the job's details (%s); trying again",
-                                    notice.id, type(e).__name__)
-                        out["waiting"] += 1
-                        continue
-                    log.warning("home notice %s: no details after %d tries; telling it without them",
-                                notice.id, DETAIL_TRIES)
-            if member is not None:
-                out[self._tell_member(notice, member, job, now)] += 1
-                continue
             key = f"home-job:{notice.run_id}:{notice.status}"
             try:
                 # The desk's own dedupe looks back a day; a notice whose "handled" mark failed
                 # after the desk took it can come round later than that. Its ledger, searched
                 # without a window, is the once-ever check (Codex review 11/08).
-                if self.desk.store.decided(key, EPOCH):
+                if member is None and self.desk.store.decided(key, EPOCH):
                     self.store.handled(notice.id, now, "already with the desk")
                     out["skipped"] += 1
                     continue
@@ -760,8 +799,36 @@ class HomeNotices:
                             exc_info=True)
                 out["waiting"] += 1
                 continue
+            if now < self._later.get(notice.id, now):
+                out["waiting"] += 1
+                continue
+            job, gone = Job(), False
+            if self.fetch is not None:
+                try:
+                    job = self.fetch(notice) or Job()
+                    # A failed job's report goes in full now (11/11): her notes to herself come out of it too.
+                    job = replace(job, result=without_working_notes(job.result), error=without_working_notes(job.error))
+                except Exception as e:
+                    tries = notice.attempts + 1
+                    gone = tries >= DETAIL_TRIES and getattr(getattr(e, "response", None), "status_code", None) == 404
+                    # A check-in carries its own summary, so it is told without the rest, as before.
+                    if tries < DETAIL_TRIES or not (gone or notice.status == "check_in"):
+                        log.warning("home notice %s: couldn't read the job's details (%s), try %d", notice.id,
+                                    type(e).__name__, tries)
+                        if tries < DETAIL_TRIES or self._told_unread(notice, member, tries, key, now):
+                            self.store.tried(notice.id)
+                        out["waiting"] += 1
+                        continue
+                    log.warning("home notice %s: no details (%s); telling it without them", notice.id, type(e).__name__)
+            self._later.pop(notice.id, None)
+            if member is not None:
+                out[self._tell_member(notice, member, job, now, gone)] += 1
+                continue
             plan = None
-            if self.returns is not None:
+            if gone and notice.status != "check_in":      # a check-in carries its own words and its hours
+                plan = (self._house_line((DONE if notice.status == "success" else PLAIN[notice.status].format(about=""))
+                                         + GONE), "", "its report is gone from the home machine")
+            elif self.returns is not None:
                 try:
                     plan = self._returned(notice, job, now)        # #276: her own turn, or the report sent back
                 except Exception:
@@ -772,8 +839,7 @@ class HomeNotices:
                 if plan == "sent back":
                     out["skipped"] += 1
                     continue
-            detail = (clip_report(job.result, TEXT_REPORT_CHARS) if notice.status == "success"
-                      else clip_report(job.error, TEXT_REPORT_CHARS))
+            detail = clip_report(job.result if notice.status == "success" else job.error)
             if notice.status == "check_in":
                 detail = clip_report(notice.metadata.get("summary"), 2000)
             if plan is not None:
@@ -793,13 +859,42 @@ class HomeNotices:
             log.info("home notice %s (run %s %s): %s", notice.id, notice.run_id, notice.status, outcome)
             out["handed"] += 1
 
-    def _tell_member(self, notice: Notice, member: str, job: Job, now: datetime) -> str:
+    def _house_line(self, line: str) -> str:
+        """Fixed words, marked as not hers once a job reports back to her (#276)."""
+        return self._notice(line) if self.returns is not None else line
+
+    def _told_unread(self, notice: Notice, member: str | None, tries: int, key: str, now: datetime) -> bool:
+        """12/24: the job has ended and its report can't be read yet. He (or the member) hears that much once, the
+        notice stays open, and the report follows when it can be read. False: the desk didn't take the line, so this
+        try doesn't count and the next pass says it. (Before, a third failed try told "A job at home is done." with
+        no name and no report, and marked the notice handled.)"""
+        if tries == DETAIL_TRIES:
+            line = (DONE if notice.status == "success" else PLAIN[notice.status].format(about="")) + UNREAD
+            try:
+                if member is not None:
+                    self.tell_member(member, line, self.quiet(now))
+                else:
+                    text_to = self._text_to(notice)
+                    self.desk.reach_out(ReachEvent(
+                        source=SOURCE, topic=TOPIC, headline=self._house_line(line), owed=True, dedupe_key=f"{key}:unread",
+                        text_only=text_to is not None, text_to=text_to))
+            except Exception as e:
+                log.warning("home notice %s: couldn't say that its report can't be read yet (%s)", notice.id,
+                            type(e).__name__)
+                if member is None:
+                    return False
+            if self.close_record is not None and notice.status in ENDED:
+                self._to_close.setdefault(notice.id, (notice, 0))       # the job is over, whatever its report says
+        self._later[notice.id] = now + min(RETRY_FIRST * 2 ** min(tries - DETAIL_TRIES, 10), RETRY_MOST)
+        return True
+
+    def _tell_member(self, notice: Notice, member: str, job: Job, now: datetime, gone: bool = False) -> str:
         """Her finished job, told to her (D19 rule 4): "handed", "waiting" (tried again next pass) or
         "skipped" (she couldn't be reached after MEMBER_TRIES; marked, not resent forever)."""
         task = about(job.task)
         named = f": {task}" if task else ""
         if notice.status == "success":
-            text, more = MEMBER_DONE.format(about=named), clip_report(job.result, MEMBER_REPORT_CHARS)
+            text, more = MEMBER_DONE.format(about=named), clip_report(job.result)
         elif notice.status == "check_in":
             # Only Chris continues a job (D41), so the member hears who decides.
             hours = max(1, round((notice.metadata.get("seconds_used") or 0) / 3600))
@@ -807,7 +902,9 @@ class HomeNotices:
                     "keep going, or stop.")
             more = clip_report(notice.metadata.get("summary"), 2000)
         else:
-            text, more = PLAIN[notice.status].format(about=named), clip_report(job.error, ERROR_CHARS)
+            text, more = PLAIN[notice.status].format(about=named), clip_report(job.error)
+        if notice.status != "check_in" and (gone or job.newer):
+            text += GONE if gone else NEWER
         if more:
             text = f"{text}\n\n{more}"
         if notice.id not in self._told:
@@ -870,6 +967,8 @@ def fetcher_for(settings, *, get=None) -> Callable[[Notice], Job] | None:
         # The thread's messages carry no run ids: they're this run's only while it's the
         # thread's newest. If an update has started a newer run since, its words aren't this
         # run's to tell, so it goes on its status alone (Codex review 11/08).
+        from aerys_v2.home_jobs import KEEP_GOING
+
         def still_newest() -> bool:
             r = fetch(f"{base}/threads/{notice.thread_id}/runs?limit=1", headers)
             r.raise_for_status()
@@ -877,12 +976,12 @@ def fetcher_for(settings, *, get=None) -> Callable[[Notice], Job] | None:
             return bool(runs) and isinstance(runs, list) and (runs[0] or {}).get("run_id") == notice.run_id
 
         if not still_newest():
-            return Job()
+            return Job(newer=True)
         r = fetch(f"{base}/threads/{notice.thread_id}", headers)
         r.raise_for_status()
         messages = (r.json() or {}).get("messages") or []
         if not still_newest():          # a newer run started while the thread was read
-            return Job()
+            return Job(newer=True)
         users = [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") in ("user", "human")]
         mine = [m.get("content") for m in messages if isinstance(m, dict) and m.get("role") in ("assistant", "ai")]
         error = ""
@@ -892,9 +991,13 @@ def fetcher_for(settings, *, get=None) -> Callable[[Notice], Job] | None:
             error = str((run.json() or {}).get("error") or "")
         # The job is the thread's first ask; a later one is his update to it ("make it blue"
         # restarts the job with both), so the task says so.
+        # 12/24: every change in order, not only the last, so "keep going" or a rewrite request no longer hides his.
+        # The brain's own two lines are left out; the rewrite request stays when it is the last word (plain_task).
         task = str(users[0] if users else "")
-        if len(users) > 1 and str(users[-1]).strip():
-            task = f"{task} (updated: {users[-1]})"
+        for n, said in enumerate(users[1:], 2):
+            if str(said or "").strip() and said != KEEP_GOING and (
+                    n == len(users) or not str(said).startswith(REWRITE_MARK)):
+                task = f"{task} (updated: {said})"
         return Job(task=task, result=str(mine[-1] if mine and notice.status == "success" else ""), error=error)
 
     return read
@@ -907,7 +1010,7 @@ def composer_for(settings, *, model=None) -> Callable[[Job], str]:
         from aerys_v2.factory import build_model, load_soul
         from aerys_v2.service import _reply_text
 
-        facts = (f"The job he gave you: {clip(job.task, TASK_CHARS) or '(not recorded)'}\n"
+        facts = (f"The job he gave you: {clip_report(job.task) or '(not recorded)'}\n"
                  f"Your report (clipped): {clip(job.result, RESULT_CHARS) or '(empty)'}")
         reply = (model or build_model(settings)).invoke([
             SystemMessage(content=load_soul(settings.soul_file_path) + HOME_JOB_PROMPT),
@@ -937,17 +1040,57 @@ def whose_for(settings) -> Callable[[Notice], str | None] | None:
     member's, or None when it isn't written down (yet). None only when there are no members, so his
     notices go exactly as before; with members and no owner configured, nothing reaches a desk."""
     from aerys_v2.config import home_job_member_map
-    from aerys_v2.home_jobs import PostgresHomeTaskLedger
+    from aerys_v2.home_jobs import HOME_GRAPH_ID, HOME_LOCAL_GRAPH_ID, PostgresHomeTaskLedger
 
-    if not home_job_member_map(settings):
+    members = home_job_member_map(settings)
+    if not members:
         return None
     ledger = PostgresHomeTaskLedger(settings.database_url)
-    return lambda notice: ledger.owner_of(notice.thread_id)
+    ran_as = _ran_as_for(settings)
+
+    def whose(notice: Notice) -> str | None:
+        who = ledger.owner_of(notice.thread_id)
+        if who or ran_as is None:
+            return who
+        # 12/24: a job she couldn't write down. The home machine still says whose project it ran in.
+        project = ran_as(notice)
+        if project in (HOME_GRAPH_ID, HOME_LOCAL_GRAPH_ID):
+            return str(getattr(settings, "owner_person_id", None) or "") or None
+        return next((person for person, theirs in members.items() if project and theirs == project), None)
+
+    return whose
 
 
-def tell_member_for(settings, *, send=None, discord_id=None) -> Callable[[str, str, bool], None] | None:
+def _ran_as_for(settings, *, get=None) -> Callable[[Notice], str | None] | None:
+    """The assistant a job's run was started as on the home machine (his, or a member's project); None when
+    it can't be asked."""
+    base = str(getattr(settings, "home_url", "") or "").rstrip("/")
+    token = getattr(settings, "home_api_token", None)
+    if not base or token is None:
+        return None
+    import httpx
+
+    def ran_as(notice: Notice) -> str | None:
+        try:
+            r = (get or httpx.get)(f"{base}/threads/{notice.thread_id}/runs/{notice.run_id}",
+                                   headers={"Authorization": f"Bearer {token.get_secret_value()}"}, timeout=5.0)
+            r.raise_for_status()
+            return str((r.json() or {}).get("assistant_id") or "") or None
+        except Exception as e:
+            log.info("home notice %s: couldn't ask whose job it was (%s)", notice.id, type(e).__name__)
+            return None
+
+    return ran_as
+
+
+#: How what a member was told is kept in her own conversation (12/24), so "what did you mean by that?" has an answer.
+MEMBER_LABEL = ("[A delivery notice the house sent them in your place, about their own home job. These are not your "
+                "words. What they were told:]\n")
+
+
+def tell_member_for(settings, *, send=None, discord_id=None, graph=None) -> Callable[[str, str, bool], None] | None:
     """Tells a household member about her own job: a DM from her bot's own Discord account to hers
-    (D19 rule 4). None without the bot. Never him: his notices go through his desk."""
+    (D19 rule 4), kept in her own conversation. None without the bot. Never him: his notices go through his desk."""
     token = getattr(settings, "discord_bot_token", None)
     if token is None:
         return None
@@ -965,6 +1108,18 @@ def tell_member_for(settings, *, send=None, discord_id=None) -> Callable[[str, s
         if address is None:
             raise LookupError("no Discord account on record for that household member")
         send(token.get_secret_value(), str(address), text, silent=silent)
+        if graph is None:
+            return
+        try:
+            from langchain_core.messages import AIMessage
+
+            from aerys_v2.thread_lock import locked_update_state
+
+            locked_update_state(graph, {"configurable": {"thread_id": f"person:{person}"}},
+                                {"messages": [AIMessage(content=MEMBER_LABEL + text,
+                                                        additional_kwargs={"delivery_notice": True})]})
+        except Exception:                # the message is out; sending it again would be worse
+            log.warning("home notices: couldn't keep a member's notice in their conversation", exc_info=True)
 
     return tell
 
@@ -972,7 +1127,7 @@ def tell_member_for(settings, *, send=None, discord_id=None) -> Callable[[str, s
 def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
     """Closes her own record of a job when the home body says it ended (#276): "closed", "kept" (her
     record already says so, or she restarted the job after this notice) or "unknown" (no such job on
-    record, or one her job tools no longer load: ended long ago, or left at an odd word for days). One load, one change, one save, under the job owner's lock, as her own job tools do; no
+    record). One load, one change, one save, under the job owner's lock, as her own job tools do; no
     network or model call is made while it is held. Her record keeps the official fields only."""
     from aerys_v2.desk_signals import JobRow, NoticeRow, _stamp, ended_by
 
@@ -983,7 +1138,7 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
         if not owner:
             return "unknown"
         with ledger.locked(owner) as session:
-            tasks = session.load(owner)
+            tasks = session.load(owner, notice.thread_id)
             found = next(((tid, t) for tid, t in tasks.items() if t.get("thread_id") == notice.thread_id), None)
             if found is None:
                 return "unknown"
@@ -1021,8 +1176,8 @@ def return_turn_for(settings, chat_graph, action_graph, ledger=None) -> Callable
 
         thread = f"home-return:{notice.run_id}"
         left = open_follow_ups(ledger, str(owner), notice, thread)
-        note = (return_note(left) + (RETURN_SPOKEN if spoken else RETURN_TEXT) + RETURN_SHOW + DATA_ONLY
-                + f"The job he gave you: {clip(job.task, TASK_CHARS) or '(not recorded)'}\n"
+        note = (return_note(left) + (RETURN_CUT_OFF if notice.outcome == TURN_STARTED else "") + (RETURN_SPOKEN if spoken else RETURN_TEXT) + RETURN_SHOW + DATA_ONLY
+                + f"The job he gave you: {clip_report(job.task) or '(not recorded)'}\n"
                 + f"Your home body's report:\n{report}")
         box: dict = {}
 
@@ -1190,7 +1345,7 @@ def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Jo
         if not owner:
             raise LookupError("no such job on record")
         with ledger.locked(owner) as session:
-            tasks = session.load(owner)
+            tasks = session.load(owner, notice.thread_id)
             found = next(((tid, t) for tid, t in tasks.items() if t.get("thread_id") == notice.thread_id), None)
             if found is None:
                 raise LookupError("no such job on record")
@@ -1255,5 +1410,5 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
     return HomeNotices(desk, PostgresNoticeStore(settings.database_url), fetch=fetcher_for(settings),
                        compose=composer_for(settings), asked_on=asked_on_for(settings),
                        whose=whose_for(settings), owner=str(getattr(settings, "owner_person_id", None) or ""),
-                       tell_member=tell_member_for(settings), close_record=close, returns=returns,
+                       tell_member=tell_member_for(settings, graph=graph), close_record=close, returns=returns,
                        progress=progress, progress_owner=owner_of)

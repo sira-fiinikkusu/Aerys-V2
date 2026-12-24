@@ -49,7 +49,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
 from aerys_v2.brief import Facts, _at, _csv, _ha, _loop, held_detail, plain_brief, report_house, stamped
-from aerys_v2.followups import (CHECK_IN_TOPICS, CHECKIN_FOR, CHECKIN_LOCK, DATA_ONLY, HELLO_KEPT, Appointment,
+from aerys_v2.followups import (CHECK_IN_TOPICS, CHECKIN_FOR, CHECKIN_LOCK, DATA_ONLY, HELLO_ASKED, HELLO_KEPT, Appointment,
                                 appointment_key)
 from aerys_v2.followups import SOURCE as FOLLOWUP_SOURCE
 from aerys_v2.followups import TOPIC as FOLLOWUP_TOPIC
@@ -65,7 +65,7 @@ LOOKBACK = timedelta(hours=24)        # how far back HA's history is read for wh
 GAP_STATES = {"unknown", "unavailable", ""}   # a sensor gap or an HA restart: not a trip
 TITLE_MAX = 120
 KEPT = HELLO_KEPT                            # a held check-in's reason: f"{KEPT} ({arrival key})"
-ASKED = "asked in the welcome-home hello"     # its reason once a hello asked it
+ASKED = HELLO_ASKED                          # its reason once a hello asked it
 RECONCILE_EVERY = timedelta(minutes=5)
 # D88 (the owner, 11/22 10:31): he's greeted once. 11/22 10:02 he got "good morning" then "welcome home"
 # 45 s apart: the brief was waiting for his room when he got home, and was said first. Now a brief still
@@ -361,7 +361,13 @@ def welcome_facts_text(facts: WelcomeFacts) -> str:
     if b is not None:
         lines.append("His morning brief (still due today):")
         lines.append(f"- Weather today: {b.weather or 'unknown (say nothing about it)'}")
-        lines.append("- Left on today's calendar: " + ("; ".join(b.events) if b.events else "nothing"))
+        from aerys_v2.brief import calendar_facts
+
+        calendar = calendar_facts(b, "Left on today's calendar")
+        lines.append(f"- {calendar}" + (" " + "; ".join(b.events) if b.events else ""))
+        if b.promises:
+            lines.append("- Things you said you'd do for him (mention one only if it's due today or clearly useful now): "
+                         + "; ".join(b.promises))
         overnight = [*b.held, *b.quiet]
         lines.append("- Came in overnight, each with the time it happened: "
                      + ("; ".join(stamped(r) for r in overnight) if overnight
@@ -880,13 +886,13 @@ class WelcomeHome:
             # Reserved first, as the brief does: what it carries can't also go out on its own.
             held = self.desk.reserve_for_brief(since, cutoff, reason="carried by the welcome-home hello",
                                                skip_topics=CHECK_IN_TOPICS)
-            quiet = told_quietly(store.sent_quietly(since))
+            quiet = told_quietly(store.sent_quietly(since), self.desk.replied_since)
             try:
                 brief_facts = self.brief.gather(now, held, quiet)
             except Exception:
                 log.warning("welcome home: the brief's day couldn't be gathered; going with what she holds",
                             exc_info=True)
-                brief_facts = Facts(held=held, quiet=quiet)
+                brief_facts = Facts(held=held, quiet=quiet, complete=False, unread=1)
         elif by_text:
             held = []                    # D91: what was held keeps waiting for his room, as it would have
         else:

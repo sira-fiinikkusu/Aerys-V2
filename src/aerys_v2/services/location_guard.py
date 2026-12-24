@@ -16,7 +16,7 @@ from collections.abc import Iterable
 LOCATION_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
     "aerys_location_turn", default=None)
 LOCATION_REFUSAL = ("Nothing was kept: a place (where someone is, an address, coordinates) is kept only "
-                    "when Chris himself tells me, in his own turn.")
+                    "when someone of the household tells me, in their own turn.")
 
 
 # Only timestamps survive a request; no place data is stored in this process map.

@@ -182,34 +182,6 @@ class LocalGraphTarget:
         return TargetResponse(reply=reply, latency_ms=(time.monotonic() - started) * 1000)
 
 
-class N8nBaselineTarget:
-    """Placeholder for scoring the LIVE n8n Aerys V1 as a comparison baseline.
-
-    Why this is a stub and not an HTTP client: there is no unsupervised way to
-    drive the n8n Core Agent from here.
-
-    - The n8n public API has no execute-workflow endpoint on this instance
-      (community edition — POST /workflows/{id}/run is not available).
-    - The usual workaround, a temp webhook workflow, is BROKEN on this instance:
-      webhook URLs 404 after PUT/activate cycles (documented n8n quirk in
-      CLAUDE.md — "Temp webhook workflows broken").
-
-    So capturing a baseline is a SUPERVISED step: a human runs the cases through
-    Discord/Telegram (or triggers the 06-01 Eval Suite workflow manually in the
-    n8n UI) and records the replies. Once captured, the recording could be
-    replayed here as a simple dict-lookup target — that replay class can replace
-    this stub when the capture exists.
-    """
-
-    name = "n8n-baseline"
-
-    def respond(self, case: EvalCase) -> TargetResponse:
-        raise NotImplementedError(
-            "n8n baseline capture is a supervised step — see the class docstring. "
-            "This instance has no execute-via-API, and temp webhook workflows 404."
-        )
-
-
 # ---------------------------------------------------------------------------
 # Judge — the "Build Judge Request" + "Parse Score" nodes
 # ---------------------------------------------------------------------------

@@ -177,9 +177,9 @@ def test_a_photo_that_did_not_load_or_is_not_a_photo_is_said():
 def test_home_assistant_refusing_or_unreachable_is_never_on_the_planner():
     refused = FakeHA(status=401)
     out = run(tool(refused))
-    assert out.startswith("NOT DONE: Home Assistant refused it (HTTP 401: not allowed)") and len(refused.uploads) == 1
+    assert out.startswith("NOT DONE: Storing FAILED — Home Assistant didn't take it: Home Assistant refused it (HTTP 401: not allowed)") and len(refused.uploads) == 1
     down = FakeHA(down=True)
-    assert run(tool(down)).startswith("NOT DONE: Home Assistant couldn't be reached")
+    assert run(tool(down)).startswith("NOT DONE: Storing FAILED — Home Assistant didn't take it: Home Assistant couldn't be reached")
 
 
 def test_file_names_keep_only_plain_words_and_two_photos_never_share_one():
@@ -414,3 +414,83 @@ def test_a_discord_photo_in_this_message_never_ages_even_on_a_slow_turn(monkeypa
     finally:
         TURN_SENT_PHOTO.reset(token)
     assert out.startswith("ON THE PLANNER") and len(ha.uploads) == 1
+
+
+# ── 12/24: four photos in one message, one on the wall, and she said they were up ────────────────
+
+
+def run_all(t, text, thread="t", **args):
+    """As service.ask runs a turn: both of the turn's photo records are set from the message itself."""
+    from aerys_v2.images import TURN_SENT_PHOTOS, turn_photos
+    newest, every = turn_photos(thread, text)
+    tokens = TURN_SENT_PHOTO.set(newest), TURN_SENT_PHOTOS.set(every)
+    try:
+        return t.func(runtime=rt(thread=thread), **args)
+    finally:
+        TURN_SENT_PHOTO.reset(tokens[0]), TURN_SENT_PHOTOS.reset(tokens[1])
+
+
+FOUR = [LINK.replace("beach", w) for w in ("one", "two", "three", "four")]
+
+
+def test_every_photo_of_the_message_goes_up_and_the_answer_counts_them():
+    ha, asked = FakeHA(), []
+    t = tool(ha, fetch=lambda u: asked.append(u) or JPEG + u.encode())
+    out = run_all(t, "put these on the planner " + " ".join(FOUR), name="beach day")
+    assert asked == FOUR and len({u["file"][0] for u in ha.uploads}) == 4, "in the order sent, each its own file"
+    assert out.startswith("ON THE PLANNER: 4 of the 4 photos sent to you here at ") and "NOT up" not in out
+
+
+def test_asked_a_message_later_it_is_still_all_of_them_and_never_an_older_one(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(images.time, "time", lambda: clock[0])
+    old = LINK.replace("beach", "older")
+    note_sent_photos("later", old)
+    clock[0] += 60
+    note_sent_photos("later", " ".join(FOUR[:2]))
+    clock[0] += 60
+    asked = []
+    t = tool(FakeHA(), fetch=lambda u: asked.append(u) or JPEG + u.encode())
+    assert "2 of the 2" in run_all(t, "put those on the planner", thread="later") and asked == FOUR[:2]
+
+
+def test_the_ones_that_did_not_go_up_are_named():
+    t = tool(FakeHA(), fetch=lambda u: None if "two" in u else JPEG + u.encode())
+    out = run_all(t, " ".join(FOUR[:3]))
+    assert out.startswith("ON THE PLANNER: 2 of the 3") and "NOT up: photo 2: the photo didn't load" in out
+    # the house refuses one, or never answers for one: what did go up still counts as done for the honesty check
+    from aerys_v2 import service
+
+    def full(request):
+        return httpx.Response(500, text="full")
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+    for wrong in (full, slow):
+        seen, ha = [], FakeHA()
+
+        def second_goes_wrong(request, wrong=wrong, seen=seen, ha=ha):
+            seen.append(1)
+            return wrong(request) if len(seen) == 2 else ha.handler(request)
+        some = build_planner_photo_tool(base_url="http://ha.local:8123", token="t", album=ALBUM, now_fn=lambda: NOW,
+                                        client=httpx.Client(transport=httpx.MockTransport(second_goes_wrong)),
+                                        fetch=lambda u: JPEG + u.encode())
+        part = run_all(some, " ".join(FOUR[:3]))
+        assert part.startswith("ON THE PLANNER: 2 of the 3") and "NOT up: photo 2: " in part
+        assert service._one_loop_done_kinds("put_on_planner", {}, part) == {"record"}, part
+    none = run_all(tool(FakeHA(status=401)), " ".join(FOUR[:2]))
+    assert none.startswith("NOT DONE: none of the 2 photos") and "FAILED — Home Assistant" in none and "photo 2: Home Assistant refused it" in none
+
+
+def test_several_telegram_photos_go_up_too():
+    ha = FakeHA()
+    out = with_turn_images([("image/png", PNG), ("image/jpeg", JPEG)], run, tool(ha), runtime=rt())
+    assert out.startswith("ON THE PLANNER: 2 of the 2 photos in this message") and len(ha.uploads) == 2
+
+
+def test_an_upload_that_got_no_answer_is_a_maybe():
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+    t = build_planner_photo_tool(base_url="http://ha.local:8123", token="t", album=ALBUM, fetch=lambda u: JPEG,
+                                 client=httpx.Client(transport=httpx.MockTransport(slow)), now_fn=lambda: NOW)
+    assert run(t).startswith("MAY HAVE GONE: the connection")

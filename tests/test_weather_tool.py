@@ -41,6 +41,17 @@ HOURLY = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _the_fixtures_day(monkeypatch):
+    """DAILY starts on Sunday July 19: 12/24, "today" and "tomorrow" are found by their date, so the clock counts."""
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 7, 19, 15, tzinfo=tz)
+
+    monkeypatch.setattr(weather, "datetime", Clock)
+
+
 def fake_ha(*, state=STATE, daily=DAILY, hourly=HOURLY, status=200):
     def handler(request: httpx.Request) -> httpx.Response:
         if status != 200:
@@ -97,7 +108,46 @@ def test_no_probability_is_ever_invented():
 
 def test_unknown_span_falls_back_to_now():
     out = tool().invoke({"span": "last month"})
-    assert out.startswith("Right now:")
+    assert out.startswith("Right now:") and "I have no forecast for 'last month'" in out
+
+
+def _at(monkeypatch, *when):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(*when, tzinfo=tz)
+
+    monkeypatch.setattr(weather, "datetime", Clock)
+
+
+# 12/24: the rows are found by their date. FRI_TO_WED is the real list his house gave on Friday 10/30.
+def test_late_in_the_evening_tomorrow_is_still_tomorrow(monkeypatch):
+    _at(monkeypatch, 2026, 10, 30, 23, 15)
+    late = tool(daily=FRI_TO_WED[1:])                  # the provider has dropped today
+    assert late.invoke({"span": "tomorrow"}).startswith("Tomorrow: rainy, 74–85°")
+    assert late.invoke({"span": "tonight"}).startswith("The forecast has no row for today any more (Right now:")
+
+
+def test_just_after_midnight_today_is_not_yesterday(monkeypatch):
+    _at(monkeypatch, 2026, 10, 31, 0, 10)
+    stale = tool(daily=FRI_TO_WED)                     # still starts with Friday
+    assert stale.invoke({"span": "today"}).startswith("Today: rainy, 74–85°")
+    assert stale.invoke({"span": "tomorrow"}).startswith("Tomorrow: rainy, 71–81°")
+
+
+@pytest.mark.parametrize("span,said", [("friday", "Friday 10/30: partlycloudy"), ("on Monday", "Monday 11/2: rainy, 70–78°"),
+                                       ("tonight", "Today: partlycloudy"), ("the day after tomorrow", "Sunday 11/1: rainy"),
+                                       ("thursday", "The weather provider returned no forecast for Thursday 11/5.")])
+def test_a_day_by_its_name(monkeypatch, span, said):
+    _at(monkeypatch, 2026, 10, 30, 15)
+    assert tool(daily=FRI_TO_WED).invoke({"span": span}).startswith(said)
+
+
+def test_a_days_name_reaches_the_rain_chance_too(monkeypatch, nws):
+    clock, fetch, _ = nws
+    monkeypatch.setattr(weather, "datetime", clock)
+    out = nws_tool(fetch, daily=FRI_TO_WED).invoke({"span": "sunday"})
+    assert out.endswith("(National Weather Service): Sunday 40% (Cloudy); Sunday Night 50% (Cloudy)")
 
 
 # 10/27: "he hears it'll be wet all week" -- the provider carries ~6 days of
@@ -126,7 +176,7 @@ def test_week_with_empty_forecast_is_reported_not_fabricated():
 
 def test_http_error_is_an_honest_string():
     out = tool(status=503).invoke({"span": "now"})
-    assert out == "Weather read failed: HA returned 503."
+    assert out == "Weather read FAILED — Home Assistant returned 503."
 
 
 def test_unreachable_ha_is_an_honest_string():
@@ -301,7 +351,7 @@ def test_nws_point_failure_retries_and_ha_failure_still_has_chance(nws):
 
     t = nws_tool(flaky, status=503)
     assert t.invoke({"span": "now"}) == (
-        "Weather read failed: HA returned 503.\nRain chance: not available right now.")
+        "Weather read FAILED — Home Assistant returned 503.\nRain chance: not available right now.")
     assert "Tonight 10% (Cloudy)" in t.invoke({"span": "now"})
     assert calls.count("https://api.weather.gov/points/LAT,LON") == 1
 

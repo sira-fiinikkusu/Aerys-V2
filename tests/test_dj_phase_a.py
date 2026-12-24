@@ -55,6 +55,8 @@ class HA:
             return httpx.Response(200, json={'service_response': {PLAYER: self.queue}})
         if req.method == 'GET':
             return httpx.Response(200, json=self.state)
+        if op == 'play_media':          # the speaker starts, as the real one does
+            self.state = {**self.state, 'state': 'playing'}
         return httpx.Response(200, json=[])
 
     def tool(self, **kwargs):
@@ -614,6 +616,8 @@ def test_a_stop_with_no_room_stops_the_one_speaker_playing():
         if req.method == "GET" and name in states:
             ha.calls.append(("state", name))
             return httpx.Response(200, json=states[name])
+        if name in ("media_stop", "media_pause"):               # the speaker it was sent to goes quiet
+            states[json.loads(req.content)["entity_id"]] = {"state": "idle"}
         return real(req)
     def tool():
         return build_music_tool(base_url="http://ha.test", token="example", config_entry_id="example",
@@ -622,7 +626,7 @@ def test_a_stop_with_no_room_stops_the_one_speaker_playing():
                                 client=httpx.Client(transport=httpx.MockTransport(fake)))
     wake = {"configurable": {"thread_id": "wake:9", "identity": {"user_id": OWNER, "platform": "wake", "unattended": True}}}
     assert tool().invoke({"operation": "stop"}, config=wake) == "Done: stop sent to bedroom."
-    states[PLAYER] = {"state": "playing"}
+    states[PLAYER] = {"state": "playing"}; states["media_player.bedroom"] = {"state": "playing"}
     assert "more than one speaker" in tool().invoke({"operation": "pause"}, config=wake)
     states["media_player.bedroom"] = {"state": "idle"}; states[PLAYER] = {"state": "idle"}
     assert tool().invoke({"operation": "stop"}, config=wake) == "Done: stop sent to example."   # nothing playing: default

@@ -37,6 +37,9 @@ T0 = datetime(2026, 11, 20, 15, 0, tzinfo=timezone.utc)
     ("relationship.dad.visit", "relationship.family", True),
     ("event.concert", "event.concert", False),                                      # events never
     ("aerys.told.move", "basic.location", False),                                   # her words never
+    ("basic.home", "remember.3b07aa11ff", True),                                    # 12/24: kept on purpose, its label never came
+    ("preference.food.cilantro", "remember.3b07aa11ff", False), ("event.concert", "remember.3b07aa11ff", False),
+    ("remember.3b07aa11ff", "basic.home", False),
 ])
 def test_replace_allowed(new_key, old_key, allowed):
     assert replace_allowed(new_key, old_key) is allowed

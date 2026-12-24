@@ -165,7 +165,7 @@ def test_postgres_atomic_dedupe_and_scoped_queries(monkeypatch):
     state['exists'] = True
     calls.clear()
     assert store.sent_since(DAY) == 1
-    assert "source <> 'relay'" in calls[1][0]
+    assert "source NOT IN ('relay', 'email_watch', 'storm_watch')" in calls[1][0]
 
 
 def test_status_spoken_eastern_time_and_legacy_privacy():

@@ -28,6 +28,7 @@ class TooBig(Exception):
 class Fetched:
     status_code: int
     content: bytes
+    content_type: str = ""
 
 
 class NotPublic(Exception):
@@ -106,7 +107,8 @@ def get_public(http: httpx.Client, url: str, *, max_bytes: int,
         response = http.send(request, follow_redirects=False, stream=True)
         try:
             if not response.has_redirect_location:
-                return Fetched(response.status_code, _body(response, max_bytes) if response.status_code < 400 else b"")
+                return Fetched(response.status_code, _body(response, max_bytes) if response.status_code < 400 else b"",
+                               response.headers.get("content-type", ""))
             current = current.join(response.headers["location"])
         finally:
             response.close()

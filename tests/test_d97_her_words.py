@@ -51,7 +51,7 @@ def test_her_cant_pattern_is_the_services_earlier_belief_pattern():
 
 def test_both_sources_return_her_reply_column_last():
     assert SOURCE_COLUMNS[-1] == "reply"
-    assert "t.emitted_reply AS reply" in V2_TURNS_SQL
+    assert "t.emitted_reply END AS reply" in V2_TURNS_SQL
     assert "NULL::text AS reply" in PROD_MESSAGES_SQL
 
 

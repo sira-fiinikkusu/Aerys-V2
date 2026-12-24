@@ -52,7 +52,9 @@ FRIEND = "00000000-0000-4000-8000-0000000000b2"
 NOW = datetime(2026, 11, 12, 18, 0, tzinfo=NY)          # a Thursday, 6 PM (EST)
 ATTENDED = {"user_id": OWNER, "display_name": "Owner", "platform": "discord", "channel_kind": "dm"}
 PEOPLE = {("discord", "friend_b"): [{"person_id": FRIEND, "name": "Friend B", "address": "200000000000000002",
-                                     "handle": "friend_b"}]}
+                                     "handle": "friend_b"}],
+          ("email", "someone@example.test"): [{"person_id": FRIEND, "name": "Friend B", "address": "someone@example.test",
+                                               "handle": "someone@example.test"}]}
 
 
 def attended(thread="person:owner-thread"):
@@ -667,7 +669,7 @@ def test_the_action_stack_builds_the_wake_graph_with_the_same_gate(monkeypatch):
               call("home_control", {"operation": "open", "entity_id": "cover.garage_door"}, "g"),
               AIMessage(content="QUIET")]
     monkeypatch.setattr(hands, "hands_gate_for", lambda s: box.gate)
-    monkeypatch.setattr(factory, "action_tools_for", lambda s: [remember, home_control])
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [remember, home_control])
     monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
         GenericFakeChatModel(messages=iter(list(script))), factory.build_action_graph))
     url = "postgresql://u:p@localhost:1/aerys_v2"
@@ -709,7 +711,7 @@ def test_a_wake_turn_carries_the_lookup_line_exactly_when_it_holds_a_search(monk
             return factory.build_action_graph(models, soul, tools, **kw)
 
         monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
-        monkeypatch.setattr(factory, "action_tools_for", lambda s, armed=armed: list(armed))
+        monkeypatch.setattr(factory, "action_tools_for", lambda s, armed=armed, **kw: list(armed))
         monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
             GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording_build))
         _, graph = factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2",
@@ -732,7 +734,7 @@ def test_a_wake_turn_carries_the_lookup_line_exactly_when_it_holds_a_search(monk
 def test_the_wake_overlay_names_no_tool_a_wake_turn_cannot_use():
     """12/14 (prompt review): the wake graph used to get her main overlay with one sentence swapped, so it named
     tools a wake turn can't use. Since #324 item 14 it holds her memory searches, remember and the file sender;
-    what it still can't use is WAKE_DROPPED and what WAKE_FENCE refuses outright (the timer, continue_home_job,
+    what it still can't use is WAKE_DROPPED and what WAKE_FENCE refuses outright (continue_home_job,
     cancel_async_task). Its overlay names none of those."""
     import re
 
@@ -1019,6 +1021,7 @@ def test_cart_link_never_dms_from_a_wake_turn():
 @pytest.mark.parametrize("name,args,refused", [
     ("timer", {"action": "start", "duration": "5 minutes"}, True),
     ("timer", {"action": "cancel"}, True),
+    ("timer", {"action": "status"}, False),                     # what is running (12/24)
     ("manage_list", {"action": "add", "list_name": "shopping", "item": "x"}, True),
     ("manage_list", {"action": "show", "list_name": "shopping"}, False),
     # chores follow the lists (owner 11/30): read from a wake-up, never changed
@@ -1406,7 +1409,7 @@ def test_conversation_mode_graph_reads_her_memory_and_holds_nothing_else(monkeyp
     box = gate_box()
     script = [call("search_memory", {"query": "garden"}, "s"), AIMessage(content="CUE: tomatoes went in Sunday")]
     monkeypatch.setattr(hands, "hands_gate_for", lambda s: box.gate)
-    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory, remember, home_control])
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [search_memory, remember, home_control])
     monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
         GenericFakeChatModel(messages=iter(list(script))), factory.build_action_graph))
     url = "postgresql://u:p@localhost:1/aerys_v2"

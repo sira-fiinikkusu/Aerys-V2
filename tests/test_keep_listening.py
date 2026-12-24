@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import contextlib
 import httpx
 import pytest
 
@@ -104,7 +105,7 @@ def test_office_redirect(rig, monkeypatch, text, enabled):
                             {"entity_id": "assist_satellite.example", "start_message": "", "preannounce": False})
         assert "sat" in kl.opened_mic
     else:
-        redirect.say.assert_called_once_with("sat", text)
+        redirect.say.assert_called_once_with("sat", text, sure=True)
 
 
 @pytest.mark.parametrize("text,voice,expected", [
@@ -266,7 +267,9 @@ def test_redirect_playback_gates_mic(rig, monkeypatch, delivery, text, state, pl
             AskRequest(text="hi", voice=True, device_id="sat"))
         assert reply.keep_listening is False
     else:
-        followup_router_for(settings)(text, "sat")
+        # 12/24: a follow-up learns that the speaker failed, so her answer can go another way
+        with (pytest.raises(httpx.HTTPError) if played in ("http_error", "timeout") else contextlib.nullcontext()):
+            followup_router_for(settings)(text, "sat")
     assert during == [([], {})]
     # 11/13: every clip also carries when its turn began ("since"), for the speaker's hush floor.
     assert [({k: v for k, v in body.items() if k != "since"}, t) for body, t in plays] == [

@@ -37,8 +37,9 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
-from aerys_v2.followups import CHECK_IN_TOPICS
-from aerys_v2.reach import EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, basis_of, muted_topics, told_quietly
+from aerys_v2.followups import CHECK_IN_TOPICS, DATA_ONLY
+from aerys_v2.reach import (EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, basis_of, muted_topics, stamped,
+                            told_quietly)
 
 log = logging.getLogger(__name__)
 
@@ -96,12 +97,22 @@ class Facts:
     personal: int = 0                             # events from his personal calendars
     wet: bool = False                             # rain (or worse) in the forecast
     complete: bool = True                         # every source answered (else "quiet" may be a gap)
+    unread: int = 0                               # calendars that didn't answer: "nothing on it" would be a guess
     promises: list = field(default_factory=list)  # #259: her open promises to him, newest first (<= 3)
     closed: list = field(default_factory=list)    # D101: closes he hasn't been told about: {"id", "text", "how"}
 
 
 def _at(day: date, hour: int) -> datetime:
     return datetime.combine(day, time(hour), tzinfo=EASTERN).astimezone(timezone.utc)
+
+
+def calendar_facts(facts: Facts, name: str) -> str:
+    """The calendar's own line. 12/24: a calendar that couldn't be read was told to him as an empty day."""
+    if facts.events:
+        return name + (": (one calendar couldn't be read, so this may not be all; say so)" if facts.unread else ":")
+    if facts.unread:
+        return f"{name}: couldn't be read (never say it's empty: look yourself if you can, or say you couldn't read it)"
+    return f"{name}: nothing"
 
 
 def plain_brief(facts: Facts) -> str:
@@ -114,6 +125,8 @@ def plain_brief(facts: Facts) -> str:
         first = f"{what} at {when.split(' to ')[0]}" if what and not when.startswith("all day") else facts.events[0]
         more = len(facts.events) - 1
         parts.append(f"First up, {first}" + (f", and {more} more after that." if more else "."))
+    elif facts.unread:
+        parts.append("I couldn't read your calendar this morning, so check it yourself.")
     else:
         parts.append("Nothing on the calendar for the rest of today.")
     # Her overnight note (D74) is one message carrying several: count what it carried.
@@ -180,18 +193,11 @@ def tell_closed_promises(desk, facts: Facts, told: Callable[[list], None] | None
     return outcome
 
 
-def stamped(row) -> str:
-    """A held note as she reads it: when it happened, then what it said (D56: a note is how things
-    stood then)."""
-    at = getattr(row, "created_at", None)
-    when = f"({at.astimezone(EASTERN).strftime('%-I:%M %p')}) " if isinstance(at, datetime) else ""
-    return when + str(row.headline)
-
-
 def facts_text(facts: Facts) -> str:
     """The facts as the model reads them."""
+    ours = []
     lines = [f"Weather today: {facts.weather or 'unknown (say nothing about it)'}"]
-    lines.append("Left on today's calendar:" if facts.events else "Left on today's calendar: nothing")
+    lines.append(calendar_facts(facts, "Left on today's calendar"))
     lines += [f"- {e}" for e in facts.events]
     if facts.held or facts.quiet:
         lines.append("Came in overnight, each with the time it happened (the details are in his messages):")
@@ -200,12 +206,14 @@ def facts_text(facts: Facts) -> str:
         lines.append("Came in overnight: nothing (say nothing about it)")
     if facts.promises:
         # 12/16: "I'll nudge you before it's time to head out", from one of these lines, with nothing set to do it.
-        lines.append("Things you said you'd do for him (yours; mention one only if it's due today or clearly "
-                     "useful now, never list them all, and never as though he asked again). None of these happens by "
-                     "itself: if one is for later today, see whether it's already set (your wake_me and check_back "
-                     "lists), and if it isn't, set it with wake_me before you say you will. Or simply tell him now:")
+        ours.append("The things you said you'd do for him are at the end (yours; mention one only if it's due today or "
+                    "clearly useful now, never list them all, and never as though he asked again). None of these happens "
+                    "by itself: if one is for later today, see whether it's already set (your wake_me and check_back "
+                    "lists), and if it isn't, set it with wake_me before you say you will. Or simply tell him now.\n\n")
+        lines.append("Things you said you'd do for him:")
         lines += [f"- {p}" for p in facts.promises]
-    return "\n".join(lines)
+    # DATA_ONLY as in every other message of hers (12/24): anyone can send him an invite, and its title is in here.
+    return "".join(ours) + DATA_ONLY + "\n".join(lines)
 
 
 def report_house(desk, did: list | None, *, source: str, topic: str, key: str) -> None:
@@ -228,7 +236,7 @@ def held_detail(held: list) -> str:
     """What the brief carries as text: the items held overnight, in full (detail is never spoken)."""
     if not held:
         return ""
-    items = [f"- {r.headline}" + (f"\n  {r.detail}" if r.detail else "") for r in held]
+    items = [f"- {stamped(r)}" + (f"\n  {r.detail}" if r.detail else "") for r in held]
     return "Held for you overnight:\n" + "\n".join(items)
 
 
@@ -349,12 +357,12 @@ class MorningBrief:
         # Never a check-in (a question with its own life, followups.py): it goes on its own.
         held = self.desk.reserve_for_brief(since, cutoff, skip_topics=CHECK_IN_TOPICS)
         # Never a text_only one out loud, not even in the brief (email); her overnight note only counts.
-        quiet = told_quietly(store.sent_quietly(since))
+        quiet = told_quietly(store.sent_quietly(since), self.desk.replied_since)
         try:
             facts = self.gather(now, held, quiet)
         except Exception:
             log.warning("brief: gathering the day failed; going with what she holds", exc_info=True)
-            facts = Facts(held=held, quiet=quiet)
+            facts = Facts(held=held, quiet=quiet, complete=False, unread=1)
         text = ""
         try:
             text = (self.compose(facts) or "").strip()
@@ -434,9 +442,9 @@ def plain_evening(facts: Facts) -> str:
 
 def evening_facts_text(facts: Facts) -> str:
     lines = [f"Tomorrow's weather: {facts.weather or 'unknown (say nothing about it)'}"]
-    lines.append("Tomorrow's calendar:" if facts.events else "Tomorrow's calendar: nothing")
+    lines.append(calendar_facts(facts, "Tomorrow's calendar"))
     lines += [f"- {e}" for e in facts.events]
-    return "\n".join(lines)
+    return DATA_ONLY + "\n".join(lines)
 
 
 class EveningHeadsUp:
@@ -693,13 +701,15 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
         except Exception as e:
             log.warning("brief: the forecast read failed (%s); going without it", type(e).__name__)
             failed.append(weather_entity)
-        found = events(start_at, target, failed)
+        unread: list = []
+        found = events(start_at, target, unread)
+        failed += unread
         promised = open_promises_for_brief(now) if day is None else []
         closed = closed_promises_for_brief(now) if day is None else []
         timed = [t for t, line, _ in found if not line.startswith("all day")]
         return Facts(weather=weather, events=[line for _, line, _ in found], held=held, quiet=quiet,
                      first_at=min(timed) if timed else None, personal=sum(1 for *_, mine in found if mine),
-                     wet=wet, complete=not failed, promises=promised, closed=closed)
+                     wet=wet, complete=not failed, unread=len(unread), promises=promised, closed=closed)
 
     def open_promises_for_brief(now: datetime) -> list[str]:
         """#259 step 4: up to 3 of her open promises to the owner from the last 14 days. Fails open."""
@@ -713,12 +723,18 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
 
             with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
                 conn.read_only = True
-                found = open_promises(conn, str(owner), limit=10)
+                found = open_promises(conn, str(owner), limit=200)
         except Exception as e:
             log.warning("brief: reading her promises failed (%s); going without them", type(e).__name__)
             return []
-        recent = [p for p in found if isinstance(p["at"], datetime) and now - p["at"] <= timedelta(days=14)]
-        return [(f"(for {p['date']}) " if p["date"] else "") + p["text"] for p in recent[:3]]
+        from aerys_v2.tools.promises import due_day
+
+        # What is due today comes first, whatever its age (12/24: made two weeks and a day ago, it was left out on its day).
+        today = now.astimezone(EASTERN).date()
+        due = [p for p in found if due_day(p["date"], p["at"]) == today]
+        recent = [p for p in found if p not in due and isinstance(p["at"], datetime) and now - p["at"] <= timedelta(days=14)]
+        return ([f"(due TODAY) {p['text']}" for p in due]
+                + [(f"(for {p['date']}) " if p["date"] else "") + p["text"] for p in recent[:3]])
 
     def closed_promises_for_brief(now: datetime) -> list[dict]:
         """D101: the promises she closed (kept or dropped) that he hasn't been told about. Fails open: they stay

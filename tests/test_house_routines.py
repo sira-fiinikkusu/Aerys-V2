@@ -551,7 +551,7 @@ def test_a_list_that_fails_says_how(house):
         return httpx.Response(401, json={"message": "unauthorized"}) if request.url.path == "/api/states" else house.handle(request)
     t = build_house_routines_tool(base_url="http://ha.test", token="t", sleep=lambda s: None,
                                   client=httpx.Client(transport=httpx.MockTransport(handle)))
-    assert t.invoke({"action": "list"}) == "Not available: Home Assistant answered 401."
+    assert t.invoke({"action": "list"}) == "Not available: listing them FAILED — Home Assistant answered 401."
 
 
 def test_the_wait_ends_even_when_the_clock_never_moves(house):

@@ -78,8 +78,10 @@ def test_factory_uses_shared_queue_and_memories_names(monkeypatch):
             assert sql == 'SELECT display_name FROM persons WHERE id = %s::uuid'
             lookups.append(args)
             return SimpleNamespace(fetchone=lambda: ({'contact': 'Record Sam', 'owner': 'Chris'}[args[0]],))
-    def connect(db):
+    def connect(db, **kw):
         assert db == 'memories-db'
+        # 12/24: a database host that is down must not hold a person's turn for the system's own minutes
+        assert kw == {'connect_timeout': 5, 'options': '-c statement_timeout=5000'}
         return Conn()
     monkeypatch.setattr(psycopg, 'connect', connect)
     monkeypatch.setattr(gates, 'hands_gate_for', lambda s: SimpleNamespace(message_sender=SimpleNamespace(
@@ -101,10 +103,10 @@ def test_lookup_missing_record_and_database_failure(monkeypatch):
             pass
         def execute(self, *args):
             return SimpleNamespace(fetchone=lambda: None)
-    monkeypatch.setattr(psycopg, 'connect', lambda db: Conn())
+    monkeypatch.setattr(psycopg, 'connect', lambda db, **kw: Conn())
     relay.person_name = person_name_lookup('memories-db')
     assert relay.send('hello', CONTACT, '') == "Not passed on: I don't have your name on record"
-    def failed(db):
+    def failed(db, **kw):
         raise OSError('unavailable')
     monkeypatch.setattr(psycopg, 'connect', failed)
     assert relay.send('hello', CONTACT, '').startswith('Not passed on:')

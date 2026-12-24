@@ -27,6 +27,11 @@ AUTH BOUNDARY invariants (same law as transports/resolver.py):
   - Merges only ever move the CALLER's rows into the person who provably
     issued the code (or, for admin, between two explicitly looked-up
     identities). There is no owner fallback anywhere in this module.
+  - 12/24: whoever is named in `keep` (the owner first, then his household) keeps
+    their own person record: his memories, his house access and OWNER_PERSON_ID all
+    hang on it. So they never REDEEM a code: merged into the issuer they'd be a
+    stranger to her, and the other way round whoever talked them into typing a code
+    would be them. They issue one here and send it from their other account.
 
 n8n quirk-workarounds killed here (see services/identity.py for the pattern):
   - ``COALESCE((SELECT ...), NULL)`` scalar-subquery sentinels — n8n drops
@@ -34,8 +39,8 @@ n8n quirk-workarounds killed here (see services/identity.py for the pattern):
   - ``person_id::text`` casts — existed for n8n's IF-node UUID handling; we
     str() in code instead.
   - The per-call ``DELETE FROM pending_links WHERE expires_at < NOW()`` sweep
-    that 03-01 ran inside every read — V2 keeps expiry sweeping OUT of hot
-    paths. sweep_expired() below is for a maintenance cron only.
+    that 03-01 ran inside every read — an expired code is refused by the
+    lookup itself, so nothing here sweeps.
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from __future__ import annotations
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 # n8n used Math.random because crypto was unavailable in its sandbox; Python
 # has secrets, so the default generator is actually unguessable. Same alphabet:
@@ -54,17 +59,21 @@ CODE_TTL = timedelta(minutes=10)
 
 # The verbatim admin-DM text from the n8n "Send Discord DM" node.
 ADMIN_LINK_DM_TEXT = (
-    "An admin has linked your Discord account to a Telegram account. "
-    "Your conversation history is now unified."
+    "An admin has linked your Discord account to a Telegram account. What I remember about you is joined; "
+    "what was said in the Telegram chat before now isn't part of our conversation here."
+)
+#: The same, when the Telegram record is the one that stays (_who_stays).
+ADMIN_LINK_DM_TEXT_OTHER_WAY = (
+    "An admin has linked your Discord account to a Telegram account. What I remember about you is joined; "
+    "we go on in the conversation from Telegram, and what was said here before now isn't in it."
 )
 
 # ---- SQL (ported from the n8n Postgres nodes, named-param style) -----------
 
-# n8n "Store Link Code" — platform is hardcoded 'discord' there too: the code
-# is always issued FROM the Discord side and redeemed from the other platform.
+# n8n "Store Link Code". platform = where the code was issued (Telegram issues them too since 12/24).
 STORE_LINK_CODE_SQL = """\
 INSERT INTO pending_links (code, person_id, platform, expires_at)
-VALUES (%(code)s, %(person_id)s, 'discord', %(expires_at)s)
+VALUES (%(code)s, %(person_id)s, %(platform)s, %(expires_at)s)
 """
 
 # n8n "Lookup Link Code" (::text cast dropped — we str() in code).
@@ -85,6 +94,18 @@ MERGE_CONVERSATIONS_SQL = (
 )
 MERGE_MESSAGES_SQL = "UPDATE messages SET person_id = %(winner)s WHERE person_id = %(loser)s"
 MERGE_MEMORIES_SQL = "UPDATE memories SET person_id = %(winner)s WHERE person_id = %(loser)s"
+#: Before the move (12/24): both people may hold a live memory under the same label (two current values for one thing, and
+#: where the label index is unique the whole link would be refused). The loser's gets a suffix ("_", not ".": the dots in a label mean something) and both facts stay.
+RELABEL_CLASHING_SQL = """\
+UPDATE memories m SET key_label = m.key_label || '_' || left(replace(m.id::text, '-', ''), 8)
+WHERE m.person_id = %(loser)s::uuid AND m.deleted_at IS NULL AND EXISTS (
+  SELECT 1 FROM memories w
+  WHERE w.person_id = %(winner)s::uuid AND w.deleted_at IS NULL AND w.key_label = m.key_label)
+"""
+ACCOUNTS_SQL = """\
+SELECT platform, COALESCE(NULLIF(username, ''), platform_user_id) FROM platform_identities
+WHERE person_id = %(person_id)s::uuid ORDER BY platform, linked_at
+"""
 SOFT_DELETE_LOSER_SQL = "UPDATE persons SET deleted_at = NOW() WHERE id = %(loser)s"
 DELETE_PENDING_LINK_SQL = "DELETE FROM pending_links WHERE code = %(code)s"
 
@@ -143,9 +164,6 @@ DELETE FROM platform_identities
 WHERE platform = %(platform)s AND platform_user_id = %(target_id)s
 """
 
-# The 03-01 sweep, exiled to a cron (see module docstring).
-SWEEP_EXPIRED_SQL = "DELETE FROM pending_links WHERE expires_at < NOW()"
-
 AUDIT_SQL = (
     "INSERT INTO audit_log (who, action, details) "
     "VALUES ('user', %(action)s, %(details)s::jsonb)"
@@ -162,7 +180,92 @@ def generate_link_code() -> str:
     return "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LENGTH))
 
 
+def ensure_person(conn: Any, platform: str, platform_user_id: str, username: str) -> str:
+    """Create-on-miss, done right — the write half n8n 03-01 got wrong.
+
+    The n8n flow's `INSERT persons` + `INSERT platform_identities ON CONFLICT DO
+    NOTHING` leaked an orphan persons row when two first-contacts raced. Here both
+    inserts share ONE transaction: if the identity insert loses the race (RETURNING
+    comes back empty), the transaction rolls back — taking the would-be orphan
+    persons row with it — and we re-select the winner. Returns person_id as str.
+    """
+    row = conn.execute(
+        "SELECT person_id::text FROM platform_identities"
+        " WHERE platform = %s AND platform_user_id = %s",
+        (platform, platform_user_id),
+    ).fetchone()
+    if row is not None:
+        return row[0]
+
+    class _LostRace(Exception):
+        pass
+
+    try:
+        with conn.transaction():
+            pid = conn.execute(
+                "INSERT INTO persons (display_name) VALUES (%s) RETURNING id::text",
+                (username,),
+            ).fetchone()[0]
+            claimed = conn.execute(
+                "INSERT INTO platform_identities (person_id, platform, platform_user_id, username)"
+                " VALUES (%s::uuid, %s, %s, %s)"
+                " ON CONFLICT (platform, platform_user_id) DO NOTHING"
+                " RETURNING person_id::text",
+                (pid, platform, platform_user_id, username),
+            ).fetchone()
+            if claimed is None:
+                raise _LostRace()  # rollback removes the orphan persons row
+    except _LostRace:
+        row = conn.execute(
+            "SELECT person_id::text FROM platform_identities"
+            " WHERE platform = %s AND platform_user_id = %s",
+            (platform, platform_user_id),
+        ).fetchone()
+        return row[0]
+    return pid
+
+
+def _who_stays(first: str, other: str, keep: Sequence[str]) -> tuple[str, str]:
+    """(the record that stays, the one merged into it): `first`, unless `other` is named earlier in keep."""
+    for person in keep:
+        if person and str(person) in (first, other):
+            return (first, other) if str(person) == first else (other, first)
+    return first, other
+
+
+def _accounts(conn: Any, person_id: str) -> str:
+    rows = conn.execute(ACCOUNTS_SQL, {"person_id": person_id}).fetchall()
+    return " and ".join(f"{str(platform).capitalize()} ({name})" for platform, name in rows)
+
+
 # ---- /link ------------------------------------------------------------------
+
+
+#: What someone in `keep` hears when they redeem a code.
+OTHER_WAY_ROUND = (
+    "For this account it goes the other way round, so nothing was linked: run `/link` here, without a code, and send the "
+    "code I give you from your other account. If somebody else gave you that code, don't use it: it would have joined "
+    "their account to yours."
+)
+
+
+def link_door(conn_factory: Callable[[], Any], platform: str, keep: Sequence[str] = ()) -> Callable[..., str]:
+    """(platform_user_id, name, code) -> her answer: one /link for every door (Discord's command, Telegram's text)."""
+
+    def run(platform_user_id: str, name: str, code: str | None = None) -> str:
+        with conn_factory() as conn:
+            # The ONE create-on-miss door: /link must work for someone whose
+            # first-ever touch is the linking itself.
+            person = ensure_person(conn, platform, platform_user_id, name)
+            return link(conn, person, platform_user_id, code, platform=platform, keep=keep)
+
+    def burn(code: str) -> None:
+        """A code others have seen (typed in a group): nobody can use it any more."""
+        with conn_factory() as conn:
+            conn.execute(DELETE_PENDING_LINK_SQL, {"code": code.strip().upper()})
+
+    run.burn = burn
+    return run
 
 
 def link(
@@ -171,6 +274,9 @@ def link(
     platform_user_id: str,
     code: str | None = None,
     code_gen: Callable[[], str] = generate_link_code,
+    *,
+    platform: str = "discord",
+    keep: Sequence[str] = (),
 ) -> str:
     """/link — issue a verification code, or redeem one and merge identities.
 
@@ -179,7 +285,8 @@ def link(
 
     With code: look it up ("Lookup Link Code"); an expired/unknown code or a
     same-person redemption returns a reply and runs NO merge. Otherwise the
-    caller's person is merged INTO the code issuer's person — the full n8n
+    caller's person is merged INTO the code issuer's person (never when the
+    caller is named in `keep`: they are told to issue the code) — the full n8n
     chain, in order: platform_identities, conversations, messages, memories,
     soft-delete the loser person, delete the pending link, audit. The caller
     wraps all of it in one transaction (see module docstring).
@@ -189,12 +296,12 @@ def link(
         expires_at = datetime.now(timezone.utc) + CODE_TTL
         conn.execute(
             STORE_LINK_CODE_SQL,
-            {"code": new_code, "person_id": person_id, "expires_at": expires_at},
+            {"code": new_code, "person_id": person_id, "platform": platform, "expires_at": expires_at},
         )
         return (
             f"Your link code is **{new_code}** — it expires in 10 minutes.\n"
-            f"From your account on the other platform, send `/link {new_code}` "
-            f"to unify your identity across both."
+            f"From your other account, send me `/link {new_code}` (on Telegram in our private chat, on Discord as "
+            f"the command) and I'll know you're the same person. Keep it to yourself: whoever uses it becomes you to me."
         )
 
     code = code.upper()
@@ -211,32 +318,44 @@ def link(
     if source_person_id == str(person_id):
         return "Those accounts are already linked — you're the same person on both."
 
+    if str(person_id) in {str(p) for p in keep if p}:
+        # AUTH BOUNDARY: a code somebody else made never joins their account to his record, nor his to theirs.
+        return OTHER_WAY_ROUND
+
     # Winner = code issuer, loser = the redeeming caller (verbatim n8n order).
-    params = {"winner": source_person_id, "loser": str(person_id)}
+    winner, loser = source_person_id, str(person_id)
+    params = {"winner": winner, "loser": loser}
+    before = {who: _accounts(conn, who) for who in (winner, loser)}
     conn.execute(MERGE_PLATFORM_IDENTITIES_SQL, params)
     conn.execute(MERGE_CONVERSATIONS_SQL, params)
     conn.execute(MERGE_MESSAGES_SQL, params)
+    conn.execute(RELABEL_CLASHING_SQL, params)
     conn.execute(MERGE_MEMORIES_SQL, params)
-    conn.execute(SOFT_DELETE_LOSER_SQL, {"loser": str(person_id)})
+    conn.execute(SOFT_DELETE_LOSER_SQL, {"loser": loser})
     conn.execute(DELETE_PENDING_LINK_SQL, {"code": code})
     # Kill EVERY outstanding code of the just-merged loser, not only the one
     # redeemed — a stale code issued in the prior 10 minutes would otherwise
     # stay redeemable and merge a third person INTO the soft-deleted loser
     # (review finding 2026-07-11; the admin chain already did this).
-    conn.execute(ADMIN_DELETE_PENDING_LINKS_SQL, {"loser": str(person_id)})
+    conn.execute(ADMIN_DELETE_PENDING_LINKS_SQL, {"loser": loser})
     _audit(
         conn,
         "link_merge",
         {
-            "winner_person_id": source_person_id,
-            "loser_person_id": str(person_id),
+            "winner_person_id": winner,
+            "loser_person_id": loser,
             "source_platform": source_platform,
             "redeemed_by_platform_user_id": platform_user_id,
         },
     )
+    # Said as it is (12/24: "your conversation history is now unified" was never true): her thread and her record of
+    # turns are in another database, keyed by the person, and stay with the record that was retired.
+    stays = before[winner] or f"your {source_platform} account"
+    joined = before[loser] or "the other account"
     return (
-        f"Accounts linked! Your Discord and {source_platform} identities are "
-        f"now one person — your conversation history is now unified."
+        f"Accounts linked: {stays} and {joined} are one person to me now, and what I remember about you is joined. "
+        f"The conversations aren't: we go on in the one from {stays}, and what we said from {joined} before now isn't "
+        f"in it. If one of those accounts isn't yours, tell an admin right away: `/admin-unlink` takes it off."
     )
 
 
@@ -291,7 +410,7 @@ def unlink(conn: Any, person_id: str, platform: str, platform_user_id: str) -> s
 # ---- /admin-link ------------------------------------------------------------
 
 
-def admin_link(conn: Any, discord_id: str, telegram_id: str, is_admin: bool) -> dict:
+def admin_link(conn: Any, discord_id: str, telegram_id: str, is_admin: bool, *, keep: Sequence[str] = ()) -> dict:
     """/admin-link — force-merge a Discord and a Telegram identity.
 
     Returns {"reply": str, "notify": [{"platform", "user_id", "text"}, ...]};
@@ -322,8 +441,9 @@ def admin_link(conn: Any, discord_id: str, telegram_id: str, is_admin: bool) -> 
             missing.append(f"Telegram user {telegram_id}")
         return {
             "reply": (
-                f"No identity found for {' or '.join(missing)} — they need to "
-                f"have messaged Aerys at least once before linking."
+                f"No identity found for {' or '.join(missing)}. They need to use `/link` once themselves (the "
+                f"command on Discord, or typed to me in a private Telegram chat): that is what gives an account a "
+                f"record. Just messaging me doesn't."
             ),
             "notify": [],
         }
@@ -335,31 +455,35 @@ def admin_link(conn: Any, discord_id: str, telegram_id: str, is_admin: bool) -> 
             "notify": [],
         }
 
-    # Discord person is winner; Telegram is loser (verbatim n8n order).
-    params = {"winner": discord_person, "loser": telegram_person}
+    # Discord person is winner; Telegram is loser (verbatim n8n order), except for whoever's in keep.
+    winner, loser = _who_stays(discord_person, telegram_person, keep)
+    gone, stays = ("Telegram", "Discord") if winner == discord_person else ("Discord", "Telegram")
+    params = {"winner": winner, "loser": loser}
     conn.execute(ADMIN_MERGE_PI_SQL, params)
     conn.execute(ADMIN_MERGE_CONVERSATIONS_SQL, params)
     conn.execute(ADMIN_MERGE_MESSAGES_SQL, params)
+    conn.execute(RELABEL_CLASHING_SQL, params)
     conn.execute(ADMIN_MERGE_MEMORIES_SQL, params)
-    conn.execute(ADMIN_SOFT_DELETE_LOSER_SQL, {"loser": telegram_person})
-    conn.execute(ADMIN_DELETE_PENDING_LINKS_SQL, {"loser": telegram_person})
+    conn.execute(ADMIN_SOFT_DELETE_LOSER_SQL, {"loser": loser})
+    conn.execute(ADMIN_DELETE_PENDING_LINKS_SQL, {"loser": loser})
     _audit(
         conn,
         "admin_link_merge",
         {
-            "winner_person_id": discord_person,
-            "loser_person_id": telegram_person,
+            "winner_person_id": winner,
+            "loser_person_id": loser,
             "discord_id": discord_id,
             "telegram_id": telegram_id,
         },
     )
     return {
         "reply": (
-            f"Linked. The Telegram identity was merged into the Discord user's "
-            f"person — their conversation history is now unified."
+            f"Linked. The {gone} account now belongs to the {stays} user's person, and what I remember about them is "
+            f"joined. What was said from the {gone} account before now isn't part of their conversation with me."
         ),
         "notify": [
-            {"platform": "discord", "user_id": discord_id, "text": ADMIN_LINK_DM_TEXT},
+            {"platform": "discord", "user_id": discord_id,
+             "text": ADMIN_LINK_DM_TEXT if gone == "Telegram" else ADMIN_LINK_DM_TEXT_OTHER_WAY},
         ],
     }
 
@@ -392,14 +516,3 @@ def admin_unlink(conn: Any, platform: str, target_id: str, is_admin: bool) -> st
         {"platform": platform, "platform_user_id": target_id, "person_id": person_id},
     )
     return f"Unlinked {platform} account {target_id} from person {person_id}."
-
-
-# ---- maintenance -------------------------------------------------------------
-
-
-def sweep_expired(conn: Any) -> int | None:
-    """Delete expired pending link codes. Cron-only — NEVER call from a hot
-    path (that's the 03-01 mistake this module's docstring describes).
-    Returns the deleted-row count when the driver exposes it."""
-    cur = conn.execute(SWEEP_EXPIRED_SQL)
-    return getattr(cur, "rowcount", None)

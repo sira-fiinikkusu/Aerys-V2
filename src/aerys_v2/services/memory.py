@@ -36,6 +36,7 @@ import re
 import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
+from zoneinfo import ZoneInfo
 
 # The scoring constants — named here, interpolated into the SQL below so the
 # query and the reference math can never drift apart. SIM_WEIGHT is the floor
@@ -384,6 +385,24 @@ def search_memories(
     return out
 
 
+HOUSE_TZ = ZoneInfo("America/New_York")
+
+
+def house_day(at: datetime) -> str:
+    """The day a moment had in the house. The database answers in UTC, where 8 PM is already tomorrow (12/24)."""
+    return (at.astimezone(HOUSE_TZ) if at.tzinfo else at).date().isoformat()
+
+
+def without_key(content: str, key_label: str | None) -> str:
+    """A memory's words without the extractor's "key: " in front. Rows she kept on purpose, /aerys-tell and the talks
+    with Kael have no key in front: "lands at 8:30 on Saturday" was shown as "30 on Saturday" (12/24 read-through).
+    A row whose key isn't known here keeps the old rule: everything after the first colon."""
+    content, key = content or "", (key_label or "").strip()
+    if key:
+        return content[len(key) + 1:].strip() if content.lower().startswith(key.lower() + ":") else content.strip()
+    return content.split(":", 1)[1].strip() if ":" in content else content
+
+
 def format_memory_context(rows: list[dict], *, now: datetime | None = None) -> str:
     """The prompt-ready memory block (see format_memory_context_flagged for the pipeline)."""
     return format_memory_context_flagged(rows, now=now)[0]
@@ -401,12 +420,11 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
 
     Pipeline preserved exactly:
       1. drop rows with no content (was the sentinel-row filter; kept as safety)
-      2. dedup by key: text before the first ':' (stripped, lowered) when a colon
-         exists, else the whole content — first occurrence wins, and rows arrive
+      2. dedup by key: the row's key_label (a row without one: the text before the first
+         ':', else the whole content) — first occurrence wins, and rows arrive
          score-sorted DESC so the winner is the best-scored duplicate
       3. cap at CONTEXT_CAP (15) lines
-      4. per line: display = text after the FIRST ':' (rest rejoined, so values
-         containing colons — URLs, timestamps — survive), else full content;
+      4. per line: display = the content without its own "key: " (without_key);
          then '[source_platform]' if present, then '(YYYY-MM-DD, Nd ago)'
     Returns ('', False) for zero rows (caller injects nothing into the prompt); the flag is
     True only when an aerys.* row (her own words, D97) made it into the block.
@@ -426,7 +444,7 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
         content = row.get("content")
         if content is None:
             continue
-        key = (
+        key = str(row.get("key_label") or "").strip().lower() or (
             content.split(":")[0].strip().lower()
             if ":" in content
             else content.strip().lower()
@@ -438,10 +456,7 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
             continue
         seen.add(dedup)
 
-        if ":" in content:
-            display = ":".join(content.split(":")[1:]).strip()
-        else:
-            display = content
+        display = without_key(content, row.get("key_label"))
         # D97: her own words, never to be read as a fact about him. D105: every other source says itself too.
         kind, label = source_mark(row, key)
         if kind:
@@ -452,7 +467,7 @@ def format_memory_context_marked(rows: list[dict], *, now: datetime | None = Non
         if row.get("source_platform"):
             parts.append(f"[{row['source_platform']}]")
         created = row["created_at"]
-        parts.append(f"({created.date().isoformat()}, {_age_days(created, now)}d ago)")
+        parts.append(f"({house_day(created)}, {_age_days(created, now)}d ago)")
         lines.append(" ".join(parts))
         if shown is not None and row.get("id") is not None:
             shown.append(str(row["id"]))         # #291: which memories this block showed, by id (never a copy)

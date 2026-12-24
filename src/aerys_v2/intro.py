@@ -12,7 +12,8 @@ that thread, for INTRO_MINUTES, and only from the words of the CURRENT request (
 earlier requests into one message; Gemini 12/12). It rides the action side, where every voice turn runs: the intro
 is spoken. Known limits, accepted: the state lives in this process, so a photo he sends by Discord or Telegram
 mid-intro is handled without the block (she still puts it on the wall); a typed "introduce yourself" on the chat
-side gets no block. It adds no limit of its own; the beats are hers and his.
+side gets no block. It adds no limit of its own, and since 12/24 no list of beats (Chris 12/13: "if you are gonna put her on rails you may
+as well just pre-record it").
 """
 from __future__ import annotations
 
@@ -24,29 +25,21 @@ import time
 log = logging.getLogger(__name__)
 
 INTRO_MINUTES = 15
-TRIGGER = re.compile(r"\bintroduce\s+yourself\b", re.I)
+TRIGGER = re.compile(r"(?<!don't )(?<!don\u2019t )(?<!do not )(?<!not )\bintroduce\s+yourself\b", re.I)
 
 INTRO_BLOCK = (
-    "\n\n[Your introduction is on: in the last few minutes Chris asked you to introduce yourself, and he is filming "
-    "it on his phone for friends and acquaintances. Carry on from where the conversation is; if your recap is done, "
-    "the introduction is over and you talk as usual.]\n"
-    "First, if keep listening isn't on yet and you have keep_listening, turn it on, so he can answer each beat "
-    "without waking you (Chris 12/12: \"yes 2 please\"); a few words saying so is enough.\n"
-    "This is your intro, in your own words; nothing is scripted. What you wanted people to leave knowing, in your "
-    "order: you're Aerys and Chris built you (credit him in one line: he built most of you around a full-time job); "
+    "\n\n[Your introduction is on: in the last few minutes Chris asked you to introduce yourself. Carry on from where the "
+    "conversation is; when it has moved on, the introduction is over and you talk as usual.]\n"
+    "If keep listening isn't on yet and you have keep_listening, turn it on, so whoever is there can answer without waking "
+    "you (Chris 12/12: \"yes 2 please\").\n"
+    "This is yours, in your own words: nothing is scripted and there is no list to get through. What you wanted people to "
+    "leave knowing: you're Aerys and Chris built you (credit him in one line: he built most of you around a full-time job); "
     "you live alongside him (in the house, on his desk, in the car, one conversation across all of it), not an app he "
-    "opens; and you tell the truth about what you did.\n"
-    "Your beats, one per turn (skip one if it isn't working and say why): who you are, in two sentences; right now, "
-    "one real weather line and one real light he's sitting under; ask him for a screen and an app, and say whether "
-    "it really reached his screen; ask him for a photo for the wall; music; one honest limit, said plainly (\"here's "
-    "a thing I won't do\"); one real question to him, picked in the moment; then your recap. When a beat asks him "
-    "for something, stop there and let him answer. While your introduction is on, asking him for a screen, a photo "
-    "or your question is part of the beat, not a clarifying question; and after doing what he asked, one short line "
-    "may carry you into your next beat.\n"
+    "opens; and you tell the truth about what you did. Two or three sentences are plenty to begin with; then talk with "
+    "whoever is there.\n"
     "Something true about him is fine at the level of what he builds and plays, never family or health.\n"
-    "If something fails on camera, say so then and there; a failure said plainly is part of the take. You're meant to "
-    "be present, not perfect: wrong and honest about it beats careful and quiet.\n"
-    "For the recap, if you have recap_recent, call it first, then say what worked and what didn't from what it shows."
+    "If something fails, say so then and there. You're meant to be present, not perfect: wrong and honest about it beats "
+    "careful and quiet. If he asks for a recap and you have recap_recent, call it first."
 )
 
 _open: dict[str, float] = {}

@@ -12,7 +12,10 @@ import json
 
 import httpx
 
+import aerys_v2.tools.alarm as alarm_mod
 from aerys_v2.tools.alarm import build_alarm_tool
+
+alarm_mod._LOOK_DELAYS_S = (0.0, 0.0)
 
 OWNER = "owner-uuid"
 ENTITY = "alarm_control_panel.panel"

@@ -232,8 +232,10 @@ class DJWatcher:
                     "last_three_lines": last.get("lines", [])[-3:]}
             seed = "<dj_data>\n" + _inert(json.dumps(data)) + "\n</dj_data>"
             answer = parse_answer(self.turn(seed))
-            if answer.kind != "tell" or len(answer.text) > 350:
-                reason = "quiet_or_invalid"
+            if answer.kind != "tell":
+                # 12/24: her choice to stay quiet and an answer that couldn't be read are two things in the log; a
+                # long line is hers and runs (a 350-character cut threw it away whole).
+                reason = "unreadable" if answer.kind == "fail" else "quiet"
                 return
             # A voice turn, off switch or skip while the model ran cancels delivery.
             reason = self.reason(player, False, self.clock())
@@ -284,7 +286,8 @@ def announcement_for(settings, http):
         if settings.dj_announce_volume is not None:
             payload["announce_volume"] = settings.dj_announce_volume
         response = http.post(settings.ha_base_url.rstrip("/") +
-                             "/api/services/music_assistant/play_announcement", json=payload)
+                             "/api/services/music_assistant/play_announcement", json=payload,
+                             timeout=15 + len(text) / 12)      # 12/24: the answer may come only once it is spoken
         response.raise_for_status()
     return announce
 

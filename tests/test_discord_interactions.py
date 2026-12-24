@@ -3,18 +3,14 @@
 The discord.py shell (attach_interactions) is exercised live like the rest of
 the gateway; what CI pins here is the auth-adjacent logic that must never
 regress: create-on-miss can't orphan or misattribute a person, the admin gate
-fails closed, and link codes come from a sane alphabet.
+fails closed.
 """
 
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from aerys_v2.transports.discord_interactions import (
-    _CODE_CHARS,
-    ensure_person,
-    generate_link_code,
-    is_admin_member,
-)
+from aerys_v2.transports.discord_interactions import is_admin_member
+from aerys_v2.transports.discord_link import ensure_person
 
 OWNER = "6e6bcbed-03ef-4d17-95d2-89c467414335"
 NEW = "99999999-8888-7777-6666-555555555555"
@@ -116,15 +112,3 @@ def test_dm_user_without_roles_fails_closed():
 def test_unconfigured_role_id_fails_closed():
     """DISCORD_ADMIN_ROLE_ID unset -> nobody is admin, even with matching-ish roles."""
     assert not is_admin_member(_member(1421594197147910194), None)
-
-
-# ---- link codes ---------------------------------------------------------------
-
-
-def test_link_code_shape():
-    for _ in range(50):
-        code = generate_link_code()
-        assert len(code) == 6
-        assert all(c in _CODE_CHARS for c in code)
-    # The ambiguous glyphs the n8n alphabet excluded stay excluded.
-    assert not set("01OI") & set(_CODE_CHARS)

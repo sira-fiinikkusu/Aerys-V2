@@ -51,6 +51,7 @@ Contracts every tool here obeys (same as tools/home_control.py, tools/web_search
 
 import email
 import email.policy
+import imaplib
 import logging
 import smtplib
 import time
@@ -62,6 +63,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2 import email_sent
+from aerys_v2.tools.gmail_drafts import html_text, part_of
 
 log = logging.getLogger(__name__)
 
@@ -74,9 +76,8 @@ SmtpFactory = Callable[[], Any]
 SEARCH_LIMIT_MAX = 10
 SEARCH_LIMIT_DEFAULT = 5
 
-# read_email body cap — a full email rides inside the model's context window.
-BODY_TRUNCATE_AT = 4000
-TRUNCATION_NOTE = "\n\n[truncated — the message continues beyond 4000 characters]"
+# How much of a message read_email gives at once (as for his mail); start= reads on (12/24).
+BODY_TRUNCATE_AT = 12_000
 
 # Per-line header trims for the compact search listing.
 FROM_TRUNCATE_AT = 60
@@ -155,6 +156,20 @@ def _validate_recipients(to: str) -> tuple[list[str], str | None]:
     return addrs, None
 
 
+def unknown_recipient(addrs: list[str], people) -> str | None:
+    """D27: mail goes only to an address on exactly one person's record. None when every one is, else why not. The one
+    check for a draft, his Approve card and the send (12/24: only the send asked, so he said yes to mail that could
+    not go). Raises when the records can't be read."""
+    for address in addrs:
+        found = people("email", address) if people is not None else []
+        matches = {(str(p.get("person_id") or ""), str(p.get("address") or "").strip().lower()) for p in found}
+        if len(matches) != 1 or not next(iter(matches))[0] or next(iter(matches))[1] != address.lower():
+            return (f"that email address ({address}) is not one known, unambiguous recipient in the people records. If "
+                    "Chris gave you the address, save it to that person with save_contact_email and try again; else ask "
+                    "him whose it is.")
+    return None
+
+
 def _imap_quote(text: str) -> str:
     """Quote a string for use inside an IMAP SEARCH command.
 
@@ -226,10 +241,31 @@ def build_email_tools(
         raise ValueError("build_email_tools needs a real self_address (got %r)" % self_address)
     sender = self_address.strip()
 
+    def _uid_search_utf8(imap: Any, query: str) -> list[bytes]:
+        """The same search for a query with an accent or a curly quote (12/24): imaplib writes plain ASCII only, so
+        the words go as a UTF-8 literal, which it sends after the command. One literal a command, so the fallback is
+        TEXT alone (it covers the headers too)."""
+        said = " ".join(query.split()).encode("utf-8")
+        for key in ("X-GM-RAW", "TEXT"):
+            imap.literal = said
+            try:
+                typ, data = imap.uid("SEARCH", "CHARSET", "UTF-8", key)
+            except imaplib.IMAP4.abort:
+                raise
+            except Exception:
+                if key == "TEXT":
+                    raise
+                continue
+            if typ == "OK":
+                return (data[0] or b"").split()
+        raise RuntimeError(f"IMAP search returned {typ}")
+
     def _uid_search(imap: Any, query: str) -> list[bytes]:
         """UID SEARCH: Gmail X-GM-RAW first (full gmail search syntax), plain
         SUBJECT/FROM/TEXT OR-search as the fallback. Raises on hard failure —
         callers wrap in the honest-string try/except."""
+        if not query.isascii():
+            return _uid_search_utf8(imap, query)
         q = _imap_quote(query)
         data = None
         try:
@@ -279,7 +315,7 @@ def build_email_tools(
         raise AssertionError("unreachable")  # pragma: no cover
 
     @tool
-    def search_email(query: str, limit: int = SEARCH_LIMIT_DEFAULT) -> str:
+    def search_email(query: str, limit: int = SEARCH_LIMIT_DEFAULT, start: int = 0) -> str:
         """Search your own Gmail inbox (yours, Aerys's; not Chris's mail) for messages.
 
         CALL THIS TOOL whenever someone asks about your email — "did you get an
@@ -292,6 +328,8 @@ def build_email_tools(
         "from:delta.com", "subject:invoice", "newer_than:7d flight" — and plain
         words match sender/subject/body as a fallback.
         limit: how many results to return (default 5, max 10).
+        start: how many of the newest to pass over, to see older ones; the last
+        line says how many match in all and which start comes next.
 
         Returns the newest matches first, one per line:
         `uid | from | date | subject`. To read a message's body, call
@@ -312,7 +350,10 @@ def build_email_tools(
             if not uids:
                 return f"No emails in the inbox match {q!r}."
             # UIDs ascend with arrival — take the newest `count`, newest first.
-            picked = uids[-count:][::-1]
+            whole, at = len(uids), max(0, start)
+            if at >= whole:
+                return f"Only {whole} email{'s match' if whole != 1 else ' matches'} {q!r}; there is nothing at start={at}."
+            picked = uids[::-1][at:at + count]
             lines: list[str] = []
             for uid in picked:
                 uid_s = uid.decode("ascii", "replace")
@@ -330,22 +371,28 @@ def build_email_tools(
                     f" | {_decode_hdr(msg.get('Date')) or '(no date)'}"
                     f" | {_trim(_decode_hdr(msg.get('Subject')), SUBJECT_TRUNCATE_AT) or '(no subject)'}"
                 )
+            shown = at + len(picked)
+            lines.append(f"[showing {at + 1} to {shown} of {whole} matching"
+                         + (f"; for older ones call again with start={shown}]" if shown < whole else "; no older ones]"))
             return "\n".join(lines)
 
         return _read_with_retry("search", _search)
 
     @tool
-    def read_email(uid: str) -> str:
-        """Read ONE email from your own inbox — headers plus the plain-text body.
+    def read_email(uid: str, start: int = 0) -> str:
+        """Read ONE email from your own inbox — headers, its text, and what is attached.
 
         CALL THIS TOOL after search_email, passing a uid from its results, when
         the user wants to know what a message actually says. Never summarize an
         email you have not read through this tool.
 
         uid: the message uid exactly as search_email listed it.
+        start: where to read from, in characters. A long message comes a part at
+        a time; when it says it continues, call again with the start it gives.
 
-        Returns From/To/Date/Subject headers and the decoded text body
-        (truncated past 4000 characters, with a note when that happens).
+        Returns From/To/Date/Subject headers, the decoded text body (a mail that
+        is only a web page is turned into text), and the names and sizes of any
+        attachments: say when there is one; you can't open it.
         """
         uid_s = (uid or "").strip() if isinstance(uid, str) else str(uid)
         if not uid_s:
@@ -373,20 +420,18 @@ def build_email_tools(
                 f"Date: {_decode_hdr(msg.get('Date')) or '(unknown)'}",
                 f"Subject: {_decode_hdr(msg.get('Subject')) or '(no subject)'}",
             ]
-            body_part = msg.get_body(preferencelist=("plain",))
-            if body_part is None:
-                if msg.get_body(preferencelist=("html",)) is not None:
-                    body = (
-                        "(this message has no plain-text body — it is HTML-only, "
-                        "which v1 does not render)"
-                    )
-                else:
-                    body = "(this message has no readable text body)"
-            else:
-                body = str(body_part.get_content()).strip()
-                if len(body) > BODY_TRUNCATE_AT:
-                    body = body[:BODY_TRUNCATE_AT] + TRUNCATION_NOTE
-            return "\n".join(header_lines) + "\n\n" + body
+            body = ""
+            for kind in ("plain", "html"):              # 12/24: an HTML-only mail is read, as his mail's reader does
+                body_part = None if body else msg.get_body(preferencelist=(kind,))
+                if body_part is not None:
+                    body = str(body_part.get_content()).strip()
+                    body = html_text(body) if kind == "html" else body
+            body = part_of(body or "(this message has no readable text body)", start, BODY_TRUNCATE_AT)
+            attached = [f"{_trim(_decode_hdr(p.get_filename()), 300) or '(unnamed)'} "
+                        f"({len(p.get_payload(decode=True) or b'')} bytes)"
+                        for p in msg.walk() if p.get_filename() or p.get_content_disposition() == "attachment"]
+            return "\n".join(header_lines) + "\n\n" + body + (
+                "\n\nAttachments (names and sizes only):\n" + "\n".join(attached) if attached else "")
 
         return _read_with_retry("read", _read)
 
@@ -413,6 +458,11 @@ def build_email_tools(
         Returns the fully-formatted draft to show the owner.
         """
         addrs, problem = _validate_recipients(to)
+        if not problem:
+            try:
+                problem = unknown_recipient(addrs, people)
+            except Exception:
+                problem = None              # records unreadable right now: the draft can be shown, the send asks again
         if problem:
             return f"DRAFT NOT CREATED: {problem}"
         subj = (subject or "").strip()
@@ -479,15 +529,11 @@ def build_email_tools(
         if problem:
             return f"NOT SENT: {problem}"
         try:
-            for address in addrs:
-                found = people("email", address) if people is not None else []
-                matches = {(str(p.get("person_id") or ""), str(p.get("address") or "").strip().lower())
-                           for p in found}
-                if (len(matches) != 1 or not next(iter(matches))[0]
-                        or next(iter(matches))[1] != address.lower()):
-                    return "NOT SENT: that email address is not one known, unambiguous recipient. Ask the owner."
+            unknown = unknown_recipient(addrs, people)
         except Exception:
             return "NOT SENT: I couldn't check the recipient, so nothing was sent."
+        if unknown:
+            return f"NOT SENT: {unknown}"
         text = (body or "").strip()
         if not text:
             return "NOT SENT: the body is empty — draft the message first."

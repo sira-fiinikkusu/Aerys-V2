@@ -2,7 +2,7 @@
 
 SimpleNamespace fakes stand in for aiogram Message/User/Chat objects (same
 pinned-data trick as test_discord_transport.py). What's proven: every gate
-decision in should_handle, mention stripping, DM-vs-group thread keys, and the
+decision in should_handle, mention stripping, and the
 normalize field mapping.
 """
 
@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from aerys_v2.transports.telegram_gateway import (
     normalize,
     should_handle,
-    telegram_thread_key,
 )
 
 BOT_USERNAME = "aerys_test_bot"
@@ -76,7 +75,6 @@ def test_normalize_dm():
     assert ev.display_name == "Chris"
     assert ev.channel_kind == "dm"
     assert ev.channel_id == "555"
-    assert ev.thread_id == "telegram:dm:123"  # DMs follow the person
     assert ev.text == "hey"
 
 
@@ -88,7 +86,6 @@ def test_normalize_group_strips_mention():
     assert ev.channel_kind == "group"
     assert ev.channel_id == "-777"
     assert ev.text == "what's up"
-    assert ev.thread_id == "telegram:group:-777"  # groups follow the chat
 
 
 def test_supergroup_maps_to_group_channel_kind():
@@ -109,10 +106,6 @@ def test_normalize_display_name_falls_back_to_username():
         bot_username=BOT_USERNAME,
     )
     assert ev.display_name == "nobody"
-
-
-def test_thread_keys_are_distinct_namespaces():
-    assert telegram_thread_key("dm", "1", "9") != telegram_thread_key("group", "1", "9")
 
 
 def test_a_photo_keeps_its_caption_and_rides_as_a_marker_never_a_url():

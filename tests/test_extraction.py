@@ -22,7 +22,6 @@ from aerys_v2.workers.extraction import (
     _trim_tie_boundary,
     _value_text_from_content,
     acquire_write_mutex,
-    batch_date,
     ensure_lease_holder,
     parse_observations,
     run_extraction,
@@ -542,11 +541,6 @@ def test_parse_observations_distinguishes_failure_from_genuine_empty():
     assert parse_observations('[{"key_label": "basic.location", "value_te') is None  # truncated mid-object
     assert parse_observations("null") is None
     assert parse_observations('"just a string"') is None
-
-
-def test_batch_date_renders_owner_timezone():
-    # 2026-07-03 01:00 UTC is still July 2 in Florida (EDT, UTC-4)
-    assert batch_date(datetime(2026, 7, 3, 1, 0, tzinfo=timezone.utc)) == "Jul 2"
 
 
 # --- live-mode triage (prod `memories`) ---------------------------------------

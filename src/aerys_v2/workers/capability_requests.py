@@ -601,14 +601,15 @@ FROM v2_capability_requests
 -- ::text casts so an untyped NULL status param can't trip Postgres's
 -- "could not determine data type of parameter" on the IS NULL branch.
 WHERE (%(status)s::text IS NULL OR status = %(status)s::text)
-ORDER BY status, how_often DESC, last_seen_at DESC
-LIMIT %(limit)s
+-- Closed ones last (12/24): by name alone 'built' sorts before 'open', and fifty built ones hid every open gap.
+ORDER BY status IN ('built', 'rejected', 'wont_fix'), status, how_often DESC, last_seen_at DESC
+LIMIT %(limit)s::int
 """
 
 
-def read_gaps(conn: Any, *, status: str | None = None, limit: int = 50) -> list[dict]:
+def read_gaps(conn: Any, *, status: str | None = None, limit: int | None = 50) -> list[dict]:
     """The /gaps read: mined capability-requests, optionally filtered by status,
-    ranked by recurrence then recency (the status_idx's order). Read-only — this
+    open before closed, then by recurrence and recency. limit=None: all of them. Read-only — this
     surface never writes, and the caller opens the connection read_only besides."""
     rows = conn.execute(
         GAPS_LIST_SQL, {"status": status, "limit": limit}

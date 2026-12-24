@@ -32,6 +32,12 @@ def no_whisper(text: str) -> str:
     return _WHISPER_TAG.sub("", s).strip()
 
 
+def drop_whisper_tags(text: str) -> str:
+    """no_whisper for a PIECE of a reply on its way out: the space at its end stays, or two pieces run together."""
+    s = str(text or "")
+    return _WHISPER_TAG.sub("", s) if "[" in s else s
+
+
 def spoken(text: str) -> str:
     plain = no_whisper(_URL.sub("", _LINK.sub(r"\1", _MD.sub("", str(text or "")))))
     lines: list[str] = []

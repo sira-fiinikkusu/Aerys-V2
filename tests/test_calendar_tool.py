@@ -4,16 +4,17 @@ What these prove: only ALLOWLISTED calendars are ever fetched (the leak-proof
 property), events merge chronologically across calendars under day headers,
 all-day events render with HA's exclusive-end quirk handled, a dead calendar
 degrades to a partial answer (or an honest unreachable when nothing loaded),
-the days window clamps, the event cap announces truncation, and an empty
+the days window ends at midnight, the event cap announces truncation, and an empty
 window says so plainly. No network.
 """
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
 from aerys_v2.tools.calendar_events import (
-    DAYS_MAX,
     EVENT_CAP,
     build_calendar_tool,
     calendar_set,
@@ -131,7 +132,7 @@ def test_location_rides_the_line():
 
 def test_empty_window_is_honest():
     tool, _ = make_tool({})
-    assert "Nothing on the calendar" in tool.invoke({"days": 7})
+    assert "Nothing on the calendar, " in tool.invoke({"days": 7})
 
 
 def test_dead_calendar_degrades_to_partial_answer():
@@ -150,21 +151,72 @@ def test_all_dead_is_honest_unreachable():
     assert "unreachable" in out and "personal" in out and "home" in out
 
 
-def test_days_clamped_and_default_window():
-    # Non-int input never reaches the tool body — LangChain's schema validation
-    # rejects it and the model retries; the clamp guards the int range only.
-    tool, seen = make_tool({})
-    tool.invoke({"days": 999})   # clamps to DAYS_MAX, still runs
-    tool.invoke({})              # default window
-    assert len(seen) == 4  # two calendars, two invocations — no crash
-    assert DAYS_MAX == 31
+def home(events, now, **kw):
+    """The tool on a stand-in Home Assistant that answers by window, as the real one does (events: title, start, end)."""
+    from test_calendar_edit import CAL, House
+
+    house = House()
+    for title, start, end in events:
+        house.add(CAL, title, start, end)
+    return build_calendar_tool(base_url="http://ha.test", token="tok", entities=(CAL,), now_fn=lambda: now,
+                               client=httpx.Client(transport=httpx.MockTransport(house.handle)), **kw)
+
+
+def et(y, m, d, h=0, minute=0):
+    from aerys_v2.services.presence import EASTERN
+    return datetime(y, m, d, h, minute, tzinfo=EASTERN)
+
+
+@pytest.mark.parametrize("now", [et(2026, 12, 17, 8), et(2026, 12, 17, 23, 30).astimezone(timezone.utc)])
+def test_tomorrow_is_all_of_tomorrow(now):
+    """12/24: at 8 in the morning, days=1 ended at 8 tomorrow, and a 3 PM appointment was "nothing"."""
+    tool = home([("Dentist", et(2026, 12, 18, 15), et(2026, 12, 18, 16)),
+                 ("Movie", et(2026, 12, 18, 23, 30), et(2026, 12, 19, 1)),
+                 ("Party", et(2026, 12, 19, 18), et(2026, 12, 19, 20))], now)
+    out = tool.invoke({"days": 1})
+    assert "3:00 PM–4:00 PM — Dentist" in out and "Movie" in out and "Party" not in out
+    assert out.endswith("[covers Thu Dec 17 through Fri Dec 18]")
+    assert "Dentist" not in tool.invoke({"days": 0})
+
+
+def test_the_default_week_reaches_the_same_weekday_and_the_empty_answer_names_its_last_day():
+    tool = home([("Dentist", et(2026, 12, 24, 15), et(2026, 12, 24, 16))], et(2026, 12, 17, 8))
+    assert "Dentist" in tool.invoke({})
+    assert tool.invoke({"days": 6}) == "Nothing on the calendar, Thu Dec 17 through Wed Dec 23."
+
+
+def test_any_day_ahead_or_past_and_by_its_words():
+    """12/24: it looked 31 days ahead and never back."""
+    tool = home([("Dentist", et(2026, 6, 2, 15), et(2026, 6, 2, 16)), ("Dentist", et(2026, 9, 8, 15), et(2026, 9, 8, 16)),
+                 ("Passport office", et(2027, 3, 9, 10), et(2027, 3, 9, 11)), ("Haircut", et(2027, 3, 10, 9), et(2027, 3, 10, 10))],
+                et(2026, 12, 17, 8))
+    march = tool.invoke({"from_date": "2027-03-01", "to_date": "2027-03-31"})
+    assert "Tue Mar 9, 2027:" in march and "Haircut" in march and march.endswith("[covers Mon Mar 1, 2027 through Wed Mar 31, 2027]")
+    back = tool.invoke({"from_date": "2026-01-01", "to_date": "2026-12-17", "find": "dentist"})
+    assert "Tue Jun 2:" in back and "Tue Sep 8:" in back
+    assert "Passport" in tool.invoke({"days": 120, "find": "passport"})
+    assert tool.invoke({"days": 120, "find": "Vet"}) == ("Nothing with 'Vet' in it on the calendar, Thu Dec 17 through "
+                                                         "Fri Apr 16, 2027.")
+    assert "Haircut" in tool.invoke({"from_date": "2027-03-10", "days": 0})
+    from aerys_v2.service import _one_loop_done_kinds
+    for wrong in ({"from_date": "next March"}, {"to_date": "2026-01-01"}, {"from_date": "2027-03-02", "to_date": "2027-03-01"},
+                  {"days": 10 ** 9}):
+        out = tool.invoke(wrong)
+        assert out.startswith("Couldn't") and not _one_loop_done_kinds("calendar_events", wrong, out), wrong
+
+
+def test_travelling_the_day_ends_where_he_is():
+    pacific = (timedelta(hours=-8), "Pacific Standard Time")
+    tool = home([("Late show", et(2026, 12, 19, 1), et(2026, 12, 19, 2))], et(2026, 12, 17, 12),       # 10 PM on the 18th there
+                local_zone_fn=lambda: pacific)
+    assert "Late show" in tool.invoke({"days": 1})
 
 
 def test_event_cap_announces_truncation():
     many = [timed(10, "09:00", "10:00", f"Event {i}") for i in range(EVENT_CAP + 5)]
     tool, _ = make_tool({PERSONAL: many}, entities=(PERSONAL,))
     out = tool.invoke({"days": 7})
-    assert f"first {EVENT_CAP} events" in out
+    assert f"[showing the first {EVENT_CAP} events of {EVENT_CAP + 5}; for the rest call again with from_date=2026-08-10 to_date=" in out
 
 
 def test_factory_arms_calendar_tool_only_when_entities_set():

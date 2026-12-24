@@ -5,6 +5,8 @@ path must come back as an honest string, never a raise.
 
 from __future__ import annotations
 
+import json
+
 import httpx
 
 from aerys_v2.tools.message_kael import LINE_DOWN, build_message_kael_tool
@@ -33,17 +35,19 @@ class TestDelivery:
         assert seen["auth"] == f"Bearer {TOKEN}"
         assert "office satellite" in seen["body"]
 
-    def test_whitespace_collapsed_and_capped(self):
-        seen = {}
+    def test_whitespace_collapsed_and_a_long_message_goes_whole(self):
+        # 12/24: it was cut at 3,700 characters while she was told "Delivered"
+        seen = []
 
         def handler(req):
-            seen["body"] = req.read().decode()
+            seen.append(json.loads(req.read().decode())["message"])
             return httpx.Response(202)
 
         tool = make_tool(handler)
-        tool.invoke({"message": "  a \n\n b  " + "x" * 20000})
-        assert '"a b' in seen["body"]
-        assert 3700 < len(seen["body"]) < 3900  # MESSAGE_LIMIT (3700: what the line carries whole) + JSON envelope
+        assert "Delivered" in tool.invoke({"message": "  a \n\n b  " + "what I saw " * 460 + "END"})
+        assert seen[0].startswith("a b what I saw") and seen[0].endswith("END") and seen[0].count("what I saw") == 460
+        tool.invoke({"message": "what I saw " * 2000 + "END"})
+        assert len(seen) == 3 and seen[1].startswith("(part 1 of 2) ") and seen[2].endswith("END")
 
 
 class TestHonestFailures:
@@ -103,5 +107,6 @@ class TestFactoryWiring:
         assert armed(kael_desk_url="http://desk.example", kael_desk_token="placeholder")
         assert not armed(guest=True, kael_desk_url="http://desk.example", kael_desk_token="placeholder")
         described = " ".join(build_message_kael_tool("http://desk.example", "placeholder").description.split())
+        assert "30 seconds" not in described                       # his #324 answer 7: that cap is gone
         assert "use log_gap instead" in described and "tap on the shoulder" in described
         assert "never claim he got a message that didn't send" in described

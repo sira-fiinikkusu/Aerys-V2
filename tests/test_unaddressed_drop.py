@@ -256,7 +256,8 @@ def test_voice_cancelled_turn_is_dropped_silently_with_a_receipt():
     assert DROPPED_CANCELLED_MARKER in (rows[0]["degraded"] or [])
     assert rows[0]["emitted_reply"] == ""
     state = graph.get_state({"configurable": {"thread_id": "person:person-1"}})
-    assert not state.values.get("messages")         # the withdrawn ask never enters history
+    kept = [m.content for m in state.values["messages"]]    # 12/24: she knows it was taken back; nothing was said or done
+    assert len(kept) == 2 and "never mind" in kept[1]
 
 
 def test_typed_cancel_gets_one_word_back_and_runs_nothing():
@@ -273,7 +274,7 @@ def test_typed_cancel_gets_one_word_back_and_runs_nothing():
     assert rows[0]["classifier_intent"] == "cancelled"
     assert DROPPED_CANCELLED_MARKER in (rows[0]["degraded"] or [])
     state = graph.get_state({"configurable": {"thread_id": "person:person-1"}})
-    assert not state.values.get("messages")
+    assert [m.content for m in state.values["messages"]] == ["never mind", CANCEL_ACK]
 
 
 # ---- Option A: a STRONG verdict drops even inside the conversation-in-flight window ----

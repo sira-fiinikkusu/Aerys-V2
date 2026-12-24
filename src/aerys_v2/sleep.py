@@ -56,6 +56,7 @@ log = logging.getLogger(__name__)
 # ---- when ---------------------------------------------------------------------------------------
 SLEEP_HOUR, SLEEP_MINUTE = 3, 30          # Eastern: after the 03:00 backup
 SLEEP_UNTIL_HOUR = 12                     # a brain that was down at 03:30 still sleeps that morning
+RETRY_EVERY = timedelta(minutes=30)       # what failed is tried again until then
 TICK_S = 60
 #: D103 (Chris 11/25 14:10, "A works"): what he approved on the dashboard is applied on its own, this often,
 #: through apply_approved's re-check (a changed line goes stale; nothing is hard-deleted).
@@ -605,7 +606,10 @@ Only what the day shows. Never invent a moment, a feeling of his, or an event th
 The note is yours. Chris can read it on his dashboard. It isn't sent to anyone, and it
 changes nothing by itself: not your soul file, not any fact about him."""
 
-TURN_TEXT_MAX, REPLY_TEXT_MAX, TRANSCRIPT_MAX = 700, 900, 40000
+#: The day she reads back: about 100,000 tokens, several times a full day of his (12/24: 40,000 characters was a busy
+#: day's evening, and both her note and her promise pass lost the morning). Past it, tool answers and recalled lines go
+#: first, never a turn of talk while any of those are left.
+TURN_TEXT_MAX, REPLY_TEXT_MAX, TRANSCRIPT_MAX = 700, 900, 400_000
 #: #291: how a voice turn is introduced: speech-to-text, so a word or a name in it can be one he never said.
 HEARD_BY_VOICE = "The voice heard him say (speech-to-text: a word or a name can be misheard)"
 #: #291: the facts recalled about him on a turn. '' = kept with the turn; 'rebuilt' = rebuilt later from the memories
@@ -641,7 +645,6 @@ TOOL_SAID_MAX = 600
 #: A tool whose answer held stored memories (Codex #291 r1 #1): its words aren't kept, the memories are listed by id.
 MEMORY_TOOL_SAID = ("(its answer held stored memories: those you found are under what you recalled, read again "
                     "now, so a forgotten one stays out)")
-PATTERN_LINE = re.compile(r"^\s*pattern\s*:\s*(.+?)\s*$", re.I | re.M)      # her notes before 12/14
 #: Her optional line to Kael (12/14, her own shape): things that need a builder's hand. Read line by line with
 #: plain string work, never one pattern over the whole note (review 1: a blank "For Kael:" swallowed the next
 #: line, and a long line backtracked).
@@ -658,7 +661,7 @@ _NOTHING = re.compile(r"(nothing|none|no|n/?a|not tonight|not today|not this tim
 #: what went out: spoken, or sent to his DM.
 REACHOUTS_SQL = """\
 SELECT COALESCE(spoken_at, dm_at, delivered_at) AS at, source, headline, spoken_at IS NOT NULL AS spoken,
-       dm_at IS NOT NULL AS dm, surface, id
+       dm_at IS NOT NULL AS dm, surface, id, CASE WHEN source = 'overnight' THEN detail ELSE '' END AS carried
 FROM v2_reachouts
 WHERE status = 'sent' AND source = ANY(%(sources)s)
   AND COALESCE(spoken_at, dm_at, delivered_at) >= %(since)s
@@ -669,7 +672,12 @@ ORDER BY 1
 #: must never read as hers, and an unnamed source is left out rather than shown raw.
 REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome": "welcome home",
                "email_watch": "heads-up about his mail", "ticket": "note about a ticket with Kael",
-               "home-job": "report on one of your home jobs", "check-in": "check-in"}
+               "home-job": "report on one of your home jobs", "check-in": "check-in",
+               # 12/24: her own too, and skipped in silence, so he seemed to answer something she never said.
+               "wakeup": "wake-up you'd set yourself", "follow-up": "check-back he'd asked for",
+               "room_climate": "note about a room at home", "storm_watch": "storm heads-up",
+               "overnight": "note of what came in while he slept", "kael_note": "word to him after a note from Kael",
+               "ticket_notice": "note about a ticket with Kael"}
 #: What each kind of unasked message is handed before she writes it (12/06: 27 of 34 details her reflection called
 #: unbacked were backed, most by these facts, which the reflection never saw). Kinds only, never the facts themselves:
 #: where his phone stopped stays out of the reflection's text and the database.
@@ -682,6 +690,13 @@ REACH_BASIS = {
     "ticket": "Kael's answer on the ticket",
     "home-job": "your home job's own report",
     "check-in": "what the check-in was about",
+    "wakeup": "what you'd set yourself to look at then, and what you found",
+    "follow-up": "what he'd asked you to check back on",
+    "room_climate": "the sensors in that room, and its own last week",
+    "storm_watch": "the weather service's alerts and outlook",
+    "overnight": "the notes held for him overnight",
+    "kael_note": "Kael's note on your line",
+    "ticket_notice": "the ticket itself",
 }
 
 #: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).
@@ -693,11 +708,16 @@ PREVIOUS_SQL = """\
 SELECT day, note FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day < %(day)s
 ORDER BY day DESC LIMIT %(n)s
 """
-EXISTS_SQL = "SELECT 1 FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day = %(day)s"
+EXISTS_SQL = "SELECT note FROM v2_reflections WHERE person_id = %(person_id)s::uuid AND day = %(day)s"
 SAVE_REFLECTION_SQL = """\
 INSERT INTO v2_reflections (day, person_id, note, pattern, turns, model)
 VALUES (%(day)s, %(person_id)s::uuid, %(note)s, %(pattern)s, %(turns)s, %(model)s)
 ON CONFLICT (day, person_id) DO NOTHING
+"""
+#: Her promises, looked at after the note was already written (PROMISES_OWED). Only the note that was read.
+PROMISES_LATER_SQL = """\
+UPDATE v2_reflections SET note = %(note)s
+WHERE person_id = %(person_id)s::uuid AND day = %(day)s AND note = %(was)s
 """
 
 
@@ -831,7 +851,8 @@ def day_reachouts(v2_conn, day: date) -> list[dict]:
         log.warning("sleep: couldn't read her reach-outs; the note goes without them", exc_info=True)
         return []
     out = [{"at": r[0], "source": r[1], "headline": r[2], "spoken": bool(r[3]), "dm": bool(r[4]),
-            "surface": (r[5] if len(r) > 5 else "") or "", "id": r[6] if len(r) > 6 else None}
+            "surface": (r[5] if len(r) > 5 else "") or "", "id": r[6] if len(r) > 6 else None,
+            "carried": (r[7] if len(r) > 7 else "") or ""}
            for r in rows if r and r[0] is not None and str(r[2] or "").strip() and r[1] in REACH_LABEL]
     ids = [int(r["id"]) for r in out if r.get("id") is not None]
     if ids:
@@ -878,7 +899,9 @@ def _reach_entry(r: dict) -> str:
         built = "\n  It was built from these facts:" + _fence("\n".join(ln for ln in facts.splitlines() if ln.strip()), "    ")
     else:
         built = f"\n  It was built from facts you can't see here: {basis}." if basis else ""
-    return f"{at} (your {label}, {how}) You told him, without being asked: {text}{built}"
+    carried = str(r.get("carried") or "").strip()      # an overnight note's headline only counts; these are the things
+    return (f"{at} (your {label}, {how}) You told him, without being asked: {text}"
+            + (_fence(carried, "    ") if carried else "") + built)
 
 
 def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (), day: date | None = None,
@@ -899,13 +922,13 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                      f"means {nxt.strftime('%A')} {nxt.strftime('%B')} {nxt.day})")
     else:
         lines.append("The day:")
-    timed = []                        # (when, entry): his turns and what she told him unasked, in one time order
+    timed = []                        # (when, entry, its talk alone): his turns and what she told him unasked, in one time order
     for r in reached:
-        timed.append((r["at"], _reach_entry(r)))
+        timed.append((r["at"], _reach_entry(r), None))
     for k in kael:
         at = k["at"].astimezone(EASTERN).strftime("%H:%M")
         timed.append((k["at"], f"{at} (a note from Kael on your line, read by you):"
-                               + _fence(' '.join(str(k['note']).split())[:REPLY_TEXT_MAX], "  ")))
+                               + _fence(' '.join(str(k['note']).split())[:REPLY_TEXT_MAX], "  "), None))
     for t in turns:
         at = t["said_at"].astimezone(EASTERN).strftime("%H:%M") if t.get("said_at") else "?"
         said = " ".join(str(t.get("input_text") or "").split())[:TURN_TEXT_MAX]
@@ -934,25 +957,34 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                 for c in calls))
         kept_tools = [x for x in ((t.get("seen") or {}).get("tools") or []) if isinstance(x, dict)]
         answers = [x for x in kept_tools if x.get("said") or x.get("memory")]
+        extra = []                       # what may be left out of a day too long to read whole
         if answers:   # #291: what each tool answered, trimmed as it was kept
-            entry.append("  What the tools answered (trimmed):" + "".join("\n    " + _tool_said(x) for x in answers))
+            extra.append("  What the tools answered (trimmed):" + "".join("\n    " + _tool_said(x) for x in answers))
         if flags:
             entry.append("  Flagged by a check: " + ", ".join(flags))
         recalled = [" ".join(str(x).split()) for x in (t.get("recalled") or ()) if str(x).strip()]
         if t.get("recalled") is not None:
             # #291: the facts she had recalled about him on this turn, as they were then (11/29: "you keep creamer
             # stocked" was a memory from 8/14 she couldn't see at night, so she called it unbacked).
-            entry.append(f"  {RECALLED_HEAD.get(t.get('recalled_from') or '', RECALLED_HEAD[''])}"
+            extra.append(f"  {RECALLED_HEAD.get(t.get('recalled_from') or '', RECALLED_HEAD[''])}"
                          + (_fence("\n".join(recalled), "    ") if recalled else " (none)"))
-        timed.append((t.get("said_at"), "\n".join(entry)))
+        timed.append((t.get("said_at"), "\n".join([*entry, *extra]), "\n".join(entry) if extra else None))
     floor = datetime.min.replace(tzinfo=timezone.utc)
-    body = [e for _, e in sorted(timed, key=lambda x: x[0] or floor)]
-    text = "\n".join(body)
-    dropped = 0
-    while len(text) > TRANSCRIPT_MAX and body:
-        body.pop(0)
+    timed.sort(key=lambda x: x[0] or floor)
+    body = [e for _, e, _ in timed]
+    size, bare, dropped = sum(len(e) + 1 for e in body), 0, 0
+    for i, (_, whole, talk) in enumerate(timed):
+        if size <= TRANSCRIPT_MAX:
+            break
+        if talk is not None:
+            body[i], size, bare = talk, size - len(whole) + len(talk), bare + 1
+    while size > TRANSCRIPT_MAX and dropped < len(body):
+        size -= len(body[dropped]) + 1
         dropped += 1
-        text = "\n".join(body)
+    text = "\n".join(body[dropped:])
+    if bare:
+        lines.append(f"(for length, the first {bare} turns that had them are shown without what the tools answered and "
+                     "what you had recalled)")
     if dropped:
         lines.append(f"(the first {dropped} entries of the day are left out for length)")
     lines.append(text or "(no turns: a quiet day)")
@@ -993,41 +1025,64 @@ def for_kael_of(note: str) -> str:
     return found
 
 
-def pattern_of(note: str) -> str:
-    m = None
-    for m in PATTERN_LINE.finditer(note or ""):
-        pass
-    if m is None:
-        return ""
-    text = " ".join(m.group(1).split())
-    return "" if text.lower().strip(".") in ("none", "no", "n/a") else text[:200]
+#: Written by code under her note when the pass over her promises broke (12/24: it fell away without a word). It is also
+#: how a later try, a restart's too, knows the note is there and the pass is still owed.
+PROMISES_OWED = "My promises:\nI couldn't go over them that night."
 
 
 def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: str = "",
             test_bodies=(), sealed_ids=(), file_gap: Callable[[str, str], None] | None = None,
             mem_db: Callable | None = None, promises: Callable[[str, date], str] | None = None,
             standing: Callable[[date], str] | None = None) -> dict:
-    """Her note for `day`, once: an existing note is never redone. A day with no turns gets no note.
-    promises(the day, day) -> how her pass over her open promises ended, written under the note (promise_pass.py).
+    """Her note for `day`, once: an existing note is never redone. A day with no turns gets no note, but her promises
+    are looked at all the same (12/24), and what she finds is kept under that day.
+    promises(the day, day) -> how her pass over her open promises ended, written under the note (promise_pass.py). When
+    it breaks the note is saved without it, says so, and the next call for that day does only the pass
+    ({"promises": "failed"} in the result until then).
     standing(day) -> her standing promises on the night of her weekly look at them, '' on any other."""
     from langchain_core.messages import HumanMessage, SystemMessage
 
     with v2_db() as v2:
-        if v2.execute(EXISTS_SQL, {"person_id": person_id, "day": day}).fetchone():
+        had = v2.execute(EXISTS_SQL, {"person_id": person_id, "day": day}).fetchone()
+        owed = had is not None and promises is not None and PROMISES_OWED in str(had[0])
+        if had and not owed:
             return {"status": "exists"}
         turns = day_turns(v2, person_id, day, test_bodies=test_bodies, sealed_ids=sealed_ids)
         previous = v2.execute(PREVIOUS_SQL, {"person_id": person_id, "day": day, "n": PREVIOUS_NOTES}).fetchall()
-        reached = day_reachouts(v2, day) if turns else []
-        kael = day_kael_notes(v2, person_id, day) if turns else []
-    if not turns:
-        log.info("sleep: no turns on %s; no note", day)
-        return {"status": "quiet"}
-    if mem_db is not None:
+        looked = turns or promises is not None
+        reached = day_reachouts(v2, day) if looked else []
+        kael = day_kael_notes(v2, person_id, day) if looked else []
+    if turns and mem_db is not None:
         try:
             with mem_db() as mem:
                 attach_recalled(mem, turns)
         except Exception:  # noqa: BLE001 -- the note goes without them
             log.warning("sleep: the memory database couldn't be read for her recall", exc_info=True)
+
+    def look_at_promises() -> tuple[str, bool]:
+        """(her lines, did the pass run). The day alone, never her earlier notes: a note of hers saying "I did it" is
+        not a record that she did."""
+        if promises is None:
+            return "", True
+        try:
+            return (promises(transcript(turns, [], reached, day=day, kael=kael), day) or "").strip(), True
+        except Exception:  # noqa: BLE001
+            log.warning("sleep: her pass over her promises failed; it is tried again", exc_info=True)
+            return "", False
+
+    if owed or not turns:
+        ended, ran = look_at_promises()
+        if not ran:
+            return {"status": "exists" if owed else "quiet", "promises": "failed"}
+        with v2_db() as v2:
+            if owed:
+                note = str(had[0]).replace(PROMISES_OWED, ended).rstrip()
+                v2.execute(PROMISES_LATER_SQL, {"day": day, "person_id": person_id, "note": note, "was": str(had[0])})
+            elif ended:
+                v2.execute(SAVE_REFLECTION_SQL, {"day": day, "person_id": person_id, "note": ended, "pattern": "",
+                                                 "turns": 0, "model": model_name})
+        log.info("sleep: %s on %s; her promises were looked at", "the note was there" if owed else "no turns", day)
+        return {"status": "exists" if owed else "quiet"}
     told = transcript(turns, previous, reached, day=day, kael=kael)
     weekly = _quietly(standing, "reading her standing promises", day)
     reply = model.invoke([SystemMessage(content=soul + REFLECT_PROMPT),
@@ -1038,11 +1093,9 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
     if not note:
         return {"status": "empty"}
     pattern = for_kael_of(note)                  # kept in the same column her older notes used
-    # The day alone, never her earlier notes: a note of hers saying "I did it" is not a record that she did.
-    ended = _quietly(promises, "her pass over her promises",
-                     transcript(turns, [], reached, day=day, kael=kael), day) if promises is not None else ""
-    if ended:
-        note = f"{note}\n\n{ended}"
+    ended, ran = look_at_promises()
+    if ended or not ran:
+        note = f"{note}\n\n{ended if ran else PROMISES_OWED}"
     with v2_db() as v2:
         v2.execute(SAVE_REFLECTION_SQL, {"day": day, "person_id": person_id, "note": note, "pattern": pattern,
                                          "turns": len(turns), "model": model_name})
@@ -1055,7 +1108,7 @@ def reflect(v2_db, person_id: str, day: date, *, model, soul: str, model_name: s
             log.warning("sleep: filing her line for Kael as a gap failed", exc_info=True)
     log.info("sleep: her note for %s saved (%d turns, %d words%s)", day, len(turns), len(note.split()),
              ", with a line for Kael" if pattern else "")
-    return {"status": "saved", "turns": len(turns), "pattern": pattern}
+    return {"status": "saved", "turns": len(turns), "pattern": pattern, **({} if ran else {"promises": "failed"})}
 
 
 def _quietly(fn, what: str, *args) -> str:
@@ -1070,13 +1123,13 @@ def _quietly(fn, what: str, *args) -> str:
 
 
 def gap_filer_for(v2_db) -> Callable[[str, str], None]:
-    from aerys_v2.tools.log_gap import DETAIL_LIMIT, LOG_GAP_SQL, SUMMARY_LIMIT, _fingerprint
+    from aerys_v2.tools.log_gap import LOG_GAP_SQL, _fingerprint, fit
 
     def file_gap(summary: str, details: str) -> None:
-        clean = " ".join(summary.split())[:SUMMARY_LIMIT]
+        clean, more = fit(summary, details)
         with v2_db() as conn:
             conn.execute(LOG_GAP_SQL, {"fingerprint": _fingerprint(clean), "summary": clean,
-                                       "diagnosis": " ".join(details.split())[:DETAIL_LIMIT]})
+                                       "diagnosis": more})
 
     return file_gap
 
@@ -1091,6 +1144,11 @@ class HerSleep:
     reflect_with: Callable[[date], dict] | None
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(timezone.utc))
     done: date | None = None
+    night: date | None = None                       # the night `owed` is about
+    owed: set = field(default_factory=set)          # what still has to happen tonight: "tidy", "reflect"
+    again_at: datetime | None = None
+    #: (the day, what never worked) once noon comes and it still hasn't: it must not just be missing (12/24)
+    gave_up: Callable[[date, str], None] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     monotonic: Callable[[], float] = field(default=time.monotonic)
     applied_at: float | None = None
@@ -1118,21 +1176,37 @@ class HerSleep:
             if self.done == today:
                 return "done"
             if (local.hour, local.minute) < (SLEEP_HOUR, SLEEP_MINUTE) or local.hour >= SLEEP_UNTIL_HOUR:
+                if self.night == today and self.owed and local.hour >= SLEEP_UNTIL_HOUR:
+                    self._give_up(today)
                 return "awake"
+            if self.night != today:
+                self.night, self.owed, self.again_at = today, {"tidy", "reflect"}, None
+            if self.again_at is not None and local < self.again_at:
+                return "tried; again later"
             outcome = []
-            judge = self.judge_for()
-            if judge is None:
+            judge = self.judge_for() if "tidy" in self.owed else None
+            if "tidy" not in self.owed:
+                pass
+            elif judge is None:
                 outcome.append("tidy: no Jev key")
+                self.owed.discard("tidy")
             else:
                 try:
                     got = run_tidy(self.v2_db, self.mem_db, self.person_id, judge, today)
                     outcome.append(f"tidy: {got['proposed']} proposed")
+                    self.owed.discard("tidy")
                 except Exception:
                     log.warning("sleep: tidy failed", exc_info=True)
                     outcome.append("tidy: failed")
-            if self.reflect_with is not None:
+            if self.reflect_with is None:
+                self.owed.discard("reflect")
+            elif "reflect" in self.owed:
                 try:
-                    outcome.append(f"reflect: {self.reflect_with(today - timedelta(days=1))['status']}")
+                    got = self.reflect_with(today - timedelta(days=1))
+                    missed = got.get("promises") == "failed"
+                    outcome.append(f"reflect: {got['status']}" + (", promises: failed" if missed else ""))
+                    if got["status"] != "empty" and not missed:        # an empty answer is a model that didn't answer
+                        self.owed.discard("reflect")
                 except Exception:
                     log.warning("sleep: reflect failed", exc_info=True)
                     outcome.append("reflect: failed")
@@ -1142,9 +1216,25 @@ class HerSleep:
                         forget_seen(v2, self.clock())
             except Exception:
                 log.warning("sleep: clearing what she saw past its keep failed; next night tries again", exc_info=True)
-            self.done = today          # once a night, whatever happened: never a model call a minute
+            # Once a night when it worked; what didn't is tried again every half hour until noon (12/24: a model that was
+            # down at 03:30 cost that day its note and its promises for good). Never a model call a minute.
+            if self.owed:
+                self.again_at = local + RETRY_EVERY
+            else:
+                self.done = today
             log.info("sleep %s: %s", today, "; ".join(outcome))
             return "; ".join(outcome)
+
+    def _give_up(self, today: date) -> None:
+        what = " and ".join({"tidy": "her Tidy pass", "reflect": "her nightly note with the look at her promises"}[x]
+                            for x in sorted(self.owed))
+        log.warning("sleep: %s never worked before noon; tonight goes on with the next day", what)
+        self.done, self.owed = today, set()
+        if self.gave_up is not None:
+            try:
+                self.gave_up(today - timedelta(days=1), what)
+            except Exception:
+                log.warning("sleep: reporting the missed night failed", exc_info=True)
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("her sleep armed | %02d:%02d Eastern, tidy proposes, reflect writes her note, "
@@ -1183,6 +1273,19 @@ def her_sleep_for(settings) -> HerSleep | None:
         return None
     v2_db, mem_db = _connector(v2_url), _connector(mem_url)
 
+    def gave_up(day: date, what: str) -> None:
+        gap_filer_for(v2_db)(f"{FOR_KAEL_PREFIX} {what} didn't happen: it failed every half hour until noon.",
+                             f"The day it was about: {day.isoformat()}. The brain's log from 03:30 says why.")
+
+    return HerSleep(person_id=str(owner), v2_db=v2_db, mem_db=mem_db, judge_for=lambda: judge_for(settings),
+                    reflect_with=reflector_for(settings, v2_db, mem_db), gave_up=gave_up)
+
+
+def reflector_for(settings, v2_db, mem_db) -> Callable[[date], dict]:
+    """(day) -> reflect() with everything her nights have: her promises, her standing ones, her recall. The nightly loop
+    and the hand command (workers sleep --reflect) both run this one (12/24: by hand it left the promises out)."""
+    owner, v2_url = getattr(settings, "owner_person_id", None), getattr(settings, "database_url", None)
+
     def reflect_with(day: date) -> dict:
         from aerys_v2.factory import build_model, load_soul
         from aerys_v2.promise_pass import look_back, weekly_look
@@ -1210,8 +1313,7 @@ def her_sleep_for(settings) -> HerSleep | None:
                        sealed_ids=sealed_ids_from(settings.discord_sealed_channel_ids),
                        file_gap=gap_filer_for(v2_db), mem_db=mem_db)
 
-    return HerSleep(person_id=str(owner), v2_db=v2_db, mem_db=mem_db, judge_for=lambda: judge_for(settings),
-                    reflect_with=reflect_with)
+    return reflect_with
 
 
 def start_her_sleep(sleep: HerSleep | None) -> threading.Thread | None:

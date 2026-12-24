@@ -165,11 +165,16 @@ def test_a_resend_that_fails_waits_another_ten_minutes():
     assert len(send.calls) == 2
 
 
-def test_resending_stops_after_three_days():
+def test_an_ask_is_tried_until_the_line_takes_it_however_long_that_is():
+    """12/24: the sending stopped for good after 72 hours, although she had told him she'd keep trying."""
     store, send = MemoryTicketStore(), Recorder(ok=False)
     owed(store)
     tick(store, T0 + timedelta(hours=72), send=send)
-    assert send.calls == []
+    tick(store, T0 + timedelta(days=27), send=send)
+    assert len(send.calls) == 2
+    up = Recorder()
+    assert tick(store, T0 + timedelta(days=27, minutes=10), send=up)["resent"] == ["T-1"]
+    assert up.calls[0][1] == "is the backup green?" and store.get(1).outbox is None
 
 
 def test_kael_is_reminded_once_four_hours_after_he_could_see_it():
@@ -491,7 +496,8 @@ def test_the_relay_is_her_words_with_no_hold_and_the_thread_remembers():
     system, human = model.prompts[0]
     assert system.content.endswith(TICKET_RELAY_PROMPT) and "HOLD" not in TICKET_RELAY_PROMPT
     assert "is the backup green?" in human.content and "yes, green" in human.content
-    assert graph.updates == [("person:" + OWNER, [AIMessage(content=sent[0])])]
+    ((thread, (kept,)),) = graph.updates
+    assert thread == "person:" + OWNER and kept.content == sent[0] and kept.additional_kwargs["content_privacy"] == "private"
 
 
 @pytest.mark.parametrize("reply", [RuntimeError("model down"), "", "HOLD",
@@ -574,27 +580,113 @@ def test_cancel_tells_kael_when_he_had_the_ask_even_with_an_update_still_queued(
     assert [c[0].id for c in send.calls] == [1]
 
 
-def test_an_update_that_would_not_fit_in_one_send_is_refused_not_cut():
-    from aerys_v2.tickets import LINE_LIMIT, OUTBOX_LIMIT, line_text
-
-    store = MemoryTicketStore()
-    owed(store, ask="x" * 2000)
-    tool = her_tool(store, Recorder(ok=False))
-    assert "Added to T-1" in tool.invoke({"action": "update", "ticket": "T-1", "message": "y" * 1400})
-    out = tool.invoke({"action": "update", "ticket": "T-1", "message": "z" * 1400})
-    assert out.startswith("NOT DONE") and "z" not in store.get(1).outbox
-    assert len(store.get(1).outbox) <= OUTBOX_LIMIT
-    assert line_text(store.get(1), store.get(1).outbox).endswith("y" * 1400)   # nothing cut
-    assert OUTBOX_LIMIT + len("(ticket T-999999) ") < LINE_LIMIT
-    assert tool.invoke({"action": "update", "ticket": "T-1", "message": "w" * 1600}).startswith("NOT DONE")
+def test_a_long_addition_is_taken_whole():
+    """12/24: over 1,500 characters it was refused, a leftover of the cap on her line that Chris removed."""
+    store, seen = MemoryTicketStore(), []
+    owed(store, ask="x " * 2000)
+    send = line_sender(URL, "tok", client=line(seen=seen))
+    out = her_tool(store, send).invoke({"action": "update", "ticket": "T-1", "message": "why it matters " * 400 + "END"})
+    assert out == "Added to T-1; Kael has it now." and store.get(1).outbox is None
+    (sent,) = seen
+    assert sent["message"].endswith("END") and sent["message"].count("why it matters") == 400
 
 
-def test_a_refused_append_is_never_reported_as_added_even_if_the_text_matches():
-    store = MemoryTicketStore()
-    owed(store, ask="x" * 3790)
-    store.items[1].outbox = "x" * 3780 + "\nupdate: hi"      # same tail, but no room left
+def test_what_is_too_long_for_one_ping_goes_in_numbered_parts_with_nothing_left_out():
+    from aerys_v2.tickets import LINE_LIMIT, line_parts
+
+    text = " ".join(f"word{n}" for n in range(6000))
+    parts = line_parts(text)
+    assert len(parts) == 4 and all(len(p) <= LINE_LIMIT for p in parts) and parts[0].startswith("(part 1 of 4) word0")
+    assert " ".join(p.split(") ", 1)[1] for p in parts) == text
+    assert line_parts("short") == ["short"]
+
+
+def test_one_part_that_doesnt_go_is_not_delivered():
+    store, seen = MemoryTicketStore(), []
+
+    def handler(req):
+        seen.append(json.loads(req.read().decode()))
+        return httpx.Response(202 if len(seen) == 1 else 429)
+
+    tool = build_message_kael_tool(URL, "tok", client=httpx.Client(transport=httpx.MockTransport(handler)),
+                                   tickets=store, owner_person_id=OWNER, clock=lambda: T0)
+    out = tool.invoke({"message": "a long account " * 1500}, config=owner_cfg())
+    assert out.startswith("NOT DELIVERED YET") and store.get(1).outbox and len(seen) == 2
+
+
+def test_an_addition_to_a_closed_ticket_is_never_reported_as_added():
+    class Closing(MemoryTicketStore):                    # Kael closes it while she is adding to it
+        def from_her(self, ticket_id, text, now):
+            self.items[ticket_id].status = "completed"
+            return super().from_her(ticket_id, text, now)
+
+    store = Closing()
+    owed(store)
     out = her_tool(store, Recorder()).invoke({"action": "update", "ticket": "T-1", "message": "hi"})
     assert out.startswith("NOT DONE")
+
+
+# --- 12/24: what she asks on a run of her own is hers --------------------------------------------
+
+
+@pytest.mark.parametrize("thread", ["home-return:r9", "wake:7"])
+def test_what_she_asks_kael_with_nobody_there_is_hers_and_answered_where_she_reads_next(thread):
+    from aerys_v2.wakeups import return_identity, wake_identity
+
+    store, seen, tell, relay = MemoryTicketStore(), [], Recorder(), Recorder()
+    identity = return_identity(OWNER) if thread.startswith("home") else wake_identity(OWNER)
+    out = kael_tool(store, seen=seen).invoke({"message": "the job hit a login wall"},
+                                             config={"configurable": {"thread_id": thread, "identity": identity}})
+    t = store.get(1)
+    assert t.for_owner is False and t.thread_id == "person:" + OWNER == seen[0]["thread_id"]
+    assert "owner" not in out and "your own ask" in out
+    tick(store, T0 + TELL * 2, tell=tell)
+    notes = []
+    kael_update_for(store, lambda thread, text, fam, proactive=True: notes.append((thread, text)),
+                    clock=lambda: T0)(1, "completed", "I signed it in; run it again.")
+    tick(store, T0, relay=relay)
+    assert tell.calls == [] and relay.calls == []                # he is never told "you asked"
+    ((where, text),) = notes
+    assert where == "person:" + OWNER and "the job hit a login wall" in text and "I signed it in" in text
+    assert "You asked him this yourself" in text
+
+
+def test_an_ask_of_his_own_is_noted_as_before():
+    store, notes = MemoryTicketStore(), []
+    kael_tool(store).invoke({"message": "is the backup green?"}, config=owner_cfg())
+    kael_update_for(store, lambda thread, text, fam, proactive=True: notes.append(text), clock=lambda: T0)(
+        1, "completed", "yes")
+    assert notes == ["(ticket T-1, completed) yes"] and store.get(1).for_owner
+
+
+# --- 12/24: Kael closing his ask with a reason ------------------------------------------------------
+
+
+def test_a_reason_kael_gives_for_closing_his_ask_reaches_him():
+    store, relay = MemoryTicketStore(), Recorder()
+    owed(store, outbox=None, delivered_at=T0)
+    store.from_kael(1, "canceled", "not needed, the bulb is dead", T0)
+    assert tick(store, T0, relay=relay)["relayed"] == ["T-1"]
+    assert relay.calls[0][0].answer == "not needed, the bulb is dead"
+    owed(store, outbox=None, delivered_at=T0)
+    store.from_kael(2, "canceled", "", T0)                    # closed without a word: nothing to bring
+    assert tick(store, T0, relay=relay)["relayed"] == [] and len(relay.calls) == 1
+
+
+def test_her_own_cancel_for_him_brings_him_nothing():
+    store, relay = MemoryTicketStore(), Recorder()
+    owed(store, outbox=None, delivered_at=T0)
+    her_tool(store, Recorder()).invoke({"action": "cancel", "ticket": "T-1"})
+    tick(store, T0, relay=relay)
+    assert relay.calls == []
+
+
+def test_the_door_still_lets_kael_cancel_without_a_word():
+    store = MemoryTicketStore()
+    owed(store)
+    app = build_app(lambda *a, **k: "unused", "tok", kael_tickets=TicketDoor(store, kael_update_for(store, None)))
+    r = TestClient(app).post("/kael-ticket/1", json={"status": "canceled"}, headers={"Authorization": "Bearer tok"})
+    assert r.status_code == 200 and store.get(1).status == "canceled"
 
 
 def test_kaels_answer_keeps_its_line_breaks_for_her_relay():

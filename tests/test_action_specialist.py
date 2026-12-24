@@ -478,11 +478,12 @@ def test_partial_change_verifies_only_the_rest():
     assert ("GET", "/api/states/light.sunroom_light_1") not in ha.requests
 
 
-def test_toggle_with_no_change_cannot_verify_so_it_warns():
+def test_toggle_that_changed_nothing_is_looked_at_and_warns():
     ha = FakeHA(states={"light.sunroom_light_1": ("on", None)}, changed_ids=[])
     out = ha.tool().invoke({"operation": "toggle", "entity_id": "light.sunroom_light_1"})
     assert "NO state change" in out
-    assert not any(r[0] == "GET" for r in ha.requests)
+    # 12/24: a toggle's target can't be known, but a change since the command can be seen, so it is looked for
+    assert any(r[0] == "GET" for r in ha.requests)
 
 
 def test_get_state_by_room_returns_a_list():
@@ -593,7 +594,7 @@ def test_settings_default_to_full_and_reach_the_chat_graph(monkeypatch):
     settings = Settings(_env_file=None)
     assert settings.action_context == "full"
     graph = build_graph(FakeListChatModel(responses=["hi"]), soul="s", **action_context_kwargs(settings))
-    assert (graph.action_context, graph.action_context_messages, graph.voice_action_context_messages) == ("full", 40, 12)
+    assert (graph.action_context, graph.action_context_messages, graph.voice_action_context_messages) == ("full", 200, 200)
     monkeypatch.setenv("ACTION_CONTEXT", "requests")
     assert action_context_kwargs(Settings(_env_file=None))["action_context"] == "requests"
 
