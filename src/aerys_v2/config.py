@@ -22,11 +22,7 @@ class Settings(BaseSettings):
     # every tier collapses onto it — local mode exists for staging twins and for
     # answering when the internet is gone, not for rationing spend.
     # The api key stays REQUIRED either way: evals/CI/fallback run on it.
-    # "cli" (2026-09-20, Chris: "shed my API costs"): langchain-claude-cli drives the
-    # Claude Code CLI on the Max subscription WITH real tool calling (our graph runs
-    # the tools). Chat tiers AND the action tool model ride the plan; the two knobs
-    # below carve out the action path and voice separately. The separate Agent SDK
-    # credit pool is paused (June 15) — this draws from the plan's normal limits.
+    # "cli" (langchain-claude-cli, 2026-09-20) is refused at every entry point (factory.CLI_BLOCKED).
     model_backend: str = "api"
     # 2026-09-20: the SUBSCRIPTION path with tools is the extended oauth backend
     # (warm CLI process, FRESH session per turn, tool calls deferred to our graph,
@@ -42,10 +38,6 @@ class Settings(BaseSettings):
     plan_key_monthly_usd: float = Field(default=0.0, ge=0)
     plan_key_cycle_day: int = Field(default=7, ge=1, le=28)    # the day of the month the credit renews
     oauth_turn_timeout_s: float = Field(default=60.0, gt=0)  # a hung CLI turn fails here, no retry, client reset
-    cli_persistent: bool = True          # keep a warm CLI client per conversation (2 s warm vs 10 s cold)
-    cli_prewarm: bool = True             # one tiny turn at boot so the first user turn is not the cold spawn
-    cli_tool_backend: Literal["cli", "api"] = "cli"   # action/tool turns on the plan too
-    cli_voice_backend: Literal["cli", "api"] = "api"  # voice stays metered until the --serve warm soak passes
     anthropic_api_key: SecretStr
     model: str = "claude-sonnet-5-5"   # daily driver; env MODEL overrides; opus returns via tier routing
     # The pinned observer earns evidence before any judgment can steer a turn.
@@ -176,11 +168,12 @@ class Settings(BaseSettings):
     history_window_messages: int = 200
     # ACTION_CONTEXT (#182, Chris 11/10: "if her hands dont know the full conversation she will build
     # garbage"): what her hands see when she acts. full = the room-gated conversation, her replies
-    # included (the last ACTION_CONTEXT_MESSAGES; voice, metered and latency-bound, the last
-    # VOICE_ACTION_CONTEXT_MESSAGES). requests = the 9/04 seed (his last three requests, folded): the undo.
+    # included, as far back as her chat sees (the last ACTION_CONTEXT_MESSAGES, by voice VOICE_ACTION_CONTEXT_MESSAGES).
+    # They were 40 and 12 until 12/24: "send her the address I gave you at the start" had no address in it. Measured:
+    # the same ask takes about 3 s with 12, 40 or 200 messages of talk. requests = the 9/04 seed (his last three requests, folded): the undo.
     action_context: Literal["full", "requests"] = "full"
-    action_context_messages: int = 40
-    voice_action_context_messages: int = 12
+    action_context_messages: int = 200
+    voice_action_context_messages: int = 200
     # PROMPT_CONTEXT_TRAILING: where the per-turn context (clock, memories, room,
     # portable, family) sits. False = inside the system prompt ahead of the
     # history, exactly as before 2026-09-19. True = a trailing block on the
@@ -682,11 +675,10 @@ class Settings(BaseSettings):
     approvals: bool = False
     approvals_owner_discord_id: str = ""
     approvals_person_discord_ids: str = ""
-    # WHAT WAITS FOR HIS TAP (hands_gate.py; D10 11/08, D12 11/09), on that button: from voice,
-    # a home job starts directly only on a strong match AND an agent listed in
-    # home_read_only_agents (list one only once the home body enforces read-only for it); any
-    # other voice-started job, and her first message to anyone new, waits for his Approve. Off
-    # unless hands_gates is true and approvals is armed.
+    # WHAT WAITS FOR HIS TAP (hands_gate.py; D10 11/08, D12 11/09, #324 12/14), on that button: a home
+    # job from a voice she wasn't sure was his (a strong match starts one directly), and her first
+    # message to anyone new. home_read_only_agents is read by nothing since 12/24; it waits for his word
+    # on the unsure band. Off unless hands_gates is true and approvals is armed.
     messages_as_herself: bool = False  # D12/D27: explicit opt-in only
     message_people: str = ""  # comma-separated person UUIDs; deployment env only
     hands_gates: bool = False

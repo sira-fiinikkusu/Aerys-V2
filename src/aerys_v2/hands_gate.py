@@ -3,10 +3,10 @@ new (D12). Board #176, Stage 4.
 
 The owner's rulings:
   D10 (2026-11-08): "Voice can start anything text can but requires me to approve via discord
-      button. Else read only jobs". His text starts any home job. From his voice, on a strong
-      match, she may start a READ-ONLY job directly; anything that could write, and any voice turn
-      the recognizer wasn't sure was him, waits for his Approve button. Guests and voices that
-      aren't his are refused.
+      button. Else read only jobs". His text starts any home job. Since 12/14 (#324) so does his
+      voice on a strong match: "if her confidence in my identity is high then she doesnt need my
+      tap period, otherwise if its middling then she can do read-only". A voice turn the recognizer
+      wasn't sure was him waits for his Approve button. Guests and voices that aren't his are refused.
   D17 (2026-11-09), the details: his typed words and his voice on a strong match stop a job
       directly; a voice it wasn't sure of may check on and list his jobs, but stopping one waits
       for his button ("it could be someone else in the house, and a cancel can end a long job"). His own lines that
@@ -27,7 +27,8 @@ twice, and a declined, expired or withdrawn request is dropped and she's told.
 
 "Read-only" is never her word for it: it's the home agent she picked, and only agents listed in
 home_read_only_agents count, which should list one only once the home body enforces read-only
-for it. Until one is listed, every voice-started job waits for the button.
+for it. Since 12/24 nothing reads that list: it is kept for the "middling" half of his 12/14 answer
+(where that band begins and ends is still his to say); until then such a voice waits for the button.
 
 Fail closed, everywhere: an asker it can't place is refused; a gate that can't write the request,
 or read the answer, says no; a request nothing could carry out (no executor wired for it) is
@@ -46,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from aerys_v2.approvals import DEFAULT_FOR, DETAIL_CHARS, approvals_for, person_id_for
+from aerys_v2.approvals import DEFAULT_FOR, approvals_for, person_id_for
 from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
 
@@ -162,6 +163,8 @@ def _key(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
+#: Where he asked, kept on a home job's row (12/24): the watcher starts it later, and "I'm done" goes back there.
+ASKED_ON = "_asked_on"
 _QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
 _EDGES = " \t\n.,!?;:'\"\u2026"
 #: A twin finished this recently is still "in hand": its job was just dispatched and is running at
@@ -186,7 +189,7 @@ def _norm(value, loose=False):
 def _request(args, loose=False) -> dict:
     """What was asked, without the gate's own wording ('what'), normalized: two asks for the same
     thing match, from any thread, however they're punctuated (and, `loose`, however they're cased)."""
-    return {k: _norm(v, loose) for k, v in dict(args or {}).items() if k not in ("what", "_start_candidates")}
+    return {k: _norm(v, loose) for k, v in dict(args or {}).items() if k not in ("what", "_start_candidates", ASKED_ON)}
 
 
 def _tasks(state) -> dict:
@@ -453,20 +456,18 @@ class HandsGate:
                 args["_start_candidates"] = candidates
         if name in READS:
             return GO
-        if who == OWNER_TEXT and (not tainted or name == CANCEL):
+        # Chris 12/14 (#324 answer 20): "if her confidence in my identity is high then she doesnt need my tap period".
+        # His voice on a strong match (asker: OWNER_VOICE) starts, changes and stops jobs as his typed words do (12/24).
+        if who in HIMSELF and (not tainted or name == CANCEL):
             return self._direct(name, args)
         agent = self._agent(name, args, state)
-        if who == OWNER_VOICE and (name == CANCEL or (not tainted and agent in self.read_only_agents)):
-            return self._direct(name, args)
         if tainted:
             how, heard = "asked after reading outside text", ""
         elif who == OWNER_ASK:
             line = _line(identity, thread_id)
             how, heard = f"asked on {line}", f"Asked on {line}, which can't show it was him typing"
         else:
-            how = "asked by voice"
-            heard = ("Asked by a strong match on his voice" if who == OWNER_VOICE
-                     else "Asked by a voice I wasn't sure was his")
+            how, heard = "asked by voice", "Asked by a voice I wasn't sure was his"
         if name == START:
             words = str(args.get("description") or "").strip()
             where = " on the local model" if args.get("subagent_type") == HOME_LOCAL else ""
@@ -490,9 +491,12 @@ class HandsGate:
         if approvers is not None and name == START:
             detail += "\nApproving starts this job in your own home project."
         base_key = f"home:{_key(str(thread_id or ''), name, args)}"
-        verdict = self._ask(HOME_JOB, base_key, str(thread_id or ""), {"tool": name, **args, "what": what},
-                         kind="home job", summary=summary, detail=detail, what=what,
-                         himself=who in HIMSELF and not tainted, approvers=approvers)
+        from aerys_v2.home_jobs import asked_from
+
+        asked = asked_from(identity, thread_id)
+        verdict = self._ask(HOME_JOB, base_key, str(thread_id or ""),
+                         {"tool": name, **args, "what": what, **({ASKED_ON: asked} if asked else {})},
+                         kind="home job", summary=summary, detail=detail, what=what, approvers=approvers)
         if approvers is not None and verdict.text.startswith(("Waiting for", "Still waiting")):
             return Verdict(False, "Waiting for approval on Discord. Nothing has been done; "
                            "the first approval decides whose home project runs the job.")
@@ -577,7 +581,7 @@ class HandsGate:
             return Verdict(False, f"Not sent: I don't have a {label} address for {p.get('name') or to}. Ask Chris.")
         name, handle = str(p.get("name") or "someone"), str(p.get("handle") or address)
         base_key = f"contact:{pid}:{platform}:{address.lower()}"
-        # Who and where ride in the detail, which is shown whole or refused (the summary may be cut).
+        # Who and where ride in the detail, which is always shown whole (the summary may be cut).
         to_line = f"To: {name} · {label}: {handle}" + (f" ({address})" if address != handle else "")
         try:
             rows = self.store.attempts(base_key)
@@ -674,10 +678,6 @@ class HandsGate:
              ask_for: timedelta | None = None) -> Verdict:
         if action not in self.executors:
             return Verdict(False, CANT_ASK_HOME if action == HOME_JOB else CANT_ASK_MESSAGE)
-        if len(detail) > DETAIL_CHARS:
-            # His button shows the words whole or not at all: what he approves is what goes.
-            return Verdict(False, f"Not done: that's too long to show Chris whole on his button (about "
-                                  f"{DETAIL_CHARS - 200} characters fit). Shorten it, or ask him in words.")
         try:
             rows = self.store.attempts(base_key)
             last = rows[-1] if rows else None
@@ -691,9 +691,12 @@ class HandsGate:
                 if last.status in ("waiting", "running") and state == "approved":
                     return Verdict(False, f"Chris approved {last.args.get('what') or what}; it's being done now. "
                                           "Don't ask again.")
-                if last.status == "done" and action in (HOME_JOB, "outside_action"):
-                    return Verdict(False, f"Chris approved that already and it was done ({last.outcome or 'started'}). "
-                                          "It isn't done twice.")
+                # 12/24: only while it's fresh, as for his typed words (_direct). It had no end, so a daily job he
+                # OK'd once was refused for good. Later the same ask is a new one: a fresh button.
+                if (last.status == "done" and action in (HOME_JOB, "outside_action") and last.finished_at is not None
+                        and self.clock() - last.finished_at < RECENT_TWIN):
+                    return Verdict(False, f"Chris approved that a few minutes ago and it was done ({last.outcome or 'started'}). "
+                                          "It isn't done twice in a row; if he wants it again, ask in ten minutes.")
             # The same request from another thread (D17 Q5's "same request"): one live button for it,
             # wherever it was asked, so two approvals can't do it twice (Gemini recheck).
             same = self.store.same_request(action, args)
@@ -743,6 +746,11 @@ class HandsGate:
 # --- the watcher: does what he approved, once ---------------------------------------------
 
 
+def partly_or_maybe(outcome: str) -> bool:
+    """A send that partly went, or may have (send_message's own words): neither "it failed" nor "it's done" (12/24)."""
+    return str(outcome or "").startswith(("Not all sent:", "MAY HAVE GONE:"))
+
+
 def _note_for(row: GatedAction, status: str, outcome: str = "") -> str:
     what = row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message")
     if status == "done":
@@ -752,6 +760,8 @@ def _note_for(row: GatedAction, status: str, outcome: str = "") -> str:
         if row.action == "outside_action":
             return f"The owner tapped Approve for {what}. {outcome}".strip()
         return f"Chris tapped Approve, and {what} has started. {outcome}".strip()
+    if status == "failed" and partly_or_maybe(outcome):
+        return f"Chris approved {what}. {outcome}. Tell him exactly that: not that it failed, and not that it's done."
     if status == "failed":
         return (f"Chris approved {what}, but it didn't go through ({outcome}). It may not have happened; "
                 "tell him, and don't say it's done.")
@@ -812,6 +822,7 @@ class HandsWatcher:
         what = row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message")
         try:
             self.owner_notice(f"approved-failed:{row.id}",
+                              f"You approved {what}. {outcome}." if partly_or_maybe(outcome) else
                               f"You approved {what}, but it didn't go through ({outcome or 'no clear result'}). "
                               "It may not have happened.")
             self._owner_told.add(row.id)

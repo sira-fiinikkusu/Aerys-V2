@@ -239,7 +239,7 @@ def test_voice_action_failure_lands_honestly_in_thread():
               router=action_router, action_graph=ExplodingActionGraph())
     assert out == "[warmly] Getting that light for you"  # ack still speaks
     msgs = wait_for_messages(graph, "voice:x", 2)
-    assert "didn't complete" in msgs[-1].content  # honest failure, never silence
+    assert "went wrong on my side" in msgs[-1].content and "melted" not in msgs[-1].content  # honest, never the raw error
 
 
 # ---- spoken follow-up: the silent-success rule (owner, 2026-07-03) ---------------
@@ -337,7 +337,7 @@ def test_voice_failed_action_always_speaks():
         router=action_router, action_graph=ExplodingActionGraph(),
         speak_fn=speak, satellite_for=fixed_satellite, followup_skip_s=6.0)
     wait_for_messages(graph, "voice:fail", 2)
-    assert len(calls) == 1 and "didn't complete" in calls[0]  # failures NEVER silent
+    assert len(calls) == 1 and "went wrong on my side" in calls[0]  # failures NEVER silent
 
 
 def test_voice_refusal_speaks_followup():
@@ -389,7 +389,7 @@ def test_speak_failure_never_blocks_history():
         router=action_router, action_graph=stub, speak_fn=broken_speaker,
         satellite_for=fixed_satellite, followup_skip_s=6.0)
     msgs = wait_for_messages(graph, "voice:deaf", 2)
-    assert any(m.content == "couldn't do it" for m in msgs)  # durable record survives
+    assert any(m.content.startswith("couldn't do it") and "wasn't heard" in m.content for m in msgs)  # durable record survives
 
 
 def recording_router():
@@ -473,7 +473,7 @@ def test_voice_followup_router_failure_never_blocks_history():
         router=action_router, action_graph=stub, followup_router=broken_router,
         followup_skip_s=6.0)
     msgs = wait_for_messages(graph, "voice:routerfail", 2)
-    assert any(m.content == "couldn't do it" for m in msgs)
+    assert any(m.content.startswith("couldn't do it") and "wasn't heard" in m.content for m in msgs)
 
 
 # ---- context propagation into parallel-start threads (Phoenix trace unity) ------

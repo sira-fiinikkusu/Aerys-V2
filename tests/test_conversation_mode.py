@@ -185,7 +185,7 @@ def test_a_cue_check_carries_her_soul_but_not_the_action_overlay(monkeypatch):
         return real(models, soul, tools, **kw)
 
     monkeypatch.setattr(hands, "hands_gate_for", lambda s: gate_box().gate)
-    monkeypatch.setattr(factory, "action_tools_for", lambda s: [search_memory])
+    monkeypatch.setattr(factory, "action_tools_for", lambda s, **kw: [search_memory])
     monkeypatch.setattr(factory, "_action_engine", lambda s, tools: (
         GenericFakeChatModel(messages=iter([AIMessage(content="QUIET")])), recording))
     _, graph = factory.action_stack_for(settings(database_url="postgresql://u:p@localhost:1/aerys_v2",

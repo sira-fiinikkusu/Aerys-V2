@@ -194,8 +194,8 @@ def _keep(look, identity, seq, attempt: int = 0, note: str | None = None, tries:
             fresh = narrator(look["frames"], look["timeline"])
             tries += 1
             if fresh is None:
-                log.warning("video memory: NOT KEPT: %s note %d was turned down and her model gave no fresh note",
-                            cid, tries - 1)
+                # 12/24: the same outage on her first note is retried; here it used to end the video's memory for good.
+                _unavailable("her note-writing model", look, identity, seq, attempt, None, tries)
                 return
             why = refusal(fresh, his_own=look.get("his_own") is True)
             if why:

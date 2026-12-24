@@ -187,13 +187,21 @@ def test_switched_on_but_no_table_refuses_a_clean_send():
 
 
 @pytest.mark.parametrize('words', ['thanks', 'please', 'now', 'thank you', 'goodgood', 'looks good', 'perfect',
-                                   'great thanks', 'nice', 'ok but change it', 'yes and cc Robin', 'yesterday'])
+                                   'great thanks', 'nice', 'ok but change it', 'yes and cc Robin', 'yesterday',
+                                   'that looks good, thanks Aerys', '\U0001F44D', 'yes?', 'yes but make it 7',
+                                   'Yes, make it 7 and send it', 'send it to Eve', "don't send it", 'yes send it at 7',
+                                   'yes send it tomorrow', 'looks good, send it once Robin answers'])
 def test_courtesy_or_praise_alone_is_not_a_yes(words):
     assert not ed.plain_yes(words)
 
 
 @pytest.mark.parametrize('words', ['yes', 'Yes!', 'send it', 'go ahead', 'looks good, send it', 'yes please',
-                                   'perfect, send it please', 'ok', 'yep go ahead thanks', 'do it now'])
+                                   'perfect, send it please', 'ok', 'yep go ahead thanks', 'do it now',
+                                   # 12/24: each of these was answered with "his latest message isn't a plain yes"
+                                   'Yes, send that.', 'yes, send the email', 'Yes, go ahead and send it',
+                                   'Yes, that looks good. Send it.', 'That looks good, send it', 'Yep, send that',
+                                   'Send it, Aerys', 'absolutely', 'Yes \U0001F44D\U0001F3FC', 'just send it',
+                                   "Yes, that looks good! Go ahead and send it, thank you Aerys."])
 def test_a_yes_is_a_yes(words):
     assert ed.plain_yes(words)
 
@@ -271,7 +279,7 @@ def test_the_real_table_contract_with_a_recording_connection():
             calls.append((" ".join(sql.split()), params))
             return Cur((7,) if "RETURNING" in sql else (1, 'd', 'h1', 'shown', True))
 
-    store = ed.EmailDrafts("postgresql://x/y", connect=lambda url, connect_timeout: Conn())
+    store = ed.EmailDrafts("postgresql://x/y", connect=lambda url, connect_timeout, options: Conn())
     store.record('t', 'd', 'h1')
     assert store.newest('t') == (1, 'd', 'h1', 'shown', True)
     assert store.claim(1, 't') is True
@@ -401,7 +409,7 @@ def test_no_turn_of_his_means_no_send():
 def test_ask_sets_his_turn_and_her_wakeups_clear_it():
     import inspect
     from aerys_v2 import home_notices, service, wakeups
-    assert "_ed.CURRENT_TURN.set((turn_msg_id, str(text or \"\")))" in inspect.getsource(service._ask_turn)
+    assert "_ed.CURRENT_TURN.set((turn_msg_id, own_words(text)))" in inspect.getsource(service._ask_turn)
     assert "_ed.CURRENT_TURN.set(None)" in inspect.getsource(wakeups) and "_ed.CURRENT_TURN.set(None)" in inspect.getsource(home_notices)
 
 
@@ -513,3 +521,89 @@ def test_through_ask_an_earlier_unused_yes_never_authorizes_a_later_turn():
                          ("yes send it", [AIMessage(content="Okay, one moment.")]),
                          ("not yet", SEND_STEPS))
     assert sent == [] and [r["state"] for r in d.rows] == ["shown"]
+
+
+def test_every_call_to_the_drafts_table_has_its_time_limits():
+    """12/24: a stuck database must not hold his send open (the neighbours' own limits)."""
+    seen = []
+
+    def connect(url, **kw):
+        seen.append(kw)
+        raise OSError("down")
+
+    drafts = ed.EmailDrafts("url", connect=connect)
+    for call in (lambda: drafts.record("t", "d", "h"), lambda: drafts.newest("t"), lambda: drafts.claim(1, "t"),
+                 lambda: drafts.finish(1, "sent")):
+        with pytest.raises(OSError):
+            call()
+    assert seen == [{"connect_timeout": 5, "options": "-c statement_timeout=5000"}] * 4
+
+
+# ---- 12/24: a yes in other words is Jev's call; a change is never one ----------------------------------
+
+class Judge:
+    def __init__(self, chance):
+        self.chance, self.asked = chance, []
+
+    def __call__(self, heard, she_said, he_said_before):
+        self.asked.append((heard, she_said, he_said_before))
+        if isinstance(self.chance, Exception):
+            raise self.chance
+        return self.chance
+
+
+@pytest.fixture
+def judge():
+    yield lambda chance: ed.install_judge(j := Judge(chance)) or j
+    ed.install_judge(None)
+
+
+def test_a_yes_in_other_words_sends_the_draft_he_was_shown(judge):
+    j, d = judge(0.97), Drafts()
+    drafted(d)
+    assert send(d, yes='Yep, that one is ready to go').content.startswith('Sent:') and d.rows[0]['state'] == 'sent'
+    (heard, shown, before), = j.asked
+    assert heard == 'Yep, that one is ready to go' and before == ''
+    assert 'See you' not in shown and 'bob@' not in shown                  # his words only, never the mail
+
+
+@pytest.mark.parametrize('chance', [0.79, 0.5, 0.0, None, RuntimeError('down')])
+def test_a_judge_that_is_unsure_late_or_down_leaves_it_as_it_was(judge, chance):
+    judge(chance)
+    d = Drafts()
+    drafted(d)
+    assert send(d, yes='Yep, that one is ready to go', tool=lambda r: pytest.fail('sent')).content == ed.NO_YES
+    assert d.rows[0]['state'] == 'shown'
+
+
+@pytest.mark.parametrize('words', ['yes but make it 7', 'Yes, change Friday to Saturday', 'fire away, only add Robin',
+                                   'who is that for?', 'yes when he answers', 'not yet', 'send it to Eve instead',
+                                   'yep, cc Robin', 'perfect, tomorrow', '  ', 'don\u2019t mail that',
+                                   'It reads well. ' * 30])
+def test_a_yes_with_a_change_in_it_is_never_even_asked_about(judge, words):
+    j = judge(1.0)
+    assert not ed.says_yes(words) and not j.asked
+
+
+def test_the_plain_words_never_wait_for_the_judge(judge):
+    j = judge(0.0)
+    assert ed.says_yes('Yes, send that.') and not j.asked
+
+
+def test_the_judge_is_the_brains_own_bounded_call():
+    from aerys_v2.addressed_check import AddressedCheck
+    from aerys_v2.config import Settings
+    kw = dict(_env_file=None, anthropic_api_key='x')
+    assert ed.judge_for(Settings(**kw, typesafe_api_key=None)) is None
+    seen = {}
+
+    class Client:
+        def system_one(self, *, state, questions, model):
+            seen.update(state=state, questions=questions)
+            return SimpleNamespace(answers={ed.YES_QUESTION_ID: SimpleNamespace(noul=0.95)})
+
+    check = AddressedCheck(Client(), questions=ed.YES_QUESTIONS, question_id=ed.YES_QUESTION_ID)
+    assert check('fire away', 'Shall I send it?', '') == 0.95 and seen['state']['heard'] == 'fire away'
+    pytest.importorskip('typesafe_sdk')
+    armed = ed.judge_for(Settings(**kw, typesafe_api_key='k'))
+    assert isinstance(armed, AddressedCheck) and armed.question_id == ed.YES_QUESTION_ID

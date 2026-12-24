@@ -218,11 +218,55 @@ def test_a_clean_report_comes_back_to_her_and_she_tells_him_herself():
     assert h.turns == [("run-1", "Build me a plane tracker for the house", "Built it. Three flights today.")]
 
 
-def test_she_is_given_exactly_the_text_that_was_screened():
-    h = Back(job=Job(task="t", result="word " * 3000))
+def long_report():
+    return "\n".join(f"{i}. what I found about item {i}: " + "a plain fact " * 8 for i in range(180)) + "\nThe end."
+
+
+def test_a_long_report_is_screened_whole_and_she_is_given_all_of_it():
+    """12/24: both stopped at 6,000 characters, while she was told he gets "the whole report"."""
+    report = long_report()
+    assert len(report) > 20_000
+    h = Back(job=Job(task="t", result=report))
     h.notices.receive(note())
     h.notices.tick()
-    assert h.turns[0][2] == h.screened[0] and len(h.screened[0]) <= 6001
+    assert h.turns[0][2] == h.told()[0][1] == report.replace(" \n", "\n")
+    assert len(h.screened) == 5 and all(len(p) <= 6000 for p in h.screened)
+    whole = h.screened[0]
+    for piece in h.screened[1:]:
+        assert whole.endswith(piece[:240])              # an order across a cut is read whole in the next piece
+        whole += piece[240:]
+    assert whole == h.turns[0][2]
+
+
+@pytest.mark.parametrize("verdicts,turned", [(("clean", "clean", "instructions"), 0), (("clean", "unknown", "clean"), 0),
+                                             (("clean",), 1)])
+def test_one_piece_in_doubt_is_enough(verdicts, turned):
+    h = Back(job=Job(task="t", result=long_report()), verdicts=(*verdicts, "clean"))
+    h.notices.receive(note())
+    h.notices.tick()
+    assert len(h.turns) == turned and len(h.sent_back) == (1 if "instructions" in verdicts else 0)
+
+
+def test_a_restart_in_the_middle_of_her_turn_tells_her_it_was_cut_off():
+    """12/24: the turn ran again as if it were new, so the shopping list got everything twice."""
+    from aerys_v2.home_notices import TURN_STARTED, HomeNotices
+
+    h, seen = Back(), []
+    h.notices.receive(note())
+
+    def cut_off(notice, job, report, spoken=True):
+        seen.append((notice.outcome, h.notices.store.rows[1].outcome))
+        raise SystemExit                                 # the brain goes down in the middle of it
+
+    h.notices.returns.turn = cut_off
+    with pytest.raises(SystemExit):
+        h.notices.tick()
+    assert seen == [("", TURN_STARTED)] and h.notices.store.open()          # written down before the turn began
+    after = HomeNotices(h.desk, h.notices.store, fetch=h.fetch, compose=h.compose, clock=lambda: h.clock["now"])
+    after.returns = Returns(screen=h.screen, turn=lambda n, *a: seen.append(n.outcome) or ("Found one.", []),
+                            send_back=h.send_back_leg)
+    assert after.tick()["handed"] == 1
+    assert seen[1] == TURN_STARTED and h.notices.store.rows[1].outcome.startswith("desk: ")
 
 
 def test_what_she_did_in_the_house_is_reported_beside_her_words():
@@ -729,6 +773,13 @@ def test_she_is_told_how_her_words_will_reach_him_and_what_is_said_aloud_carries
     turn = return_turn_for(SETTINGS, HisThread(EARLIER), SimpleNamespace(return_graph=graph))
     turn(a_return("run-text"), JOB, "r", False)
     assert RETURN_TEXT in seen["note"] and RETURN_SPOKEN not in seen["note"]
+    from aerys_v2.home_notices import RETURN_CUT_OFF, TURN_STARTED
+    assert RETURN_CUT_OFF not in seen["note"]
+    whole = "Find a flight. " * 60 + "(updated: make it Tuesday, and no layovers)"
+    cut = a_return("run-text")
+    cut.outcome = TURN_STARTED
+    turn(cut, Job(task=whole), "r", False)
+    assert RETURN_CUT_OFF in seen["note"] and "make it Tuesday, and no layovers" in seen["note"]     # the whole job (12/24)
 
 
 def test_the_record_says_whether_her_own_turn_or_the_old_line_told_him():

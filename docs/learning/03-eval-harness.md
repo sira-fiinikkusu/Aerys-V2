@@ -36,7 +36,7 @@ sub-workflow as long as the output shape matches):
 | Target | What it evaluates |
 |---|---|
 | `LocalGraphTarget` | the real V2 graph through the `ask()` seam — one isolated `thread_id` per case (`eval-{case.id}`), exactly like the n8n harness running every case as a fresh session so case 7's history can't contaminate case 8 |
-| `N8nBaselineTarget` | the live n8n V1 — **deliberately a stub** (see deferred section) |
+| `N8nBaselineTarget` | the live n8n V1 — a stub, removed 2026-12-24 (V1 was retired on 7/11) |
 | (future) a replay target | a recorded dict of V1's answers, replayed offline |
 
 Same dataset, same judge, same report format — only the target swaps. That's the whole
@@ -123,7 +123,7 @@ followed by the same fixed-width category table the n8n workflow used to post.
 
 ## What's deliberately NOT here yet
 
-- **`N8nBaselineTarget` is a stub** that raises `NotImplementedError` — honestly, not
+- **`N8nBaselineTarget` was a stub** (removed 2026-12-24) that raised `NotImplementedError` — honestly, not
   lazily. There is no unsupervised way to drive the n8n Core Agent from here: community
   edition has no execute-via-API endpoint, and temp webhook workflows 404 on this
   instance (documented CLAUDE.md quirk). Capturing the baseline is a *supervised* step —

@@ -117,9 +117,9 @@ def test_long_sides_are_clipped():
     write = writer_with(log)
     write("kael:checkin", "x" * 2000, "y " * 2000)
     content = log[0][1]["content"]
-    # both sides clipped to ~420 + ellipsis; whole memory stays glanceable
-    assert len(content) < 1000
-    assert "…" in content
+    # both sides kept to about 900 letters, and it says where the rest is (12/24)
+    assert 900 < len(content) < 2200
+    assert content.count("cut here; the whole talk is in my past conversations") == 2
 
 
 def test_embed_failure_is_swallowed_and_writes_nothing():

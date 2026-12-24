@@ -282,7 +282,7 @@ def test_a_pass_that_fails_never_costs_her_note():
         raise RuntimeError("db down")
     conn = ReflectDb([turn()])
     assert reflect(conn, NoteModel(), promises=broken, standing=broken)["status"] == "saved"
-    assert saved(conn)["note"].endswith("timed out.")
+    assert "timed out." in saved(conn)["note"] and saved(conn)["note"].endswith(sl.PROMISES_OWED)     # 12/24: said, and tried again
 
 
 def test_her_standing_ones_are_looked_over_on_sundays_only():

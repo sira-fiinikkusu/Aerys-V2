@@ -90,18 +90,22 @@ def test_search_cap(maximum, expected):
     assert requests[1].url.params['maxResults'] == str(expected)
 
 
-def test_plain_preferred_clipped_and_attachment_not_fetched():
+def test_plain_preferred_in_parts_and_attachment_not_fetched():
     payload = {'mimeType': 'multipart/mixed', 'parts': [
         {'mimeType': 'multipart/alternative', 'parts': [part('<b>HTML fallback</b>', 'text/html'),
-                                                      part('x' * (gmail.READ_BODY_LIMIT + 10))]},
+                                                      part('x' * gmail.READ_BODY_LIMIT + 'the end: ok')]},
         part('ATTACHMENT SECRET', filename='notes.txt'),
         {'filename': 'image.png', 'body': {'attachmentId': 'do-not-fetch', 'size': 1234}}]}
     client, requests = setup(payload)
     result = client.read('abc123')
-    assert '(clipped)' in result and 'x' * gmail.READ_BODY_LIMIT in result
+    assert 'x' * gmail.READ_BODY_LIMIT in result and 'the end' not in result
+    assert '[the message continues: 11 more characters. To read on, call again with start=12000]' in result
     assert 'HTML fallback' not in result and 'ATTACHMENT SECRET' not in result
     assert 'notes.txt (17 bytes)' in result and 'image.png (1234 bytes)' in result
     assert 'Cc: copy@example.com' in result and len(requests) == 2
+    rest = client.read('abc123', gmail.READ_BODY_LIMIT)              # 12/24: there was no way to the rest
+    assert '(from character 12000 of 12011)\nthe end: ok' in rest and 'xx' not in rest and 'continues' not in rest
+    assert 'nothing at start=99999' in client.read('abc123', 99999)
 
 
 def test_html_reduced():
@@ -128,7 +132,10 @@ def test_errors_honest(operation, endpoint, error):
         return httpx.Response(error, text='private response', headers={'Location': 'https://example.com'})
     client, _ = setup(failure=failure)
     result = client.search('test') if operation == 'search' else client.read('abc123')
-    assert result.startswith("Couldn't read") and 'private response' not in result
+    assert result.startswith(gmail.MAIL_DOWN) and 'private response' not in result
+    # 12/24: which failure it was, for her and for the log
+    said = {302: 'HTTP 302', 403: 'HTTP 403', 500: 'HTTP 500', 'timeout': 'no answer in time'}.get(error, 'could not be read')
+    assert said in result and ('sign-in' in result) is (endpoint == 'token' and isinstance(error, int))
 
 
 @pytest.mark.parametrize('identity,thread', [({}, 'owner:test'), ({'user_id': 'guest'}, 'owner:test'),
@@ -171,7 +178,7 @@ def test_worker_never_builds_owner_tools(monkeypatch):
     import aerys_v2.workers.email_watch as watch
     def forbidden(*args, **kwargs):
         pytest.fail('worker built owner Gmail tools')
-    for name in ('GmailDrafts', 'gmail_tools_for', 'gmail_reads_for', 'gmail_drafts_for', 'build_gmail_read_tools'):
+    for name in ('GmailDrafts', 'gmail_tools_for', 'gmail_reads_for', 'build_gmail_read_tools'):
         monkeypatch.setattr(gmail, name, forbidden)
     observed = []
     monkeypatch.setattr(watch, 'imap_login_factory', lambda *args: observed.append(args) or 'her mailbox')
@@ -255,6 +262,22 @@ def test_actual_engine_message_after_his_mail(reader, to):
     b.tap()
     b.watcher.tick()
     assert len(delivered) == 1
+
+
+def test_search_says_how_many_match_and_goes_on():
+    def many(req):
+        if str(req.url.copy_with(query=None)) == gmail.MESSAGES_URL:
+            more = {} if req.url.params.get('pageToken') == 'tok-2' else {'nextPageToken': 'tok-2'}
+            return httpx.Response(200, json={'messages': [{'id': 'abc123'}] * 5, 'resultSizeEstimate': 30, **more})
+    client, requests = setup(failure=many)
+    search, read = gmail.build_gmail_read_tools(client, owner_person_id=OWNER)
+    runtime = SimpleNamespace(config={'configurable': {'identity': {'user_id': OWNER, 'platform': 'discord', **DM},
+                                                       'thread_id': 'person:owner'}})
+    first = search.func(query='from:school', runtime=runtime)
+    assert 'showing 5 of about 30 matching messages' in first and 'page="tok-2"' in first
+    last = search.func(query='from:school', runtime=runtime, page='tok-2')
+    assert 'no further page' in last and 'page="' not in last
+    assert read.func(message_id='abc123', runtime=runtime, start=5).count('(from character 5 of 13)') == 1
 
 
 def test_search_limits_detail_fetches_even_if_server_overreturns():

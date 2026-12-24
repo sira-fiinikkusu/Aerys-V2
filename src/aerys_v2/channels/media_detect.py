@@ -28,9 +28,10 @@ import json
 import re
 from typing import Any
 
-# The 11-char YouTube video ID, from either the long or short link form.
-# Same pattern the Code node used: youtube.com/watch?v=<id> OR youtu.be/<id>.
-YOUTUBE_RE = re.compile(r"(?:youtube\.com/watch\?v=|youtu\.be/)([a-zA-Z0-9_-]{11})")
+# The 11-char YouTube video ID, from any link form: watch?v=<id> (v= anywhere in the query: "?app=desktop&v="),
+# /shorts/<id>, /live/<id>, /embed/<id> and youtu.be/<id> (12/24: only the first and last were known).
+YOUTUBE_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?(?:[^\s#]*[&;])?v=|shorts/|live/|embed/)|youtu\.be/)([a-zA-Z0-9_-]{11})")
 
 # First http(s) URL in a string. \S+ keeps EVERYTHING up to whitespace — including the
 # ?ex=&is=&hm= signature params (quirk rule 1: the URL is never truncated).
@@ -102,7 +103,7 @@ def _url_of(att: dict) -> str | None:
 def find_youtube_id(text: str) -> str | None:
     """Extract an 11-char YouTube video ID from free text, or None.
 
-    Handles both youtube.com/watch?v=<id> and youtu.be/<id> short links.
+    Handles watch?v=, shorts, live and embed links and youtu.be/<id> short links.
     """
     match = YOUTUBE_RE.search(text or "")
     return match.group(1) if match else None

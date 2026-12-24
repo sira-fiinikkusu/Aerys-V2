@@ -20,8 +20,8 @@ from datetime import timedelta
 
 from dataclasses import replace
 
-from aerys_v2.reach import (BUDGET_MAX, BUDGET_MIN, CHECKINS_MAX, CHECKINS_MIN, COMPANY_DEFAULT, COMPANY_MAX,
-                            NAP_DEFAULT, NAP_MAX, EASTERN, active_mute_entries, mute_entry)
+from aerys_v2.reach import (BUDGET_MAX, BUDGET_MIN, CHECKINS_MAX, CHECKINS_MIN, COMPANY_DEFAULT,
+                            NAP_DEFAULT, EASTERN, active_mute_entries, mute_entry)
 
 log = logging.getLogger(__name__)
 
@@ -74,8 +74,9 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
 
         action: "quiet", "less", "more", "mute", "unmute", "show", "nap", "awake", "checkins_more",
           "checkins_less", "company" or "company_gone".
-        hours: for quiet (default 3, at most 24); for company, if he said how long (default 6, at most 24).
-        minutes: for nap, if he said how long (default 60, at most 180).
+        hours: how long he said, as it is ("this week" is 168, "till Sunday" the hours until then): for quiet
+          (3 when he gave none) and for company (6 when he gave none).
+        minutes: for nap, how long he said, as it is ("five hours" is 300; 60 when he gave none).
         topic: for quiet, mute and unmute: messages (quotes from listed contacts), kael (news from Kael), weather, calendar, email,
           follow-ups (all your unasked check-ins), appointments, to-dos, brief (your spoken
           morning brief in his office), evening (your heads-up about tomorrow), or welcome
@@ -114,7 +115,6 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
                 return f"Changed: up to {budget} unprompted message(s) a day now (was {prefs.budget})."
             if act == "nap":
                 span = timedelta(minutes=int(minutes)) if minutes and int(minutes) > 0 else NAP_DEFAULT
-                span = min(span, NAP_MAX)
                 start = now()
                 store.set_prefs(replace(prefs, hold_since=start, hold_until=start + span),
                                 start, f"nap {int(span.total_seconds() // 60)} min", words)
@@ -132,7 +132,7 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
                 muted = [m for m in prefs.muted if mute_entry(m)[0] != key]
                 if act == "quiet":
                     start = now()
-                    end = start + timedelta(hours=min(int(hours), 24) if hours and int(hours) > 0 else 3)
+                    end = start + timedelta(hours=int(hours) if hours and int(hours) > 0 else 3)
                     existing = [mute_entry(m)[1] for m in prefs.muted if mute_entry(m)[0] == key]
                     if existing and (None in existing or max(existing) >= end):
                         return f"{key} is already muted at least that long; nothing changed."
@@ -157,7 +157,7 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
                 store.set_prefs(replace(prefs, checkins=n), now(), f"check-ins {prefs.checkins} -> {n}", words)
                 return f"Changed: up to {n} unasked check-in(s) a day now (was {prefs.checkins})."
             if act == "company":
-                span = min(timedelta(hours=int(hours)) if hours and int(hours) > 0 else COMPANY_DEFAULT, COMPANY_MAX)
+                span = timedelta(hours=int(hours)) if hours and int(hours) > 0 else COMPANY_DEFAULT
                 start = now()
                 store.set_prefs(replace(prefs, company_until=start + span), start,
                                 f"company {int(span.total_seconds() // 3600)} h", words)

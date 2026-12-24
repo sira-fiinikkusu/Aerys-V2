@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from typing import Callable
 
 from aerys_v2.services.room_context import PUBLIC_CHANNELS, format_room_messages
@@ -39,6 +41,25 @@ DEFAULT_TIMEOUT_S = 3.0
 #: "Aerys" for her replies; the live read has to say so too, and say it is her.
 SELF_LABEL = 'Aerys (you)'
 
+#: Who people are and where a speaker stands are read again this often (12/24: once, at startup, so somebody who linked
+#: their account kept their platform name until her next deploy).
+REREAD_S = 300.0
+
+
+def start_every(work: Callable[[], None], every_s: float, name: str) -> threading.Thread:
+    """work() every EVERY_S seconds on a daemon thread, the first time one interval from now. A failure is logged."""
+    def loop() -> None:
+        while True:
+            time.sleep(every_s)
+            try:
+                work()
+            except Exception:
+                log.warning('%s failed; the last good answer stands', name, exc_info=True)
+
+    thread = threading.Thread(target=loop, daemon=True, name=name)
+    thread.start()
+    return thread
+
 
 class LiveRoomReader:
     """A `room_context_fn` backed by the live channel, with the DB one as fallback.
@@ -57,13 +78,22 @@ class LiveRoomReader:
         # resolved name, so a TURN of his says "Chris"; the live room read is the one
         # path that bypasses identity resolution and shows whatever Discord shows.
         # On 2026-09-14 that had her tell him "the word came from Sira, not from you"
-        # — Sira being his own Discord display name. Resolved ONCE at startup rather
-        # than per message: a room read is thirty messages and must not become thirty
+        # — Sira being his own Discord display name. Resolved now and then (keep_fresh)
+        # rather than per message: a room read is thirty messages and must not become thirty
         # queries. Keyed on the ACCOUNT ID, never the display name, because a display
         # name is not an identity and anyone can set theirs to his.
         self._speaker_names = dict(speaker_names or {})
         self._owner_ids = frozenset(str(x) for x in owner_ids)
         self._client = None
+
+    def keep_fresh(self, names: Callable[[], dict], owner_ids: Callable[[], dict]) -> Callable[[], None]:
+        """Read who everyone is again every REREAD_S. An empty answer (a read that failed) keeps the last good one."""
+        def reread() -> None:
+            self._speaker_names = dict(names() or self._speaker_names)
+            self._owner_ids = frozenset(str(x) for x in (owner_ids() or self._owner_ids))
+
+        start_every(reread, REREAD_S, 'room-names')
+        return reread
 
     def attach(self, client) -> None:
         self._client = client
@@ -127,6 +157,11 @@ class LiveRoomReader:
             text = getattr(message, 'clean_content', None)
             if not isinstance(text, str):
                 text = getattr(message, 'content', '')
+            # A picture or a file posted without tagging her was not there at all (12/24). Its signed link goes along, as
+            # on a message that tags her, so she can look at it.
+            links = [a.url for a in (getattr(message, 'attachments', None) or []) if getattr(a, 'url', '')]
+            if links:
+                text = ' '.join(filter(None, [text, '[posted: ' + ' '.join(links) + ' ]']))
             for my_name in sorted(my_names, key=len, reverse=True):
                 text = text.replace(f'@{my_name}', '@Aerys')
             rows.append((known or name, text))

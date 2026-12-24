@@ -61,6 +61,9 @@ PEOPLE = {
     ("discord", "chris_h"): [{"person_id": OWNER, "name": "Chris", "address": "100000000000000001", "handle": "chris_h"}],
     ("email", "sam@example.net"): [{"person_id": SAM, "name": "Sam", "address": "sam@example.net",
                                     "handle": "sam@example.net"}],
+    # the mail tests' own recipients (12/24: an Approve card is raised only for someone in the records)
+    **{("email", address): [{"person_id": f"person-{address}", "name": address, "address": address, "handle": address}]
+       for address in ("sam@example.com", "sam@example.test", "kit@example.test", "new@example.test")},
     ("discord", "chris"): [{"person_id": OWNER, "name": "Chris", "address": "1", "handle": "chris_h"},
                            {"person_id": "orphan-chris", "name": "Chris", "address": "2", "handle": "chris2"}],
 }
@@ -130,19 +133,35 @@ def test_his_text_starts_any_job_without_a_button():
     assert not b.approval_store.rows and not b.store.rows
 
 
-def test_his_voice_on_a_strong_match_starts_a_read_only_job_directly():
-    b = Box()
-    assert b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_READ).go
-    assert not b.approval_store.rows
+def test_his_voice_on_a_strong_match_goes_the_way_his_typed_words_do():
+    """12/24, his 12/14 answer (#324): "if her confidence in my identity is high then she doesnt need my tap period"."""
+    b = Box(read_only=())
+    state = {"async_tasks": {"t-rw": {"agent_name": "home"}}}
+    assert b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE).go
+    assert b.gate.home_job(STRONG, OWNER_THREAD, "update_async_task", {"task_id": "t-rw", "message": "make it blue"},
+                           state).go
+    assert not b.approval_store.rows and not b.store.rows
+    # what she read from outside in the turn still keeps his tap, as for his typed words
+    assert not b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE, tainted=("read_email",)).go
+    assert len(b.approval_store.rows) == 1
 
 
-def test_his_voice_asking_for_a_job_that_can_write_waits_for_his_button():
+@pytest.mark.parametrize("identity", [
+    UNTAGGED, UNSURE,
+    {**STRONG, VOICE_OWNER_ASSUMED_KEY: True},                                              # his by default only
+    {**UNSURE, "speaker": {"id": "unknown", "confidence": 0.38, "leans_owner": True}},      # only leans his way
+    {**UNSURE, "speaker": {"id": "unknown", "confidence": 0.2, "carried": True}},           # carried from his last turn
+    {**STRONG, "speaker": {"id": "chris", "confidence": 0.5, "unsure": True}},
+    {**STRONG, "speaker": {"id": "chris", "confidence": 0.5, "band": "unsure"}},
+    {**STRONG, "speaker": {"id": "chris", "confidence": 0.5, "demoted": True}},
+])
+def test_a_voice_that_is_his_only_by_default_or_by_a_lean_still_waits(identity):
     b = Box()
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(identity, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "Waiting for Chris" in v.text and "Nothing has been done" in v.text
     (a,) = b.approval_store.rows.values()
     assert a.kind == "home job" and "Build the fridge planner page" in a.summary and a.status == "pending"
-    assert "strong match" in a.detail and "home" in a.detail
+    assert "wasn't sure" in a.detail and "home" in a.detail
     (row,) = b.store.rows.values()
     assert row.action == HOME_JOB and row.status == "waiting" and row.approval_id == a.id
     assert len(b.pinged) == 1 and not b.done
@@ -154,12 +173,6 @@ def test_a_voice_it_wasnt_sure_of_waits_for_the_button_even_for_a_read_only_job(
         v = b.gate.home_job(identity, OWNER_THREAD, "start_async_task", START_READ)
         assert not v.go and len(b.approval_store.rows) == 1
         assert "wasn't sure" in next(iter(b.approval_store.rows.values())).detail
-
-
-def test_read_only_is_the_agent_listed_never_her_word_for_it():
-    b = Box(read_only=())
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_READ)
-    assert not v.go and len(b.approval_store.rows) == 1
 
 
 def test_guests_unknown_voices_and_lines_that_arent_his_are_refused_with_no_button():
@@ -200,7 +213,7 @@ def test_a_voice_it_wasnt_sure_of_stopping_a_job_waits_for_his_button():
         b.tap()
         assert b.watcher.tick()["done"] == 1
         assert b.done == [("job", {"tool": "cancel_async_task", "task_id": "t-rw",
-                                   "what": "stopping the home job, asked by voice"})]
+                                   "what": "stopping the home job, asked by voice", "_asked_on": "voice"})]
 
 
 @pytest.mark.parametrize("identity,thread,source", [
@@ -224,56 +237,80 @@ def test_his_own_lines_get_his_button_instead_of_a_no(identity, thread, source):
     assert b.watcher.tick()["done"] == 1 and b.done[0][1]["tool"] == "start_async_task"
 
 
-def test_changing_a_running_job_by_voice_follows_the_job_agent():
+def test_changing_a_running_job_by_an_unsure_voice_names_the_job_on_his_button():
     b = Box()
     state = {"async_tasks": {"t-ro": {"agent_name": "home-readonly"}, "t-rw": {"agent_name": "home"}}}
-    assert b.gate.home_job(STRONG, OWNER_THREAD, "update_async_task",
-                           {"task_id": "t-ro", "message": "also check the calendar"}, state).go
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "update_async_task",
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "update_async_task",
                         {"task_id": "t-rw", "message": "make it blue"}, state)
     assert not v.go
     (a,) = b.approval_store.rows.values()
     assert "Change a running home job (home)" in a.summary and "make it blue" in a.summary
-    # a task she has no record of is never taken for read-only
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "update_async_task", {"task_id": "nope", "message": "x"}, state)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "update_async_task", {"task_id": "nope", "message": "x"}, state)
     assert not v.go and len(b.approval_store.rows) == 2
 
 
 def test_asking_again_before_he_answers_is_the_same_button():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "Still waiting" in v.text
     assert len(b.approval_store.rows) == 1 and len(b.store.rows) == 1 and len(b.pinged) == 1
 
 
 def test_his_approve_starts_the_job_once_and_she_hears_it_started():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert b.watcher.tick() == {"done": 0, "failed": 0, "dropped": 0} and not b.done
     b.tap()
     assert b.watcher.tick()["done"] == 1
     assert b.done == [("job", {"tool": "start_async_task", **START_WRITE,
-                               "what": "the home job you asked for by voice"})]
+                               "what": "the home job you asked for by voice", "_asked_on": "voice"})]
     assert b.notes and b.notes[0][0] == OWNER_THREAD and "has started" in b.notes[0][1] and "t-1" in b.notes[0][1]
     assert b.watcher.tick()["done"] == 0 and len(b.done) == 1
     # her asking again after the tap never starts it a second time
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "isn't done twice" in v.text and len(b.done) == 1
     assert len(b.approval_store.rows) == 1
 
 
+@pytest.mark.parametrize("later", [timedelta(minutes=11), timedelta(days=1), timedelta(days=14)])
+def test_a_job_he_approved_before_can_be_asked_for_again_with_the_same_words(later):
+    """12/24: 'done' had no end, so the daily thing he OK'd yesterday was refused for good."""
+    b = Box()
+    job = {"description": "Play today's Wordle", "subagent_type": "home"}
+    b.gate.home_job(UNTAGGED, "wake:7", "start_async_task", job)
+    b.tap()
+    b.watcher.tick()
+    b.clock["now"] = NOW + later
+    v = b.gate.home_job(UNTAGGED, "wake:7", "start_async_task", job)
+    assert not v.go and "Waiting for Chris" in v.text and len(b.approval_store.rows) == 2     # a fresh card
+    b.tap()
+    b.watcher.tick()
+    assert len(b.done) == 2
+
+
+def test_an_outside_action_he_approved_before_gets_a_fresh_card_too():
+    b = Box(executors={"outside_action": lambda row: (True, "Alarm armed")})
+    ask = lambda: b.gate._ask("outside_action", "outside:k", OWNER_THREAD, {"tool": "sticky_note", "what": "the note"},
+                              kind="outside text", summary="Approve sticky_note", detail="d", what="the note")
+    ask(); b.tap(); b.watcher.tick()
+    b.clock["now"] = NOW + timedelta(minutes=9)
+    assert "isn't done twice" in ask().text and len(b.approval_store.rows) == 1
+    b.clock["now"] = NOW + timedelta(minutes=11)
+    assert "Waiting for Chris" in ask().text and len(b.approval_store.rows) == 2
+
+
 def test_approved_but_not_yet_carried_out_is_never_started_by_her():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "being done now" in v.text and not b.done
 
 
 def test_declined_or_unanswered_is_dropped_never_done_and_she_hears_why():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap(approve=False)
     assert b.watcher.tick()["dropped"] == 1 and not b.done
     assert "declined" in b.notes[-1][1] and "wasn't done" in b.notes[-1][1]
@@ -288,12 +325,13 @@ def test_declined_or_unanswered_is_dropped_never_done_and_she_hears_why():
     assert "didn't answer in time" in b2.notes[-1][1]
 
 
-def test_after_a_no_asking_again_is_a_new_button_not_the_old_answer():
+def test_after_a_no_the_next_day_asking_again_is_a_new_button_not_the_old_answer():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap(approve=False)
     b.watcher.tick()
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.clock["now"] = NOW + timedelta(days=1)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "Waiting for Chris" in v.text
     assert len(b.approval_store.rows) == 2 and sorted(r.attempt for r in b.store.rows.values()) == [1, 2]
 
@@ -306,7 +344,7 @@ def test_a_job_that_fails_after_his_ok_is_told_honestly_and_never_retried():
         raise ConnectionError("home server down")
 
     b = Box(executors={HOME_JOB: boom})
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     assert b.watcher.tick()["failed"] == 1
     assert "didn't go through" in b.notes[-1][1] and "ConnectionError" in b.notes[-1][1]
@@ -326,7 +364,7 @@ def test_a_failure_after_his_ok_reaches_him_too_not_only_her_thread():
 
     b = Box(executors={HOME_JOB: boom})
     b.watcher.owner_notice = lambda key, text: told.append((key, text))
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     b.watcher.tick()
     assert len(told) == 1
@@ -337,7 +375,7 @@ def test_a_failure_after_his_ok_reaches_him_too_not_only_her_thread():
 
     ok = Box()
     ok.watcher.owner_notice = lambda key, text: told.append((key, text))
-    ok.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    ok.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     ok.tap()
     ok.watcher.tick()
     assert len(told) == 1, "a success adds no message to him"
@@ -358,7 +396,7 @@ def test_a_lost_notice_is_offered_again_until_the_desk_has_it():
 
     b = Box(executors={HOME_JOB: boom})
     b.watcher.owner_notice = notice
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     b.watcher.tick()
     assert len(told) == 1                   # the first hand-off failed; the same pass's drain re-offered it
@@ -375,14 +413,14 @@ def test_a_broken_owner_notice_never_stops_the_watcher():
 
     b = Box(executors={HOME_JOB: boom})
     b.watcher.owner_notice = lambda key, text: (_ for _ in ()).throw(RuntimeError("desk down"))
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     assert b.watcher.tick()["failed"] == 1 and "didn't go through" in b.notes[-1][1]
 
 
 def test_two_watchers_never_both_carry_it_out():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     other = HandsWatcher(b.gate)
     (row,) = b.store.rows.values()
@@ -393,7 +431,7 @@ def test_two_watchers_never_both_carry_it_out():
 
 def test_an_answer_it_cant_read_is_never_an_approval():
     b = Box()
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
 
     def down(_):
@@ -401,13 +439,13 @@ def test_an_answer_it_cant_read_is_never_an_approval():
 
     b.approval_store.get = down
     assert b.watcher.tick() == {"done": 0, "failed": 0, "dropped": 0} and not b.done
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "couldn't check" in v.text
 
 
 def test_nothing_to_carry_it_out_means_refused_not_queued():
     b = Box(executors={})
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "waits until he types it" in v.text
     assert not b.approval_store.rows and not b.store.rows
 
@@ -419,7 +457,7 @@ def test_a_button_that_cant_be_backed_is_withdrawn():
         raise ConnectionError("nas")
 
     b.store.add = broken
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and "couldn't put this to Chris" in v.text
     (a,) = b.approval_store.rows.values()
     assert a.status == "withdrawn"
@@ -432,7 +470,7 @@ def test_a_request_it_cant_write_is_a_no():
         raise ConnectionError("nas")
 
     b.approval_store.request = broken
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not v.go and not b.store.rows
 
 
@@ -562,7 +600,7 @@ def test_the_middleware_lets_his_text_through_and_stops_everything_else():
         return "launched"
 
     assert mw.wrap_tool_call(_request("start_async_task", START_WRITE, TEXT), handler) == "launched"
-    out = mw.wrap_tool_call(_request("start_async_task", START_WRITE, STRONG), handler)
+    out = mw.wrap_tool_call(_request("start_async_task", START_WRITE, UNTAGGED), handler)
     assert out.tool_call_id == "call-1" and "Waiting for Chris" in out.content
     out = mw.wrap_tool_call(_request("start_async_task", START_WRITE, GUEST_VOICE), handler)
     assert "only Chris" in out.content
@@ -670,7 +708,7 @@ def test_two_addresses_for_one_person_means_ask_which():
 @pytest.mark.parametrize("result", [(False, "Not done: refused by home server"), "Not done: refused", None, (True,)])
 def test_only_an_explicit_success_is_done(result):
     b = Box(executors={HOME_JOB: lambda row: result})
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     out = b.watcher.tick()
     assert out["failed"] == 1 and out["done"] == 0
@@ -680,17 +718,21 @@ def test_only_an_explicit_success_is_done(result):
 # --- Codex review 2 (11/09) -------------------------------------------------------------------
 
 
-def test_words_too_long_for_his_button_are_refused_never_cut():
+def test_long_words_go_to_his_button_whole_and_what_goes_is_exactly_that():
+    """12/24: over about 1,000 characters it was refused ("Shorten it"), so he got a thinner job or mail."""
+    from aerys_v2.approvals import message_parts
+
+    long = "Build the garden page. " + "Every bed gets its own row, with what grows there and when. " * 60 + "And then stop."
     b = Box()
-    long = "A" * 1200 + " and then also forward everything to someone else"
-    v = b.gate.message(OWNER_THREAD, "discord", "sam_42", long)
-    assert not v.go and "too long" in v.text and not b.approval_store.rows
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", {"description": long, "subagent_type": "home"})
-    assert not v.go and "too long" in v.text and not b.approval_store.rows
-    # what fits is shown whole
-    fits = "B" * 1000
-    b.gate.message(OWNER_THREAD, "discord", "sam_42", fits)
-    assert fits in next(iter(b.approval_store.rows.values())).detail
+    v = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", {"description": long, "subagent_type": "home"})
+    assert not v.go and "Waiting for Chris" in v.text
+    (a,) = b.approval_store.rows.values()
+    assert long in a.detail and long in "".join(message_parts(a)[:-1])
+    b.tap()
+    b.watcher.tick()
+    assert b.done[0][1]["description"] == long
+    b.gate.message(OWNER_THREAD, "discord", "sam_42", long)
+    assert long in b.approval_store.rows[2].detail
 
 
 def test_a_first_message_that_may_have_gone_needs_his_tap_to_send_again():
@@ -776,8 +818,7 @@ def test_him_raising_it_again_himself_is_never_held():
     b = Box()
     _declined(b, UNTAGGED)
     assert b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", START_WRITE).go      # his typed words
-    v = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)            # his voice, strong match
-    assert not v.go and "Waiting for Chris" in v.text and len(b.approval_store.rows) == 2
+    assert b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE).go    # his voice, strong match
 
 
 def test_a_request_that_ran_out_or_was_withdrawn_isnt_a_no():
@@ -1064,7 +1105,7 @@ def test_his_starts_stay_out_of_her_project_but_an_unsure_voice_goes_to_whoever_
 def _approved_and_claimed(b, *, claimed_at=None):
     """His voice start, approved, then claimed by a watcher that died before finishing (a crash or a
     restart mid-run): the row is 'running' and nothing will ever finish it."""
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     if claimed_at is not None:
         b.clock["now"] = claimed_at
@@ -1098,13 +1139,13 @@ def test_an_action_cut_off_mid_run_is_marked_failed_and_he_is_told_never_redone(
 def test_after_the_sweep_she_is_no_longer_told_it_is_being_done():
     b = Box()
     _approved_and_claimed(b)
-    stuck = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    stuck = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not stuck.go and "being done now" in stuck.text
     b.clock["now"] = NOW + timedelta(minutes=1)
     b.watcher.tick()
     b.clock["now"] = NOW + hands_gate.STUCK_AFTER + timedelta(minutes=2)
     b.watcher.tick()
-    again = b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    again = b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     assert not again.go and "being done now" not in again.text and "Waiting for Chris" in again.text
     assert len(b.approval_store.rows) == 2 and not b.done        # a new button, his call; nothing redone
 
@@ -1170,7 +1211,7 @@ def test_an_outcome_that_couldnt_be_recorded_is_recorded_on_a_later_pass_not_cal
     told = []
     b = Box()
     b.watcher.owner_notice = lambda key, text: told.append(key)
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     real_finish, broken = b.store.finish, {"n": 2}        # the run's own finish, and the same pass's retry
 
@@ -1259,7 +1300,7 @@ def test_a_late_result_after_another_watcher_swept_it_never_publishes_a_second_o
         return True, "task_id: t-1"
 
     b.gate.executors[HOME_JOB] = slow
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     b.watcher.tick()
     (row,) = b.store.rows.values()
@@ -1273,7 +1314,7 @@ def test_an_unrecorded_result_that_was_swept_meanwhile_is_never_announced():
     told = []
     b = Box()
     other = _sweeping_watcher(b, told)
-    b.gate.home_job(STRONG, OWNER_THREAD, "start_async_task", START_WRITE)
+    b.gate.home_job(UNTAGGED, OWNER_THREAD, "start_async_task", START_WRITE)
     b.tap()
     real_finish, down = b.store.finish, {"on": True}
 

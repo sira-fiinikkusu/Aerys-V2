@@ -2,8 +2,7 @@
 
 What these prove: search hits Gmail's X-GM-RAW extension first and falls back to
 a plain SUBJECT/FROM/TEXT OR-search, results come back compact and newest-first,
-read decodes RFC 2047 headers + the plain body (with visible truncation past
-4000 chars), draft_email touches NOTHING (zero factory calls — pure string out),
+read decodes RFC 2047 headers + the body (a part at a time when it is long), draft_email touches NOTHING (zero factory calls — pure string out),
 send_email with confirmed=false NEVER touches smtp_factory, confirmed=true sends
 exactly the confirmed content as self_address, placeholder/invented addresses
 are refused, and every failure mode is an HONEST string (never a raise — the
@@ -153,7 +152,8 @@ def test_search_uses_gm_raw_and_formats_newest_first():
     # newest (highest uid) first, compact pipe format
     lines = out.splitlines()
     assert lines[0].startswith("12 | sender12@mail.test | ")
-    assert lines[-1].startswith("3 | ")
+    assert lines[-2].startswith("3 | ")
+    assert lines[-1] == "[showing 1 to 3 of 3 matching; no older ones]"
     assert "subject for 12" in lines[0]
     # reads are readonly — peeking never flips \Seen
     assert ("select", "INBOX", True) in imap.calls
@@ -178,7 +178,87 @@ def test_search_limit_clamped_to_max():
     imap = FakeIMAP(uids=b"1 2 3 4 5 6 7 8 9 10 11 12")
     search, *_ = make_tools(imap=imap)
     out = search.invoke({"query": "q", "limit": 99})
-    assert len(out.splitlines()) == SEARCH_LIMIT_MAX
+    assert len(out.splitlines()) == SEARCH_LIMIT_MAX + 1
+
+
+def test_search_says_how_many_match_and_reaches_the_older_ones():
+    """12/24: "how many mails did the school send?" was answered 5, the page size."""
+    uids = " ".join(str(n) for n in range(101, 131)).encode()
+    search, *_ = make_tools(imap=FakeIMAP(uids=uids))
+    out = search.invoke({"query": "from:school"})
+    assert out.startswith("130 | ") and out.endswith("[showing 1 to 5 of 30 matching; for older ones call again with start=5]")
+    out = search.invoke({"query": "from:school", "start": 28})
+    assert out.startswith("102 | ") and out.endswith("[showing 29 to 30 of 30 matching; no older ones]")
+    assert "nothing at start=30" in search.invoke({"query": "from:school", "start": 30})
+
+
+class Wire:
+    """A tiny IMAP server on a socket pair, so the REAL imaplib encodes and writes the commands (a fake mailbox that
+    takes any string can't show an accent failing)."""
+
+    def __init__(self, gmail=True):
+        import socket
+        import threading
+        self.near, self.far = socket.socketpair()
+        self.gmail, self.searches = gmail, []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        f = self.far.makefile("rwb")
+        def say(line):
+            f.write(line + b"\r\n"); f.flush()
+        say(b"* OK ready")
+        while line := f.readline():
+            tag, rest = line.rstrip(b"\r\n").split(b" ", 1)
+            literal = b""
+            if rest.endswith(b"}"):
+                say(b"+ go on")
+                literal = f.read(int(rest[rest.rindex(b"{") + 1:-1]))
+                f.readline()
+            word = rest.upper()
+            if word.startswith(b"CAPABILITY"):
+                say(b"* CAPABILITY IMAP4rev1")
+            elif word.startswith((b"EXAMINE", b"SELECT")):
+                say(b"* 2 EXISTS")
+            elif word.startswith(b"UID SEARCH"):
+                self.searches.append((rest, literal))
+                if not self.gmail and b"X-GM-RAW" in rest:
+                    say(tag + b" BAD unknown key")
+                    continue
+                say(b"* SEARCH 7")
+            elif word.startswith(b"UID FETCH"):
+                head = _headers("jose@example.net", "Thu, 9 Jul 2026 12:00:00 -0400", "hola")
+                f.write(b"* 1 FETCH (UID 7 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {%d}\r\n" % len(head) + head + b")\r\n")
+            say(tag + b" OK done")
+            if word.startswith(b"LOGOUT"):
+                return
+
+    def client(self):
+        import imaplib
+        wire = self
+
+        class Client(imaplib.IMAP4):
+            def _create_socket(self, timeout):
+                return wire.near
+
+        c = Client("test")
+        c.state = "AUTH"
+        return c
+
+
+@pytest.mark.parametrize("gmail", [True, False])
+@pytest.mark.parametrize("query", ["Jos\u00e9", "from:jos\u00e9 \u201cfinal\u201d", "Sam\u2019s invoice"])
+def test_a_name_with_an_accent_is_searched_for(gmail, query, monkeypatch):
+    """12/24: "email search failed: 'ascii' codec can't encode character"."""
+    monkeypatch.setattr("aerys_v2.tools.email_tool.TRANSIENT_RETRY_BACKOFF_S", 0)
+    wire = Wire(gmail)
+    search, *_ = build_email_tools(imap_factory=wire.client, smtp_factory=CountingFactory(FakeSMTP()), self_address=SELF,
+                                   people=known_people)
+    out = search.invoke({"query": query})
+    assert out.startswith("7 | jose@example.net"), out
+    command, words = wire.searches[-1]
+    assert words.decode("utf-8") == query
+    assert command.startswith(b"UID SEARCH CHARSET UTF-8 " + (b"X-GM-RAW" if gmail else b"TEXT"))
 
 
 def test_search_no_matches_is_honest_string():
@@ -283,23 +363,39 @@ def test_read_returns_decoded_headers_and_plain_body():
     assert "Your flight DL123 departs at 9am." in out
 
 
-def test_read_truncates_long_body_with_note():
-    long_body = b"x" * (BODY_TRUNCATE_AT + 500)
+def test_a_long_message_comes_in_parts_and_she_can_read_on():
+    long_body = b"x" * BODY_TRUNCATE_AT + b"and so it ends."
     raw = (
         b"From: a@b.co\r\nSubject: big\r\n"
         b"Content-Type: text/plain; charset=utf-8\r\n\r\n" + long_body
     )
     _, read, *_ = make_tools(imap=FakeIMAP(fetch_raw=raw))
     out = read.invoke({"uid": "1"})
-    assert "truncated" in out
-    assert "x" * (BODY_TRUNCATE_AT + 1) not in out
+    assert f"[the message continues: 15 more characters. To read on, call again with start={BODY_TRUNCATE_AT}]" in out
+    assert "it ends" not in out
+    rest = read.invoke({"uid": "1", "start": BODY_TRUNCATE_AT})
+    assert "and so it ends." in rest and "xx" not in rest and "continues" not in rest
 
 
-def test_read_html_only_is_honest_note_not_garbage():
+def test_an_html_only_mail_is_read_as_text():
+    """12/24: an order confirmation came back as "HTML-only, which v1 does not render"."""
     _, read, *_ = make_tools(imap=FakeIMAP(fetch_raw=HTML_ONLY_MSG))
     out = read.invoke({"uid": "1"})
-    assert "HTML-only" in out
-    assert "<p>" not in out
+    assert out.endswith("\n\nhello") and "<p>" not in out
+
+
+def test_what_is_attached_is_named():
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = "sam@example.net", SELF, "the lease"
+    msg.set_content("Here it is.")
+    msg.add_alternative("<style>p{}</style><p>Here it is.</p>", subtype="html")
+    msg.add_attachment(b"%PDF-1.4 ...", maintype="application", subtype="pdf", filename="Lease 2027 \u00e9.pdf")
+    msg.add_attachment(b"\x89PNG....", maintype="image", subtype="png", filename="porch.png")
+    _, read, *_ = make_tools(imap=FakeIMAP(fetch_raw=msg.as_bytes()))
+    out = read.invoke({"uid": "1"})
+    assert out.endswith("Here it is.\n\nAttachments (names and sizes only):\nLease 2027 \u00e9.pdf (12 bytes)\nporch.png (8 bytes)")
+    assert "Attachments" not in make_tools(imap=FakeIMAP())[1].invoke({"uid": "1"})
 
 
 def test_read_missing_uid_is_honest_string():
@@ -320,13 +416,13 @@ def test_read_empty_uid_never_opens_imap():
 def test_draft_returns_formatted_draft_and_touches_nothing():
     _, _, draft, _, imap_f, smtp_f = make_tools()
     out = draft.invoke({
-        "to": "robin@robin-home.dev",
+        "to": "real.person@company.io",
         "subject": "Dinner Friday",
         "body": "Bringing wine — see you at 7.",
     })
     assert out.startswith("DRAFT (not sent):")
     assert f"From: {SELF}" in out
-    assert "To: robin@robin-home.dev" in out
+    assert "To: real.person@company.io" in out
     assert "Subject: Dinner Friday" in out
     assert "Bringing wine — see you at 7." in out
     # the draft itself instructs the show-then-ask step
@@ -334,6 +430,26 @@ def test_draft_returns_formatted_draft_and_touches_nothing():
     # NO side effects: neither seam was ever opened
     assert imap_f.calls == 0
     assert smtp_f.calls == 0
+
+
+def test_a_draft_to_someone_not_in_the_records_says_so_before_he_says_yes():
+    """12/24: the draft was shown without a word, he said yes, and only then was the address refused."""
+    _, _, draft, send, *_ = make_tools()
+    mail = {"to": "robin@robin-home.dev", "subject": "Dinner Friday", "body": "See you at 7."}
+    out = draft.invoke(mail)
+    assert out.startswith("DRAFT NOT CREATED: that email address (robin@robin-home.dev) is not one known")
+    assert "save_contact_email" in out
+    assert out.split(": ", 1)[1] == send.invoke({**mail, "confirmed": True}).split(": ", 1)[1]      # one check, one answer
+
+
+def test_a_draft_is_still_shown_when_the_records_cannot_be_read():
+    def down(platform, address):
+        raise OSError("down")
+    _, _, draft, send = build_email_tools(imap_factory=CountingFactory(FakeIMAP()), smtp_factory=CountingFactory(FakeSMTP()),
+                                          self_address=SELF, people=down)
+    mail = {"to": "real.person@company.io", "subject": "s", "body": "b"}
+    assert draft.invoke(mail).startswith("DRAFT (not sent):")
+    assert send.invoke({**mail, "confirmed": True}).startswith("NOT SENT: I couldn't check the recipient")
 
 
 def test_draft_refuses_placeholder_address():

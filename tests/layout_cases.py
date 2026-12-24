@@ -4,6 +4,8 @@ The golden file (tests/fixtures/prompt_layout_golden.json) was written from a fr
 live code before the trailing context became its own section (this file copied in, run there). With PROMPT_CONTEXT_TRAILING
 off, every case here must still produce exactly those bytes.
 
+Changed on purpose once (12/24): in "two_systems" a system message made of blocks is now their text, not str(list).
+
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m layout_cases > tests/fixtures/prompt_layout_golden.json
 """
 

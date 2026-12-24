@@ -19,24 +19,27 @@ Contracts every tool here obeys (same as tools/home_control.py):
    VERBATIM to the vision API and to fetches. Never `split('?')[0]`, never
    download-and-re-encode for vision (the proven V1 pattern is handing the
    signed URL straight to the API; the n8n sandbox couldn't even read binary).
-4. EXTENSIONS BEFORE IMAGE — routing reuses detect_media_kind(), where
-   .pdf/.docx/.txt are checked before the image catch-all. Flipping that order
-   sent every attachment to vision in V1 (CLAUDE.md quirk).
+4. THE FILE SAYS WHAT IT IS — read_document opens the file and goes by its
+   content type and first bytes (12/24: going by the name refused notes.md, a
+   .csv and any link without an extension). Only a picture's or a video's own
+   extension is turned away before the fetch.
 """
 
 import logging
+import re
 from io import BytesIO
 from typing import Callable
 
 import httpx
 from datetime import datetime
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 from typing import Annotated
 
 from pydantic import BeforeValidator
 from langchain_core.tools import tool
 
-from aerys_v2.channels.media_detect import filename_from_url, find_youtube_id
+from aerys_v2.channels.media_detect import IMAGE_EXT_RE, filename_from_url, find_youtube_id
 from aerys_v2.images import is_video_url
 from aerys_v2.channels.vision_ladder import (
     VISION_MODEL,
@@ -65,15 +68,21 @@ DOC_MAX_BYTES = 100_000_000
 # a 300-page PDF must not blow the turn. Truncation says so honestly (contract 2).
 DOC_MAX_CHARS = 8_000
 
-# Transcript cap before summarization — same context-budget reasoning. ~12k chars
-# is roughly 30-40 minutes of speech; longer videos summarize from the front.
-TRANSCRIPT_MAX_CHARS = 12_000
+# How much of a transcript the summarising model gets at once: about two hours of English speech, and within its
+# context even where a character is a token. A longer one is summarised in parts, then the parts together (12/24:
+# it was cut at 12,000 characters, about 13 minutes, and the summary read as the whole video).
+TRANSCRIPT_PART_CHARS = 120_000
 
 # Summaries run on the same model as vision (one constant, no ladder — the
 # vision_ladder module docstring explains why tier fallback lives in the router,
 # never here). Undated slug: OpenRouter rejects the dated ID format.
 SUMMARY_MODEL = VISION_MODEL
-SUMMARY_MAX_TOKENS = 1024
+SUMMARY_MAX_TOKENS = 4096
+
+#: youtube-transcript-api's own errors that are about the video, not about reaching YouTube (by name: the library is
+#: imported only when it is used).
+NO_CAPTIONS = frozenset({"TranscriptsDisabled", "NoTranscriptFound", "VideoUnavailable", "VideoUnplayable",
+                         "AgeRestricted", "InvalidVideoId"})
 
 # The transcript seam: video_id -> plain transcript text. Injectable like the
 # httpx.Client — tests pass a lambda, prod uses _default_transcript_fetcher
@@ -90,8 +99,15 @@ def _default_transcript_fetcher(video_id: str) -> str:
     """
     from youtube_transcript_api import YouTubeTranscriptApi
 
-    fetched = YouTubeTranscriptApi().fetch(video_id)
-    return " ".join(snippet.text for snippet in fetched)
+    found = list(YouTubeTranscriptApi().list(video_id))      # hand-made captions first, then YouTube's own
+    if not found:
+        raise ValueError("the video has no captions")
+    # English if there is any (en, en-US...), else the language spoken (YouTube's own captions are in it), else the
+    # first there is (12/24: fetch() asks for "en" alone).
+    spoken = next((t.language_code for t in found if t.is_generated), "")
+    best = next((t for t in found if t.language_code.split("-")[0] == "en"),
+                next((t for t in found if t.language_code == spoken), found[0]))
+    return " ".join(snippet.text for snippet in best.fetch())
 
 
 # ---------------------------------------------------------------------------
@@ -231,12 +247,72 @@ def _docx_text(data: bytes) -> str:
 
     n8n mapping: the @mazix converter community node, whose output hid at
     `$json.files[0].text` (CLAUDE.md quirk). python-docx replaces it: paragraphs
-    joined by newlines — same plain-text shape that node produced.
+    and tables in the order they stand (12/24: tables were left out), a table's
+    row as one line, its cells between bars.
     """
     from docx import Document
+    from docx.table import Table
 
-    doc = Document(BytesIO(data))
-    return "\n".join(paragraph.text for paragraph in doc.paragraphs)
+    def lines(container):
+        for block in container.iter_inner_content():
+            if not isinstance(block, Table):
+                yield block.text
+                continue
+            for row in block.rows:
+                cells, last = [], None
+                for cell in row.cells:
+                    if cell._tc is not last:            # a merged cell is listed once for each column it spans
+                        cells.append(" ".join(" ".join(lines(cell)).split()))
+                    last = cell._tc
+                yield " | ".join(cells)
+
+    return "\n".join(lines(Document(BytesIO(data))))
+
+
+def _file_kind(url: str, content_type: str, data: bytes) -> str:
+    """What the fetched file is: pdf, docx, image, html, text, or other. Its first bytes decide, then its name or
+    content type (detect_media_kind), then whether it reads as text."""
+    head, mime = data[:1024], content_type.split(";")[0].strip().lower()
+    if b"%PDF-" in head:
+        return "pdf"
+    if head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8")) or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"):
+        return "image"
+    if head.startswith(b"PK\x03\x04"):
+        import zipfile
+
+        try:
+            if "word/document.xml" in zipfile.ZipFile(BytesIO(data)).namelist():
+                return "docx"
+        except zipfile.BadZipFile:
+            pass
+    named = detect_media_kind(url, content_type or None)
+    if named in ("pdf", "docx"):
+        return named
+    if _plain_text(data, content_type) is None:
+        return "image" if mime.startswith("image/") else "other"
+    if mime == "text/html" or head.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+        return "html"
+    return "text"
+
+
+def _plain_text(data: bytes, content_type: str) -> str | None:
+    """The bytes as text, or None when they are not text (a zip, a recording...)."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    if b"\x00" in data:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    # An older file in its own alphabet: the one it names, else Windows'. Control characters mean it is no text.
+    said = re.search(r"charset=[\"']?([\w.:-]+)", content_type, re.I)
+    try:
+        text = data.decode(said.group(1) if said else "cp1252", errors="replace")
+    except LookupError:
+        text = data.decode("cp1252", errors="replace")
+    odd = sum(1 for c in text if (ord(c) < 32 and c not in "\t\n\r\f") or c == "\ufffd")
+    return text if odd <= len(text) // 100 else None
 
 
 def build_read_document_tool(*, client: httpx.Client | None = None):
@@ -247,12 +323,13 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 
     @tool
     def read_document(url: str, start: int = 0) -> str:
-        """Read the text out of a document file (.pdf, .docx, or .txt).
+        """Read the text out of a file: a PDF, a Word file (.docx, its tables too), or any
+        text file (.txt, .md, .csv, .json, .log, code...).
 
-        CALL THIS TOOL IMMEDIATELY when a URL ending in .pdf, .docx, or .txt
+        CALL THIS TOOL IMMEDIATELY when a link to such a file
         appears in the conversation (including Discord CDN attachment URLs like
-        https://cdn.discordapp.com/attachments/...file.pdf?ex=...). You cannot
-        read file contents without this tool.
+        https://cdn.discordapp.com/attachments/...file.pdf?ex=... or .../notes.md?ex=...).
+        You cannot read file contents without this tool.
 
         url: the document URL EXACTLY as it appeared — keep every query
         parameter (Discord CDN URLs are signed; trimming them breaks the link).
@@ -266,12 +343,11 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
         if not target:
             return "read_document needs a document URL — there is nothing to read."
 
-        # Routing honesty: YouTube links and images have their own tools. The
-        # kind check reuses detect_media_kind, where document extensions are
-        # matched BEFORE the image catch-all (contract 4) — and the extension is
-        # read from the URL *path*, so `report.pdf?ex=...` still says pdf.
+        # Routing honesty: YouTube links, pictures and videos have their own tools.
+        # Anything else is opened first; the file itself says what it is (contract 4).
         try:
-            youtube, kind = find_youtube_id(target), detect_media_kind(target)
+            youtube, path = find_youtube_id(target), urlsplit(target).path
+            video = is_video_url(target)
         except ValueError:
             return "Couldn't open that link: it is not a valid link."
         if youtube:
@@ -279,12 +355,12 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
                 "That is a YouTube link, not a document — call the "
                 "youtube_summary tool instead."
             )
-        if kind == "image":
-            return (
-                f"{filename_from_url(target, 'That URL')} does not look like a "
-                "document (.pdf/.docx/.txt) — for an image, call the "
-                "analyze_image tool instead."
-            )
+        picture = (f"{filename_from_url(target, 'That URL')} is a picture, not a "
+                   "document — call the analyze_image tool instead.")
+        if IMAGE_EXT_RE.search(path):
+            return picture
+        if video:
+            return f"{filename_from_url(target, 'That URL')} is a video, not a document: this tool can't read it."
 
         # The fetch uses the FULL URL, signature params intact (contract 3).
         try:
@@ -311,12 +387,22 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 
         filename = filename_from_url(target, "document")
         try:
+            kind = _file_kind(target, r.content_type, r.content)
+            if kind == "image":
+                return picture
+            if kind == "other":
+                return (f"Couldn't read {filename}: it is not a PDF, a Word file or text"
+                        + (f" (it says it is {r.content_type})" if r.content_type else "") + ", so nothing of it was read.")
             if kind == "pdf":
                 text = _pdf_text(r.content)
             elif kind == "docx":
                 text = _docx_text(r.content)
-            else:  # text_file — decode defensively, mojibake beats a dead turn
-                text = r.content.decode("utf-8", errors="replace")
+            else:
+                text = _plain_text(r.content, r.content_type) or ""
+                if kind == "html":
+                    from aerys_v2.tools.gmail_drafts import html_text
+
+                    text = html_text(text)
         except Exception as e:
             # Corrupt files must come back as words, not a raise (contract 2).
             log.warning("document extraction failed for %s", filename, exc_info=True)
@@ -349,6 +435,22 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 # ---------------------------------------------------------------------------
 
 
+SUMMARY_ASK = ("Summarize this YouTube video transcript in English. Cover the main points, any conclusions, and anything "
+               "actionable. Be concise.")
+
+
+def _in_parts(text: str, most: int) -> list[str]:
+    """TEXT in as few equal parts of about MOST characters as it takes, each cut moved back to a space near it."""
+    count, at, parts = -(-len(text) // most), 0, []
+    for i in range(1, count + 1):
+        end = len(text) * i // count
+        if i < count:
+            end = (text.rfind(" ", end - 200, end) + 1) or end
+        parts.append(text[at:end])
+        at = end
+    return parts
+
+
 def build_youtube_summary_tool(
     *,
     api_key: str,
@@ -367,23 +469,43 @@ def build_youtube_summary_tool(
     http = client or httpx.Client(timeout=60.0)
     fetch_transcript = transcript_fetcher or _default_transcript_fetcher
 
+    def _ask(prompt: str) -> tuple[str | None, str]:
+        """(the model's words, ''), or (None, what went wrong in plain words)."""
+        body = {"model": SUMMARY_MODEL, "max_tokens": SUMMARY_MAX_TOKENS,
+                "messages": [{"role": "user", "content": prompt}]}
+        try:
+            r = http.post(chat_url, headers=headers, json=body)
+        except httpx.HTTPError as e:
+            return None, f"The summarization service is unreachable right now ({e})."
+        if r.status_code >= 400:
+            return None, f"Summarizing the transcript failed with HTTP {r.status_code}."
+        try:
+            payload = r.json()
+            words = extract_description(payload)
+        except (ValueError, AttributeError) as e:
+            return None, f"The summarization call came back malformed: {e}"
+        if payload["choices"][0].get("finish_reason") == "length":
+            words = words.rsplit("\n[", 1)[0] + "\n[This summary was cut off here.]"
+        return words, ""
+
     @tool
     def youtube_summary(url: str) -> str:
         """Summarize a YouTube video from its transcript.
 
-        CALL THIS TOOL IMMEDIATELY when a youtube.com/watch or youtu.be link
-        appears in the conversation. You cannot watch videos — this tool reads
-        the video's caption transcript and summarizes it for you.
+        CALL THIS TOOL IMMEDIATELY when a youtube.com (watch, shorts, live) or youtu.be
+        link appears in the conversation. You cannot watch videos — this tool reads
+        the video's whole caption transcript and summarizes it for you.
 
-        url: the YouTube URL as shared (long or short form both work).
+        url: the YouTube URL as shared (any form works).
 
-        Returns: a summary of what the video covers.
+        Returns: a summary of what the video covers. If part of the video could not be
+        summarized it says which part: tell them.
         """
         video_id = find_youtube_id(url.strip() if isinstance(url, str) else "")
         if not video_id:
             return (
                 "That doesn't look like a YouTube link — I need a "
-                "youtube.com/watch?v=... or youtu.be/... URL."
+                "youtube.com/watch?v=..., /shorts/, /live/ or youtu.be/... URL."
             )
 
         # The fetcher raises on missing/disabled captions — relay, never raise
@@ -392,39 +514,40 @@ def build_youtube_summary_tool(
         try:
             transcript = fetch_transcript(video_id)
         except Exception as e:
+            why = " ".join(str(getattr(e, "cause", "") or e).split())
+            if type(e).__name__ in NO_CAPTIONS:
+                return f"Couldn't summarize video {video_id}: it has no captions to read ({why})."
+            log.warning("youtube_summary: no transcript (%s)", type(e).__name__)
             return (
-                f"Couldn't get a transcript for video {video_id} ({e}). The video "
-                "may have captions disabled — I can't summarize it without them."
+                f"Couldn't get a transcript for video {video_id} ({why}). "
+                "I can't summarize it without one."
             )
         transcript = (transcript or "").strip()
         if not transcript:
             return f"Video {video_id} has an empty transcript — nothing to summarize."
 
-        truncated = len(transcript) > TRANSCRIPT_MAX_CHARS
-        if truncated:
-            transcript = transcript[:TRANSCRIPT_MAX_CHARS]
-
-        prompt = (
-            "Summarize this YouTube video transcript. Cover the main points, "
-            "any conclusions, and anything actionable. Be concise."
-            + (" (Transcript truncated — summarize what is here.)" if truncated else "")
-            + f"\n\nTranscript:\n{transcript}"
-        )
-        body = {
-            "model": SUMMARY_MODEL,
-            "max_tokens": SUMMARY_MAX_TOKENS,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-        try:
-            r = http.post(chat_url, headers=headers, json=body)
-        except httpx.HTTPError as e:
-            return f"The summarization service is unreachable right now ({e})."
-        if r.status_code >= 400:
-            return f"Summarizing the transcript failed with HTTP {r.status_code}."
-        try:
-            return extract_description(r.json())
-        except ValueError as e:
-            return f"The summarization call came back malformed: {e}"
+        parts = _in_parts(transcript, TRANSCRIPT_PART_CHARS)
+        told, missing = [], []
+        for i, part in enumerate(parts, 1):
+            of = f" This is part {i} of {len(parts)} of the video, in order." if len(parts) > 1 else ""
+            words, problem = _ask(f"{SUMMARY_ASK}{of}\n\nTranscript:\n{part}")
+            if words is None:
+                missing.append((i, problem))
+            else:
+                told.append((i, words))
+        if not told:
+            return missing[0][1]
+        gap = ""
+        if missing:
+            gap = (f"\n\n[Not the whole video: it was read in {len(parts)} parts of equal length, and this leaves out part "
+                   + ", ".join(str(i) for i, _ in missing) + f" ({missing[0][1].rstrip('.')}). Say so.]")
+        if len(parts) == 1:
+            return told[0][1]
+        joined = "\n\n".join(f"Part {i} of {len(parts)}:\n{words}" for i, words in told)
+        whole, _problem = _ask("These are summaries of the parts of one YouTube video, in order. Write one summary of the "
+                               "whole video in English: the main points, any conclusions, and anything actionable. "
+                               f"Be concise.\n\n{joined}")
+        return (whole if whole is not None else joined) + gap        # the parts themselves, if putting them together fails
 
     return youtube_summary
 

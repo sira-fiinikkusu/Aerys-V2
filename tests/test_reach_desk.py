@@ -11,7 +11,6 @@ from langchain_core.messages import AIMessage
 
 from aerys_v2.kael_line import kael_note_for, owner_notice_for, parse_room_devices, reach_desk_for, ticket_relay_for
 from aerys_v2.reach import (
-    GIVE_UP_AFTER,
     MISSED_PREFIX,
     Decision,
     Deliverer,
@@ -115,7 +114,7 @@ class World:
 
     def __init__(self, where=Where("room", "dev-office", "office")):
         self.where, self.spoken, self.texts, self.busy, self.fail, self.said = where, [], [], False, 0, []
-        self.replied = False
+        self.replied = self.text_dead = False
 
     def deliverer(self):
         def speak(text, device):
@@ -124,8 +123,13 @@ class World:
                 raise ConnectionError("satellite down")
             self.spoken.append((text, device))
 
+        def text(surface, body, silent):
+            if self.text_dead:
+                raise ConnectionError("discord down")
+            self.texts.append((surface, body, silent))
+
         return Deliverer(locate=lambda: self.where, speak=speak,
-                         text=lambda surface, body, silent: self.texts.append((surface, body, silent)),
+                         text=text,
                          busy=lambda device: self.busy)
 
 
@@ -193,18 +197,33 @@ def test_never_over_a_conversation_in_progress():
     assert desk.tick()["sent"] == 1
 
 
-def test_a_failed_delivery_retries_and_an_owed_answer_is_never_given_up():
+def test_a_failed_delivery_is_never_given_up_unless_it_has_its_own_expiry():
     world = World()
     world.fail = 100
     desk, clock = desk_for(world, now=DAY)
+    world.text_dead = True                  # 12/24: a dead speaker alone goes as text at once
     desk.reach_out(ev(owed=True))
-    desk.reach_out(ev(headline="routine note"))
-    for _ in range(GIVE_UP_AFTER + 2):
+    desk.store.enqueue_relay(ev(source="relay", topic="messages", headline='Sam says: "call me"', dedupe_key="relay:s:1"), DAY)
+    desk.reach_out(ev(headline="only for tonight", expires_at=DAY + timedelta(hours=4)))
+    for _ in range(12):                                                      # six hours without Discord (12/24)
         clock["now"] += timedelta(minutes=31)
         desk.tick()
     rows = desk.store.rows
-    assert rows[1].status == "queued" and rows[1].attempts > GIVE_UP_AFTER   # owed: still trying
-    assert rows[2].status == "failed"
+    assert [rows[n].status for n in (1, 2, 3)] == ["queued", "queued", "dropped"] and rows[2].attempts > 8
+    assert rows[3].reason == "expired before its window"
+    world.text_dead, world.fail = False, 0
+    clock["now"] += timedelta(minutes=31)
+    desk.tick()
+    assert [rows[n].status for n in (1, 2)] == ["sent", "sent"]
+
+
+def test_a_dead_speaker_never_holds_a_message_back():
+    """12/24: only safety went as text when the speaker failed; the rest was tried on it for hours, then dropped."""
+    world = World()
+    world.fail = 100
+    desk, _ = desk_for(world, now=DAY)
+    assert desk.reach_out(ev(headline="Backup's green.")) == "sent"
+    assert [t[1] for t in world.texts] == ["Backup's green."] and world.spoken == []
 
 
 def test_a_spoken_message_he_doesnt_answer_gets_a_text_copy_and_one_he_answers_doesnt():
@@ -492,8 +511,39 @@ def test_a_failed_seen_check_sends_no_copy_this_pass():
 
 def test_only_a_wake_up_line_asks_the_database():
     from aerys_v2.kael_line import owner_saw_otherwise
-    row = SimpleNamespace(source="kael_note", created_at=DAY, spoken_at=DAY)
-    assert owner_saw_otherwise(SimpleNamespace(database_url="postgresql://nowhere.invalid/x"), row) is False
+    for source, key in (("kael_note", "wake:7:3"), ("wakeup", "wake:7:lost:3"), ("wakeup", None)):
+        row = SimpleNamespace(source=source, dedupe_key=key, created_at=DAY, spoken_at=DAY)
+        assert owner_saw_otherwise(SimpleNamespace(database_url="postgresql://nowhere.invalid/x"), row) is False
+
+
+def test_the_check_is_about_that_run_not_about_that_time(monkeypatch):
+    """12/24: any message of hers in those twenty minutes counted, so a line said to an empty room lost its copy."""
+    import psycopg
+
+    from aerys_v2.kael_line import WAKE_RUN_SPAN, owner_saw_otherwise
+
+    asked = []
+
+    class Conn:
+        read_only = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, args):
+            asked.append((sql, args))
+            return SimpleNamespace(fetchone=lambda: None)
+
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: Conn())
+    row = SimpleNamespace(source="wakeup", dedupe_key="wake:7:3", created_at=DAY, spoken_at=DAY + timedelta(hours=1))
+    s = SimpleNamespace(database_url="postgresql://x/y", owner_person_id="him")
+    assert owner_saw_otherwise(s, row, owner_discord=lambda: 42) is False
+    (texted, t), (tapped, c) = asked
+    assert t == ("him", DAY - WAKE_RUN_SPAN, DAY, 7, "3") and "run_log" in texted and "send_message" in texted
+    assert c == ("42", "wake:7", DAY - WAKE_RUN_SPAN, DAY) and "g.thread_id" in tapped
 
 
 def test_a_safety_warning_speaks_through_the_night_without_looping():
@@ -576,10 +626,11 @@ def test_a_safety_warning_still_speaks_during_a_nap():
     assert world.spoken == [("Tornado warning.", "dev-office")]
 
 
-def test_awake_clears_it_and_the_length_is_bounded():
+def test_awake_clears_it_and_the_length_is_his():
     store = MemoryReachStore()
     tool = build_reach_prefs_tool(store, clock=lambda: DAY)
-    assert "180 minutes" in tool.invoke({"action": "nap", "minutes": 600})
+    assert "300 minutes" in tool.invoke({"action": "nap", "minutes": 300})    # "five hours" (12/24: it became three)
+    assert store.prefs(3).hold_until == DAY + timedelta(hours=5)
     assert "off" in tool.invoke({"action": "awake", "his_words": "I'm up"})
     assert store.prefs(3).hold_until is None
     assert "no nap hold" in tool.invoke({"action": "awake"})

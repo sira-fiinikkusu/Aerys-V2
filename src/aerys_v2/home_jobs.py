@@ -5,8 +5,9 @@ is exactly what LangChain's AsyncSubAgentMiddleware (deepagents) talks to. So th
 official middleware into her create_agent loop (action_loop.py) with ONE async subagent, "home",
 and puts the D10 gate (hands_gate.py) in front of it:
 
-  * his typed words start any home job; his voice waits for his Approve button (D10), and the
-    approved job is started by the watcher with the same official tool, once;
+  * his typed words, and his voice on a strong match (12/14), start any home job; a voice she wasn't
+    sure of waits for his Approve button (D10), and the approved job is started by the watcher with
+    the same official tool, once;
   * a change mid-job interrupts the running job on the same thread (D11, "adjust in flight");
   * "I'm done" comes back through the done-notice (home_notices.py, Stage 3), not by polling:
     notify_parent is off, as the middleware documents for apps that deliver results themselves.
@@ -45,6 +46,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
+from aerys_v2.hands_gate import ASKED_ON as ROW_ASKED_ON
 from aerys_v2.hands_gate import (
     CANCEL,
     HOME_JOB,
@@ -76,16 +78,20 @@ HOME_LOCAL_AGENT = HOME_LOCAL
 HOME_LOCAL_GRAPH_ID = "hands-local"
 #: Environment keys the LangGraph SDK would send to her home machine as x-api-key.
 SDK_KEY_ENV = ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
-#: What a turn loads: EVERY unfinished job (so none can become unreachable), and up to MAX_TASKS
-#: finished ones from the last few days, newest first.
+#: What a turn loads: EVERY unfinished job (so none can become unreachable), up to MAX_TASKS
+#: finished ones from the last few days, newest first, and the job a call names, whatever its age (12/24).
 KEEP_FINISHED = timedelta(days=3)
 MAX_TASKS = 25
-_UNFINISHED = ("pending", "running", "waiting")
+#: "check_in" is a job paused for his word: a look at it writes that into her record, and it is as unfinished as the rest.
+_UNFINISHED = ("pending", "running", "waiting", "check_in")
 #: How long a home tool waits for another call on his jobs to finish (they're quick HTTP calls).
 LOCK_WAIT_S = 30
 #: Where he last asked about a job (discord | telegram | voice), kept on its record: its done-notice goes
 #: back there as text when that was Discord or Telegram (the owner's D20 rule, for jobs since #183 11/10).
 ASKED_ON = "asked_on"
+
+#: What a job is told when he says "keep going" at a check-in: the brain's own line, never read as a change of his.
+KEEP_GOING = "He said keep going. Continue the job from your workspace and notes."
 
 CANT_READ = ("Not done: I couldn't get to his home jobs just now (they couldn't be read, or another "
              "request on them was still going), so nothing happened. Try again in a moment.")
@@ -100,11 +106,14 @@ HOME_DESCRIPTION = (
 )
 HOME_LOCAL_DESCRIPTION = (
     "Your own home machine, the same as home (your folder, your tools, your rails), with this one job run on a local "
-    "model on Chris's own hardware: free, private and in no hurry. Good for long, well-described work with a clear way to "
+    "model on Chris's own hardware: free and in no hurry. Good for long, well-described work with a clear way to "
     "check it (code with tests, sorting files, a big mechanical change). It is slower and less sharp than home, so spell "
     "the job out. The model runs only at night, while nobody is using that computer. A job given to it by day waits for "
     "the night, and one that is interrupted goes on by itself once the computer is free: tell him that when you start "
-    "one. It never moves to your usual model by itself."
+    "one. It never moves to your usual model by itself. When it finishes, a different model, in the cloud on his plan, "
+    "reads the request and the finished files once before the job counts as done. If he wants a job to stay entirely at "
+    "home, or it holds something plainly private (health, money, family papers), put the line \"Keep at home\" on its own in "
+    "the job: then nobody else reads it, and the report says so."
 )
 #: A household member's own project (D19 slice 4): the same home machine, her own folder there.
 MEMBER_DESCRIPTION = (
@@ -229,10 +238,12 @@ class MemoryHomeTaskLedger:
         finally:
             mine.release()
 
-    def load(self, owner: str) -> dict:
+    def load(self, owner: str, named: str | None = None) -> dict:
+        """His jobs a turn should know, and the one `named` (its task or thread id) however old it is."""
         with self._lock:
             mine = {tid: dict(task) for tid, (who, task) in self.rows.items() if who == owner}
-        return _recent(mine, self.clock())
+        asked = {tid: task for tid, task in mine.items() if named and named in (tid, task.get("thread_id"))}
+        return {**_recent(mine, self.clock()), **asked}
 
     def save(self, owner: str, tasks: dict) -> None:
         with self._lock:
@@ -278,6 +289,7 @@ class PostgresHomeTaskLedger:
     LOAD = ("SELECT task FROM v2_home_tasks WHERE owner = %s AND task->>'status' = ANY(%s) "
             "UNION ALL (SELECT task FROM v2_home_tasks WHERE owner = %s AND NOT (task->>'status' = ANY(%s)) "
             "AND updated_at > now() - %s ORDER BY updated_at DESC LIMIT %s)")
+    NAMED = "SELECT task_id, task FROM v2_home_tasks WHERE owner = %s AND (task_id = %s OR task->>'thread_id' = %s)"
     SAVE = ("INSERT INTO v2_home_tasks (task_id, owner, task, updated_at) VALUES (%s, %s, %s, now()) "
             "ON CONFLICT (task_id) DO UPDATE SET task = EXCLUDED.task, updated_at = now() "
             "WHERE v2_home_tasks.owner = EXCLUDED.owner")
@@ -290,7 +302,7 @@ class PostgresHomeTaskLedger:
 
         return psycopg.connect(self.database_url, connect_timeout=5, options="-c statement_timeout=5000", **kw)
 
-    def _load(self, conn, owner: str) -> dict:
+    def _load(self, conn, owner: str, named: str | None = None) -> dict:
         rows = conn.execute(self.LOAD, (owner, list(_UNFINISHED), owner, list(_UNFINISHED),
                                         KEEP_FINISHED, MAX_TASKS)).fetchall()
         tasks = {}
@@ -298,7 +310,11 @@ class PostgresHomeTaskLedger:
             task = task if isinstance(task, dict) else json.loads(task)
             if task.get("task_id"):
                 tasks[task["task_id"]] = task
-        return _recent(tasks, _now())
+        known = _recent(tasks, _now())
+        if named:
+            for tid, task in conn.execute(self.NAMED, (owner, named, named)).fetchall():
+                known[tid] = task if isinstance(task, dict) else json.loads(task)
+        return known
 
     def _save(self, conn, owner: str, tasks: dict) -> None:
         for tid, task in (tasks or {}).items():
@@ -306,9 +322,9 @@ class PostgresHomeTaskLedger:
                 # Upsert, but never across owners: a job is his alone.
                 conn.execute(self.SAVE, (str(tid), owner, json.dumps(task)))
 
-    def load(self, owner: str) -> dict:
+    def load(self, owner: str, named: str | None = None) -> dict:
         with self._connect() as conn:
-            return self._load(conn, owner)
+            return self._load(conn, owner, named)
 
     def asked_on(self, thread_id: str) -> str | None:
         with self._connect() as conn:
@@ -354,8 +370,8 @@ class _Session:
     def __init__(self, ledger: PostgresHomeTaskLedger, conn):
         self.ledger, self.conn = ledger, conn
 
-    def load(self, owner: str) -> dict:
-        return self.ledger._load(self.conn, owner)
+    def load(self, owner: str, named: str | None = None) -> dict:
+        return self.ledger._load(self.conn, owner, named)
 
     def save(self, owner: str, tasks: dict) -> None:
         self.ledger._save(self.conn, owner, tasks)
@@ -614,7 +630,8 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         with contextlib.ExitStack() as stack:
             try:
                 session = stack.enter_context(ledger.locked(person))
-                tasks = session.load(person)
+                named = str(((request.tool_call or {}).get("args") or {}).get("task_id") or "").strip()
+                tasks = session.load(person, named)
             except Exception:
                 log.warning("home jobs: couldn't read the jobs; nothing runs", exc_info=True)
                 return refused(request)
@@ -651,6 +668,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
 
     def run(row) -> tuple[bool, str]:
         args = dict(row.args or {})
+        asked = args.get(ROW_ASKED_ON) if args.get("tool") in (START, UPDATE) else None
         job_owner = str(args.get("_job_owner") or owner_person_id)
         args = {k: v for k, v in args.items() if not k.startswith("_")}
         name = args.get("tool")
@@ -665,7 +683,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
             return False, "not a home job"
         with ledger.locked(job_owner) as session:
             try:
-                state = {"messages": [], "async_tasks": session.load(job_owner)}
+                state = {"messages": [], "async_tasks": session.load(job_owner, str(call.get("task_id") or "").strip())}
             except Exception:
                 log.warning("home jobs: couldn't read his jobs; the approved %s didn't run", name, exc_info=True)
                 return False, ("I couldn't read his home jobs, so nothing was stopped" if name == CANCEL
@@ -686,7 +704,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 return False, _plain_failure(result)
             recorded = ""
             try:
-                session.save(job_owner, keep_asked_on(tasks, state["async_tasks"]))
+                session.save(job_owner, keep_asked_on(tasks, state["async_tasks"], asked))
             except Exception:
                 log.warning("home jobs: an approved job went, but recording it failed", exc_info=True)
                 recorded = NOT_RECORDED
@@ -736,9 +754,11 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
             return ("NOT DONE: this isn't his own turn (a relay or a shared room), so a home job only continues "
                     "on a 'keep going' from him directly.")
         try:
-            with ledger.locked(owner_person_id) as session:
-                tasks = session.load(owner_person_id)
-                task_id = task_id.strip()
+            # 12/24: his word continues any job at home, a household member's too (only he can): it is on THEIR list.
+            task_id = task_id.strip()
+            whose = ledger.owner_of(task_id) or owner_person_id
+            with ledger.locked(whose) as session:
+                tasks = session.load(whose, task_id)
                 tracked = tasks.get(task_id)
                 if not tracked:
                     return "NOT DONE: no such job."
@@ -757,17 +777,21 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                 state = {**runtime.state, "async_tasks": tasks}
                 result = update_tool.func(
                     task_id=task_id,
-                    message="He said keep going. Continue the job from your workspace and notes.",
+                    message=KEEP_GOING,
                     runtime=dataclasses.replace(runtime, state=state))
                 if not isinstance(result, Command) or not isinstance(result.update, dict):
                     return failure
                 changed = result.update.get("async_tasks")
                 if not changed:
                     return failure
+                his = whose == owner_person_id
                 try:
-                    session.save(owner_person_id, keep_asked_on(changed, tasks, asked_from(identity, thread)))
+                    session.save(whose, keep_asked_on(changed, tasks, asked_from(identity, thread) if his else None))
                 except Exception:
                     return "The continuation was queued." + NOT_RECORDED
+                if not his:          # their jobs live on their own list only, never in his conversation's state
+                    result = dataclasses.replace(result, update={k: v for k, v in result.update.items()
+                                                                 if k != "async_tasks"})
                 return result
         except Exception:
             return failure

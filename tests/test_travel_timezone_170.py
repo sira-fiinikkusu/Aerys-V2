@@ -151,8 +151,8 @@ def raises():
     lambda: (timedelta(hours=15), "zone"), lambda: (timedelta(seconds=1), "zone"), lambda: (timedelta(), "unknown")])
 def test_calendar_fallback_identical(fn):
     expected = "Mon Nov 2:\n  all day — Day [synthetic]\n  5:30 AM–6:00 AM — Rollover [synthetic]\n  10:00 AM–10:30 AM — Meeting [synthetic]"
-    assert calendar() == expected
-    assert calendar(local_zone_fn=fn) == expected
+    for text in (calendar(), calendar(local_zone_fn=fn)):
+        assert text.rsplit("\n", 1)[0] == expected and text.rsplit("\n", 1)[1].startswith("[covers ")   # 12/24: the last day
     assert not location_guard.LOCATION_TURN.get()
 
 

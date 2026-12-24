@@ -66,22 +66,23 @@ Embedder = Callable[[str], Sequence[float]]
 
 # n8n "Recall Query", re-aimed at memories: live rows only, newest activity
 # first. COALESCE because rows inserted before updated_at existed may be NULL.
+# No LIMIT (12/24): recall() shows the first ten and says of how many.
 RECALL_SQL = """\
 SELECT content, privacy_level
 FROM memories
 WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL
 ORDER BY COALESCE(updated_at, created_at) DESC
-LIMIT 10
 """
+RECALL_SHOWN = 10
 
-# n8n "Forget Search" / "Correct Search": first live row whose content matches.
+# n8n "Forget Search" / "Correct Search": every live row whose content matches, oldest first.
 # Selects everything correct() must carry onto the replacement row.
 FIND_MEMORY_SQL = """\
 SELECT id, content, key_label, context, privacy_level, created_at
 FROM memories
 WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL
   AND content ILIKE %(pattern)s
-LIMIT 1
+ORDER BY created_at, id
 """
 
 # The Override API's 'retract', V2-style: soft delete, never a hard DELETE.
@@ -99,7 +100,8 @@ WHERE id = %(id)s AND person_id = %(person_id)s::uuid
 # created_at is the OLD row's (when the fact first landed); updated_at=now()
 # marks the correction. event_date is deliberately not carried: the corrected
 # value may no longer describe the same dated event, and guessing is worse
-# than blank.
+# than blank. FROM soft_del makes the old row go FIRST (12/24, tried on Postgres: with plain VALUES the insert runs before the
+# update, which a unique (person, label) index would refuse).
 CORRECT_REPLACE_SQL = """\
 WITH soft_del AS (
   UPDATE memories SET deleted_at = now()
@@ -109,10 +111,10 @@ WITH soft_del AS (
 INSERT INTO memories
   (person_id, content, key_label, context, embedding,
    source_platform, privacy_level, created_at, updated_at)
-VALUES
-  (%(person_id)s::uuid, %(content)s, %(key_label)s, %(context)s,
-   %(embedding)s::vector, 'discord', %(privacy_level)s,
-   %(created_at)s, now())
+SELECT %(person_id)s::uuid, %(content)s, %(key_label)s, %(context)s,
+       %(embedding)s::vector, 'discord', %(privacy_level)s,
+       %(created_at)s, now()
+FROM soft_del
 """
 
 # The Override API's 'add', V2-style. created_at = now(): the user is stating
@@ -156,16 +158,15 @@ def _audit(conn: Any, action: str, details: dict) -> None:
     conn.execute(AUDIT_SQL, {"action": action, "details": json.dumps(details)})
 
 
-def _find_memory(conn: Any, person_id: str, fact: str) -> tuple | None:
-    """First live memory whose content ILIKE-matches `fact`, or None.
+def _find_memories(conn: Any, person_id: str, fact: str) -> list[tuple]:
+    """Every live memory whose content ILIKE-matches `fact`, oldest first.
 
-    Returns the raw row tuple: (id, content, key_label, context,
-    privacy_level, created_at).
+    The raw row tuples: (id, content, key_label, context, privacy_level, created_at).
     """
     return conn.execute(
         FIND_MEMORY_SQL,
         {"person_id": person_id, "pattern": "%" + fact + "%"},
-    ).fetchone()
+    ).fetchall()
 
 
 def _not_found(fact: str) -> str:
@@ -183,10 +184,11 @@ _EMBED_DOWN = (
 # --- handlers -----------------------------------------------------------------
 
 
-def recall(conn: Any, person_id: str) -> str:
+def recall(conn: Any, person_id: str, *, everything: bool = False) -> str:
     """/aerys-recall — n8n "Recall Query" + "Format Recall".
 
-    Up to 10 live memories, most recently touched first. Private rows get a
+    Live memories, most recently touched first: the first ten and how many there are, or
+    all of them (12/24: ten looked like everything she knew). Private rows get a
     lock emoji (the V1 lock marker, repurposed: V2's 'locked' concept is gone,
     privacy is what's worth flagging in the list now).
     """
@@ -194,28 +196,31 @@ def recall(conn: Any, person_id: str) -> str:
     if not rows:
         return "I don't have any stored memories about you yet."
     lines = []
-    for content, privacy_level in rows:
+    shown = rows if everything else rows[:RECALL_SHOWN]
+    for content, privacy_level in shown:
         lock = " \U0001f512" if privacy_level == "private" else ""
         lines.append(f"• {content}{lock}")
-    return "**What I remember about you:**\n" + "\n".join(lines)
+    head = ("**What I remember about you:**" if len(shown) == len(rows) else
+            f"**What I remember about you** (the {len(shown)} I touched last, of {len(rows)}; set `everything` to see all):")
+    return head + "\n" + "\n".join(lines)
 
 
 # --- #344 the household shelf (HOUSEHOLD_SHELF only; with the setting off none of these run) -----------------------
-#: The caller's own first match, with its scope.
+#: The caller's own matches, with their scope.
 FIND_SCOPED_SQL = """\
 SELECT id, content, scope, person_id::text
 FROM memories
 WHERE person_id = %(person_id)s::uuid AND deleted_at IS NULL
   AND content ILIKE %(pattern)s
-LIMIT 1
+ORDER BY created_at, id
 """
-#: Chris only: another household member's household row (ruling 5: only he may make her forget one).
+#: Chris only: another household member's household rows (ruling 5: only he may make her forget one).
 FIND_HOUSEHOLD_SQL = """\
 SELECT id, key_label, scope, person_id::text
 FROM memories
 WHERE scope = 'household' AND person_id = ANY(%(roster)s::uuid[]) AND person_id <> %(person_id)s::uuid
   AND deleted_at IS NULL AND content ILIKE %(pattern)s
-LIMIT 1
+ORDER BY created_at, id
 """
 FORGET_HOUSEHOLD_SQL = """\
 UPDATE memories SET deleted_at = now()
@@ -228,73 +233,113 @@ CORRECT_REFUSAL = ("That one is on the household shelf, the facts the whole hous
                    "change it. I've left it as it is.")
 
 
-def _forget_with_shelf(conn: Any, person_id: str, fact: str, household: Any) -> str:
-    from aerys_v2.services.household import FORGET_REFUSAL, HOUSEHOLD_SCOPE, may_forget, norm_id
+def _shelf_on(household: Any) -> bool:
+    return household is not None and bool(getattr(household, "enabled", False))
 
+
+def _matches(conn: Any, person_id: str, fact: str, household: Any) -> list[dict]:
+    """Every live memory the words match, oldest first: the person's own, and for Chris another member's household facts
+    too (their key only, never their words)."""
     pattern = "%" + fact + "%"
-    row = conn.execute(FIND_SCOPED_SQL, {"person_id": person_id, "pattern": pattern}).fetchone()
-    if row is not None:
-        memory_id, content, scope = row[0], row[1], row[2]
-        if not may_forget(scope, person_id, household):
-            return FORGET_REFUSAL
-        conn.execute(FORGET_SQL, {"id": memory_id, "person_id": person_id})
-        _audit(conn, "memory.forget", {"person_id": person_id, "memory_id": str(memory_id), "content": content,
-                                       "scope": scope or "person"})
-        return f"Done — I've forgotten: **{content}**"
+    if not _shelf_on(household):
+        return [{"id": r[0], "content": r[1], "author": person_id, "scope": None, "theirs": False}
+                for r in _find_memories(conn, person_id, fact)]
+    from aerys_v2.services.household import norm_id
+
+    out = [{"id": r[0], "content": r[1], "author": person_id, "scope": r[2], "theirs": False}
+           for r in conn.execute(FIND_SCOPED_SQL, {"person_id": person_id, "pattern": pattern}).fetchall()]
     if household.owner_id and norm_id(person_id) == household.owner_id:
         others = [p for p in household.roster if p != household.owner_id]
-        row = conn.execute(FIND_HOUSEHOLD_SQL, {"person_id": person_id, "roster": others,
-                                                "pattern": pattern}).fetchone() if others else None
-        if row is not None:
-            # Someone else's words: neither the reply nor the audit row repeats them (or their context), only the
-            # row's key.
-            memory_id, key_label, author = row[0], str(row[1] or "a household fact"), row[3]
-            conn.execute(FORGET_HOUSEHOLD_SQL, {"id": memory_id, "author": author})
-            _audit(conn, "memory.forget", {"person_id": author, "memory_id": str(memory_id), "key_label": key_label,
-                                           "scope": HOUSEHOLD_SCOPE, "forgotten_by": person_id})
-            return f"Done — I've forgotten the household fact filed under **{key_label}**."
-    return _not_found(fact)
+        mine = {r["id"] for r in out}
+        found = conn.execute(FIND_HOUSEHOLD_SQL, {"person_id": person_id, "roster": others,
+                                                  "pattern": pattern}).fetchall() if others else []
+        out += [{"id": r[0], "key_label": str(r[1] or "a household fact"), "author": r[3], "scope": r[2], "theirs": True}
+                for r in found if r[0] not in mine]
+    return out
 
 
-def forget(conn: Any, person_id: str, fact: str, *, household: Any = None) -> str:
+def _handle(memory_id: Any, length: int = 6) -> str:
+    return str(memory_id).replace("-", "")[:length]
+
+
+def _pick(rows: list[dict], which: str | None) -> tuple[list[dict], str]:
+    """(the ones meant, "" or what to say instead). One match is meant without asking; several are shown, with nothing
+    changed, until he says which (12/24: one of them went, picked by the database, and the rest weren't mentioned).
+    Each is named by the start of its id, so what he picks stays the same one when the list has changed since."""
+    wanted = [w for w in (which or "").lower().replace("`", " ").replace(",", " ").split() if w]
+    if wanted == ["all"] or (not wanted and len(rows) == 1):
+        return rows, ""
+    chosen, unknown = [], []
+    for w in wanted:
+        hit = [r for r in rows if len(w) >= min(4, len(_handle(r["id"], 32))) and _handle(r["id"], 32).startswith(w)]
+        chosen += [r for r in hit if r not in chosen] if len(hit) == 1 else []
+        unknown += [] if len(hit) == 1 else [w]
+    if chosen and not unknown:
+        return chosen, ""
+    lines = [f"• `{_handle(r['id'])}` " + (f"a household fact someone else told me, filed under **{r['key_label']}**"
+                                           if r["theirs"] else str(r["content"])) for r in rows]
+    lead = (f"Nothing here goes by {', '.join(unknown)}. Nothing was changed." if unknown else
+            f"{len(rows)} memories match that, so nothing was changed yet.")
+    return [], (f"{lead} Run the command again with `which` set to the one you mean (or several, or `all`):\n"
+                + "\n".join(lines))
+
+
+def forget(conn: Any, person_id: str, fact: str, *, which: str | None = None, household: Any = None) -> str:
     """/aerys-forget — n8n "Forget Search" -> Override API 'retract'.
 
-    Soft-deletes the first live match and audits it. The V1 locked-row refusal
-    is gone with the locked column.
+    Soft-deletes the match and audits it; with several matches, the ones picked (see _pick). The V1 locked-row
+    refusal is gone with the locked column.
 
     household (#344, HOUSEHOLD_SHELF only): a household row is forgotten only on Chris's own turn (his Discord
     account, resolved to him); anyone else gets a polite no and the row stays. He may also forget another member's
-    household row. Absent: exactly as before.
+    household row. Absent: only the person's own rows.
     """
-    if household is not None and getattr(household, "enabled", False):
-        if not fact or not fact.strip():
-            return "Tell me what to forget — I need something to search for."
-        return _forget_with_shelf(conn, person_id, fact, household)
     if not fact or not fact.strip():
         return "Tell me what to forget — I need something to search for."
-    row = _find_memory(conn, person_id, fact)
-    if row is None:
+    rows = _matches(conn, person_id, fact, household)
+    if not rows:
         return _not_found(fact)
-    memory_id, content = row[0], row[1]
-    conn.execute(FORGET_SQL, {"id": memory_id, "person_id": person_id})
-    _audit(
-        conn,
-        "memory.forget",
-        {"person_id": person_id, "memory_id": str(memory_id), "content": content},
-    )
-    return f"Done — I've forgotten: **{content}**"
+    rows, ask = _pick(rows, which)
+    if ask:
+        return ask
+    from aerys_v2.services.household import FORGET_REFUSAL, may_forget
+
+    said, refused = [], False
+    for r in rows:
+        if r["theirs"]:
+            # Someone else's words: neither the reply nor the audit row repeats them (or their context), only the
+            # row's key.
+            conn.execute(FORGET_HOUSEHOLD_SQL, {"id": r["id"], "author": r["author"]})
+            _audit(conn, "memory.forget", {"person_id": r["author"], "memory_id": str(r["id"]), "key_label": r["key_label"],
+                                           "scope": r["scope"], "forgotten_by": person_id})
+            said.append(f"the household fact filed under **{r['key_label']}**")
+            continue
+        if _shelf_on(household) and not may_forget(r["scope"], person_id, household):
+            refused = True
+            continue
+        conn.execute(FORGET_SQL, {"id": r["id"], "person_id": person_id})
+        _audit(conn, "memory.forget", {"person_id": person_id, "memory_id": str(r["id"]), "content": r["content"],
+                                       **({"scope": r["scope"] or "person"} if _shelf_on(household) else {})})
+        said.append(f"**{r['content']}**")
+    if not said:
+        return FORGET_REFUSAL
+    done = (f"Done — I've forgotten: {said[0]}" if len(said) == 1 and said[0].startswith("**") else
+            f"Done — I've forgotten {said[0]}." if len(said) == 1 else
+            f"Done — I've forgotten {len(said)}:\n" + "\n".join(f"• {x}" for x in said))
+    return done + (f"\n{FORGET_REFUSAL}" if refused else "")
 
 
 def correct(
     conn: Any, person_id: str, fact: str, value: str, embedder: Embedder, *, owner: bool = False,
-    household: Any = None,
+    which: str | None = None, household: Any = None,
 ) -> str:
     """/aerys-correct — n8n "Correct Search" -> Override API 'correct'.
 
     Finds like forget(), embeds the NEW value first (a raising embedder means
     zero writes), then atomically replaces the row via the soft-delete CTE.
     The replacement keeps key_label/context/privacy_level/created_at from the
-    old row — identity and history survive, only the content changes.
+    old row — identity and history survive, only the content changes. Several matches: the ones picked
+    (see _pick); more than one picked become the one new value, the rest soft-deleted as forget() does.
 
     owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
     owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
@@ -311,18 +356,28 @@ def correct(
         return refusal_text(kind)
     if not fact or not fact.strip():
         return "Tell me which memory to correct — I need something to search for."
-    row = _find_memory(conn, person_id, fact)
-    if row is None:
+    found = {r[0]: r for r in _find_memories(conn, person_id, fact)}
+    if not found:
         return _not_found(fact)
-    old_id, old_content, key_label, context, privacy_level, created_at = row
-    old_scope = None
-    if household is not None and getattr(household, "enabled", False):
+    picked, ask = _pick([{"id": r[0], "content": r[1], "theirs": False} for r in found.values()], which)
+    if ask:
+        return ask
+    old_id, old_content, key_label, context, privacy_level, created_at = found[picked[0]["id"]]
+    rest = [found[p["id"]] for p in picked[1:]]
+    if any(r[4] == "private" for r in rest):
+        privacy_level = "private"          # one memory out of several is as private as the most private of them
+    old_scope, off_shelf = None, False
+    if _shelf_on(household):
         # #344: only Chris may change a household row; anyone else's correction of one is refused, nothing written.
         from aerys_v2.services.household import HOUSEHOLD_SCOPE, norm_id
 
-        scoped = conn.execute(SCOPE_OF_SQL, {"id": old_id}).fetchone()
-        old_scope = scoped[0] if scoped else None
-        if old_scope == HOUSEHOLD_SCOPE and not (household.owner_id and norm_id(person_id) == household.owner_id):
+        scopes = []
+        for p in picked:
+            scoped = conn.execute(SCOPE_OF_SQL, {"id": p["id"]}).fetchone()
+            scopes.append(scoped[0] if scoped else None)
+        old_scope = scopes[0] if len(set(scopes)) == 1 else None      # on the shelf only when all of them were
+        off_shelf = HOUSEHOLD_SCOPE in scopes and old_scope is None
+        if HOUSEHOLD_SCOPE in scopes and not (household.owner_id and norm_id(person_id) == household.owner_id):
             return CORRECT_REFUSAL
     if (any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context))
             or place_observation_blocked((key_label, context), his_own=owner)):   # copied into the new row
@@ -355,7 +410,7 @@ def correct(
         "privacy_level": privacy_level,
         "created_at": created_at,
     }
-    if household is not None and getattr(household, "enabled", False):
+    if _shelf_on(household):
         # #344: Chris's correction of a household row keeps it on the shelf when the new words pass the household
         # checks (a value that reads as personal lands as his own). Anyone else's correction lands 'person' (the
         # default): a household row of theirs was refused above. The replacement is one statement, as below.
@@ -377,6 +432,13 @@ def correct(
             "new_content": value,
         },
     )
+    if rest:
+        for r in rest:
+            conn.execute(FORGET_SQL, {"id": r[0], "person_id": person_id})
+            _audit(conn, "memory.correct", {"person_id": person_id, "memory_id": str(r[0]), "new_content": value,
+                                            "folded_into": str(old_id)})
+        return (f"Updated — those {len(rest) + 1} memories are now one: **{value}**."
+                + (" It's yours alone now: not all of them were on the household shelf." if off_shelf else ""))
     if old_kind:
         return f"Updated — that memory (it held a {old_kind}, which I don't repeat) is now **{value}**."
     return f"Updated — **{old_content}** is now **{value}**."

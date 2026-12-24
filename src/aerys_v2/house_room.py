@@ -187,6 +187,11 @@ def _clip(text: object) -> str:
     return s if len(s) <= _FIELD_CAP else s[: _FIELD_CAP - 1].rstrip() + "…"
 
 
+def _whole(text: object) -> str:
+    """HER lines, never cut (12/24: asked for step four of a recipe she had just read out, she saw 300 letters of it)."""
+    return " ".join(str(text or "").split())
+
+
 def _markers(degraded) -> set:
     if isinstance(degraded, str):
         import json
@@ -230,7 +235,7 @@ def spoken_after(reply, degraded, raw_reply, intent) -> str:
                        "emitted_reply": reply, "classifier_intent": intent})
     from aerys_v2.ambient import QUIET_ACTED_REPLY
 
-    return _clip(two[0]) if two is not None and not two[1] and two[0] != QUIET_ACTED_REPLY else ""
+    return _whole(two[0]) if two is not None and not two[1] and two[0] != QUIET_ACTED_REPLY else ""
 
 
 def what_ran(tool_calls) -> str:
@@ -260,7 +265,7 @@ def format_house_room(rows, place_of, names: dict, acts: bool = False) -> str:
         raw_reply, intent, tool_calls = (*row[8:11], None, None, None)[:3]
         place = place_of(device)
         who = speaker_label(person_id, display_name, degraded, names)
-        text = _clip(input_text)
+        text = _whole(input_text) if acts else _clip(input_text)
         if acts and hasattr(at, "astimezone"):
             from aerys_v2.reach import EASTERN
 
@@ -271,7 +276,7 @@ def format_house_room(rows, place_of, names: dict, acts: bool = False) -> str:
             lines.append(f"[{place}] {who}: {text}")
         else:
             continue
-        said = _clip(reply)
+        said = _whole(reply)
         if said:
             lines.append(f"[{place}] Aerys: {said}")
         after = spoken_after(reply, degraded, raw_reply, intent) if "ambient_quiet" not in _markers(degraded) else ""

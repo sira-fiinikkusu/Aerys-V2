@@ -23,10 +23,12 @@ Three safety layers, outermost first:
    failed-webhook-kills-execution outage mode, again).
 """
 
+import colorsys
 import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import uuid
 from urllib.parse import quote
@@ -60,6 +62,9 @@ WRITE_OK_PREFIX = "Done:"
 # silent. (2026-09-04: replaces the old "NO state change — verify" note that
 # cost the model a whole extra round-trip to read the state itself.)
 NOOP_OK_PREFIX = "OK (already there):"
+# The part of a write that did go through, inside an answer that also says what didn't. service._one_loop_receipts
+# reads it, so "the lamps are off, the plug isn't" stays a true sentence for the honesty check (12/24).
+WENT_THROUGH = "Went through:"
 # Words that carry no target information in a room/device name.
 _NAME_STOPWORDS = frozenset({"the", "all", "of", "in", "my", "every", "please"})
 # Words that name a KIND of thing, not WHICH thing. A name made only of these
@@ -75,9 +80,8 @@ WRITABLE_DOMAINS = frozenset({"light", "switch"})
 # database_url = the outbox layer is simply absent (spike/dev boxes).
 ConnFactory = Callable[[], Any]
 
-# search_entities knobs: enough matches to disambiguate, few enough to not
-# blow the tool-message budget; long states (weather blobs) get elided.
-SEARCH_LIMIT = 30  # 9/04: 15 cut the garage off a "temperature" search (8 rooms x temp+humidity + Stickies)
+# search_entities gives every match (12/24: a cut at 30, unsaid, hid the low battery that sorted last);
+# long states (weather blobs) get elided.
 STATE_TRUNCATE_AT = 60
 # HA's "nothing home" states — noise in a discovery listing, filtered unless
 # they're literally all we found (then honesty beats tidiness: show them).
@@ -129,8 +133,8 @@ NAME_SYNONYMS: dict[str, frozenset[str]] = {
     "shut": frozenset({"slider", "sliding"}),
 }
 
-# Asking "what is open?" matches ~100 entities in this house, and SEARCH_LIMIT cuts at
-# 30 ranked by term-hits then entity_id — i.e. ALPHABETICALLY. Live check: she named the
+# Asking "what is open?" matches ~100 entities in this house, ranked by term-hits then
+# entity_id — i.e. ALPHABETICALLY (and cut at 30 until 12/24). Live check: she named the
 # kitchen slider and missed the living-room and office ones purely because k sorts before
 # l and o. A state word in the query is therefore a ranking signal: if you asked what is
 # OPEN, the things that ARE open outrank the things that are not.
@@ -192,6 +196,23 @@ _READ_RETRY_BACKOFF_S = 0.6
 # changed-list for the other two in one command. So the read-back waits, and
 # retries once, before calling a command dropped. Only the no-change path pays.
 _VERIFY_DELAYS_S = (0.8, 1.5)
+
+
+#: One look at a device after a write never takes longer than this: a hung house must not hold her answer.
+LOOK_TIMEOUT_S = 2.0
+#: Her clock and Home Assistant's are compared to say whose doing a change was: this far apart still counts as after.
+CLOCK_SLACK = timedelta(seconds=2)
+#: How an answer begins when the request left and no answer came back. service.MAY_HAVE_GONE and turns' failure
+#: signal read these words, so it is always the very start of the answer.
+MAY_HAVE_GONE = "MAY HAVE GONE: the connection"
+
+
+def may_have_gone(e: Exception) -> bool:
+    """Could the request have reached the other side? (house_routines' rule, 12/24, shared by the house tools.) An
+    answer of any kind says what became of it, and a connection never made says it did not leave; anything else (a
+    read that timed out, a line that broke) is a maybe, never a failure."""
+    return not isinstance(e, (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                              httpx.UnsupportedProtocol, httpx.InvalidURL))
 
 
 def _get_with_retry(http: httpx.Client, url: str, headers: dict) -> httpx.Response:
@@ -365,7 +386,6 @@ FIELD_MAX = 64                    # unit, class, timestamps: short by nature, cl
 READ_MAX = 12000                  # one get_state/history answer, all targets together
 _WHEREABOUTS_DOMAINS = ("device_tracker.", "person.", "zone.")
 HISTORY_MAX_HOURS = 168
-HISTORY_POINTS = 48
 WHEREABOUTS_POINTS = 200
 #: HA's own entity-id grammar. Anything else ("sensor.a/../sensor.b") is refused before any check or
 #: URL: a path segment must never walk past the private-reading prefixes (Codex 11/14 blocker).
@@ -407,8 +427,39 @@ def precise_place(entity_id: str) -> bool:
     return not entity_id.startswith(_WHEREABOUTS_DOMAINS) and whereabouts(entity_id)
 
 
+def _shows_colour(st: dict, color: str, rgb: list[int] | None) -> bool:
+    """Does the light's own reading show the colour asked for? By hue and strength, since a bulb gives back the nearest
+    colour it can make. A colour asked for by name has no numbers here: all that can be told is coloured or white."""
+    got = st.get("rgb_color")
+    if not got:
+        return False
+    hue, strength, _ = colorsys.rgb_to_hsv(*(c / 255 for c in got))
+    whitish = st.get("color_mode") == "color_temp" or strength < 0.2
+    if rgb is None:
+        return whitish == ("white" in color)
+    want_hue, want_strength, _ = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))
+    if want_strength < 0.2:
+        return whitish
+    apart = abs(hue - want_hue)
+    return not whitish and min(apart, 1 - apart) <= 30 / 360 and abs(strength - want_strength) <= 0.35
+
+
 def _clip(value, limit: int = FIELD_MAX):
     return value[:limit] if isinstance(value, str) else value
+
+
+def reading_age(data: dict, now: datetime | None = None) -> str:
+    """'last updated 5 h ago' for a reading more than an hour old, else ''. Her own note, 12/24: she gave a car's
+    odometer as current when the sensor hadn't reported for hours. last_reported when Home Assistant gives it: it
+    moves on every report, last_updated only when the value does."""
+    try:
+        at = datetime.fromisoformat(str(data.get("last_reported") or data.get("last_updated")).replace("Z", "+00:00"))
+        hours = ((now or datetime.now(timezone.utc)) - at).total_seconds() / 3600
+    except (ValueError, TypeError):
+        return ""
+    if hours <= 1:
+        return ""
+    return f"last updated {f'{hours:.0f} h' if hours < 48 else f'{hours / 24:.0f} days'} ago"
 
 
 def private_entity(entity_id: str, prefixes: tuple[str, ...]) -> bool:
@@ -460,8 +511,7 @@ class PositionHistory(Exception):
 
 
 def history_points(rows: list, now: datetime) -> list[list[str]]:
-    """HA history rows -> [[local time, state], ...]: dead and repeated states dropped, thinned evenly to
-    HISTORY_POINTS (the first and last kept)."""
+    """HA history rows -> [[local time, state], ...]: every change, dead and repeated states dropped."""
     from aerys_v2.hands_gate import EASTERN
 
     from aerys_v2.services.location_guard import location_shaped
@@ -485,10 +535,45 @@ def history_points(rows: list, now: datetime) -> list[list[str]]:
             label = f"{at.strftime('%a')} {label}"
         points.append([label, state])
         last = state
-    if len(points) > HISTORY_POINTS:
-        step = (len(points) - 1) / (HISTORY_POINTS - 1)
-        points = [points[round(i * step)] for i in range(HISTORY_POINTS)]
     return points
+
+
+def _number(state: str) -> float | None:
+    try:
+        n = float(state)
+    except ValueError:
+        return None
+    return n if n == n and abs(n) != float("inf") else None
+
+
+def history_summary(points: list[list[str]]) -> dict:
+    """What a list of readings adds up to, from every one of them (12/24: a peak of 180 was thinned away and she named
+    64 as his highest). Empty when the readings aren't numbers."""
+    numbered = [(n, p) for p in points if (n := _number(p[1])) is not None]
+    if len(numbered) < 2:
+        return {}
+    high, low = max(numbered, key=lambda x: x[0])[1], min(numbered, key=lambda x: x[0])[1]
+    return {"highest": high, "lowest": low,
+            "average_of_the_readings": round(sum(n for n, _ in numbered) / len(numbered), 2)}
+
+
+def fit_points(points: list[list[str]], room: int) -> list[list[str]]:
+    """The points that fit in `room` characters: all of them when they do, else the first, the last, and the highest
+    and lowest of each equal stretch (evenly picked ones where the readings aren't numbers)."""
+    if not points or len(json.dumps(points)) <= room:
+        return points
+    keep = max(4, int(len(points) * room / len(json.dumps(points)) * 0.9))
+    stretches = max(1, (keep - 2) // 2)
+    chosen = {0, len(points) - 1}
+    for i in range(stretches):
+        stretch = range(i * len(points) // stretches, (i + 1) * len(points) // stretches)
+        numbered = [k for k in stretch if _number(points[k][1]) is not None]
+        if numbered:
+            chosen |= {max(numbered, key=lambda k: _number(points[k][1])),
+                       min(numbered, key=lambda k: _number(points[k][1]))}
+        elif stretch:
+            chosen |= {stretch[0], stretch[len(stretch) // 2]}
+    return [points[k] for k in sorted(chosen)]
 
 
 class TooManyLocationStops(ValueError):
@@ -707,11 +792,14 @@ def build_home_control_tool(
     def _resolve_targets(raw: str, op: str) -> tuple[list[str], str | None]:
         return resolve_targets(raw, op, canary_entities, aliases)
 
-    def _read_state(entity: str, full: bool = False, him: bool = False) -> dict | str:
+    def _read_state(entity: str, full: bool = False, him: bool = False, look: bool = False) -> dict | str:
         """GET one entity's state: a dict, or an honest error STRING. full: the whole reading (her own
-        get_state, D47); the write path's read-backs only need the state."""
+        get_state, D47); the write path's read-backs only need the state. look: a read-back after a write, one
+        short try (it is asked again anyway)."""
         try:
-            r = _get_with_retry(http, f"{base}/api/states/{entity}", headers)
+            url = f"{base}/api/states/{entity}"
+            r = (http.get(url, headers=headers, timeout=LOOK_TIMEOUT_S) if look
+                 else _get_with_retry(http, url, headers))
             if r.status_code == 404:
                 return f"Home Assistant has no entity named {entity}."
             r.raise_for_status()
@@ -731,6 +819,8 @@ def build_home_control_tool(
                 # "changed because of this command, a beat late" from "already there";
                 # the model may read it too ("changed 3 minutes ago").
                 out["last_changed"] = data["last_changed"]
+            if look and data.get("last_updated"):
+                out["last_updated"] = data["last_updated"]      # moves on a new brightness or colour too
             if str(data.get("state")) in DEAD_STATES:
                 out["note"] = "not reporting to Home Assistant right now — do not retry; tell the user"
             # Lights report brightness 0-255; the model (and Chris) think in
@@ -747,8 +837,13 @@ def build_home_control_tool(
                 out["color_capable"] = bool(COLOR_MODES & set(attrs["supported_color_modes"]))
             if attrs.get("rgb_color") is not None:
                 out["rgb_color"] = list(attrs["rgb_color"])
+            if look:
+                out["color_mode"] = attrs.get("color_mode")
             if full:
                 out.update(reading_details(entity, data))
+                age = reading_age(data, clock() if clock else None)
+                if age:
+                    out["age"] = age
                 if _his_location(entity):
                     if not him:          # only _his_presence gets here for someone else: home or away, no more
                         state = str(data.get("state") or "")
@@ -804,8 +899,9 @@ def build_home_control_tool(
         return ("Couldn't read that: his phone and watch readings are for him, and I'm not sure it's him. "
                 "Type it to me, or ask again when I know your voice.")
 
-    def _history(entity: str, hours: int | None) -> dict | str:
-        """How a reading moved over the last few hours: changes only, in his clock, thinned to a page."""
+    def _history(entity: str, hours: int | None, room: int = READ_MAX) -> dict | str:
+        """How a reading moved over the last few hours: changes only, in his clock, all of them while they fit in
+        `room` characters; the highest, lowest and average are always of every reading."""
         location = _his_location(entity)
         if whereabouts(entity) and not location:
             return f"No history for {entity}: where someone's been is never read back as a trail."
@@ -853,6 +949,12 @@ def build_home_control_tool(
                     out[key] = current[key]
         if not points:
             out["note"] = "no recorded changes in that span"
+        if not location:
+            out.update(history_summary(points))
+            out["changes"] = fit_points(points, room - len(json.dumps({**out, "changes": []})) - 200)
+            if len(out["changes"]) < len(points):
+                out["note"] = (f"{len(out['changes'])} of {len(points)} changes shown, with the highest and lowest of "
+                               "each stretch kept; highest, lowest and average are of all of them")
         return out
 
     def _desired_phrase(op: str, pct: int | None, color: str | None = None) -> str:
@@ -867,39 +969,55 @@ def build_home_control_tool(
         return "on"
 
     def _verify_after_write(
-        entities: list[str], op: str, pct: int | None, since: datetime | None = None
-    ) -> tuple[list[str], list[str], list[str]]:
-        """Read back entities HA reported no new state for: (already_there, not_applied, done_late).
+        entities: list[str], op: str, pct: int | None, since: datetime | None = None,
+        color: str | None = None, rgb: list[int] | None = None, blind: set[str] | None = None,
+    ) -> tuple[list[str], list[str], list[str], dict[str, list[int]]]:
+        """Read back entities HA reported no new state for: (already_there, not_applied, done_late, the colour each
+        light shows, when one was asked for).
 
         A verification that can FAIL: it reads the device, it does not trust the
-        command. toggle has no knowable target state, so it can never verify.
+        command. toggle has no knowable target state: only a change since the command shows it.
 
         done_late (2026-09-20, the dressers): Zigbee/cloud devices report their new
         state a beat AFTER HA answers the command, so HA's changed-list omits them
         and the read-back finds them in the target state. That is NOT "already
         there" — if the entity's last_changed is at or after the command was sent,
         THIS command changed it. Aerys told Chris the dressers "were already off"
-        after turning them off; this is the fix."""
-        if op == "toggle":
-            return [], list(entities), []
+        after turning them off; this is the fix. 12/24: a new brightness or colour on a lamp that was already on
+        moves last_updated, not last_changed, so those are judged by it.
+
+        blind, when given, gets the entities whose last look brought nothing back at all."""
+        shown: dict[str, list[int]] = {}
 
         def check(e: str) -> tuple[bool, bool]:
             """(in target state, changed at/after `since`)."""
-            st = _read_state(e)
+            st = _read_state(e, look=True)
+            if blind is not None:
+                (blind.discard if isinstance(st, dict) else blind.add)(e)
             if not isinstance(st, dict):
                 return False, False
+            moved = st.get("last_changed")
+            if pct is not None or color is not None:
+                moved = st.get("last_updated") or moved
+            late = False
+            if since is not None and moved:
+                try:
+                    late = datetime.fromisoformat(str(moved).replace("Z", "+00:00")) >= since - CLOCK_SLACK
+                except ValueError:
+                    late = False
+            if op == "toggle":
+                return late, late
             want_on = op != "turn_off"
             ok = (st.get("state") == "on") == want_on
             if ok and want_on and pct is not None:
                 ok = abs(int(st.get("brightness_pct") or 0) - pct) <= 2
-            late = False
-            if ok and since is not None and st.get("last_changed"):
-                try:
-                    changed_at = datetime.fromisoformat(str(st["last_changed"]).replace("Z", "+00:00"))
-                    late = changed_at >= since
-                except ValueError:
-                    late = False
-            return ok, late
+            if ok and color is not None:
+                if st.get("rgb_color") is not None:
+                    shown[e] = st["rgb_color"]
+                ok = _shows_colour(st, color, rgb)
+                if rgb is None:
+                    ok = ok and late        # a name can't be compared with what it shows: only a change says it took
+            return ok, ok and late
 
         already: list[str] = []
         done_late: list[str] = []
@@ -909,8 +1027,10 @@ def build_home_control_tool(
                 break
             time.sleep(delay)
             still = []
-            for e in pending:
-                ok, late = check(e)
+            # Side by side (12/24): one after the other, a room of eight took a minute when Home Assistant hung.
+            with ThreadPoolExecutor(max_workers=min(16, len(pending))) as side_by_side:
+                looks = list(side_by_side.map(check, pending))
+            for e, (ok, late) in zip(pending, looks):
                 if ok and late:
                     done_late.append(e)
                 elif ok:
@@ -918,7 +1038,7 @@ def build_home_control_tool(
                 else:
                     still.append(e)
             pending = still
-        return already, pending, done_late
+        return already, pending, done_late, shown
 
     @tool
     def home_control(
@@ -933,11 +1053,13 @@ def build_home_control_tool(
 
         operation: one of "get_state", "history", "turn_on", "turn_off", "toggle",
         "set_brightness", "set_color". get_state returns the whole reading: state,
-        unit, device class, when it last updated and its attributes. history shows
+        unit, device class, when it last updated (an "age" when that is over an
+        hour ago: say it with the value) and its attributes. history shows
         how a reading moved over the last `hours` (default 24, up to 168): its
         changes in his clock, for trends like how a night's sleep or a heart rate
-        went. His own phone and watch readings answer only to him in his own rooms
-        (a DM, his voice, his glasses); elsewhere the tool says so.
+        went, and its highest, lowest and average over that whole time. His own
+        phone and watch readings answer only to him in his own rooms (a DM, his
+        voice, his glasses); elsewhere the tool says so.
         entity_id: WHAT to control — any ONE of:
           - an exact entity id ("light.office_lamp", "switch.desk_fan");
           - a comma-separated list of exact ids (one call controls them all);
@@ -1000,7 +1122,7 @@ def build_home_control_tool(
                 return PRECISE_PLACE
         if op in ("get_state", "history"):
             him = _him(runtime)
-            results = [_read_state(e, full=True, him=him) if op == "get_state" else _history(e, hours) for e in targets]
+            results = [_read_state(e, full=True, him=him) if op == "get_state" else _history(e, hours, READ_MAX // len(targets)) for e in targets]
             text = (results[0] if isinstance(results[0], str) else json.dumps(results[0])) if len(results) == 1 \
                 else json.dumps(results)
             if len(text) > READ_MAX:
@@ -1123,7 +1245,15 @@ def build_home_control_tool(
         done: list[str] = []
         already: list[str] = []
         dropped: list[str] = []
+        unsure: list[str] = []       # sent, no answer came, and a look doesn't show it
+        failures: list[str] = []
+        broke = ""
+        errored = silent = False     # it answered with an error and the device shows it; it answers nothing at all
+        shown: dict[str, list[int]] = {}
         for domain, group in groups.items():
+            if silent:
+                failures.append(f"The {op} on {', '.join(group)} was NOT sent: Home Assistant isn't answering.")
+                continue
             service = "turn_on" if (wants_pct or wants_color) else op
             entity_field: Any = group if len(group) > 1 else group[0]
             body: dict[str, Any] = {"entity_id": entity_field}
@@ -1159,8 +1289,39 @@ def build_home_control_tool(
                 )
                 r.raise_for_status()
             except httpx.HTTPError as e:
-                _outbox_close(outbox_id, "failed", error=str(e))
-                return f"The {op} on {', '.join(group)} FAILED — Home Assistant said: {e}."
+                if not may_have_gone(e):
+                    # 12/24: the rest of the name is still done, and what went through is still said (a room whose
+                    # plug failed used to come back as nothing but the plug's failure).
+                    left = group
+                    if isinstance(e, httpx.HTTPStatusError) and e.response.status_code >= 500:
+                        # One lamp of four that raises makes the whole call an error; the other three are done.
+                        g_already, left, g_late, g_shown = _verify_after_write(
+                            group, op, brightness_pct, since=sent_at, color=color_label, rgb=color_body.get("rgb_color"))
+                        already += g_already
+                        done += g_late
+                        shown.update(g_shown)
+                        errored = errored or not left
+                    _outbox_close(outbox_id, "failed" if left else "succeeded", error=str(e),
+                                  receipt={"seen_done": [x for x in group if x not in left], "failed": left})
+                    if left:
+                        failures.append(f"The {op} on {', '.join(left)} FAILED — Home Assistant said: {e}.")
+                    continue
+                # Sent, and no answer: the device itself says whether it took it.
+                broke = type(e).__name__
+                blind: set[str] = set()
+                g_already, g_unsure, g_late, g_shown = _verify_after_write(
+                    group, op, brightness_pct, since=sent_at, color=color_label, rgb=color_body.get("rgb_color"),
+                    blind=blind)
+                silent = blind == set(group)
+                already += g_already
+                done += g_late
+                unsure += g_unsure
+                shown.update(g_shown)
+                _outbox_close(outbox_id, "failed" if g_unsure else "succeeded",
+                              receipt={"no_answer": broke, "seen_done": g_late, "already_there": g_already,
+                                       "unknown": g_unsure},
+                              error=f"{broke}: sent, no answer" if g_unsure else None)
+                continue
             # Receipt with evidence, not a bare ok (hands-contract rule 4): HA
             # returns the list of states the call changed — that's the proof.
             try:
@@ -1179,12 +1340,15 @@ def build_home_control_tool(
             # light: "on at 30%" while it stayed dark). Instead of handing the
             # model a "go verify" note (a whole extra round-trip), READ THE
             # DEVICE BACK here and say which it was.
-            g_already, g_dropped, g_late = (
-                _verify_after_write(unverified, op, brightness_pct, since=sent_at) if unverified else ([], [], [])
+            g_already, g_dropped, g_late, g_shown = (
+                _verify_after_write(unverified, op, brightness_pct, since=sent_at, color=color_label,
+                                    rgb=color_body.get("rgb_color"))
+                if unverified else ([], [], [], {})
             )
             already += g_already
             dropped += g_dropped
             done += g_late  # changed a beat after HA answered — this command did it
+            shown.update(g_shown)
             _outbox_close(
                 outbox_id, "succeeded",
                 receipt={
@@ -1193,22 +1357,41 @@ def build_home_control_tool(
                 },
             )
         note = f" ({', '.join(skipped)} can't take a brightness — left as is.)" if skipped else ""
-        if dropped:
-            return (
-                f"Sent {did} to {label}; Home Assistant accepted it (200) but "
-                f"{', '.join(dropped)} reported NO state change and a read-back does not "
-                "show the requested state — the device may not have applied it (cloud "
-                "lights sometimes drop commands). Do not tell the user it definitely "
-                f"happened.{note}"
-            )
+        want = _desired_phrase(op, brightness_pct, color_label)
+        showing = ("Showing now: " + "; ".join(f"{e} rgb({', '.join(str(c) for c in got)})" for e, got in shown.items())
+                   + ".") if shown else ""
+        if failures or unsure or dropped:
+            parts = []
+            if unsure:       # first: service.py and turns.py read these words at the start of the answer
+                parts.append(
+                    f"{MAY_HAVE_GONE} to Home Assistant broke ({broke}) after {did} was sent to {', '.join(unsure)}, "
+                    "and a look doesn't show it. It may still take it: say that, and look again before sending it a "
+                    "second time.")
+            parts += failures
+            if dropped:
+                parts.append(
+                    f"Sent {did} to {', '.join(dropped)}; Home Assistant accepted it (200) but "
+                    f"{', '.join(dropped)} reported NO state change and a read-back does not "
+                    "show the requested state — the device may not have applied it (cloud "
+                    "lights sometimes drop commands). Do not tell the user it definitely "
+                    "happened.")
+            if showing:
+                parts.append(showing + " If that is the colour asked for, it is there.")
+            if done:
+                parts.append(f"{WENT_THROUGH} {', '.join(done)}.")
+            if already:
+                parts.append(f"Already {want}: {', '.join(already)}.")
+            return " ".join(parts) + note
         if not done:
             verb = "was" if len(already) == 1 else "were"
             return (
                 f"{NOOP_OK_PREFIX} {', '.join(already)} {verb} already "
-                f"{_desired_phrase(op, brightness_pct)} — nothing to change.{note}"
+                f"{want} — nothing to change.{note}"
             )
-        extra = f" {', '.join(already)} already {_desired_phrase(op, brightness_pct)}." if already else ""
-        return f"{WRITE_OK_PREFIX} {did} sent to {', '.join(done)} (HA responded 200).{extra}{note}"
+        extra = f" {', '.join(already)} already {want}." if already else ""
+        heard = ("the answer didn't come, but the device shows it" if broke else
+                 "Home Assistant answered with an error, but the device shows it" if errored else "HA responded 200")
+        return f"{WRITE_OK_PREFIX} {did} sent to {', '.join(done)} ({heard}).{extra}{note}{' ' + showing if showing else ''}"
 
     # D54 (Codex 11/15): the autonomy blocklist is checked on what a call RESOLVES to (a room or alias can
     # reach a blocked device), so the resolver rides on the tool for wakeups.wake_house_refusal.
@@ -1262,8 +1445,11 @@ def build_search_entities_tool(
         whatever it happens to be named (a sliding door called "Kitchen Slider"
         is found by "door"). A line ending in "(retired sensor ...)" is dead
         hardware stuck reading open — never report it as something being open.
-        Returns up to 30 matches, one per line:
-        "entity_id | friendly_name | state" (units included when known).
+        Returns every match, best first, one per line (after them, any that match
+        but aren't reporting to Home Assistant right now):
+        "entity_id | friendly_name | state" (units included when known). A
+        "(last updated 5 h ago)" after it means the reading is that old: say so,
+        don't give it as the value now.
         Then call home_control get_state with the exact entity_id you picked,
         or answer directly from the state shown here.
         """
@@ -1342,7 +1528,7 @@ def build_search_entities_tool(
                 "— that integration is NOT reporting to Home Assistant right now. Do "
                 "not search or read again; tell the user it is not reporting."
             )
-        picked = (live or scored)[:SEARCH_LIMIT]
+        silent = [s[1] for s in scored if str(s[3].get("state")) in DEAD_STATES]
 
         # D47: his own phone/watch readings show their names (she still needs the id) but not their
         # values outside his own rooms; get_state says why.
@@ -1351,7 +1537,7 @@ def build_search_entities_tool(
         identity, thread = runtime_identity(runtime)
         hide = his_private_read(identity, thread, owner_person_id) is not None
         lines = []
-        for _, entity, friendly, item in picked:
+        for _, entity, friendly, item in live:
             his_location = entity in his_places or (private_entity(entity, private_entities) and whereabouts(entity))
             if his_location:
                 if hide:
@@ -1377,9 +1563,14 @@ def build_search_entities_tool(
             unit = (item.get("attributes") or {}).get("unit_of_measurement")
             if unit:
                 state = f"{state} {unit}"
+            age = reading_age(item)
+            if age:
+                state = f"{state} ({age})"
             if entity in retired:
                 state = f"{state}{RETIRED_NOTE}"
             lines.append(f"{entity} | {friendly or '(no name)'} | {state}")
+        if silent:
+            lines.append(f"Not reporting right now ({len(silent)}): {', '.join(silent)}")
         return "\n".join(lines)
 
     return search_entities

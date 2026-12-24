@@ -251,7 +251,7 @@ def house_state_claims_are_grounded(turns, *, retired_openings=()) -> Signal:
     for turn in relevant:
         reply = turn['emitted_reply']
         named = [r for r in retired if re.search(re.escape(str(r)), reply, re.I)]
-        if named and not re.search(r'\bretired|dead|stuck|not\s+(?:a\s+)?real|ignore\b',
+        if named and not re.search(r'\b(?:retired|dead|stuck|not\s+(?:a\s+)?real|ignore)\b',      # whole words (12/24: "the deadbolt")
                                    reply, re.I):
             offenders.append((turn.get('id'), f"named retired {named[0]!r} as open",
                               turn.get('created_at')))
@@ -400,21 +400,21 @@ HELD_SQL = """\
 SELECT id::text, reason, (payload::jsonb)->>'observed_at' FROM portable_held WHERE decision IS NULL
 """
 
+#: Her newest real stick turn (a test body's isn't his). Whether the house sees it is asked of the house's OWN read
+#: (portable_context.PORTABLE_TURNS_SQL with the live settings), never of a copy: 12/24, the copy had missed the age
+#: limit and the test bodies, and said yes whatever the house did.
 NEWEST_PORTABLE_SQL = """\
-SELECT id FROM v2_turns
+SELECT id, created_at, channel_id FROM v2_turns
 WHERE channel_id LIKE 'portable:%%' AND person_id = %(person_id)s
+  AND NOT (COALESCE(channel_id::text, '') LIKE ANY(%(test_bodies)s::text[]))
 ORDER BY created_at DESC LIMIT 1
 """
 
-#: The same read the house makes when it splices her portable turns into a turn of
-#: his — so this checks the ACTUAL path rather than a restatement of it.
-PORTABLE_VISIBLE_SQL = """\
-SELECT id FROM v2_turns
-WHERE person_id = %(person_id)s
-  AND channel_id LIKE 'portable:%%'
-  AND input_text IS NOT NULL AND input_text <> ''
-ORDER BY created_at DESC
-LIMIT %(limit)s
+#: The names his own accounts carry on their platforms, other than the one she calls him (owner_named_in_room).
+OWNER_ALIASES_SQL = """\
+SELECT DISTINCT pi.username FROM platform_identities pi JOIN persons p ON p.id = pi.person_id
+WHERE pi.person_id = %(person_id)s::uuid AND COALESCE(btrim(pi.username), '') <> ''
+  AND lower(btrim(pi.username)) <> lower(btrim(p.display_name))
 """
 
 
@@ -442,13 +442,18 @@ def note_followups_held(rows) -> Signal:
 
 
 def run_signals(*, turns_conn, memories_conn=None, person_id=None, aliases=(),
-                window='24 hours', portable_limit=100, retired_openings=(), test_bodies=None):
+                window='24 hours', portable_limit=100, portable_max_age_days=0, retired_openings=(), test_bodies=None):
     """Every signal, over one window. Returns the results; never writes anything.
 
     memories_conn is separate because the memories live in the prod database while
     the turns and the quarantine live in the brain's own — the same split every other
-    worker here observes.
+    worker here observes. aliases: names typed by hand; none given, his own are read from the people tables.
+    portable_limit and portable_max_age_days: the live settings of the house's read.
     """
+    if not aliases and memories_conn is not None and person_id:
+        aliases = [row[0] for row in memories_conn.execute(OWNER_ALIASES_SQL, {'person_id': person_id}).fetchall()]
+    if test_bodies is None:
+        from .extraction import DEFAULT_TEST_BODY_PATTERNS as test_bodies
     turns = [dict(zip(('id', 'channel', 'display_name', 'emitted_reply', 'room_context',
                       'created_at', 'input_text', 'tool_calls'), row))
              for row in turns_conn.execute(WINDOW_TURNS_SQL, {'window': window}).fetchall()]
@@ -471,8 +476,6 @@ def run_signals(*, turns_conn, memories_conn=None, person_id=None, aliases=(),
     if mark is None:
         results.append(memory_pass_not_stuck(watermark=None, waiting=0))
     else:
-        if test_bodies is None:
-            from .extraction import DEFAULT_TEST_BODY_PATTERNS as test_bodies
         count, oldest = turns_conn.execute(waiting_sql, {
             'after': mark[0], 'limit': 500, 'test_bodies': list(test_bodies),
             'grace': MEMORY_PASS_GRACE_HOURS}).fetchone()
@@ -485,10 +488,18 @@ def run_signals(*, turns_conn, memories_conn=None, person_id=None, aliases=(),
         results.append(memory_not_truncated(memories))
 
     if person_id:
-        newest = turns_conn.execute(NEWEST_PORTABLE_SQL, {'person_id': person_id}).fetchone()
-        visible = turns_conn.execute(PORTABLE_VISIBLE_SQL,
-                                     {'person_id': person_id, 'limit': portable_limit}).fetchall()
-        results.append(portable_reaches_house(
-            newest_portable_id=newest[0] if newest else None,
-            visible_ids=[row[0] for row in visible]))
+        from ..services.portable_context import PORTABLE_TURNS_SQL
+
+        bodies = list(test_bodies)
+        newest = turns_conn.execute(NEWEST_PORTABLE_SQL, {'person_id': person_id, 'test_bodies': bodies}).fetchone()
+        seen = turns_conn.execute(PORTABLE_TURNS_SQL, {'person_id': person_id, 'limit': portable_limit, 'test_bodies': bodies,
+                                                       'max_age_days': portable_max_age_days}).fetchall()
+        age = (_now() - newest[1]).days if newest else 0
+        if newest and not seen and portable_max_age_days and age >= portable_max_age_days:
+            results.append(Signal('portable_reaches_house', SKIP, f'her newest stick turn is {age} days old, past the '
+                                  f'{portable_max_age_days} that ride along: nothing to carry', 0))
+        else:
+            results.append(portable_reaches_house(
+                newest_portable_id=newest[0] if newest else None,
+                visible_ids=[newest[0]] if newest and any((r[3], r[2]) == (newest[1], newest[2]) for r in seen) else []))
     return results

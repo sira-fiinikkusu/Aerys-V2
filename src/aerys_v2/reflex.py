@@ -873,10 +873,12 @@ def live_router_for(
                 record['router_error'] = box.get('error', {'error': 'no decision'})
             record['router'] = _router_verdict(rd)
             decision = rd
-            if decision.unaddressed and (bypass or plausibly_asks_for_action(text)):
+            if bypass or plausibly_asks_for_action(text):
                 # Same protection as the confident branch (Codex blocker 1): a reply to
-                # her question / a short follow-up / a command shape is never dropped.
-                decision = replace(decision, unaddressed=False, unaddressed_strong=False)
+                # her question / a short follow-up / a command shape is never dropped. Whatever the router said
+                # (12/24: when it said "for her", an unknown voice's "yes please" was dropped by the next rule).
+                if decision.unaddressed:
+                    decision = replace(decision, unaddressed=False, unaddressed_strong=False)
             elif guest_voice and jev_u >= guest_floor:
                 decision = replace(decision, unaddressed=True, unaddressed_strong=True)  # a non-household voice, Jev sure enough
             elif decision.unaddressed and jev_u >= strong_floor:

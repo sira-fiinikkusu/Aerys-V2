@@ -25,6 +25,7 @@ import logging
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 import httpx
 from langchain_core.runnables import RunnableConfig
@@ -33,6 +34,9 @@ from langchain_core.tools import tool
 log = logging.getLogger(__name__)
 
 _SPANS = ("now", "today", "tomorrow", "hourly", "week", "weekend")
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+#: The house's clock: which day "today" is.
+HOUSE = ZoneInfo("America/New_York")
 
 
 _NWS_HEADERS = {
@@ -77,6 +81,9 @@ def _rain_chance(point: str, span: str, fetch: Callable[[str], dict]) -> str:
         elif span == "weekend":
             periods = [p for p in periods
                        if datetime.fromisoformat(p["startTime"]).weekday() >= 5]
+        elif span in _WEEKDAYS:
+            day = _date_for(span)
+            periods = [p for p in periods if datetime.fromisoformat(p["startTime"]).date() == day]
         if not periods:
             return "Rain chance: not available right now."
         pieces = []
@@ -94,7 +101,7 @@ def _rain_chance(point: str, span: str, fetch: Callable[[str], dict]) -> str:
                 raise ValueError("Invalid NWS probability")
             chance = "no figure" if value is None else f"{_fmt_num(value)}%"
             piece = f"{label} {chance}"
-            if span in ("now", "today", "tomorrow"):
+            if span in ("now", "today", "tomorrow", *_WEEKDAYS):
                 piece += f" ({period['shortForecast']})"
             pieces.append(piece)
         return "Rain chance (National Weather Service): " + "; ".join(pieces)
@@ -109,6 +116,15 @@ def _day_of(f: dict) -> date | None:
         return date.fromisoformat(str(f.get("datetime", ""))[:10])
     except ValueError:
         return None
+
+
+def _date_for(span: str) -> date:
+    """The date "today", "tomorrow" or a weekday's name (its next one, today included) stands for, by the house's
+    clock."""
+    today = datetime.now(HOUSE).date()
+    if span in _WEEKDAYS:
+        return today + timedelta(days=(_WEEKDAYS.index(span) - today.weekday()) % 7)
+    return today + timedelta(days=1 if span == "tomorrow" else 0)
 
 
 def _fmt_num(v: object) -> str:
@@ -217,18 +233,24 @@ def build_weather_tool(
                         label = raw or "?"
                     entries.append(f"{label} " + _fmt_day(f))
                 return f"Next {len(days)} days: " + "; ".join(entries)
-            if want == "tomorrow":
-                if len(days) < 2:
-                    return "The weather provider returned no forecast for tomorrow."
-                return "Tomorrow: " + _fmt_day(days[1])
-            return "Today: " + _fmt_day(days[0]) + " (" + _current() + ")"
+            # 12/24: the row is the one with that date (as the weekend's are), never the first or second: late in
+            # the evening the provider has dropped today, and just after midnight it may still start with yesterday.
+            day = _date_for(want)
+            row = next((f for f in days if _day_of(f) == day), None)
+            if want == "today":
+                return ("Today: " + _fmt_day(row) if row else
+                        "The forecast has no row for today any more") + " (" + _current() + ")"
+            name = "tomorrow" if want == "tomorrow" else f"{day:%A} {day.month}/{day.day}"
+            if row is None:
+                return f"The weather provider returned no forecast for {name}."
+            return f"{name[:1].upper()}{name[1:]}: " + _fmt_day(row)
         except httpx.HTTPStatusError as e:
-            return f"Weather read failed: HA returned {e.response.status_code}."
+            return f"Weather read FAILED — Home Assistant returned {e.response.status_code}."
         except httpx.TransportError:
             return "Weather read failed: Home Assistant is unreachable right now."
         except Exception as e:  # honest string, never a raise inside ToolNode
             log.warning("get_weather failed", exc_info=True)
-            return f"Weather read failed: {e}"
+            return f"Weather read FAILED — Home Assistant's answer couldn't be used: {e}"
 
     @tool
     def get_weather(span: str = "now", config: RunnableConfig = None) -> str:
@@ -240,6 +262,7 @@ def build_weather_tool(
 
         span: "now" (current conditions), "today" (today's forecast),
         "tomorrow", "hourly" (next hours: HA times in UTC, NWS times in local time),
+        a weekday's name ("friday"), "tonight" (today's forecast),
         "week" (every forecast day the provider has, about 6), or
         "weekend" (only the Saturday and Sunday in the forecast; it says so
         plainly when the forecast doesn't reach them).
@@ -263,9 +286,20 @@ def build_weather_tool(
             want = "weekend"
         elif "week" in want:
             want = "week"
-        if want not in _SPANS:
-            want = "now"
+        elif "after tomorrow" in want:
+            want = _WEEKDAYS[(_date_for("today").weekday() + 2) % 7]
+        elif "tomorrow" in want:
+            want = "tomorrow"
+        elif "tonight" in want or "today" in want:
+            want = "today"
+        elif found := next((d for d in _WEEKDAYS if d in want), None):
+            want = found
+        unknown = want not in (*_SPANS, *_WEEKDAYS)
+        if unknown:
+            asked, want = want, "now"
         answer = _ha_weather(want)
+        if unknown:         # 12/24: said, or the weather right now passes for the day he asked about
+            answer += f" (That is right now: I have no forecast for '{asked[:60]}'. I can look at a day by its name.)"
         point = (nws_point or "").strip()
         if point:
             answer += "\n" + _rain_chance(point, want, fetch_json or _fetch_nws_json)

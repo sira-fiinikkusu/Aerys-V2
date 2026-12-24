@@ -1,5 +1,6 @@
 """Request-scoped nearby location, fenced before any HA read."""
 import json
+import logging
 import math
 
 import httpx
@@ -9,6 +10,8 @@ from langchain_core.tools import tool
 from aerys_v2.services.location_guard import mark_location_turn
 from aerys_v2.state import identity_from_config
 from aerys_v2.services.presence import location_fields
+
+log = logging.getLogger(__name__)
 
 _GUIDANCE = (
     "Never tell anyone else where he is, and never repeat coordinates back unless Chris asks. "
@@ -88,9 +91,12 @@ def build_whereabouts_tool(*, base_url: str, token: str, person_entity: str,
                 return locate(client)
             with httpx.Client(timeout=2.0) as http:
                 return locate(http)
-        except Exception:
+        except Exception as e:
             # Do not log response bodies or exception strings: they can contain
-            # geocoded attributes and unrounded coordinates.
+            # geocoded attributes and unrounded coordinates. The type alone says what broke (12/24).
+            log.warning("whereabouts: the location read failed (%s)", type(e).__name__)
+            if isinstance(e, httpx.HTTPError):
+                return "Current location is unavailable: reading it FAILED — Home Assistant didn't give it. Never guess."
             return "Current location is unavailable. Never guess."
 
     return where_is_chris_nearby

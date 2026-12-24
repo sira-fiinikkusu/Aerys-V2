@@ -25,6 +25,8 @@ A signal returns PASS, FAIL or SKIP. SKIP is load-bearing: no public turns in th
 window is not a passing room check, and a green run built on absent evidence is how a
 monitor becomes a comfort blanket.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 signals = pytest.importorskip('aerys_v2.workers.signals',
@@ -125,6 +127,9 @@ def test_the_report_names_what_broke_and_what_was_checked():
 
 # ── the run, against a fake database ────────────────────────────────────────
 
+WHEN = datetime(2026, 9, 14, 12, 0, tzinfo=timezone.utc)
+
+
 class FakeConn:
     """Answers by which SQL it was handed. No network, no server, no writes."""
 
@@ -150,10 +155,13 @@ class FakeConn:
             rows = [(f['id'], f['headline'], f['created_at']) for f in self.followups]
         elif 'FROM memories' in sql:
             rows = [(m['id'], m['length']) for m in self.memories]
+        elif 'platform_identities' in sql:
+            rows = [(n,) for n in getattr(self, 'aliases', ())]
         elif 'ORDER BY created_at DESC LIMIT 1' in sql:
-            rows = [(self.newest,)] if self.newest is not None else []
-        else:
-            rows = [(i,) for i in self.visible]
+            rows = [(self.newest, WHEN, f'portable:{self.newest}')] if self.newest is not None else []
+        else:                                   # the house's own read: no ids, as it is
+            self.portable_sql, self.portable_params = sql, params
+            rows = [('hi', 'hey', f'portable:{i}', WHEN) for i in self.visible]
         self._rows = rows
         return self
 

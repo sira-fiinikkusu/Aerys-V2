@@ -17,9 +17,11 @@ def test_delivery_metadata_and_legacy_delivery():
     graph = SimpleNamespace(update_state=lambda config, state: calls.append(state['messages'][0]))
     settings = SimpleNamespace(owner_person_id='owner')
     _said_to_owner(graph, settings, 'hello', SimpleNamespace(topic='weather', source='forecast'))
-    assert calls[-1].additional_kwargs == {'reach_topic': 'weather', 'reach_source': 'forecast'}
+    kept = calls[-1].additional_kwargs
+    assert kept.pop('said_at')          # 12/24: private to him, not a reply, and when it was said
+    assert kept == {'reach_topic': 'weather', 'reach_source': 'forecast', 'content_privacy': 'private', 'unprompted': True}
     _said_to_owner(graph, settings, 'answer')
-    assert calls[-1].additional_kwargs == {}
+    assert calls[-1].additional_kwargs['unprompted'] is True
     _said_to_owner(graph, settings, 'hello', SimpleNamespace(topic='', source='notice'))
     assert calls[-1].content == 'hello'
 
@@ -37,8 +39,9 @@ def test_quiet_lifecycle_and_audit():
     assert tool.invoke(dict(action='unmute', topic='weather')).startswith('Changed')
     assert store.prefs(3).muted == []
     tool.invoke(dict(action='quiet', topic='weather', hours=100))
-    assert muted_topics(store.prefs(3), NOW + timedelta(hours=24)) == set()
-    later = build_reach_prefs_tool(store, clock=lambda: NOW + timedelta(days=2))
+    assert muted_topics(store.prefs(3), NOW + timedelta(hours=99)) == {'weather'}     # 12/24: his words, not a day at most
+    assert muted_topics(store.prefs(3), NOW + timedelta(hours=100)) == set()
+    later = build_reach_prefs_tool(store, clock=lambda: NOW + timedelta(days=5))
     later.invoke(dict(action='less', his_words='less please'))
     assert store.prefs(3).muted == []
 
@@ -153,7 +156,7 @@ def test_desk_said_hook_passes_row(monkeypatch):
     graph = SimpleNamespace(update_state=lambda config, state: recorded.extend(state['messages']))
     desk = reach_desk_for(owner_settings(database_url='postgresql://example.invalid/test'), graph)
     desk.said(SimpleNamespace(topic='weather', source='forecast'), 'forecast text')
-    assert recorded[0].additional_kwargs == {'reach_topic': 'weather', 'reach_source': 'forecast'}
+    assert recorded[0].additional_kwargs['reach_topic'] == 'weather' and recorded[0].additional_kwargs['reach_source'] == 'forecast'
 
 
 def test_specialist_does_not_restore_a_private_reachout_in_a_public_room():

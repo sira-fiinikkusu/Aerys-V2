@@ -416,16 +416,16 @@ def test_a_failure_after_she_spoke_keeps_her_words_on_the_thread_and_the_record(
     graph = build_graph(fake_model("never spoken"), soul="s")
     token = VOICE_STREAM_SINK.set(said.append)
     try:
-        with pytest.raises(RuntimeError):
-            ask(graph, "is it going to rain?", identity={**CHRIS, "device_id": "dev-office", "voice": True},
-                thread_id="voice:fail2", router=chat_router, action_graph=FailsAfterSpeaking(RuntimeError("fell over")),
-                record_turn=turns.append)
+        ask(graph, "is it going to rain?", identity={**CHRIS, "device_id": "dev-office", "voice": True},
+            thread_id="voice:fail2", router=chat_router, action_graph=FailsAfterSpeaking(RuntimeError("fell over")),
+            record_turn=turns.append)
     finally:
         VOICE_STREAM_SINK.reset(token)
-    assert said == ["Sure thing. "]
+    heard = "Sure thing. " + service.ONE_LOOP_FAILURE_LINE       # 12/24: she used to just stop there
+    assert "".join(said) == heard and "fell over" not in heard
     msgs = graph.get_state({"configurable": {"thread_id": "voice:fail2"}}).values["messages"]
-    assert [m.content for m in msgs] == ["is it going to rain?", "Sure thing."], "what he heard is on the thread"
-    assert turns[-1]["emitted_reply"] == "Sure thing."
+    assert [m.content for m in msgs] == ["is it going to rain?", heard], "what he heard is on the thread"
+    assert turns[-1]["emitted_reply"] == heard and "fell over" in turns[-1]["error"]
 
 
 def test_an_honest_failure_line_after_she_spoke_is_said_not_only_written(monkeypatch):
@@ -498,3 +498,22 @@ def test_the_deploy_gates_own_rule_about_her_short_line_still_holds():
     assert 0 <= handed.find('_face(face_push, "speaking", final)') < handed.find("_deliver_followup(")
     assert '_face(face_push, "speaking", interim)' in held
     assert src.count('_face(face_push, "speaking", interim)') == 1
+
+
+def test_a_break_after_something_went_out_says_so_and_keeps_the_receipt(monkeypatch):
+    """12/24 review: she sent it, the next model call failed, and he heard only a failure: "try again" sent it twice."""
+    sent = [{"name": "send_message", "args": {"to": "Sam", "text": "on my way"}, "id": "m1", "type": "tool_call"}]
+
+    class SendsThenBreaks(ScriptedLoop):
+        def stream(self, inp, config, stream_mode=None):
+            for item in super().stream(inp, config, stream_mode):
+                yield item
+                messages = item[1].get("messages", []) if item[0] == "values" else []
+                if any(isinstance(m, ToolMessage) for m in messages):
+                    raise RuntimeError("model gone")
+    loop = SendsThenBreaks([("", sent, "Sent: the signed message went through Discord."), ("never", None, None)])
+    graph, out, said, followups, turns = voice_turn(monkeypatch, loop, thread="voice:went")
+    heard = out or "".join(said) or followups[-1]
+    assert "this went through: the message" in str(heard) and "model gone" not in str(heard)
+    msgs = graph.get_state({"configurable": {"thread_id": "voice:went"}}).values["messages"]
+    assert "this went through: the message" in msgs[-1].content

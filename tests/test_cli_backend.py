@@ -1,7 +1,7 @@
 """MODEL_BACKEND=cli is BLOCKED (2026-09-20 Codex review of c91b7aa): langchain-claude-cli
 resumes a CLI session by prefix or LangGraph thread_id and carries the previous turn's
-context (privacy overlay, memories) into a turn whose context changed. The wiring stays;
-every entry point refuses until upstream can run a fresh session per turn on a warm client.
+context (privacy overlay, memories) into a turn whose context changed. Every entry point refuses;
+the wiring behind the refusal is gone (12/24, nothing could reach it).
 The subscription path with tools is MODEL_BACKEND=oauth + OAUTH_TOOL_BACKEND=oauth."""
 from aerys_v2.action_loop import build_agent_tool_models
 
@@ -31,8 +31,3 @@ def test_cli_backend_is_blocked_at_every_entry_point(build):
     with pytest.raises(RuntimeError, match="blocked"):
         build(settings())
     assert "fresh session" in CLI_BLOCKED or "context" in CLI_BLOCKED
-
-
-def test_pins_stay_so_the_wiring_still_imports():
-    py = open("pyproject.toml").read()
-    assert "langchain-claude-cli==1.2.1" in py

@@ -196,3 +196,32 @@ def test_continue_still_refuses_a_turn_that_is_not_his_own(home, monkeypatch):
     out, _ = b.turn([call("continue_home_job", {"task_id": tid}), AIMessage(content="Refused")], IDENTITY)
     assert any("isn't his own turn" in text for text in tool_texts(out))
     assert not any(c[1].endswith("/extend") for c in home.calls)
+
+
+def test_his_keep_going_reaches_a_household_members_paused_job(home, monkeypatch):
+    """12/24: only he may continue a job, but the lookup was in his own list: "NOT DONE: no such job." for hers."""
+    b, _, _ = setup_job(home, monkeypatch)
+    b.turn([call("start_async_task", {"description": "Plan the garden", "subagent_type": "sample-project"}),
+            AIMessage(content="Started")], {"user_id": "member-placeholder", "platform": "discord"}, "person:member")
+    ((hers, (_, before)),) = [(t, r) for t, r in b.ledger.rows.items() if r[0] == "member-placeholder"]
+    b.ledger.rows[hers] = ("member-placeholder", {**before, "status": "check_in", "last_updated_at": "2026-11-02T10:00:00Z"})
+    home.calls.clear()
+    out, _ = b.turn([call("continue_home_job", {"task_id": hers}), AIMessage(content="Continuing")],
+                    {"user_id": OWNER, "voice": True, "speaker": {"id": "owner-placeholder"}}, "voice:room")
+    assert not any("NOT DONE" in t for t in tool_texts(out))
+    assert [c[1] for c in home.calls] == [f"/threads/{hers}/extend", f"/threads/{hers}/runs"]
+    assert home.calls[1][2]["assistant_id"] == "sample-project"
+    who, task = b.ledger.rows[hers]
+    assert who == "member-placeholder" and task["run_id"] != before["run_id"] and task["asked_on"] == "discord"
+    assert hers not in (out.get("async_tasks") or {}) and hers not in b.ledger.load(OWNER, hers)
+
+
+def test_a_paused_job_someone_looked_at_is_still_his_to_continue_days_later(home, monkeypatch):
+    """12/24: a look writes "check_in" into the record, and three days later "keep going" found no such job."""
+    b, tid, _ = setup_job(home, monkeypatch)
+    old = {**b.ledger.rows[tid][1], "status": "check_in", "created_at": "2026-11-01T10:00:00Z",
+           "last_updated_at": "2026-11-02T10:00:00Z"}
+    b.ledger.rows[tid] = (OWNER, old)
+    assert list(b.ledger.load(OWNER)) == [tid]                      # listed with the unfinished ones
+    out, _ = b.turn([call("continue_home_job", {"task_id": tid}), AIMessage(content="Continuing")], IDENTITY)
+    assert not any("NOT DONE" in t for t in tool_texts(out)) and b.ledger.rows[tid][1]["status"] == "running"

@@ -24,7 +24,7 @@ class Reports:
 
     def send(self, report, identity, thread):
         if not thread or not self.relay.allowed(identity, thread):
-            return 'Not sent: only a listed contact on their Discord DM line can report a problem.'
+            return "Not sent: only a listed contact, on their Discord DM or in a voice I'm sure of, can report a problem."
         if self.tickets is None or self.sender is None:
             return 'Not sent: the reporting line is unavailable.'
         if not report.strip():

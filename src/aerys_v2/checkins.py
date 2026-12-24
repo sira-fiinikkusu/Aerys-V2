@@ -15,7 +15,10 @@ first Kael sitting (2026-10-12), reviewed by Kael and ported here:
   * Due: one of its days, at or after its time, not yet fired for that day. Fires at
     most once per scheduled day.
   * Late: if the body was down at the time, it still fires once within LATE_WINDOW
-    (2 h) of the scheduled time; past that, that day is skipped and reported once.
+    (2 h) of the scheduled time; past that, that day is skipped and reported. The report
+    is tried every tick until Kael's line takes it (12/24: a dead line is why most days
+    are missed, and the one report went down that same line), and Chris hears it once,
+    through her desk, right away.
   * A failed send (raises, or returns False) is not marked fired, so the next tick
     retries while still inside the window.
   * Elapsed time is measured in UTC, so DST days behave: a time that doesn't exist
@@ -94,10 +97,11 @@ def _scheduled(day: date, hhmm: str) -> datetime:
 
 
 def run_once(store: CheckinStore, now: datetime, send: Callable[[Checkin, date], bool], *,
-             missed: Callable[[Checkin, date], None] | None = None,
+             missed: Callable[[Checkin, date], bool | None] | None = None,
              delivered: set | None = None) -> dict:
     """One tick. `now` must be timezone-aware. `send(checkin, day)` is injected; `missed(checkin,
-    day)`, when given, is told once about each skipped day (best effort, never retried).
+    day)`, when given, is told about each skipped day; False (or raising) means it didn't
+    get through: the day stays unhandled and the next tick tells it again.
     `delivered` (the watcher's own set of (name, day)) keeps an occurrence that was sent but
     couldn't be recorded from being sent again.
 
@@ -129,14 +133,18 @@ def run_once(store: CheckinStore, now: datetime, send: Callable[[Checkin, date],
             if elapsed < timedelta(0):
                 continue                    # later today: look at the days before it
             if elapsed > LATE_WINDOW:
+                try:
+                    told = missed is None or missed(item, day) is not False
+                except Exception:
+                    log.warning("check-in %s: the missed note failed", item.name, exc_info=True)
+                    told = False
+                if not told:
+                    result["failed"].append({"name": item.name, "error": f"the missed note for {day.isoformat()} "
+                                                                         "didn't get through; tried again next tick"})
+                    break
                 store.mark_skipped(item.name, day)
                 result["skipped"].append({"name": item.name, "day": day.isoformat(),
                                           "reason": f"missed by more than 2 hours; skipped for {day.isoformat()}"})
-                if missed is not None:
-                    try:
-                        missed(item, day)
-                    except Exception:  # best effort: the skip is already recorded and logged
-                        log.warning("check-in %s: the missed note failed", item.name, exc_info=True)
                 break
             try:
                 ok = send(item, day)
@@ -261,16 +269,25 @@ def lane_sender(url: str, token: str, client: httpx.Client | None = None) -> Cal
 class CheckinWatcher:
     def __init__(self, store: CheckinStore, send: Callable[..., bool], *,
                  tick_s: int = TICK_S, clock: Callable[[], datetime] | None = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 tell_owner: Callable[[Checkin, date], None] | None = None):
         self.store, self.send = store, send
+        self.tell_owner = tell_owner         # (checkin, day): Chris hears that it didn't start
+        self.told: set = set()               # (name, day) he has heard about
         self._tick_s, self._sleep = tick_s, sleep
         self._clock = clock or (lambda: datetime.now(EASTERN))
         self.delivered: set = set()          # (name, day) sent by this process
 
-    def _missed(self, item: Checkin, day: date) -> None:
+    def _missed(self, item: Checkin, day: date) -> bool:
+        if self.tell_owner is not None and (item.name, day) not in self.told:
+            try:
+                self.tell_owner(item, day)
+                self.told.add((item.name, day))
+            except Exception:
+                log.warning("check-in %s: couldn't tell Chris it didn't start; tried again", item.name, exc_info=True)
         # Labelled MISSED so it can never read as the tap that starts the job.
-        self.send(item, day, text=f"{TAP_PREFIX} {item.name} [{day.isoformat()}]: MISSED "
-                                  "(more than 2 h late; not retried). Nothing was started.")
+        return self.send(item, day, text=f"{TAP_PREFIX} {item.name} [{day.isoformat()}]: MISSED "
+                                  "(more than 2 h late; not retried). Nothing was started.") is not False
 
     def tick(self) -> dict:
         result = run_once(self.store, self._clock(), self.send, missed=self._missed,
@@ -291,13 +308,32 @@ class CheckinWatcher:
             self._sleep(self._tick_s)
 
 
-def start_checkins(settings) -> threading.Thread | None:
+def owner_note_for(desk) -> Callable[[Checkin, date], None] | None:
+    """(checkin, day) -> a text on Chris's desk that the job didn't start. Once per day of it, ever (add_new)."""
+    if desk is None:
+        return None
+    from aerys_v2.reach import ReachEvent
+
+    def tell(item: Checkin, day: date) -> None:
+        now = desk.clock()
+        desk.store.add_new(ReachEvent(
+            source="checkins", topic="kael", urgency="timely", owed=True, text_only=True,
+            headline=f"Kael's {item.name} for {day:%A} {day:%b} {day.day} didn't start: it was due at {item.at} and I "
+                     "couldn't get it to him within two hours. I'll let him know as soon as his line answers.",
+            dedupe_key=f"checkin-missed:{item.name}:{day.isoformat()}"),
+            now, status="queued", reason="a check-in for Kael was missed", not_before=now)
+
+    return tell
+
+
+def start_checkins(settings, desk=None) -> threading.Thread | None:
     """Arm-and-forget, --serve only (one watcher, like the storm and presence watchers):
     None unless the database and Kael's line are both configured."""
     if not settings.database_url or not settings.kael_desk_url or settings.kael_desk_token is None:
         return None
     watcher = CheckinWatcher(PostgresCheckinStore(settings.database_url),
-                             lane_sender(settings.kael_desk_url, settings.kael_desk_token.get_secret_value()))
+                             lane_sender(settings.kael_desk_url, settings.kael_desk_token.get_secret_value()),
+                             tell_owner=owner_note_for(desk))
     thread = threading.Thread(target=watcher.run_forever, daemon=True, name="kael-checkins")
     thread.start()
     return thread

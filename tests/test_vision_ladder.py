@@ -44,7 +44,7 @@ def test_body_matches_n8n_json_body_golden():
     # Exactly what JSON.stringify({...}) produced in the live node, as a Python dict.
     assert build_vision_body(SIGNED_URL, "What breed is this dog?") == {
         "model": "anthropic/claude-sonnet-4.6",
-        "max_tokens": 1024,
+        "max_tokens": 6000,
         "messages": [
             {
                 "role": "user",
@@ -77,9 +77,9 @@ def test_model_is_the_undated_slug():
     assert build_vision_body(SIGNED_URL)["model"] == "anthropic/claude-sonnet-4.6"
 
 
-def test_max_tokens_is_1024():
-    assert VISION_MAX_TOKENS == 1024
-    assert build_vision_body(SIGNED_URL)["max_tokens"] == 1024
+def test_max_tokens_fits_a_dense_page():
+    assert VISION_MAX_TOKENS == 6000
+    assert build_vision_body(SIGNED_URL)["max_tokens"] == 6000
 
 
 # ---------------------------------------------------------------------------

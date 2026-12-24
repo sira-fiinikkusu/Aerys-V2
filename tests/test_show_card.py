@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 
-from aerys_v2.tools.show_card import SHOWN, UNREACHABLE, WAITING, build_show_card_tool, office_reader_for, wake_copy
+from aerys_v2.tools.show_card import SHOWN, UNREACHABLE, WAITING, build_show_card_tool
 
 URL = "http://desk:8377/state"
 
@@ -51,7 +51,7 @@ def test_without_a_key_each_card_gets_its_own_id():
     assert len(set(ids)) == 2 and all(i.startswith("aerys-") for i in ids)
 
 
-def test_unknown_size_and_importance_fall_back_and_pieces_are_capped_at_eight():
+def test_unknown_size_and_importance_fall_back_and_a_card_holds_eight_pieces():
     desk = Desk()
     card(desk).invoke({"title": "x", "size": "huge", "importance": "urgent", "items": [{"t": "line", "text": str(i)} for i in range(12)]})
     c = desk.posts[0][1]["card"]
@@ -113,54 +113,12 @@ def test_the_tool_tells_her_pictures_are_hers_to_use_without_disclaimers_and_how
     assert 'Tapped "Plan dinner" on' in d and "Never say one is up unless it says so" in d
 
 
-# --- her own wake-ups: only while he is in the office (his ruling) -------------------------------------------
-
-def test_on_a_wake_up_the_card_goes_only_while_he_is_in_the_office():
-    desk = Desk()
-    assert card(desk, office_only=lambda: None).invoke(WEATHER).startswith(SHOWN)
-    out = card(desk, office_only=lambda: "he isn't in the office").invoke(WEATHER)
-    assert out == "Not done: he isn't in the office, so nothing is on his screen." and len(desk.posts) == 1
-
-
-def test_on_a_wake_up_a_house_that_cannot_say_where_he_is_sends_nothing():
-    desk = Desk()
-
-    def boom():
-        raise httpx.ConnectError("ha down")
-
-    out = card(desk, office_only=boom).invoke(WEATHER)
-    assert out.startswith("Not done:") and desk.posts == []
-
+# --- her own wake-ups ----------------------------------------------------------------------------------------
 
 def settings(**kw):
     base = dict(panel_mirror_url=URL, ha_token=SimpleNamespace(get_secret_value=lambda: "t"), ha_base_url="http://ha:8123",
                 presence_settled_entity="sensor.settled", desk_away_room="office")
     return SimpleNamespace(**{**base, **kw})
-
-
-def test_the_office_check_reads_his_settled_room(monkeypatch):
-    import aerys_v2.desk_away as da
-
-    room = ["office"]
-    monkeypatch.setattr(da, "room_reader_for", lambda s: (lambda: (room[0], None)))
-    check = office_reader_for(settings())
-    assert check() is None
-    room[0] = "kitchen"
-    assert check() == "he isn't in the office"
-    room[0] = "unknown"
-    assert check() == "I couldn't tell whether he's in the office"
-
-
-def test_her_own_cards_wait_for_him_like_any_other(monkeypatch):
-    # Owner 12/06 10:32 "4. a. yes": her self-started cards may wait for him while he's out (was office-only, 12/02).
-    import aerys_v2.desk_away as da
-
-    monkeypatch.setattr(da, "room_reader_for", lambda s: (lambda: ("kitchen", None)))
-    other = SimpleNamespace(name="dinners")
-    tools = [other, build_show_card_tool(mirror_url=URL)]
-    assert wake_copy(tools, settings()) == tools                         # the same tool; no office gate
-    assert wake_copy(tools, settings(presence_settled_entity="")) == tools
-    assert wake_copy([other], settings()) == [other]
 
 
 # --- how her turn reads the call -----------------------------------------------------------------------------
@@ -212,6 +170,26 @@ def test_a_spread_goes_up_as_one_group_each_card_where_she_put_it():
     assert [c["place"] for c in sent] == ["left", "right", "center"] and [c["size"] for c in sent] == ["medium", "large", "wide"]
     assert len({c["group"] for c in sent}) == 1 and sent[0]["group"].startswith("aerys-")
     assert sent[2]["stay"] == 120 and sent[1]["items"][0] == {"t": "web", "url": "windy:radar"}
+
+
+def test_every_card_of_a_big_spread_goes_up():
+    """12/24: six of eight went up, and the answer said nothing about the other two."""
+    desk = Desk()
+    out = card(desk).invoke({"spread": [{"title": f"Day {n}"} for n in range(1, 9)]})
+    assert len(desk.posts) == 8 and out.startswith(f"{SHOWN} (8 cards): ") and '"Day 8"' in out and "Left off" not in out
+
+
+def test_what_doesnt_fit_on_a_card_is_named():
+    desk = Desk()
+    out = card(desk).invoke({"spread": [
+        {"title": "Today", "items": [{"t": "line", "text": f"item {n}"} for n in range(1, 10)] + [{"t": "button", "label": "Plan dinner"}]},
+        {"title": "Shopping", "items": [{"t": "check", "items": [{"text": str(n)} for n in range(10)]},
+                                        {"t": "line", "text": "word " * 200}]}]})
+    assert [len(b["card"]["items"]) for _, b in desk.posts] == [8, 2]
+    left = out.split("Left off, no room for it: ")[1]
+    assert 'a line piece ("item 9") on "Today"' in left and 'a button piece ("Plan dinner") on "Today"' in left
+    assert 'the last 3 of the check (it holds 7) on "Shopping"' in left and "the end of a line" in left
+    assert "Left off" not in card(Desk(409, {"why": "his desk is locked"})).invoke(WEATHER)      # nothing went up at all
 
 
 def test_one_card_has_no_group_and_unknown_place_or_stay_fall_back():
@@ -388,7 +366,7 @@ def test_without_a_home_machine_a_home_picture_says_so():
     assert out.startswith("Not done: ") and "home machine" in out and desk.posts == []
 
 
-def test_the_wake_copy_carries_the_home_reader_too():
+def test_the_home_reader_is_there_when_her_home_machine_is():
     s = SimpleNamespace(panel_mirror_url=URL, ha_token=None, presence_settled_entity="", home_url="", home_api_token=None)
     from aerys_v2.tools.show_card import home_file_reader_for
     assert home_file_reader_for(s) is None
@@ -418,11 +396,6 @@ def test_a_file_wins_over_a_url_given_with_it():
     assert out.startswith(SHOWN) and len(home.asked) == 1
     piece = desk.posts[0][1]["card"]["items"][0]
     assert "url" not in piece and piece["data"]
-
-
-def test_the_wake_copy_is_the_same_card_tool_with_its_home_reader(monkeypatch):
-    tool = build_show_card_tool(mirror_url=URL)
-    assert wake_copy([tool], SimpleNamespace(panel_mirror_url=URL))[0] is tool
 
 
 def test_she_leans_toward_showing_but_is_never_made_to():

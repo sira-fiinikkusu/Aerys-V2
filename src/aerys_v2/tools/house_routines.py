@@ -211,7 +211,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
     def _list(kind: str) -> str:
         rows = _rows(kind)
         if isinstance(rows, int):
-            return f"Not available: Home Assistant answered {rows}."
+            return f"Not available: listing them FAILED — Home Assistant answered {rows}."
         rows.sort(key=lambda x: (not x["yours"], str(x["name"]).lower()))
         mine = sum(1 for x in rows if x["yours"])
         return json.dumps({"kind": kind, "count": len(rows), "yours": mine, "routines": rows})
@@ -244,7 +244,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         if r.status_code == 404:
             return f"Not found: there is no {kind} with the id \"{routine_id}\" in Home Assistant's editor."
         if r.status_code != 200:
-            return f"Not available: Home Assistant answered {r.status_code}: {_error(r)}"
+            return f"Not available: reading it FAILED — Home Assistant answered {r.status_code}: {_error(r)}"
         text = json.dumps({"id": routine_id, "yours": is_own(routine_id), "config": r.json()})
         if len(text) > READ_CHARS:
             return text[:READ_CHARS] + f"... [cut: {len(text) - READ_CHARS} more characters]"
@@ -287,7 +287,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
                 return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the {kind} "
                         f"\"{rid}\" was sent, so it may or may not have been saved. Read it to see before "
                         "saying either.")
-            return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was saved."
+            return f"Not done: Home Assistant is unreachable right now ({type(e).__name__}). Nothing was saved."
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
             return (f"Not done: Home Assistant refused the {kind} ({r.status_code}): {_error(r)} "
@@ -319,7 +319,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
                 return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the removal of "
                         f"the {kind} \"{routine_id}\" was sent, so it may or may not be gone. List them to "
                         "see before saying either.")
-            return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was removed."
+            return f"Not done: Home Assistant is unreachable right now ({type(e).__name__}). Nothing was removed."
         if r.status_code == 404 or (r.status_code == 400 and "not found" in r.text.lower()):
             _outbox_done(row, "failed", "not found")
             return f"Not found: there is no {kind} \"{routine_id}\" to remove."
@@ -338,7 +338,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             return _not_yours(kind, routine_id, "switch")
         r = http.get(f"{base}/api/states", headers=headers)
         if r.status_code != 200:
-            return f"Not available: Home Assistant answered {r.status_code}. Nothing was changed."
+            return f"Not available: that FAILED — Home Assistant answered {r.status_code}. Nothing was changed."
         found = next((st for st in r.json() if str(st.get("entity_id", "")).startswith("automation.")
                       and (st.get("attributes") or {}).get("id") == routine_id), None)
         if found is None:
@@ -355,7 +355,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             if _sent(e):
                 return (f"{MAY_HAVE_GONE} to Home Assistant broke ({type(e).__name__}) after the switch was "
                         f"sent, so your automation \"{routine_id}\" may or may not be {want}. List them to see.")
-            return f"Not done: Home Assistant could not be reached ({type(e).__name__}). Nothing was changed."
+            return f"Not done: Home Assistant is unreachable right now ({type(e).__name__}). Nothing was changed."
         if r.status_code != 200:
             _outbox_done(row, "failed", f"{r.status_code}")
             return f"Not done: Home Assistant refused ({r.status_code}): {_error(r)}"
@@ -405,7 +405,7 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
             if act in ("on", "off"):
                 return _switch(k, rid, act == "on") if rid else "Not done: give the automation's id."
         except httpx.HTTPError as e:
-            return f"Not available: Home Assistant could not be reached ({type(e).__name__})."
+            return f"Not available: Home Assistant is unreachable right now ({type(e).__name__})."
         except Exception as e:                    # never raise out of a tool: it would end her turn
             log.warning("house_routines failed", exc_info=True)
             return f"Not done: something went wrong here ({type(e).__name__}). Nothing more was changed."

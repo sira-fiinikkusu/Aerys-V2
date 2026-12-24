@@ -40,10 +40,8 @@ log = logging.getLogger(__name__)
 
 ConnFactory = Callable[[], ContextManager]
 
-PROMISE_PREFIX = "aerys.promised."
-#: Her design (12/22, #337): how she said she'll be with someone, which never finishes ("telling him plainly what
-#: works"). Kept apart, so the list of things to do can empty.
-STANDING_PREFIX = "aerys.standing."
+#: aerys.promised.* finishes. aerys.standing.*, her design (12/22, #337): how she said she'll be with someone, which
+#: never finishes ("telling him plainly what works"). Kept apart, so the list of things to do can empty.
 HERS_SQL = "(key_label LIKE 'aerys.promised.%%' OR key_label LIKE 'aerys.standing.%%')"
 #: Far above what she'd ever have open: at 15 the oldest fell out of every list and could no longer be closed.
 OPEN_LIMIT = 500

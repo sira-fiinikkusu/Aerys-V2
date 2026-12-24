@@ -35,7 +35,9 @@ READERS = frozenset({'search_web', 'read_web_page', 'analyze_image', 'read_docum
 #: video MEMORY, not a message she sends in the same turn; his call stands, as with D98 below.
 UNHELD_READERS = frozenset({'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video'})
 #: The readers that DO hold a remember or a reach-out for his tap (and mark the turn untrusted_read).
-HOLDING_READERS = READERS - UNHELD_READERS
+#: 12/24: not a tool, but read like one: he forwarded somebody else's message to her.
+FORWARDED_MESSAGE = 'a forwarded message'
+HOLDING_READERS = (READERS - UNHELD_READERS) | {FORWARDED_MESSAGE}
 # search_history is deliberately absent (D98, Chris 11/25 11:30: "i dont need her asking for permission
 # for this at all"): her own past conversations never hold her next action for a tap.
 # draft_in_his_gmail is deliberately absent: a draft reaches no one; the owner
@@ -284,6 +286,8 @@ def origin_sources(identity, thread_id, owner, shared_surface_ids=(), members=No
     if (identity.get('surface') == 'sticky'
             or identity.get('device_id') in shared_surface_ids):
         sources.append('shared surface')
+    if identity.get('forwarded'):
+        sources.append(FORWARDED_MESSAGE)
     # D40/D41 (wakeups.py): a wake-up she set herself runs with nobody there. Whatever it read or
     # was told, reaching anyone else from it waits for his tap (her own note does not: _own_unattended_note).
     if identity.get('home_job_return'):
@@ -392,10 +396,6 @@ REMEMBER_WAS_IT_YOU_MEANS = ("Approve = yes, that was me, and keep it. Only word
 HEARD_SHOWN = 300                         # how much of what the speaker heard the card shows
 REMEMBER_FENCE_REFUSAL = ('Not kept: a fact holding ' + '```' + " can't be shown exactly on his card. "
                           'Say it without the triple backticks.')
-#: #324: the same refusal where no card is raised (kept after her own reads). Kept as it was before his ruling; whether
-#: it should go now that no card has to show the fact is a question for Chris (fence audit 12/14).
-REMEMBER_FENCE_AFTER_READING = ('Not kept: a fact kept after reading a page, an email or a document can\'t hold '
-                                + '```' + '. Say it without the triple backticks.')
 
 
 def canonical_fact(value) -> str:
@@ -540,8 +540,7 @@ def _decide(request, gate):
             return _remember_card(request, gate, conf, sources, args)
         # #324: after her own reads she keeps it herself. Whose words it is stays decided by what he actually said
         # this turn (the remember tool's quote check), and what she read travels with the fact (READ_THIS_TURN).
-        if '```' in canonical_fact(args.get('fact')):
-            return _refusal(request, REMEMBER_FENCE_AFTER_READING), None
+        # A fact with ``` in it goes too (12/24): only a card can't show one, and there is no card here.
         return None, OWN_READS
     # D62 (Chris 11/18 10:20: "she shouldnt be hitting privacy gates when i message her on discord"):
     # after reading outside text, her note to Kael goes straight when HE asked in his own typed words
@@ -583,11 +582,19 @@ def _decide(request, gate):
             return _refusal(request, 'Not sent: I need who it is to and what it says before asking the owner.'), None
         # Review r1: the card's To: line shows only what send_email could send. An address with a line break (or any
         # whitespace) could spoof lines on his card and could never be sent anyway, so no card is raised for it.
-        from aerys_v2.tools.email_tool import shape_problem
+        from aerys_v2.tools.email_tool import shape_problem, unknown_recipient
         pieces = [a.strip() for a in mail['to'].split(',') if a.strip()]
         if not pieces or any(shape_problem(a) for a in pieces):
             return _refusal(request, 'Not sent: that isn’t one valid email address per comma (no spaces or line '
                             'breaks), so I didn’t ask the owner.'), None
+        # 12/24: his tap on mail to someone who isn't in her records could only end in "it didn't go through".
+        if getattr(gate, 'people', None) is not None:
+            try:
+                unknown = unknown_recipient(pieces, gate.people)
+            except Exception:
+                unknown = None                          # records unreadable right now: the send itself asks again
+            if unknown:
+                return _refusal(request, f'Not sent: {unknown} I didn’t ask the owner to approve it.'), None
         shown_to = ', '.join(pieces)
         identity, thread = conf.get('identity') or {}, conf.get('thread_id', '')
         from aerys_v2.hands_gate import _key
@@ -865,7 +872,8 @@ def _g3_before(request, gate, basis):
             return go_known()
         return ('refuse', _refusal(request, ed.ALREADY))
     if how != es.KNOWN and (not turn or not human_id or human_id == shown_before
-                            or not ed.plain_yes(str(turn[1] or ''))):
+                            or not ed.says_yes(str(turn[1] or ''), ed.her_last_words(
+                                request.state.get('messages'), str(turn[1] or '')))):
         if not known():
             return ('refuse', _refusal(request, ed.NO_YES))
         how = es.KNOWN

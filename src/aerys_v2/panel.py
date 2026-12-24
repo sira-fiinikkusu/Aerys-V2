@@ -196,6 +196,8 @@ class FacePusher:
     that settles her back to the matching idle face — any newer push cancels it.
     """
 
+    _RETRY_S = 5.0        # how long after a push the panel missed it is sent once more
+
     def __init__(self, url: str, *, client=None, async_send: bool = True,
                  face_map: dict[str, str] | None = None,
                  mirror_url: str | None = None,
@@ -326,14 +328,38 @@ class FacePusher:
         else:
             self._post(state, caption, seq)
 
+    def _missed(self, body: dict, seq: int) -> None:
+        """A face the panel didn't take (it answers one request at a time, and a long face upload holds the line):
+        forget it was shown, so the same push isn't skipped as a duplicate, and send it once more if nothing newer
+        came (12/24: she sat "thinking" at his desk long after she had answered)."""
+        def again() -> None:
+            if seq != self._mirror_seq:
+                return
+            try:
+                self._client.post(self._url, json=body)
+            except Exception:
+                log.debug("panel still unreachable (harmless)", exc_info=True)
+
+        with self._lock:
+            if seq != self._mirror_seq:         # a newer push owns the face now
+                return
+            self._last_state, self._last_caption = None, ""
+        retry = threading.Timer(self._RETRY_S, again)
+        retry.daemon = True
+        retry.start()
+
     def _post(self, state: str, caption: str = "", seq: int = 0) -> None:
         try:
             body: dict = {"state": self._face_map.get(state, state)}
             if caption:
                 body["text"] = caption
-            self._client.post(self._url, json=body)
+            r = self._client.post(self._url, json=body)
+            missed = getattr(r, "status_code", 200) >= 500
         except Exception:
             log.debug("panel unreachable (harmless)", exc_info=True)
+            missed = True
+        if missed:
+            self._missed(body, seq)
         if self._mirror_url:
             try:
                 mirrored: dict = {"state": state}
@@ -382,8 +408,10 @@ def build_face_pusher(
 class TimerStrip:
     """The strip's middle-priority slot: an active-timer line on the panel.
 
-    ``(seconds, desc, label)`` shows "Timer 15 minutes 'pasta' — rings 7:47 PM"
-    and self-clears shortly after ring time; ``(None, ...)`` clears now (cancel).
+    ``(seconds, desc, label, device)`` adds a timer; the line shows the next one to ring, "Timer 15 minutes
+    'pasta' — rings 7:47 PM", and moves on to the one after it shortly after ring time. ``(None, "", label,
+    device)`` takes one away (cancel). 12/24: it keeps a list, the way the hallway's mirror does; with one slot,
+    cancelling the laundry blanked the pasta.
     Same contract as everything panel-shaped: fire-and-forget daemon threads,
     every failure swallowed — the strip must never cost a timer turn anything.
     """
@@ -397,52 +425,71 @@ class TimerStrip:
         self._client = client or httpx.Client(timeout=2.0)
         self._async = async_send
         self._lock = threading.Lock()
+        self._post_lock = threading.Lock()
+        self._timers: list[dict] = []           # ends (epoch s), desc, label, device
         self._clear_timer: threading.Timer | None = None
 
-    def __call__(self, seconds: int | None, desc: str = "", label: str = "") -> None:
+    def __call__(self, seconds: int | None, desc: str = "", label: str = "", device: str = "") -> None:
         try:
-            from datetime import datetime, timedelta
-            from zoneinfo import ZoneInfo
-
-            if seconds is None or seconds <= 0:
-                line = ""
-            else:
-                rings = datetime.now(ZoneInfo("America/New_York")) + timedelta(
-                    seconds=seconds
-                )
-                named = f" '{label}'" if label else ""
-                line = f"Timer {desc}{named} - rings {rings.strftime('%-I:%M %p')}"
             with self._lock:
-                if self._clear_timer is not None:
-                    self._clear_timer.cancel()
-                    self._clear_timer = None
-                if line:
-                    t = threading.Timer(
-                        seconds + self._CLEAR_GRACE_S, self._post, ("",)
-                    )
-                    t.daemon = True
-                    t.start()
-                    self._clear_timer = t
-            self._send(line)
+                if seconds is None or seconds <= 0:
+                    self._take_away(label, device)
+                else:
+                    self._timers.append({"ends": time.time() + seconds, "desc": desc, "label": label, "device": device})
+            self._show()
         except Exception:
             log.debug("timer strip push failed (harmless)", exc_info=True)
 
-    def _send(self, line: str) -> None:
-        if self._async:
-            threading.Thread(target=self._post, args=(line,), daemon=True).start()
+    def _take_away(self, label: str, device: str) -> None:
+        # Caller holds the lock. The same rule Home Assistant found it by: its name, else the one on the speaker
+        # that asked, else the only one there is.
+        if label:
+            gone = [t for t in self._timers if t["label"].casefold() == label.casefold()]
+            gone = [t for t in gone if t["device"] == device][:1] or gone[:1]
         else:
-            self._post(line)
+            gone = [t for t in self._timers if device and t["device"] == device] or self._timers
+        self._timers = [t for t in self._timers if t not in gone]
 
-    def _post(self, line: str) -> None:
+    def _line(self) -> str:
+        """What the strip should say now; arms the look-again for when that timer has rung."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        with self._lock:
+            now = time.time()
+            self._timers = sorted((t for t in self._timers if t["ends"] + self._CLEAR_GRACE_S > now),
+                                  key=lambda t: t["ends"])
+            if self._clear_timer is not None:
+                self._clear_timer.cancel()
+                self._clear_timer = None
+            if not self._timers:
+                return ""
+            first = self._timers[0]
+            t = threading.Timer(first["ends"] + self._CLEAR_GRACE_S - now + 0.1, self._post)
+            t.daemon = True
+            t.start()
+            self._clear_timer = t
+        rings = datetime.fromtimestamp(first["ends"], ZoneInfo("America/New_York"))
+        named = f" '{first['label']}'" if first["label"] else ""
+        return f"Timer {first['desc']}{named} - rings {rings.strftime('%-I:%M %p')}"
+
+    def _show(self) -> None:
+        if self._async:
+            threading.Thread(target=self._post, daemon=True).start()
+        else:
+            self._post()
+
+    def _post(self) -> None:
         try:
-            self._client.post(self._url, json={"timer": line})
+            with self._post_lock:       # one at a time, each with the line as it stands: the last one is the truth
+                self._client.post(self._url, json={"timer": self._line()})
         except Exception:
             log.debug("panel unreachable (harmless)", exc_info=True)
 
 
 def build_timer_strip(
     panel_state_url: str | None, *, client=None, async_send: bool = True
-) -> Callable[[int | None, str, str], None] | None:
+) -> Callable[[int | None, str, str, str], None] | None:
     """Timer-strip seam, armed off the SAME env knob as the face (the /strip
     endpoint lives beside /state on the panel)."""
     if not panel_state_url:

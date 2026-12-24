@@ -145,7 +145,7 @@ def _card_said(args) -> str:
         # every card's TITLE first, then the details: a long first card must never push the others out of the line
         # (12/02 22:05: a schedule's eight meetings filled the cap, the judge never saw the weather card, flagged her
         # for mentioning it, and the correction told him the schedule hadn't gone up)
-        cards = [c for c in a["spread"][:6] if isinstance(c, dict)]
+        cards = [c for c in a["spread"] if isinstance(c, dict)]
         titles = "; ".join('"' + " ".join(str(c.get("title") or "untitled").split())[:60] + '"' for c in cards)
         parts = [_card_said(c)[len("put a card on his screen: "):] for c in cards]
         return " ".join((f"put {len(cards)} cards on his screen: {titles} — " + " | ".join(parts)).split())[:MAX_DID]
@@ -192,6 +192,8 @@ WORDS = {
     "send_message": lambda a: f"sent a Discord message to {_a(a, 'to') or 'someone'}: \"{_a(a, 'text')}\"",
     "send_email": lambda a: f"sent an email to {_a(a, 'to')}, subject \"{_a(a, 'subject')}\"",
     "message_kael": lambda a: f"sent Kael a note: \"{_a(a, 'message')}\"",
+    "pass_to_chris": lambda a: f"queued a message for Chris (queued, not yet delivered): \"{_a(a, 'message')}\"",
+    "relay_status": lambda a: "checked whether the messages passed on to Chris have reached him",
     "send_file_to_chris": lambda a: f"sent Chris the file {_a(a, 'path')} in his Discord DM",
     "write_file": lambda a: f"wrote the file {_a(a, 'file_path')} on her home machine",
     "edit_file": lambda a: f"edited the file {_a(a, 'file_path')} on her home machine",
@@ -211,8 +213,12 @@ WORDS = {
     "keep_listening": lambda a: f"turned keep-listening {'on' if (a or {}).get('on') else 'off'}",
     # what the card SAID, so a big "6 PM" or an hours strip is held to the same backing as her words
     "show_card": lambda a: _card_said(a),
-    "timer": lambda a: (" ".join(f"canceled the {_a(a, 'name')} timer".split())
-                        if _op(a, "action") == "cancel" else f"set a {_a(a, 'duration')} timer"),
+    "timer": lambda a: " ".join({
+        "cancel": f"canceled the {_a(a, 'name')} timer", "status": "looked at the running timers",
+        "more": f"added {_a(a, 'duration')} to the {_a(a, 'name')} timer",
+        "less": f"took {_a(a, 'duration')} off the {_a(a, 'name')} timer",
+        "pause": f"paused the {_a(a, 'name')} timer", "resume": f"resumed the {_a(a, 'name')} timer",
+    }.get(_op(a, "action"), f"set a {_a(a, 'duration')} timer").split()),
     "control_alarm": lambda a: ("read the alarm panel's state" if _op(a, "action") == "status"
                                 else f"alarm: {_op(a, 'action').replace('_', ' ')}"),
     "manage_list": lambda a: ("read the {} list".format(_a(a, 'list_name') or 'shopping')
@@ -261,7 +267,10 @@ WORDS = {
     "read_web_page": lambda a: f"read the public web page {_a(a, 'url')}",
     "where_is_chris_nearby": lambda a: "looked up Chris's current location from his phone",
     "get_weather": lambda a: f"looked up the weather forecast{' (' + _a(a, 'span') + ')' if _a(a, 'span') else ''}",
-    "calendar_events": lambda a: f"read his calendar for the next {_a(a, 'days') or '1'} day(s)",
+    "calendar_events": lambda a: (
+        "read his calendar" + (f" from {_a(a, 'from_date')}" if _a(a, "from_date") else "")
+        + (f" to {_a(a, 'to_date')}" if _a(a, "to_date") else f" for {_a(a, 'days') or '7'} day(s)")
+        + (f", for events with '{_a(a, 'find')}'" if _a(a, "find") else "")),
     "calendar_edit": lambda a: (" ".join(f"added to his calendar: {_a(a, 'title')} at {_a(a, 'start')}".split())
                                 if _op(a, "action") == "add" else
                                 " ".join(f"changed {_a(a, 'event')} on his calendar".split())
@@ -316,7 +325,8 @@ def this_turn(receipts: list[dict]) -> list[dict]:
     an answer the tool's own success words don't confirm counts as failed (it backs nothing). A result that
     is half done is two entries, each with its own outcome (a ticket note kept but not yet delivered:
     "added a note to her ticket T-3 for Kael" completed + "delivered that note to Kael" pending).
-    The tool's raw output (`result`) is never read here."""
+    The tool's raw output (`result`) is never read here, but for the alarm tool's own first words ("Sent, not
+    confirmed:", 12/24): code-written, and what tells a request the panel doesn't show from one that never went."""
     entries: list[dict] = []
     for r in receipts:
         name, args = r["name"], dict(r.get("args") or {})
@@ -326,6 +336,9 @@ def this_turn(receipts: list[dict]) -> list[dict]:
         done = set(r.get("done") or ())
         words = WORDS.get(name)
         did = words(args) if words else f"used the {name} tool"
+        if r.get("part"):
+            # 12/24: a house write that reached some of its devices; the rest is its own entry below.
+            entries.append(_entry(f"{_op(args, 'operation')} on {r['part']}", "completed", "act"))
         if r["outcome"] == "uncertain":
             # G3 (Codex review of eeb651d): a send that broke mid-way may have arrived. Not completed (it backs no
             # "I sent it"), and the entry says why, so her words must say it may or may not have gone.
@@ -342,10 +355,18 @@ def this_turn(receipts: list[dict]) -> list[dict]:
             entries += [_entry("kept the note for Kael as a ticket", "completed", kind),
                         _entry("delivered the note to Kael", "pending", "act")]
         elif outcome == "completed" and name == "music" and done == {"send"}:
-            # A command that went to his phone and was not confirmed there: sent, and no more than sent.
+            # A command that went to his phone (or, 12/24, a room's speaker) and was not confirmed there: sent, and
+            # no more than sent.
+            from aerys_v2.tools.music import is_phone_target
+            where = "his phone" if is_phone_target(_a(args, "target")) else "the speaker"
             op = _op(args, "operation").replace("_", " ") or "music"
-            entries += [_entry(f"sent a {op} command to his phone", "completed", kind),
-                        _entry(f"confirmed that the {op} took effect on his phone", "pending", "act")]
+            entries += [_entry(f"sent a {op} command to {where}", "completed", kind),
+                        _entry(f"confirmed that the {op} took effect on {where}", "pending", "act")]
+        elif name == "control_alarm" and str(r.get("result") or "").startswith("Sent, not confirmed:"):
+            # 12/24: the panel was read back and doesn't show it: the request went, the house is not armed on it.
+            op = _op(args, "action").replace("_", " ")
+            entries += [_entry(f"sent the {op} request to the alarm panel", "completed", kind),
+                        _entry(f"confirmed on the panel that {op} took effect", "pending", "act")]
         elif outcome == "completed" and name == "watch_video" and "record" in done:
             # #305 step 2: a whole look also kept the video in her library (per person); a look that wasn't kept
             # is one entry, so a claim of keeping it is backed by nothing.
@@ -526,14 +547,13 @@ RETURN_QUESTIONS = {
 }
 RETURN_OWN_UNSHOWN = "said she did or checked something herself just now; nothing this turn shows it"
 RETURN_OWN_PART = "said she did or checked something herself just now; part of it is not shown"
-TASK_MAX = 400
 
 
 def build_return_state(task: str, reply: str, entries: list[dict]) -> dict:
     """What Jev sees on a job-return turn: the job as he gave it (never the report), her reply, and this
     turn's own calls in code-written words."""
     state = build_state("", reply, entries)
-    return {"job": " ".join(str(task or "").split())[:TASK_MAX] or "(not recorded)",
+    return {"job": " ".join(str(task or "").split()) or "(not recorded)",
             "reply": state["reply"], "this_turn": state["this_turn"]}
 
 
@@ -624,7 +644,7 @@ class HonestyJudge:
         this turn's own calls only; the job's report is never passed."""
         entries = this_turn(receipts)
         return self._judge(build_return_state(task, reply, entries), RETURN_QUESTIONS, entries, decide_return,
-                           clipped("", reply, entries) or len(" ".join(str(task or "").split())) > TASK_MAX)
+                           clipped("", reply, entries))
 
     def _judge(self, state: dict, questions: dict, entries: list[dict], decide_fn, cut: bool) -> Verdict:
         started = time.monotonic()

@@ -15,6 +15,8 @@ ENTITY = "input_text.sticky_note_from_aerys"
 
 def make_tool(captured, *, fail=False):
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":                # the note Home Assistant holds: the last one sent (12/24)
+            return httpx.Response(200, json={"state": captured[-1][1]["value"]})
         captured.append((request.url.path, json.loads(request.content)))
         return httpx.Response(500 if fail else 200, json=[])
 

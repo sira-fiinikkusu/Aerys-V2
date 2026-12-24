@@ -9,7 +9,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from aerys_v2.tools.gmail_drafts import GmailDrafts, build_gmail_draft_tool, gmail_drafts_for
+from aerys_v2.tools.gmail_drafts import GmailDrafts, build_gmail_draft_tool, gmail_tools_for
 
 TOKEN = 'https://oauth2.googleapis.com/token'
 DRAFT = 'https://gmail.googleapis.com/gmail/v1/users/me/drafts'
@@ -118,7 +118,7 @@ def test_arming_missing(missing, empty, caplog):
     if missing == 'owner_person_id':
         values[missing] = None
     with caplog.at_level('INFO'):
-        assert gmail_drafts_for(settings(**values)) is None
+        assert gmail_tools_for(settings(**values)) == []
     assert missing.upper() in caplog.text
     assert 'placeholder-secret' not in caplog.text and 'placeholder-refresh' not in caplog.text
 
@@ -135,7 +135,7 @@ def test_arming_and_factory(caplog):
     assert isinstance(configured.gmail_drafts_client_secret, SecretStr)
     assert isinstance(configured.gmail_drafts_refresh_token, SecretStr)
     with caplog.at_level('INFO'):
-        assert gmail_drafts_for(configured) is not None
+        assert [t.name for t in gmail_tools_for(configured)] == ['draft_in_his_gmail']
     assert 'gmail drafts armed' in caplog.text
     assert 'draft_in_his_gmail' in [t.name for t in action_tools_for(configured)]
     assert 'draft_in_his_gmail' not in [t.name for t in action_tools_for(configured, guest=True)]
@@ -172,7 +172,7 @@ def test_guard_and_executor():
 @pytest.mark.parametrize('address', ['bad', 'one@example.com,two@example.com', 'owner@example.com\r\nBcc: other@example.com'])
 def test_invalid_from_not_armed(address, caplog):
     with caplog.at_level('INFO'):
-        assert gmail_drafts_for(settings(**{**VALUES, 'gmail_drafts_from': address})) is None
+        assert gmail_tools_for(settings(**{**VALUES, 'gmail_drafts_from': address})) == []
     assert 'GMAIL_DRAFTS_FROM is invalid' in caplog.text
     assert address not in caplog.text
 

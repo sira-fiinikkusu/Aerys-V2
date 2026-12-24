@@ -180,14 +180,13 @@ def test_a_wrong_key_is_refused_before_the_body_is_looked_at():
     assert heard.calls == []
 
 
-def test_empty_and_oversized_lines_are_refused():
+def test_an_empty_line_is_refused_and_a_long_one_is_not():
     heard = Heard()
     c = door(heard)
     assert c.post("/desk", json={"text": ""}, headers=AUTH).status_code == 422
     assert c.post("/desk", json={"text": "   \n "}, headers=AUTH).status_code == 422      # ask() would raise on it
     assert c.post("/desk", json={}, headers=AUTH).status_code == 422
-    assert c.post("/desk", json={"text": "x" * 8001}, headers=AUTH).status_code == 422
-    assert c.post("/desk", json={"text": "x" * 8000}, headers=AUTH).status_code == 200
+    assert c.post("/desk", json={"text": "x" * 80_000}, headers=AUTH).status_code == 200       # 12/24: a long paste is his to send
     assert len(heard.calls) == 1
 
 

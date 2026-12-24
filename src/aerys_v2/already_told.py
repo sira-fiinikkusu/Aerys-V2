@@ -36,7 +36,12 @@ ALL, PART, STEP = "all", "part", "step"
 #: that was his by default, a test body, his stick, which syncs late, or the machines' channels), started after the
 #: relay was queued, whose words really went out (a turn that ran past its limit keeps its words but isn't sent: error).
 REPLIES_SQL = (
-    "SELECT input_text, emitted_reply, channel, channel_id, started_at FROM v2_turns WHERE person_id = %s::uuid "
+    # By voice her first line is often only "Let me check"; the answer he then HEARD is in raw_reply (12/24: a ticket
+    # answer she had given that way was told to him again as new).
+    "SELECT input_text, CASE WHEN channel = 'voice' AND COALESCE(raw_reply, '') NOT IN ('', emitted_reply) "
+    "AND (classifier_intent = 'action' OR COALESCE(degraded, '[]'::jsonb) @> '[\"voice_handoff\"]'::jsonb) "
+    "AND COALESCE(degraded, '[]'::jsonb)::text NOT LIKE '%%followup_unsaid_%%' "
+    "THEN emitted_reply || ' ' || raw_reply ELSE emitted_reply END, channel, channel_id, started_at FROM v2_turns WHERE person_id = %s::uuid "
     "AND started_at > %s AND channel IN ('voice', 'discord_dm', 'telegram_dm', 'desk') AND error IS NULL "
     "AND NOT (COALESCE(channel_id::text, '') LIKE ANY(%s::text[])) "
     "AND NOT (COALESCE(degraded, '[]'::jsonb) ?| ARRAY['voice_owner_assumed', 'voice_unplaced']) "

@@ -190,9 +190,10 @@ class SpokenStream:
         self._pass = ""             # the held words wait for the turn's check (drop_held or finish)
 
 
-def stream_action_graph(action_graph, messages: list, config: dict, spoken: SpokenStream) -> dict:
+def stream_action_graph(action_graph, messages: list, config: dict, spoken: SpokenStream, sink: list | None = None) -> dict:
     """action_graph.invoke, heard as it runs: the same final state, with every model pass fed to SPOKEN.
-    The caller wraps this exactly as it wraps invoke (fallback tracking, the per-turn memo)."""
+    The caller wraps this exactly as it wraps invoke (fallback tracking, the per-turn memo). SINK keeps the latest full
+    message list as it runs, so a break after a tool still leaves that tool's receipt (12/24)."""
     seen: int | None = None
     last: dict | None = None
     for mode, payload in action_graph.stream({"messages": messages}, config, stream_mode=["messages", "values"]):
@@ -206,6 +207,8 @@ def stream_action_graph(action_graph, messages: list, config: dict, spoken: Spok
             continue
         last = payload
         state = payload.get("messages", []) if isinstance(payload, dict) else []
+        if sink is not None and state:
+            sink[:] = list(state)
         if seen is None:
             seen = len(state)       # the first state is the turn as it came in: history, not this run
             continue

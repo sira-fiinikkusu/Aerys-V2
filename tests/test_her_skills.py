@@ -466,7 +466,8 @@ def test_service_ai_writer_inventory():
         ('_chat_turn', 'AIMessage'): 2,  # chat-only audio/record-claim corrections
         ('_mark_earlier_belief', 'AIMessage'): 1,  # rebuild preserves all kwargs
         ('_action_reply', 'AIMessage'): 1,  # shared provenance constructor
-        ('_action_turn', '_action_reply'): 1,  # includes replacement/escalation
+        ('_action_turn', '_action_reply'): 2,  # includes replacement/escalation; 12/24: a failure that says what ran
+        ('_keep_the_cancel', '_action_reply'): 1,  # 12/24: a "never mind" stays in the thread
         ('_complete_action', '_action_reply'): 1,  # voice background success/failure
         ('_voice_parallel_start', '_action_reply'): 3,  # banter success/failure; #147: the words she had streamed before a failure (no messages survive a raise, as for the honest failure line)
         ('_finish_handed_off', '_action_reply'): 1,  # banter handed off past HA's wait (#214): late success/failure

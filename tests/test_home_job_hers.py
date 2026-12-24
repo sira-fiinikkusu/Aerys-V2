@@ -171,7 +171,7 @@ class OnlyLoadAndSave:
     def __init__(self, ledger):
         self._ledger = ledger
 
-    def load(self, owner):
+    def load(self, owner, named=None):
         return self._ledger.load(owner)
 
     def save(self, owner, tasks):

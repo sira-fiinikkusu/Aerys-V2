@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
+from aerys_v2.services.memory import house_day, without_key
 from aerys_v2.services.room_context import PUBLIC_CHANNELS
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, is_desk_surface, is_lens_surface, is_voice_turn
 
@@ -65,7 +66,6 @@ WAKE_SCOPE, OWN_SCOPE = "wake_scope", "own"
 HISTORY_DEFAULT = 8
 HISTORY_MAX = 15
 EXCERPT_CAP = 300
-MEMORY_LINE_CAP = 400
 NAME_CAP = 40
 
 
@@ -346,6 +346,33 @@ HISTORY_LOOSE_SQL = (
 HISTORY_DATES_SQL = _HISTORY_CTE + "ORDER BY said_at DESC\nLIMIT %(limit)s\n"
 
 
+#: One turn, whole, by the number a cut line shows (12/24): the same fences as the search that showed it.
+HISTORY_TURN_SQL = _HISTORY_CTE + "  AND t.id = %(turn)s\nLIMIT 1\n"
+
+
+def read_turn(conn: Any, scope: RecallScope, turn: int, *, test_bodies: Sequence[str] = (),
+              sealed_ids: Iterable[str] = ()) -> dict | None:
+    params = history_params(scope, test_bodies=test_bodies, sealed_ids=sealed_ids, since=None, until=None, limit=1)
+    found = conn.execute(HISTORY_TURN_SQL, {**params, "turn": int(turn)}).fetchone()
+    row = dict(zip(_HISTORY_COLUMNS, found)) if found else None
+    return row if row and turn_allowed(row, scope, test_bodies=test_bodies, sealed_ids=sealed_ids) else None
+
+
+def second_lines(conn: Any, rows: list[dict]) -> list[dict]:
+    """A voice turn's real answer often comes after a short first line ("Let me check"): put it on the row as "then"."""
+    from aerys_v2 import sleep
+
+    ids = [int(r["id"]) for r in rows if r.get("channel") == "voice" and r.get("id") is not None]
+    if ids:
+        found = {str(i): (raw, intent) for i, raw, intent in conn.execute(sleep.SECOND_LINES_SQL, {"ids": ids}).fetchall()}
+        for r in rows:
+            r["raw_reply"], r["classifier_intent"] = found.get(str(r.get("id")), (None, None))
+            two = sleep.second_line(r)
+            if two is not None:
+                r["then"] = two[0] + (f" (not spoken: {two[1]})" if two[1] else "")
+    return rows
+
+
 def parse_day(text: str, *, end: bool = False) -> datetime | None:
     """'YYYY-MM-DD' (Eastern) -> the start of that day, or of the next one when end=True. None if blank.
     Raises ValueError for anything else."""
@@ -464,6 +491,19 @@ def room_label(row: dict, scope: RecallScope) -> str:
     return channel or "somewhere"
 
 
+def format_turn(row: dict, scope: RecallScope) -> str:
+    """One whole exchange, nothing cut."""
+    said = row.get("said_at")
+    when = said.astimezone(EASTERN).strftime("%Y-%m-%d %a %H:%M") if isinstance(said, datetime) else "?"
+    mine = str(row.get("person_id") or "") == scope.person_id
+    who = _label(row.get("display_name"), (scope.display_name or "them") if mine else "Someone")
+    out = [HISTORY_HEADER, f"- {when} · {room_label(row, scope)} · {who}: {str(row.get('input_text') or '').strip()}",
+           f"  Aerys (you): {str(row.get('emitted_reply') or '').strip() or '(nothing)'}"]
+    if row.get("then"):
+        out.append(f"  Aerys (you), then: {row['then'].strip()}")
+    return "\n".join(out)
+
+
 def format_history(rows: list[dict], query: str, scope: RecallScope) -> str:
     from aerys_v2.services.memory import search_words
 
@@ -480,21 +520,21 @@ def format_history(rows: list[dict], query: str, scope: RecallScope) -> str:
         when = said.astimezone(EASTERN).strftime("%Y-%m-%d %a %H:%M") if isinstance(said, datetime) else "?"
         mine = str(row.get("person_id") or "") == scope.person_id
         who = _label(row.get("display_name"), (scope.display_name or "them") if mine else "Someone")
-        lines.append(f"- {when} · {room_label(row, scope)} · {who}: {excerpt(row.get('input_text'), words)}")
+        cut = any(len(_one_line(row.get(k))) > EXCERPT_CAP for k in ("input_text", "emitted_reply", "then"))
+        more = f" (turn {row['id']}, cut here)" if cut and row.get("id") is not None else ""
+        lines.append(f"- {when} · {room_label(row, scope)}{more} · {who}: {excerpt(row.get('input_text'), words)}")
         reply = excerpt(row.get("emitted_reply"), words)
         if reply:
             lines.append(f"  Aerys (you): {reply}")
+        if row.get("then"):
+            lines.append(f"  Aerys (you), then: {excerpt(row['then'], words)}")
     return "\n".join(lines)
 
 
 def _fact(row: dict) -> str:
     content = _one_line(row.get("content"))
     label = str(row.get("key_label") or "")
-    if label and content.lower().startswith(label.lower() + ":"):
-        content = content[len(label) + 1:].strip()
-    if len(content) > MEMORY_LINE_CAP:
-        content = content[:MEMORY_LINE_CAP - 1].rstrip() + "…"
-    return content
+    return without_key(content, label) if label else content      # whole (12/24): a kept fact is at most 900 letters
 
 
 def format_memories(rows: list[dict], query: str, scope: RecallScope) -> str:
@@ -507,7 +547,7 @@ def format_memories(rows: list[dict], query: str, scope: RecallScope) -> str:
 
     def line(row: dict, who: str = "") -> str:
         created = row.get("created_at")
-        day = created.date().isoformat() if isinstance(created, datetime) else "?"
+        day = house_day(created) if isinstance(created, datetime) else "?"
         src = f" [{row['source_platform']}]" if row.get("source_platform") else ""
         # D97: her own earlier words read as hers and as claims, by their key, never by their text.
         # D105: every line that isn't their words says where it came from, from the tags it carries.
@@ -537,8 +577,8 @@ def format_memories(rows: list[dict], query: str, scope: RecallScope) -> str:
         out.append(HOUSEHOLD_SEARCH_HEAD)
         for r in shelf_rows:
             created = r.get("created_at")
-            day = created.date().isoformat() if isinstance(created, datetime) else "?"
-            out.append(f"- {day} · {current().name_of(r.get('person_id'))}: {shelf_text(r.get('content'))}")
+            day = house_day(created) if isinstance(created, datetime) else "?"
+            out.append(f"- {day} · {current().name_of(r.get('person_id'))}: {shelf_text(r.get('content'), r.get('key_label'))}")
     if marks:
         out.append(source_notes(marks))
     return "\n".join(out)

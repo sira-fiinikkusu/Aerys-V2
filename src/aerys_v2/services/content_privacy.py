@@ -137,6 +137,24 @@ def content_privacy_of(message: object) -> str | None:
     return kwargs.get(CONTENT_PRIVACY_KEY)
 
 
+#: On an AI line: she said it on her own (a brief, a mail notice, a check-in), it is not a reply to the line before it.
+UNPROMPTED_KEY = "unprompted"
+
+
+def she_started_it(message: object) -> bool:
+    kwargs = getattr(message, "additional_kwargs", None) or {}
+    return bool(kwargs.get(UNPROMPTED_KEY) or kwargs.get("reach_source") or kwargs.get("delivery_notice")
+                or kwargs.get("dj_player"))
+
+
+def _private_line_of_hers(message: object) -> bool:
+    """12/24 read-through: what she tells him on her own stood in his thread as if it were her reply to his last line, so
+    after an everyday (public) line of his, his morning brief and mail notices were shown to her in a shared room. Such a
+    line is private unless it says otherwise; and any line of hers tagged private is."""
+    tag = content_privacy_of(message)
+    return tag == PRIVATE or (she_started_it(message) and tag != PUBLIC)
+
+
 def redact_private_history(messages: list) -> list:
     """The GATE: strip private human turns + their responses for a PUBLIC viewer.
 
@@ -173,7 +191,7 @@ def redact_private_history(messages: list) -> list:
             if keeping_response:
                 kept.append(m)
             continue
-        if keeping_response:
+        if keeping_response and not _private_line_of_hers(m):
             kept.append(m)
     return kept
 

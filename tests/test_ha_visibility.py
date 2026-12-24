@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from aerys_v2.tools.home_control import (
-    HISTORY_POINTS,
+    fit_points,
     build_home_control_tool,
     build_search_entities_tool,
     history_points,
@@ -132,7 +132,9 @@ def test_history_shows_how_a_reading_moved_in_his_clock():
 def test_history_is_thinned_to_a_page_and_hours_are_bounded():
     rows = [{"state": str(n), "last_changed": f"2026-01-10T{n // 60:02d}:{n % 60:02d}:00Z"} for n in range(600)]
     points = history_points(rows, NOW)
-    assert len(points) == HISTORY_POINTS and points[0][1] == "0" and points[-1][1] == "599"
+    assert len(points) == 600
+    fitted = fit_points(points, 2000)
+    assert len(json.dumps(fitted)) <= 2000 and fitted[0][1] == "0" and fitted[-1][1] == "599"
     assert read(tool(), "sensor.office_temperature", op="history", hours=5000)["hours"] == 168
 
 

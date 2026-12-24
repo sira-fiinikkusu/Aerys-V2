@@ -100,6 +100,11 @@ def build_search_memory_tool(memories_db: ConnFactory, *, turns_db: ConnFactory 
     return search_memory
 
 
+def _whole(text) -> str:
+    """One line, nothing cut (12/24: her recap showed 200 letters of theirs and 300 of hers, without a sign)."""
+    return " ".join(str(text or "").split())
+
+
 def _other_peoples_words(runtime) -> None:
     """D99 (advisor 11/25): a room search can bring back other people's lines, guests' included, into a turn
     that holds house tools. D98 keeps her own past chats tap-free; other people's words get the same mark the
@@ -119,7 +124,7 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
 
     @tool
     def search_history(runtime: ToolRuntime, query: str = "", since: str = "", until: str = "",
-                       limit: int = HISTORY_DEFAULT) -> str:
+                       limit: int = HISTORY_DEFAULT, turn: int = 0) -> str:
         """Search your past conversations: what they said and what you replied, word for word,
         with the date and where it was said.
 
@@ -131,11 +136,25 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
         query: words to find (may be empty when since/until are given).
         since, until: optional days, YYYY-MM-DD, Eastern time, both inclusive.
         limit: how many exchanges to return, 1 to 15 (default 8).
+        turn: to read one exchange whole, the number shown where a line says it was cut (nothing else is needed then).
         """
         identity, thread = runtime_identity(runtime)
         scope = scope_for(identity, thread, shared_surfaces=surfaces)
         if scope is None:
             return NOT_LINKED
+        if turn:
+            try:
+                with turns_db() as conn:
+                    row = recall_search.read_turn(conn, scope, int(turn), test_bodies=bodies, sealed_ids=sealed)
+                    rows = recall_search.second_lines(conn, [row]) if row else []
+            except Exception:
+                log.warning("search_history (one turn) failed for person %s", scope.person_id, exc_info=True)
+                return HISTORY_FAILED
+            if not rows:
+                return f"No turn {turn} that you can read here."
+            if str(rows[0].get("person_id") or "") != scope.person_id:
+                _other_peoples_words(runtime)
+            return recall_search.format_turn(rows[0], scope)
         q = " ".join((query or "").split())[:QUERY_CAP]
         try:
             start, end = parse_day(since), parse_day(until, end=True)
@@ -153,6 +172,7 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
             with turns_db() as conn:
                 rows = recall_search.search_history(conn, scope, q, test_bodies=bodies,
                                                     sealed_ids=sealed, since=start, until=end, limit=n)
+                rows = recall_search.second_lines(conn, rows)
         except Exception:
             log.warning("search_history failed for person %s", scope.person_id, exc_info=True)
             return HISTORY_FAILED
@@ -250,13 +270,13 @@ def build_recap_recent_tool(turns_db: ConnFactory, *, test_bodies: Sequence[str]
         worked = failed = unsure = 0
         for r in rows:
             at = r["said_at"].astimezone(EASTERN).strftime("%H:%M")
-            said = " ".join(str(r.get("input_text") or "").split())[:200]
-            reply = " ".join(str(r.get("emitted_reply") or "").split())[:300]
+            said = _whole(r.get("input_text"))
+            reply = _whole(r.get("emitted_reply"))
             two = _sleep.second_line(r)
             if two is None:
                 out.append(f"{at} ({r.get('channel') or '?'}) They said: {said}\n  You answered: {reply or '(nothing)'}")
             else:
-                full = " ".join(two[0].split())[:300]
+                full = _whole(two[0])
                 out.append(f"{at} ({r.get('channel') or '?'}) They said: {said}\n  You said first: {reply or '(nothing)'}\n"
                            + (f"  Then your full answer: {full}" if not two[1] else f"  Your full answer, NOT spoken ({two[1]}): {full}"))
             calls = r.get("tool_calls")

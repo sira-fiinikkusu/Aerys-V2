@@ -309,18 +309,17 @@ def test_voice_action_failure_records_error_and_marker():
     ask(graph, "toggle the desk light", identity=OWNER, thread_id="voice:x",
         router=action_router, action_graph=Exploding(), record_turn=rec)
     (row,) = rec.wait(1)
-    assert row["error"] and "didn't complete" in row["error"]
+    assert row["error"] == "HA melted" and "melted" not in row["raw_reply"]
     assert json.loads(row["degraded"]) == ["action_failed"]
 
 
-def test_timeout_path_still_records_before_raising():
+def test_a_late_reply_is_sent_and_marked():
     rec = Recorder()
     from aerys_v2.service import Rails
 
     graph = build_graph(fake_model("late reply"), soul="s")
-    with pytest.raises(TurnTimeout):
-        ask(graph, "hi", identity=OWNER, thread_id="cli",
-            rails=Rails(wall_clock_s=0.0), record_turn=rec)
+    assert ask(graph, "hi", identity=OWNER, thread_id="cli",
+               rails=Rails(wall_clock_s=0.0), record_turn=rec) == "late reply"
     (row,) = rec.wait(1)
     assert row["raw_reply"] == "late reply"           # the reply existed
     assert row["error"] and "budget" in row["error"]

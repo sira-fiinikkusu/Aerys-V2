@@ -104,13 +104,13 @@ def test_recall_lists_content_and_locks_private_rows():
     assert "Dodge Ram \U0001f512" not in reply
 
 
-def test_recall_query_is_live_rows_recency_ordered_capped_at_10():
+def test_recall_query_is_live_rows_recency_ordered_and_reads_them_all():
     conn = FakeConn([("FROM memories", [("x", "public")])])
     recall(conn, PERSON)
     sql, params = conn.calls_containing("FROM memories")[0]
     assert "deleted_at IS NULL" in sql
     assert "COALESCE(updated_at, created_at) DESC" in sql
-    assert "LIMIT 10" in sql
+    assert "LIMIT" not in sql            # 12/24: the reply says how many there are
     assert params == {"person_id": PERSON}
 
 
@@ -149,7 +149,7 @@ def test_forget_search_hits_only_live_rows_of_that_person():
     forget(conn, PERSON, "dodge")
     sql, params = conn.calls_containing("ILIKE")[0]
     assert "deleted_at IS NULL" in sql
-    assert "LIMIT 1" in sql
+    assert "LIMIT" not in sql and "ORDER BY created_at, id" in sql      # 12/24: all of them, and which one is his pick
     # The predicate itself, not just the param: psycopg tolerates unused dict
     # keys, so params alone can't prove the person filter exists (the cardinal
     # invariant — review finding 2026-07-11).

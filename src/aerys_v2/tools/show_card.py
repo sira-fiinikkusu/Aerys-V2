@@ -104,11 +104,32 @@ def _title(title: str, items) -> str:
     return "the card"
 
 
+#: What his desktop keeps of one card and one piece (its listener, clean_card); the rest never reaches the screen.
+CARD_PIECES = 8
+PIECE_HOLDS = {"list": ("items", 7), "check": ("items", 7), "hours": ("points", 8)}
+LINE_CHARS = 700
+
+
+def _left_off(card: dict) -> list[str]:
+    """What of a card as she wrote it doesn't fit on it, in words (12/24: it vanished without one)."""
+    pieces = [p for p in card.get("items") or [] if isinstance(p, dict)] if isinstance(card.get("items"), list) else []
+    out = []
+    for p in pieces[CARD_PIECES:]:
+        what = " ".join(str(p.get("text") or p.get("label") or p.get("value") or p.get("caption") or "").split())
+        out.append(f"a {p.get('t')} piece" + (f' ("{what[:40]}")' if what else ""))
+    for p in pieces[:CARD_PIECES]:
+        key, holds = PIECE_HOLDS.get(p.get("t"), ("", 0))
+        over = len(p[key]) - holds if key and isinstance(p.get(key), list) else 0
+        if over > 0:
+            out.append(f"the last {over} of the {p['t']} (it holds {holds})")
+        if p.get("t") == "line" and len(" ".join(str(p.get("text") or "").split())) > LINE_CHARS:
+            out.append(f"the end of a line (it holds {LINE_CHARS} characters)")
+    return out
+
+
 def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.Response] | None = None,
-                         office_only: Callable[[], str | None] | None = None,
                          home_file: Callable[[str], bytes | str] | None = None):
-    """office_only: for the wake graph's copy. Returns None when he is in the office, else why the card can't go.
-    home_file: reads a picture from her home workspace (home_file_reader); None when there is no home machine."""
+    """home_file: reads a picture from her home workspace (home_file_reader); None when there is no home machine."""
 
     def _post(body: dict) -> httpx.Response:
         if post is not None:
@@ -124,13 +145,13 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         pieces = c.get("items") if isinstance(c.get("items"), list) else []
         # a piece his desktop doesn't know would be dropped there and the card go up emptier than she meant: say so
         # now, so she can redo it (12/02: her model once wrote a timeline as {"time", "text"} pieces)
-        for n, it in enumerate(pieces[:8], 1):
+        for n, it in enumerate(pieces[:CARD_PIECES], 1):
             if not isinstance(it, dict) or it.get("t") not in PIECES:
                 return (f"piece {n} of \"{str(c.get('title') or 'a card')[:40]}\" isn't one I know: every piece needs \"t\", one of "
                         + ", ".join(PIECES) + " (for a timeline, write it as a page: {\"t\": \"web\", \"html\": ...})")
         # a picture from her home machine goes along as its bytes (his desktop can't reach her home machine)
         sent = []
-        for it in pieces[:8]:
+        for it in pieces[:CARD_PIECES]:
             # a file wins over a url given with it: the picture she named from home is the one that goes (Codex 12/02)
             if it.get("t") == "picture" and str(it.get("file") or "").strip():
                 if home_file is None:
@@ -150,7 +171,7 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                 "importance": c.get("importance") if c.get("importance") in IMPORTANCE else "normal",
                 "place": c.get("place") if c.get("place") in PLACES else "auto",
                 "stay": stay if (isinstance(stay, int) and not isinstance(stay, bool) and stay > 0) or stay in ("until_closed", "until_done") else None,
-                "from": str(c.get("label") or "").strip()[:40], "title": str(c.get("title") or "").strip()[:80], "items": pieces[:8]}
+                "from": str(c.get("label") or "").strip()[:40], "title": str(c.get("title") or "").strip()[:80], "items": pieces}
         if not card["title"] and not card["items"]:
             return "a card needs a title or at least one piece"
         return card
@@ -191,7 +212,7 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         deal with), or "until_done" (a checklist: it goes when every item is ticked). Left out: by importance.
         importance: "quiet", "normal" or "needs_you" (gold edge, stays until he closes it).
         key: a card with the same key replaces the one already up (update it instead of stacking).
-        items: the pieces, top to bottom, at most 8:
+        items: the pieces, top to bottom, at most 8 (more than that: a second card):
           {"t": "line", "text": "..."}                       a sentence or two
           {"t": "list", "items": ["...", "..."]}              up to 7
           {"t": "check", "items": [{"text": "...", "done": false}]}   he can tick them; each tick comes back to you
@@ -230,7 +251,7 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         What it answers is which cards are on his screen now, or waiting there for him (nobody in the office: they
         stay up until he's back). Never say one is up unless it says so, and never that he's seen a waiting one.
         """
-        raw = [c for c in spread[:6]] if isinstance(spread, list) and spread else [
+        raw = list(spread) if isinstance(spread, list) and spread else [
             {"title": title, "items": items, "size": size, "importance": importance, "label": label, "key": key,
              "place": place, "stay": stay}]
         cards = []
@@ -243,16 +264,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
             group = f"aerys-{uuid.uuid4().hex[:8]}"
             for c in cards:
                 c["group"] = group
-        if office_only is not None:
-            try:
-                why = office_only()
-            except Exception as e:                       # the house can't say where he is: nothing on a guess
-                log.info("show_card (wake): couldn't read his room (%s)", type(e).__name__)
-                why = "I couldn't tell whether he's in the office"
-            if why:
-                return f"Not done: {why}, so nothing is on his screen."
-        up, waiting, missed = [], False, []
-        for card in cards:
+        up, waiting, missed, left = [], False, [], []
+        for asked, card in zip(raw, cards):
             name = '"' + _title(card["title"], card["items"]).replace('"', "'") + '"'     # quoted: titles have commas in them
             try:
                 r = _post({"card": card})
@@ -268,6 +281,7 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                 ans = {}
             if r.status_code == 200 and ans.get("shown") is True:
                 up.append(name); waiting = waiting or ans.get("here") is False
+                left += [f"{what} on {name}" for what in _left_off(asked)]
             elif r.status_code == 409:
                 why = " ".join(str(ans.get("why") or "his desktop isn't showing cards right now").split())[:120]
                 if not up:
@@ -289,35 +303,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         listed = "; ".join(up)
         head = (f"{WAITING} ({count}): {listed}. He isn't in the office right now; they stay up until he's back, so he "
                 "hasn't seen them yet.") if waiting else f"{SHOWN} ({count}): {listed}."
-        return head + (f"\nNot shown ({len(missed)}): " + "; ".join(missed) + "." if missed else "")
+        return (head + (f"\nNot shown ({len(missed)}): " + "; ".join(missed) + "." if missed else "")
+                + ("\nLeft off, no room for it: " + "; ".join(left) + ". Put it on another card if he should see it."
+                   if left else ""))
 
     return show_card
-
-
-def office_reader_for(settings) -> Callable[[], str | None] | None:
-    """For the wake copy: None when his phone's settled room is the office; else why not. None when the
-    house can't be asked at all (then the wake graph gets no card tool)."""
-    if getattr(settings, "ha_token", None) is None or not str(getattr(settings, "presence_settled_entity", "") or "").strip():
-        return None
-    from aerys_v2.desk_away import room_reader_for
-
-    read = room_reader_for(settings)
-    office = str(getattr(settings, "desk_away_room", "office") or "office").strip().lower()
-
-    def check() -> str | None:
-        room, _ = read()
-        room = str(room or "").strip().lower()
-        if room == office:
-            return None
-        if room in ("", "unknown", "unavailable"):
-            return "I couldn't tell whether he's in the office"
-        return "he isn't in the office"
-
-    return check
-
-
-def wake_copy(tools: list, settings) -> list:
-    """The wake graph's tools. Until 12/06 this swapped show_card for an office-only copy; the owner's 10:32 ruling
-    ("4. a. yes": her cards may wait for him while he's out) leaves her one card tool everywhere. Kept as the seam
-    the wake and return graphs call."""
-    return list(tools)

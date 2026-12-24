@@ -10,7 +10,6 @@ and summarize() does the Format Report math correctly.
 
 import json
 
-import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
@@ -18,7 +17,6 @@ from aerys_v2.evals.runner import (
     EvalCase,
     Judge,
     LocalGraphTarget,
-    N8nBaselineTarget,
     load_cases,
     run_eval,
     summarize,
@@ -110,11 +108,6 @@ def test_local_graph_target_empty_input_becomes_judgeable_reply():
     case = EvalCase(id="c-empty", input="", persona_expectations="graceful", category="edge_case")
     response = LocalGraphTarget(graph).respond(case)
     assert "rejected at the ask() seam" in response.reply
-
-
-def test_n8n_baseline_target_is_a_stub():
-    with pytest.raises(NotImplementedError):
-        N8nBaselineTarget().respond(CASE)
 
 
 # --- Judge: Build Judge Request + Parse Score --------------------------------
@@ -224,7 +217,13 @@ def test_run_eval_target_failure_scores_0():
     # the report should show broken plumbing, not hide it.
     cases = [CASE]
     judge = Judge(fake_model('{"reasoning": "unused", "score": 5}'))
-    results, summary = run_eval(N8nBaselineTarget(), cases, judge)
+
+    class DeadTarget:
+        name = "dead"
+
+        def respond(self, case):
+            raise RuntimeError("nobody home")
+    results, summary = run_eval(DeadTarget(), cases, judge)
     assert results[0]["score"] == 0
     assert "Target failed" in results[0]["reasoning"]
     assert summary["overall"]["avg"] == 0

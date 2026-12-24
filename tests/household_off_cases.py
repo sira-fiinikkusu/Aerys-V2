@@ -16,6 +16,10 @@ Regenerated on purpose once since (12/21, fix/extractor-errands): the only chang
 extractor's system prompt (errands and action receipts) and one inserted paragraph in the remember tool's
 description; every other byte is 9a3e147's.
 
+And once more (12/24, the read-through): an undated fact gets no made-up date, so two extractor writes lose their
+"(Jul 3)" and carry no event_date; and the remember tool's sentence about places names the household. Every other byte
+is unchanged.
+
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m household_off_cases > tests/fixtures/household_off_golden.json
 Placeholder ids, names and text only.
 """

@@ -317,12 +317,9 @@ def test_the_extractor_keeps_where_he_says_someone_else_is():
 
 
 @pytest.mark.parametrize("person,channel,thread,owner", [
-    (OWNER, "voice", "person:owner", OWNER),        # no speaker verdict in v2_turns: untagged can't be told apart
     (OWNER, "http", "http:default", OWNER),         # a scheduled or plain /ask
     (OWNER, "person", "person:owner", OWNER),       # an /ask on his person thread (the panel, a scheduled turn)
     (OWNER, "glasses", "glasses:owner", OWNER),
-    (OWNER, "kael", "kael:line", OWNER),
-    (OWNER, "discord_dm", "KAEL:line", OWNER),      # a kael thread in any case, whatever the channel says
     (OWNER, "portable", "portable:stick", OWNER),
     (GUEST, "discord_dm", "person:guest", OWNER),
     (OWNER, "discord_dm", "person:owner", None),    # no owner configured: nobody's rows are his
@@ -333,16 +330,41 @@ def test_the_extractor_refuses_a_place_from_rows_that_are_not_his_typing(person,
     assert inserted == [] and stats["rejected"] == {"location": 1}
 
 
+@pytest.mark.parametrize("channel,thread", [("kael", "kael:line"), ("discord_dm", "KAEL:line")])
+def test_kaels_line_is_not_a_source_at_all(channel, thread):
+    """12/24: Kael's words under Chris's id. They aren't even shown as his, so there is no place to refuse."""
+    stats, inserted = _extract([row(OWNER, SAID_PLACE, platform=channel, thread=thread)], [[HIS_VISIT]], owner=OWNER)
+    assert inserted == [] and stats["inserted"] == 0
+
+
 def test_v1_history_rows_are_never_his_for_places():
     stats, inserted = _extract([row(OWNER, SAID_PLACE)], [[HIS_VISIT]], v2=False)
     assert inserted == [] and stats["rejected"] == {"location": 1}
 
 
-def test_his_typing_and_his_voice_in_one_pass_are_extracted_apart():
-    """His voice rows never cost his typed rows their place: the two are separate groups."""
+def test_a_place_he_says_aloud_is_kept_and_a_member_speaks_for_herself(monkeypatch):
+    """12/24: "remove it ... she is family" (item 23). His named voice, and the household's own turns; a guest's still not."""
+    from aerys_v2.services import household as hh
+
+    stats, inserted = _extract([row(OWNER, SAID_PLACE, platform="voice", thread="person:owner")], [[HIS_VISIT]], owner=OWNER)
+    assert "12 Oak Street" in inserted[0]["content"] and inserted[0]["privacy_level"] == "private"
+    monkeypatch.setattr(hh, "_CURRENT", hh.Household(enabled=True, owner_id=OWNER, roster=(OWNER, GUEST)))
+    stats, inserted = _extract([row(GUEST, SAID_PLACE, platform="discord_dm", thread="person:guest")], [[HIS_VISIT]], owner=OWNER)
+    assert "12 Oak Street" in inserted[0]["content"] and inserted[0]["privacy_level"] == "private"
+    from aerys_v2.tools.remember import is_his_own_turn
+
+    typed = {"user_id": GUEST, "platform": "discord", "channel_kind": "dm"}
+    assert is_his_own_turn(typed, OWNER) and not is_his_own_turn({**typed, "unattended": True}, OWNER)
+    assert not is_his_own_turn({**typed, "platform": "http", "voice": True, "speaker": {"id": "unknown"}}, OWNER, thread="voice:x")
+    monkeypatch.setattr(hh, "_CURRENT", hh.Household())
+    assert not is_his_own_turn(typed, OWNER)
+
+
+def test_his_typing_and_a_plain_ask_in_one_pass_are_extracted_apart():
+    """His other rows never cost his typed rows their place: the two are separate groups."""
     voice_said = "I am at 10 Elm Road now"
     rows = [row(OWNER, SAID_PLACE, id="1", platform="discord_dm", thread="person:owner"),
-            row(OWNER, voice_said, id="2", platform="voice", thread="person:owner")]
+            row(OWNER, voice_said, id="2", platform="http", thread="http:default")]
     stats, inserted = _extract(rows, [[HIS_VISIT], [_obs("event.visit", "Was at 10 Elm Road", voice_said)]])
     assert stats["groups"] == 2 and stats["inserted"] == 1 and stats["rejected"] == {"location": 1}
     assert "12 Oak Street" in inserted[0]["content"]
@@ -377,21 +399,19 @@ def test_the_worker_says_once_when_no_owner_is_configured(monkeypatch, caplog, o
     assert ("no owner configured" in caplog.text) is warned
 
 
-def test_kaels_line_never_keeps_a_place_not_even_a_bare_address():
+def test_kaels_line_is_kept_whatever_it_looks_like():
+    """12/24: "in your Google Drive" and "currently in Stage" looked like places, and the talk was dropped without a word.
+    The row is private, and both speakers are family (item 23: "remove it, this wasnt my call, she is family")."""
     from unittest.mock import MagicMock
 
     from aerys_v2.services.a2a_memory import a2a_memory_writer_for
     cfg = Settings(_env_file=None, anthropic_api_key="synthetic", embeddings_api_key="synthetic",
                    memories_database_url="postgresql://synthetic/a", owner_person_id=OWNER)
-    reply = "Noted, I will remember that for later today."
-    for text in ("Chris was at 12 Oak Street this morning", "Chris is currently in Springfield"):
+    for text in ("I put 2 files in your Google Drive", "It's currently in Stage, not live yet", "The build finished and it went well"):
         connect = MagicMock()
-        a2a_memory_writer_for(cfg, embed=lambda t: [0.1], connect=connect, synchronous=True)("kael:line", text, reply)
-        connect.assert_not_called()
-    connect = MagicMock()                                          # the control: no place, it is written
-    a2a_memory_writer_for(cfg, embed=lambda t: [0.1], connect=connect, synchronous=True)(
-        "kael:line", "The build finished and the deploy went well", reply)
-    connect.assert_called_once()
+        a2a_memory_writer_for(cfg, embed=lambda t: [0.1], connect=connect, synchronous=True)(
+            "kael:line", text, "Noted, I will remember that for later today.")
+        connect.assert_called_once()
 
 
 def test_the_worker_passes_the_owner_to_the_extractor(monkeypatch):

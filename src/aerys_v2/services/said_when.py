@@ -16,6 +16,7 @@ then too. The checkpoint keeps the literal record; this is only what she is show
 """
 from __future__ import annotations
 
+import contextvars
 import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -30,6 +31,28 @@ RELATIVE = re.compile(
     r"last night|later today|in (a|an|two|three|\d+) (hour|hours|day|days))\b",
     re.IGNORECASE,
 )
+
+
+#: When this turn's words were said: set as the turn begins, so a line written (or re-tagged) later keeps its own time.
+#: 12/24: "the dentist tomorrow" said at 23:59 and re-tagged after midnight counted as said the next day.
+TURN_SAID_AT: contextvars.ContextVar[str | None] = contextvars.ContextVar("aerys_turn_said_at", default=None)
+
+
+#: Set by a door that hands her a message late (discord_gateway.catch_up): when it was written, for the turn about to begin.
+_WRITTEN_AT: contextvars.ContextVar[str | None] = contextvars.ContextVar("aerys_written_at", default=None)
+
+
+def said_then(at: str | None, fn, *args):
+    """Run FN(*ARGS) as a turn whose words were written at AT (None: now)."""
+    token = _WRITTEN_AT.set(at)
+    try:
+        return fn(*args)
+    finally:
+        _WRITTEN_AT.reset(token)
+
+
+def turn_begins() -> None:
+    TURN_SAID_AT.set(_WRITTEN_AT.get() or said_at_now())
 
 
 def said_at_now() -> str:
@@ -59,8 +82,18 @@ def with_said_dates(messages: list, now: datetime | None = None) -> list:
     today = (now or datetime.now(timezone.utc)).astimezone(EASTERN).date()
     last_human = max((i for i, m in enumerate(messages) if getattr(m, "type", "") == "human"), default=-1)
     shown = []
+    from aerys_v2.services.content_privacy import she_started_it
+
     for i, m in enumerate(messages):
         content = getattr(m, "content", None)
+        if getattr(m, "type", "") == "ai" and isinstance(content, str) and she_started_it(m):
+            # A brief or a check-in is no reply, so "tomorrow" in it had no day at all (12/24). Only earlier days', and
+            # only these lines: her replies stay bare (she copies what she sees in her own lines).
+            when = said_at_of(m)
+            if when is not None and when.astimezone(EASTERN).date() != today:
+                m = m.model_copy(update={"content": f"[you told them this on your own, {said_label(when)[6:]}\n{content}"})
+            shown.append(m)
+            continue
         if getattr(m, "type", "") != "human" or i == last_human or not isinstance(content, str):
             shown.append(m)
             continue

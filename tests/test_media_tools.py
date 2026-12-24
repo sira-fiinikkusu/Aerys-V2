@@ -6,6 +6,7 @@ catch-all, extraction works on real pdf/docx/txt bytes, and every failure mode
 comes back as an honest string, never an exception (the ToolNode contract).
 """
 
+import re
 from io import BytesIO
 
 import httpx
@@ -14,7 +15,7 @@ import pytest
 from aerys_v2.channels.vision_ladder import VISION_MODEL
 from aerys_v2.tools.media import (
     DOC_MAX_CHARS,
-    TRANSCRIPT_MAX_CHARS,
+    TRANSCRIPT_PART_CHARS,
     build_analyze_image_tool,
     build_media_tools,
     build_read_document_tool,
@@ -111,16 +112,17 @@ def _every_name_is_public(monkeypatch):
 class FakeCDN:
     """Serves document bytes; records the FULL URL each fetch used (by the name the site was asked for)."""
 
-    def __init__(self, content: bytes, status: int = 200):
+    def __init__(self, content: bytes, status: int = 200, content_type: str = ""):
         self.content = content
         self.status = status
+        self.headers = {"content-type": content_type} if content_type else {}
         self.urls: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.urls.append(str(request.url.copy_with(host=request.headers["host"])))
         if self.status >= 400:
             return httpx.Response(self.status)
-        return httpx.Response(200, content=self.content)
+        return httpx.Response(200, content=self.content, headers=self.headers)
 
     def client(self) -> httpx.Client:
         return httpx.Client(transport=httpx.MockTransport(self.handler))
@@ -296,11 +298,66 @@ def test_extension_beats_image_catchall():
     cdn = FakeCDN(make_pdf_bytes("routed as pdf"))
     out = make_reader(cdn).invoke({"url": SIGNED_PDF_URL})
     assert "routed as pdf" in out
-    # ...while a CDN URL with NO document extension is the image branch's —
-    # read_document refuses honestly and points at analyze_image, no fetch.
+    # ...while a picture's own name goes to analyze_image without a fetch.
     cdn2 = FakeCDN(b"")
     out2 = make_reader(cdn2).invoke({"url": SIGNED_IMAGE_URL})
     assert "analyze_image" in out2 and cdn2.urls == []
+
+
+CDN = "https://cdn.discordapp.com/attachments/1/2/{}?ex=66aa11bb&is=66aa00aa&hm=deadbeefcafe"
+
+
+@pytest.mark.parametrize("name,said,data,has", [
+    ("notes.md", "text/markdown; charset=utf-8", "# Trip\n- caf\u00e9 at 9".encode(), "- caf\u00e9 at 9"),
+    ("spend.csv", "text/csv", b"item,price\nmilk,3.49\n", "milk,3.49"),
+    ("state.json", "application/json", b'{"on": true}', '{"on": true}'),
+    ("brain.log", "", b"03:12 ok\n03:13 failed\n", "03:13 failed"),
+    ("old.txt", "text/plain", "Se\u00f1or, 5\u20ac".encode("cp1252"), "Se\u00f1or, 5\u20ac"),
+    ("export.txt", "text/plain", "hi there".encode("utf-16"), "hi there"),
+    ("page.html", "text/html", b"<!DOCTYPE html><style>p{}</style><p>Open &amp; free</p>", "Open & free")])
+def test_any_text_file_is_read(name, said, data, has):
+    """12/24: a name other than .pdf/.docx/.txt was never opened, and she was sent to the picture tool."""
+    cdn = FakeCDN(data, content_type=said)
+    out = make_reader(cdn).invoke({"url": CDN.format(name)})
+    assert out.startswith(f"Contents of {name}:") and has in out and "<p>" not in out
+    assert cdn.urls == [CDN.format(name)]
+
+
+def test_a_file_without_its_extension_is_what_its_bytes_say():
+    out = make_reader(FakeCDN(make_pdf_bytes("Invoice 12"), content_type="application/octet-stream")).invoke(
+        {"url": "https://example.com/download/invoice?id=12"})
+    assert "Invoice 12" in out
+    out = make_reader(FakeCDN(make_docx_bytes("The plan"))).invoke({"url": "https://example.com/d/99"})
+    assert "The plan" in out
+    out = make_reader(FakeCDN(b"\x89PNG\r\n\x1a\n\x00\x00", content_type="image/png")).invoke({"url": "https://example.com/d/98"})
+    assert "analyze_image" in out
+
+
+def test_a_file_that_is_no_document_says_so():
+    from aerys_v2.service import _one_loop_done_kinds
+    out = make_reader(FakeCDN(b"PK\x03\x04\x00\x00junk\xff\xfe", content_type="application/zip")).invoke(
+        {"url": CDN.format("photos.zip")})
+    assert out.startswith("Couldn't read photos.zip: it is not a PDF, a Word file or text") and "application/zip" in out
+    assert not _one_loop_done_kinds("read_document", {}, out)
+    cdn = FakeCDN(b"")
+    assert "is a video" in make_reader(cdn).invoke({"url": CDN.format("clip.mp4")}) and cdn.urls == []
+
+
+def test_a_word_files_tables_are_read_where_they_stand():
+    """12/24: a quote came back without its prices, and nothing said so."""
+    from docx import Document
+    doc, buf = Document(), BytesIO()
+    doc.add_paragraph("Quote for the fence")
+    table = doc.add_table(rows=3, cols=3)
+    for row, cells in zip(table.rows, [("Item", "Qty", "Price"), ("Cedar post", "12", "$216.00"), ("Total", "", "$216.00")]):
+        for cell, text in zip(row.cells, cells):
+            cell.text = text
+    table.rows[2].cells[0].merge(table.rows[2].cells[1])
+    doc.add_paragraph("Valid until January 15")
+    doc.save(buf)
+    out = make_reader(FakeCDN(buf.getvalue())).invoke({"url": CDN.format("quote.docx")})
+    assert out.endswith("Quote for the fence\nItem | Qty | Price\nCedar post | 12 | $216.00\nTotal | $216.00\n"
+                        "Valid until January 15")
 
 
 def test_read_document_redirects_youtube_links():
@@ -361,13 +418,92 @@ def test_youtube_summary_happy_path_long_and_short_links():
     assert "seams" in body["messages"][0]["content"]  # transcript rode the prompt
 
 
-def test_youtube_summary_truncates_long_transcripts():
-    router = FakeOpenRouter()
-    tool, _ = make_yt(router, transcript="y" * (TRANSCRIPT_MAX_CHARS + 999))
-    tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"})
-    prompt = router.sent_json()["messages"][0]["content"]
-    assert "Transcript truncated" in prompt
-    assert "y" * (TRANSCRIPT_MAX_CHARS + 1) not in prompt
+def talk(minutes: int) -> str:
+    """A talk's captions: about 150 words a minute, every word its own, so a lost one shows."""
+    return " ".join(f"word{i:06d}" for i in range(minutes * 150))
+
+
+def test_a_ninety_minute_talk_is_summarized_whole():
+    """12/24: the transcript was cut at 12,000 characters (about 13 minutes) and she was not told."""
+    router, words = FakeOpenRouter(reply="All of it."), talk(90)
+    tool, _ = make_yt(router, transcript=words)
+    assert tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"}) == "All of it."
+    sent = " ".join(router.sent_json(i)["messages"][0]["content"] for i in range(len(router.requests)))
+    assert set(words.split()) <= set(sent.split())
+
+
+class Summarizer(FakeOpenRouter):
+    """Answers each part by its number; FAILS lists the parts (or "whole") it refuses."""
+
+    def __init__(self, fails=()):
+        super().__init__()
+        self.fails = fails
+
+    def handler(self, request):
+        import json
+        self.requests.append(request)
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        part = re.search(r"This is part (\d+) of (\d+)", prompt)
+        name = int(part.group(1)) if part else "whole"
+        if name in self.fails:
+            return httpx.Response(502, json={"error": {"message": "nope"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"summary {name}"}}]})
+
+
+def test_a_very_long_video_is_summarized_in_parts_and_then_together():
+    words, router = talk(400), Summarizer()
+    tool, _ = make_yt(router, transcript=words)
+    assert len(words) > 4 * TRANSCRIPT_PART_CHARS
+    assert tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"}) == "summary whole"
+    prompts = [router.sent_json(i)["messages"][0]["content"] for i in range(len(router.requests))]
+    parts = prompts[:-1]
+    assert [w for p in parts for w in p.split("Transcript:\n", 1)[1].split()] == words.split()     # nothing lost or cut
+    assert all(f"summary {i}" in prompts[-1] for i in range(1, len(parts) + 1))
+
+
+def test_a_part_that_failed_is_named_and_a_failed_joining_keeps_the_parts():
+    tool, _ = make_yt(Summarizer(fails=(2,)), transcript=talk(400))
+    out = tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert out.startswith("summary whole") and "Not the whole video" in out and "leaves out part 2 (" in out
+    tool, _ = make_yt(Summarizer(fails=("whole",)), transcript=talk(400))
+    out = tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert "summary 1" in out and "summary 5" in out
+    tool, _ = make_yt(Summarizer(fails=range(9)), transcript=talk(400))
+    assert "failed with HTTP 502" in tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"})
+
+
+def test_a_summary_that_ran_out_of_room_says_so():
+    router = FakeOpenRouter(payload={"choices": [{"message": {"content": "First, then"}, "finish_reason": "length"}]})
+    tool, _ = make_yt(router)
+    assert tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"}) == "First, then\n[This summary was cut off here.]"
+
+
+@pytest.mark.parametrize("captions,picked", [
+    ([("es", False), ("en", True)], "en"), ([("fr", False), ("en-US", False), ("en", True)], "en-US"),
+    ([("es", True)], "es"),                                             # Spanish only: read, not "captions disabled"
+    ([("ar", False), ("de", False), ("de", True)], "de"), ([("ja", False), ("pt", False)], "ja")])
+def test_captions_in_any_language_are_read(monkeypatch, captions, picked):
+    """The library's own listing (1.2.4: list() yields hand-made transcripts first, then generated ones)."""
+    import youtube_transcript_api as yta
+    from types import SimpleNamespace as NS
+
+    from aerys_v2.tools.media import _default_transcript_fetcher
+
+    rows = [NS(language_code=code, is_generated=auto, fetch=lambda code=code: [NS(text=f"hello {code}"), NS(text="bye")])
+            for code, auto in captions]
+    monkeypatch.setattr(yta.YouTubeTranscriptApi, "list", lambda self, video_id: iter(rows))
+    assert _default_transcript_fetcher("dQw4w9WgXcQ") == f"hello {picked} bye"
+
+
+@pytest.mark.parametrize("link", [
+    "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share", "https://www.youtube.com/live/dQw4w9WgXcQ",
+    "https://m.youtube.com/watch?app=desktop&v=dQw4w9WgXcQ", "https://www.youtube.com/watch?si=x_y&t=3&v=dQw4w9WgXcQ"])
+def test_every_kind_of_youtube_link_is_one(link):
+    from aerys_v2.tools.web_read import link_refusal
+
+    tool, fetched = make_yt(FakeOpenRouter())
+    tool.invoke({"url": link})
+    assert fetched == ["dQw4w9WgXcQ"] and "youtube_summary" in link_refusal(link)
 
 
 def test_youtube_summary_failure_modes_are_honest_strings():

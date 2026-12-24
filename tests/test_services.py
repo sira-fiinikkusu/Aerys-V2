@@ -416,4 +416,4 @@ def test_format_skips_null_content_rows():
 def test_format_age_rounds_half_up_like_js():
     # 2.5 days → JS Math.round gives 3 (half rounds UP, not banker's).
     rows = [{"content": "x", "source_platform": None, "created_at": NOW - timedelta(days=2.5)}]
-    assert format_memory_context(rows, now=NOW) == "* x (2026-06-30, 3d ago)"
+    assert format_memory_context(rows, now=NOW) == "* x (2026-06-29, 3d ago)"      # 20:00 at home, already the 30th in UTC (12/24)

@@ -57,7 +57,7 @@ VISION_MODEL = "anthropic/claude-sonnet-4.6"
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # The n8n jsonBody's max_tokens — caps spend per image description.
-VISION_MAX_TOKENS = 1024
+VISION_MAX_TOKENS = 6000     # a dense page is well past the old 1,024 (about 750 words)
 
 # In n8n this string was only a HINT inside $fromAI('prompt', 'Describe this image in
 # detail', 'string') — a description shown to the LLM, not an enforced default. The
@@ -220,6 +220,8 @@ def extract_description(response: dict) -> str:
     content = (choices[0].get("message") or {}).get("content")
     if not isinstance(content, str) or not content.strip():
         raise ValueError("OpenRouter vision response had no message content")
+    if choices[0].get("finish_reason") == "length":
+        content = content.rstrip() + "\n[This description was cut off here; ask about the rest of the picture to read on.]"
     return content
 
 

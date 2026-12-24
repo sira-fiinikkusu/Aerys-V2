@@ -91,18 +91,6 @@ def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: i
     return {"total": total, "page": page, "pages": pages, "entries": entries}
 
 
-def entry_for_link(connect, *, person_id: str, link: str) -> dict | None:
-    """This person's entry for the video at LINK (the newest, if a link was ever reused), or None."""
-    with connect() as conn, conn.cursor() as cur:
-        cur.execute("""SELECT clip_id, duration, first_seen, summary, memory_kept_at FROM v2_video_library
-                       WHERE person_id = %s AND link = %s ORDER BY last_seen DESC LIMIT 1""", (person_id, link))
-        row = cur.fetchone()
-    if not row:
-        return None
-    cid, duration, first, summary, kept = row
-    return {"clip_id": cid, "duration": float(duration), "first_seen": first, "summary": summary, "memory_kept_at": kept}
-
-
 def describe(connect, *, person_id: str, clip_id: str, summary: str) -> None:
     """Her own words about the video (her whole reply after watching it), so recall searches what she saw, not
     only what was said in it. The latest look's words replace the earlier ones."""

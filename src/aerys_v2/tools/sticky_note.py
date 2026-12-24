@@ -21,6 +21,8 @@ import logging
 
 import httpx
 
+from aerys_v2.tools.home_control import LOOK_TIMEOUT_S, MAY_HAVE_GONE, may_have_gone
+
 log = logging.getLogger(__name__)
 
 NOTE_MAX = 255  # input_text hard limit — HA rejects longer values
@@ -40,6 +42,15 @@ def build_sticky_note_tool(
     base = base_url.rstrip("/")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=10.0)
+
+    def _holds(text: str) -> bool:
+        """Does Home Assistant hold this note now? That is what the displays show (12/24: a 200 alone isn't it)."""
+        try:
+            r = http.get(f"{base}/api/states/{entity_id}", headers=headers, timeout=LOOK_TIMEOUT_S)
+            r.raise_for_status()
+            return r.json().get("state") == text
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return False
 
     @tool
     def sticky_note(message: str) -> str:
@@ -63,6 +74,7 @@ def build_sticky_note_tool(
         if len(text) > NOTE_MAX:
             text = text[: NOTE_MAX - 1].rstrip() + "…"
             truncated = True
+        broke = ""
         try:
             r = http.post(
                 f"{base}/api/services/input_text/set_value",
@@ -71,7 +83,15 @@ def build_sticky_note_tool(
             )
             r.raise_for_status()
         except httpx.HTTPError as e:
-            return f"The note did NOT reach the display — Home Assistant said: {e}."
+            if not may_have_gone(e):
+                return f"The note FAILED — Home Assistant said: {e}. It did NOT reach the display."
+            broke = type(e).__name__
+        if not _holds(text):
+            if broke:
+                return (f"{MAY_HAVE_GONE} to Home Assistant broke ({broke}) after the note was sent, and it isn't there "
+                        "yet. Say it may or may not be up.")
+            return ("Sent, not confirmed: Home Assistant took the note, but doesn't show it as the one on the displays. "
+                    "Say that, not that it's up.")
         note = " (it was over the 255-character limit, so I trimmed the end)" if truncated else ""
         return f"Note is up on the sticky displays{note}: {text}"
 

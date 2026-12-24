@@ -61,16 +61,29 @@ def test_bad_input_never_reaches_google():
     assert calls == []
 
 
-def test_search_reads_the_newest_message_of_each_thread_as_before():
-    threads = {'threads': [{'id': 't1', 'messages': [
+def test_search_lists_every_message_of_a_conversation_and_how_many_there_are():
+    threads = {'resultCountEstimate': '30', 'nextPageToken': 'tok-2', 'threads': [{'id': 't1', 'messageCount': 4, 'messages': [
         {'id': 'm1', 'sender': 'old@example.com', 'subject': 'Re: plan', 'date': 'Mon', 'snippet': 'old'},
         {'id': 'm2', 'sender': 'Ann <ann@example.com>', 'subject': 'Re: plan', 'date': 'Tue', 'snippet': 'newest'}]}]}
     client, calls = fake_google(lambda body: result(threads))
     out = client.search('from:ann', max_results=50)
     assert out.startswith(gd.DATA_HEADER)
     assert 'id: m2\nFrom: Ann <ann@example.com>\nSubject: Re: plan\nDate: Tue\nSnippet: newest' in out
+    # 12/24: with his own reply last, the mail he meant had no id to open
+    assert out.index('id: m2') < out.index('id: m1 (earlier in the same conversation)\nFrom: old@example.com')
+    assert '(2 more in this conversation, not listed' in out
+    assert 'showing 1 of about 30 matching conversations' in out and 'page="tok-2"' in out
     p = calls[0][2]['params']
     assert (p['name'], p['arguments']) == ('search_threads', {'query': 'from:ann', 'pageSize': 10}) and '_meta' in p
+    client.search('from:ann', page='tok-2')
+    assert calls[1][2]['params']['arguments'] == {'query': 'from:ann', 'pageSize': 5, 'pageToken': 'tok-2'}
+
+
+def test_a_long_message_is_read_on():
+    msg = {'id': 'm2', 'subject': 'Plan', 'plaintextBody': 'a' * gd.READ_BODY_LIMIT + 'and that is how it ends'}
+    client, _ = fake_google(lambda body: result(msg))
+    assert 'call again with start=12000]' in client.read('m2') and 'how it ends' not in client.read('m2')
+    assert 'and that is how it ends' in client.read('m2', 12000)
 
 
 def test_read_has_the_rest_clients_shape_and_an_sse_reply_is_understood():
@@ -282,7 +295,7 @@ def test_a_reply_with_no_payload_is_unreadable_not_empty():
     client, _ = fake_google(lambda body: httpx.Response(200, json={"jsonrpc": "2.0", "id": 1,
                                                                     "result": {"resultType": "complete"}}))
     out = client.search("in:inbox")
-    assert "No matching messages" not in out and "unreadable" in out
+    assert "No matching messages" not in out and "could not be read" in out
 
 
 # --- Codex on 97b1341 --------------------------------------------------------------------------------------------

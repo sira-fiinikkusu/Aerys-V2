@@ -33,9 +33,8 @@ import threading
 from datetime import datetime
 from typing import Callable
 
-from aerys_v2.services.location_guard import has_place
 from aerys_v2.services.secret_guard import memory_secret_kind, secret_kind
-from aerys_v2.services.memory import embedding_to_pgvector, openrouter_embedder
+from aerys_v2.services.memory import HOUSE_TZ, embedding_to_pgvector, openrouter_embedder
 from aerys_v2.workers.extraction import test_shaped
 
 log = logging.getLogger(__name__)
@@ -48,7 +47,8 @@ _KEY_FMT = "a2a_kael_%Y%m%d_%H%M%S"
 # Compact by construction: both sides are clipped so one exchange stays one
 # glanceable memory, not a transcript. Retrieval needs the gist; the full text
 # lives in v2_turns for anyone doing forensics.
-_CLIP = 420
+_CLIP = 900      # was 420: she kept the greeting and the first point (12/24)
+CUT_NOTE = " […cut here; the whole talk is in my past conversations]"
 
 _INSERT_SQL = """\
 INSERT INTO memories
@@ -62,7 +62,7 @@ VALUES
 
 def _clip(text: str) -> str:
     text = " ".join(str(text).split())
-    return text if len(text) <= _CLIP else text[: _CLIP - 1] + "…"
+    return text if len(text) <= _CLIP else text[:_CLIP].rsplit(" ", 1)[0] + CUT_NOTE
 
 
 def a2a_memory_writer_for(
@@ -98,7 +98,7 @@ def a2a_memory_writer_for(
 
     def _write_now(thread_id: str, kael_text: str, reply_text: str) -> None:
         try:
-            now = datetime.now().astimezone()
+            now = datetime.now(HOUSE_TZ)         # the container's clock is UTC: 9 PM was kept as tomorrow, 2 AM
             content = (
                 f"Talked with Kael on his line ({now:%Y-%m-%d %H:%M}): "
                 f'Kael said: "{_clip(kael_text)}" — I replied: "{_clip(reply_text)}"'
@@ -128,9 +128,6 @@ def a2a_memory_writer_for(
                         exc_info=True)
 
     def write(thread_id: str, kael_text: str, reply_text: str) -> None:
-        # Kael's words, never his turn: no place is kept here (12/14: a bare street address too, as elsewhere).
-        if has_place((thread_id, kael_text, reply_text)):
-            return
         if not str(thread_id).startswith("kael:"):
             return
         if not str(kael_text).strip() or not str(reply_text).strip():

@@ -15,7 +15,7 @@ kael_tickets checks, updates, cancels and lists) match the async-task verbs, so 
 later sit behind the same tools as her home body without a rebuild.
 
 The watcher (one daemon in --serve, like the check-ins) does four things each minute:
-  * resend: an ask the line didn't accept is resent every RESEND_EVERY while it is fresh
+  * resend: an ask the line didn't accept is resent every RESEND_EVERY while its ticket is open
     (Kael's line only exists while his session runs);
   * nag: a delivered ask with no answer after the nag delay reminds Kael once;
   * tell the owner: an ask HE made with no answer after the owner delay is reported to him
@@ -47,20 +47,25 @@ WAITING_ON_KAEL = ("submitted", "working")
 KAEL_STATUSES = ("working", "input-required", "completed", "failed", "canceled")
 #: Kael's words on these come back to the owner; "working" is progress she only notes.
 OWED_TO_OWNER = ("input-required", "completed", "failed")
+#: Closing one with a reason comes back to him as well (12/24: "not needed, the bulb is dead" stayed in her thread).
+#: Not in the list above, because the door asks for words on every status there, and Kael may cancel without any.
+BROUGHT_BACK = (*OWED_TO_OWNER, "canceled")
 
-#: The desk channel shows up to 4000 characters of a ping. Text still owed to the line is
-#: bounded below that, so a ticket's whole outbox always fits in one send (nothing is cut).
-LINE_LIMIT = 4000
-OUTBOX_LIMIT = 3800
-UPDATE_LIMIT = 1500
+#: The desk channel takes 16,000 characters of a ping (its AERYS_MAX_CHARS, 12/14). Anything longer goes in
+#: parts, numbered (12/24: it was cut at 3,700 and an update refused at 1,500, both from his removed cap).
+LINE_LIMIT = 15_000
 TICK_S = 60
+#: An open ticket's words are tried this often until the line takes them. There is no end to it (12/24: it stopped
+#: for good after 72 hours, while she had told him she'd keep trying).
 RESEND_EVERY = timedelta(minutes=10)
-RESEND_FOR = timedelta(hours=72)
 RELAY_FOR = timedelta(hours=24)
 
 
 #: The surfaces a ticket's answer goes back to as text (D20).
 TEXT_SURFACES = ("discord", "telegram")
+#: asked_on for what she asked Kael herself, in a run he isn't in (a wake-up, a job's return): his answer comes to
+#: her, and is never brought to Chris as something he asked (12/24).
+HER_OWN = "her own run"
 
 
 def ask_surface(identity, thread_id) -> str | None:
@@ -212,7 +217,7 @@ class MemoryTicketStore:
         if t is None:
             return None
         t.status = status
-        if text and status in OWED_TO_OWNER:
+        if text and status in BROUGHT_BACK:
             t.answer, t.answered_at = text, now
         elif text:
             t.progress = text
@@ -225,8 +230,6 @@ class MemoryTicketStore:
         t = self.items.get(ticket_id)
         if t is None or t.status not in OPEN:
             return t, False
-        if len(t.outbox or "") + 1 + len(text) > OUTBOX_LIMIT:
-            return t, False    # wouldn't fit in one send: refused, unchanged (the tool says so)
         t.outbox = f"{t.outbox}\n{text}" if t.outbox else text   # never drop what's still unsent
         t.status, t.last_try_at, t.waiting_since = "submitted", now, now
         return t, True
@@ -347,7 +350,7 @@ class PostgresTicketStore:
         return cleared > 0
 
     def from_kael(self, ticket_id, status, text, now):
-        owed = bool(text) and status in OWED_TO_OWNER
+        owed = bool(text) and status in BROUGHT_BACK
         progress = bool(text) and not owed
         return self._one(
             "UPDATE v2_kael_tickets SET status = %s, updated_at = %s, "
@@ -364,9 +367,8 @@ class PostgresTicketStore:
             "UPDATE v2_kael_tickets SET status = 'submitted', "
             "outbox = CASE WHEN outbox IS NULL THEN %s ELSE outbox || E'\\n' || %s END, "
             "last_try_at = %s, waiting_since = %s, updated_at = %s "
-            "WHERE id = %s AND status = ANY(%s) "
-            f"AND length(COALESCE(outbox, '')) + 1 + length(%s) <= %s RETURNING {self.COLUMNS}",
-            (text, text, now, now, now, ticket_id, list(OPEN), text, OUTBOX_LIMIT))
+            f"WHERE id = %s AND status = ANY(%s) RETURNING {self.COLUMNS}",
+            (text, text, now, now, now, ticket_id, list(OPEN)))
         return (updated, True) if updated else (self.get(ticket_id), False)
 
     def cancel(self, ticket_id, now):
@@ -400,7 +402,32 @@ def keep_lines(text: str | None) -> str:
 def line_text(ticket: Ticket, text: str, *, preserve_lines=False) -> str:
     is_report = bool(re.search(r'\nReport source: [0-9a-f]{64}$', ticket.ask))
     clean = text.strip() if preserve_lines or is_report else ' '.join(text.split())
-    return f"(ticket {label(ticket.id)}) {clean}"[:LINE_LIMIT]
+    return f"(ticket {label(ticket.id)}) {clean}"
+
+
+def line_parts(text: str, limit: int = LINE_LIMIT) -> list[str]:
+    """What goes down the line: the text as it is, or numbered parts cut at a space, nothing left out."""
+    if len(text) <= limit:
+        return [text]
+    parts, rest, room = [], text, limit - 30             # room for "(part 12 of 34) "
+    while len(rest) > room:
+        cut = max(rest.rfind(" ", 1, room + 1), rest.rfind("\n", 1, room + 1))
+        cut = cut if cut > 0 else room
+        parts.append(rest[:cut])
+        rest = rest[cut:]
+    parts.append(rest)
+    return [f"(part {n} of {len(parts)}) {part.strip()}" for n, part in enumerate(parts, 1)]
+
+
+def post_line(http: httpx.Client, url: str, token: str, text: str, *, thread_id: str = "", ticket_id: str = "") -> int:
+    """Send the whole text down Kael's line; the status of the first part it didn't take, else 202. Raises
+    httpx.HTTPError when the line is down. Delivered means every part (a retry sends them all again)."""
+    where = {**({"thread_id": thread_id} if thread_id else {}), **({"ticket_id": ticket_id} if ticket_id else {})}
+    for part in line_parts(text):
+        status = http.post(url, json={"message": part, **where}, headers={"Authorization": f"Bearer {token}"}).status_code
+        if status != 202:
+            return status
+    return 202
 
 
 def line_sender(url: str, token: str, client: httpx.Client | None = None, *, preserve_lines=False) -> Callable[[Ticket, str], bool]:
@@ -410,14 +437,13 @@ def line_sender(url: str, token: str, client: httpx.Client | None = None, *, pre
 
     def send(ticket: Ticket, text: str) -> bool:
         try:
-            resp = http.post(url, json={"message": line_text(ticket, text, preserve_lines=preserve_lines), "thread_id": ticket.thread_id,
-                                        "ticket_id": label(ticket.id)},
-                             headers={"Authorization": f"Bearer {token}"})
+            status = post_line(http, url, token, line_text(ticket, text, preserve_lines=preserve_lines),
+                               thread_id=ticket.thread_id, ticket_id=label(ticket.id))
         except httpx.HTTPError:
             log.info("ticket %s: Kael's line is down", label(ticket.id))
             return False
-        if resp.status_code != 202:
-            log.info("ticket %s: not delivered (HTTP %s)", label(ticket.id), resp.status_code)
+        if status != 202:
+            log.info("ticket %s: not delivered (HTTP %s)", label(ticket.id), status)
             return False
         return True
 
@@ -449,7 +475,7 @@ def run_once(store: TicketStore, now: datetime, *, send: Callable[[Ticket, str],
         name = label(t.id)
         waiting = now - (_utc(t.waiting_since) or _utc(t.created_at) or now)
         try:
-            if t.status in OPEN and t.outbox and waiting < RESEND_FOR and (
+            if t.status in OPEN and t.outbox and (
                     t.last_try_at is None or now - _utc(t.last_try_at) >= RESEND_EVERY):
                 sent = t.outbox
                 if send(t, sent):
@@ -466,7 +492,7 @@ def run_once(store: TicketStore, now: datetime, *, send: Callable[[Ticket, str],
             if (t.status in WAITING_ON_KAEL and not t.outbox and seen_for >= nag_after
                     and (t.nagged_at is None or _utc(t.nagged_at) < _utc(t.waiting_since))):
                 hours = int(waiting.total_seconds() // 3600)
-                if send(t, f"still open after {hours} h, no answer yet. The ask: {t.ask}"[:1900]):
+                if send(t, f"still open after {hours} h, no answer yet. The ask: {t.ask}"):
                     store.mark(t.id, "nagged_at", now)
                     result["nagged"].append(name)
             if (t.for_owner and tell_owner is not None and t.status in WAITING_ON_KAEL
@@ -555,7 +581,11 @@ def kael_update_for(store: TicketStore, note_fn, wake: threading.Event | None = 
             return None
         words = keep_lines(text)
         if words and note_fn is not None:
-            note_fn(ticket.thread_id, f"(ticket {label(ticket.id)}, {status}) {words}",
+            # Her own ask left no trace in the thread she reads next: the answer brings it along.
+            hers = (f"You asked him this yourself, on a run of your own; Chris didn't ask for it, so whether he hears "
+                    f"about it is yours to decide. Your ask: \"{ticket.ask}\"\nHis answer: "
+                    if ticket.asked_on == HER_OWN else "")
+            note_fn(ticket.thread_id, f"(ticket {label(ticket.id)}, {status}) {hers}{words}",
                     family_visible, proactive=False)
         ticket = store.from_kael(ticket_id, status, words, now_fn())
         if ticket is not None and ticket.relay_owed and wake is not None:

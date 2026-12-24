@@ -60,7 +60,10 @@ class HA:
         if path == f"/api/services/notify/{NOTIFY}":
             return httpx.Response(self.notify_status, json=[])
         if path.startswith("/api/services/media_player/") or path.startswith("/api/states/media_player."):
-            return httpx.Response(200, json=[] if "services" in path else {"state": "playing", "attributes": {}})
+            if "services" in path:
+                self.speaker = {"media_pause": "paused", "media_stop": "idle"}.get(path.rsplit("/", 1)[-1], "playing")
+                return httpx.Response(200, json=[])
+            return httpx.Response(200, json={"state": getattr(self, "speaker", "playing"), "attributes": {}})
         return httpx.Response(404, json={})
 
     @property

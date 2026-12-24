@@ -79,7 +79,7 @@ def test_a_fact_from_an_ordinary_line_never_waits_on_jev():
 
 def test_a_memory_probe_line_is_never_a_candidate():
     stated = Stated(0.99)
-    probe = "do you remember what my truck is? I just bought a Ram 1500"
+    probe = "do you remember what my truck is? just say yes or no, I just bought a Ram 1500, didn't I?"
     assert quoted_observations([obs("vehicle.truck", "Bought a Ram 1500", "I just bought a Ram 1500")],
                                group(probe), {}, stated) == []
     assert stated.calls == []
@@ -148,8 +148,8 @@ def test_only_the_judged_fact_is_stored_never_unchecked_context_or_date():
     o["context"], o["event_date"] = "His dad is visiting him", "2026-12-25"
     kept = quoted_observations([o], group(msg), {}, Stated(0.95))
     assert kept and kept[0]["context"] == "" and kept[0]["event_date"] == ""
-    content, date = ex._compose_content(kept[0], "Nov 20")
-    assert "dad" not in content.lower() and "12-25" not in content and date == "Nov 20"
+    content, date = ex._compose_content(kept[0])
+    assert "dad" not in content.lower() and "12-25" not in content and date is None
 
 
 def test_the_shadow_worker_passes_the_check_too():

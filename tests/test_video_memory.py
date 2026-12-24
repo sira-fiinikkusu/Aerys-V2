@@ -772,12 +772,12 @@ def test_a_refused_fresh_note_never_reaches_jev_or_storage(watched, caplog):
     assert "the fresh note was not stored" in caplog.text and "I can't see" not in caplog.text
 
 
-def test_no_fresh_note_is_said_plainly(watched, caplog):
+def test_no_fresh_note_is_tried_again_like_the_first(watched, caplog):
     db, look = watched
     j = Judge(False)
     _arm(db, Writer(), j, Narrator("Take one.", None))
     _run(look)
-    assert len(j.calls) == 1 and "gave no fresh note" in caplog.text and _entry(db)["summary"] == ""
+    assert len(j.calls) == 1 and "trying again in" in caplog.text and _entry(db)["summary"] == ""
 
 
 

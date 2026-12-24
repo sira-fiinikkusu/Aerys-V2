@@ -1,16 +1,15 @@
 """Offline tests for the Discord transport's pure core — no gateway, no network.
 
 SimpleNamespace fakes stand in for discord.py Message objects (same pinned-data
-trick as everywhere else). What's proven: every gate decision in should_handle,
-mention stripping, DM-vs-guild thread keys, and the normalize field mapping.
+trick as everywhere else). What's proven: every gate decision in drop_reason,
+mention stripping, and the normalize field mapping.
 """
 
 from types import SimpleNamespace
 
 from aerys_v2.transports.discord_gateway import (
+    drop_reason,
     normalize,
-    should_handle,
-    thread_key,
 )
 
 SELF_ID = 999
@@ -28,7 +27,7 @@ def gate(**overrides) -> bool:
         mentions_me=True,
     )
     base.update(overrides)
-    return should_handle(**base)
+    return drop_reason(**base) is None
 
 
 def test_drops_own_messages():
@@ -77,7 +76,6 @@ CDN = "https://cdn.discordapp.com/attachments/1/2/pic.png?ex=abc&is=def&hm=deadb
 def test_normalize_dm():
     ev = normalize(fake_message(content="hey", guild=None), self_id=SELF_ID)
     assert ev.channel_kind == "dm"
-    assert ev.thread_id == "discord:dm:123"  # DMs follow the person
     assert ev.display_name == "Chris"
     assert ev.text == "hey"
 
@@ -89,11 +87,6 @@ def test_normalize_guild_strips_mention_both_forms():
             self_id=SELF_ID,
         )
         assert ev.text == "what's up"
-        assert ev.thread_id == "discord:guild:555"  # guild follows the channel
-
-
-def test_thread_keys_are_distinct_namespaces():
-    assert thread_key("dm", "1", "9") != thread_key("guild", "1", "9")
 
 
 def test_normalize_appends_attachment_url():
@@ -149,7 +142,6 @@ def test_normalize_bare_mention_is_empty():
 # defect: the drop is correct sometimes, invisible always.
 
 def test_drop_reason_names_why_each_message_was_not_handled():
-    from aerys_v2.transports.discord_gateway import drop_reason
     assert drop_reason(**gate_args()) is None, 'a handled message has no reason'
     assert drop_reason(**gate_args(author_is_self=True)) == 'self'
     assert drop_reason(**gate_args(author_is_bot=True)) == 'bot'
@@ -184,16 +176,6 @@ def gate_args(**overrides):
     return base
 
 
-def test_the_gate_and_the_reason_never_disagree():
-    from aerys_v2.transports.discord_gateway import drop_reason
-    for overrides in ({}, {'author_is_self': True}, {'author_is_bot': True},
-                      {'guild_id': 7}, {'allowed_channel_ids': frozenset({5})},
-                      {'mentions_me': False}, {'is_dm': True, 'mentions_me': False},
-                      {'is_dm': True, 'author_is_bot': True}):
-        args = gate_args(**overrides)
-        assert should_handle(**args) is (drop_reason(**args) is None), overrides
-
-
 # Open channels (Chris, 2026-10-22: "open channel is fine"): a channel where people talk to
 # her without tagging her. Her own messages and other bots' still never reach her, so the
 # posts she makes there can never set her off.
@@ -204,7 +186,6 @@ def test_an_open_channel_needs_no_mention():
 
 
 def test_an_open_channel_still_drops_herself_and_bots():
-    from aerys_v2.transports.discord_gateway import drop_reason
     assert gate(mentions_me=False, author_is_self=True, open_channel_ids=frozenset({7})) is False
     assert gate(mentions_me=False, author_is_bot=True, open_channel_ids=frozenset({7})) is False
     assert drop_reason(**gate_args(mentions_me=False, author_is_self=True,
@@ -215,12 +196,3 @@ def test_an_open_channel_outside_her_guild_or_allowlist_stays_closed():
     assert gate(mentions_me=False, guild_id=5, open_channel_ids=frozenset({7})) is False
     assert gate(mentions_me=False, allowed_channel_ids=frozenset({3}),
                 open_channel_ids=frozenset({7})) is False
-
-
-def test_open_channels_keep_the_gate_and_the_reason_in_step():
-    from aerys_v2.transports.discord_gateway import drop_reason
-    for overrides in ({'mentions_me': False}, {'mentions_me': False, 'channel_id': 7},
-                      {'mentions_me': False, 'channel_id': 7, 'author_is_self': True},
-                      {'mentions_me': False, 'channel_id': 7, 'guild_id': 5}, {'mentions_me': False, 'channel_id': 8}):
-        args = gate_args(open_channel_ids=frozenset({7}), **overrides)
-        assert should_handle(**args) is (drop_reason(**args) is None), overrides

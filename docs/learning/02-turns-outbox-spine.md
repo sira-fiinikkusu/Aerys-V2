@@ -86,6 +86,8 @@ seeded to `'n8n'` — the Brain starts disarmed by default.
 
 ## AlertSink (alerts.py) — Central Error Handler, minus the two failure modes
 
+*(Removed 2026-12-24: nothing in the brain ever called it. Kept here as the lesson.)*
+
 V1's Central Error Handler (rpxcFfLtyjhSG2Qx) was the right idea with two structural
 holes:
 
@@ -121,7 +123,7 @@ alert landed when it didn't.
 # read the schema top to bottom — it's 80 lines and every column has a comment
 less ~/projects/aerys-v2/db/migrations/001_turns_and_outbox.sql
 
-# the sink in log-only mode (no webhook_url = safe anywhere, nothing sends)
+# (removed 2026-12-24, see above) the sink in log-only mode (no webhook_url = safe anywhere, nothing sends)
 cd ~/projects/aerys-v2
 uv run python -c "
 from aerys_v2.alerts import AlertSink

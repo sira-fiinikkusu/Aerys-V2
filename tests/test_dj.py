@@ -393,3 +393,32 @@ def test_a_local_voice_turn_blocks_a_break_even_before_its_database_mark_lands()
         model.assert_not_called()
     finally:
         dj._LOCAL_VOICE.pop("device", None)
+
+
+def test_a_long_line_of_hers_runs_whole_and_the_log_tells_quiet_from_unreadable(caplog):
+    # 12/24: over 350 characters it was thrown away, and logged with the same word as choosing to stay quiet
+    w, _, now, states, model, announce, _ = rig()
+    line = "You had this one on the night the lights went out, and I still think of it as the storm song. " * 5
+    said = []
+    with caplog.at_level("INFO"):
+        for n, answer in enumerate((f"TELL: {line}", "QUIET", "hm, no marks at all")):
+            model.return_value = answer
+            for track in (f"x{n}", f"y{n}"):           # every second change is one she may speak at
+                states["media_player.room"] = state(track)
+                w.tick()
+                now[0] += 901
+            said.append([r.getMessage().split("reason=")[1] for r in caplog.records if "DJ event" in r.getMessage()])
+            caplog.clear()
+    announce.assert_called_once_with("media_player.room", line.strip())
+    assert "spoken" in said[0] and "quiet" in said[1] and "unreadable" in said[2]
+
+
+def test_a_long_line_gets_the_time_it_takes_to_say():
+    from types import SimpleNamespace
+
+    from aerys_v2.dj import announcement_for
+    waits = []
+    http = SimpleNamespace(post=lambda url, json, timeout: waits.append(timeout) or Mock())
+    announce = announcement_for(SimpleNamespace(ha_tts_engine="tts.x", dj_announce_volume=None, ha_base_url="http://ha.test"), http)
+    announce("media_player.room", "Short one."), announce("media_player.room", "x" * 480)
+    assert waits[0] < 17 and waits[1] == 55

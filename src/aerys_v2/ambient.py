@@ -170,6 +170,25 @@ def speaking_s(reply: str) -> float:
     return min(90.0, 1.5 + words / 2.5) if words else 0.0
 
 
+#: The door's memory of what she said on each speaker (AmbientGate.replied), told of follow-ups too: those are spoken
+#: long after /ask has answered, by the turn's own thread.
+_told_of_followups = None
+
+
+def on_follow_up(tell) -> None:
+    global _told_of_followups
+    _told_of_followups = tell
+
+
+def she_said(device_id: str | None, words: str, left_s: float | None = None) -> None:
+    """A spoken follow-up went out on this speaker. Never raises: her memory of it can't cost a turn."""
+    if _told_of_followups is not None and device_id:
+        try:
+            _told_of_followups(device_id, words, left_s)
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning("ambient: a follow-up wasn't noted", exc_info=True)
+
+
 class AmbientGate:
     """Per-speaker memory of her last reply (RAM only, her words, never his) plus the bounded Jev look.
 
@@ -187,15 +206,16 @@ class AmbientGate:
         self._last: dict[str, tuple[float, str]] = {}
         self._lock = threading.Lock()
 
-    def replied(self, device_id: str | None, reply: str) -> None:
+    def replied(self, device_id: str | None, reply: str, left_s: float | None = None) -> None:
         """She answered on this speaker (a reply with words): opens its follow-up window.
 
         The window counts from when she has FINISHED speaking, not from when the words were ready: the reply is
         marked here, before the speaker plays it, so the time she is still talking is added (12/18 trial: a
-        20-second answer used most of the 30 s and his follow-up arrived just after the window closed)."""
+        20-second answer used most of the 30 s and his follow-up arrived just after the window closed). LEFT_S: how much
+        of that talking is still to come, when the caller knows (a follow-up the speaker has already finished: none)."""
         if device_id and str(reply or "").strip():
             with self._lock:
-                self._last[str(device_id)] = (self.clock() + speaking_s(reply), str(reply)[-4000:])
+                self._last[str(device_id)] = (self.clock() + (speaking_s(reply) if left_s is None else left_s), str(reply)[-4000:])
 
     def last_reply(self, device_id: str | None) -> tuple[bool, str]:
         """(she spoke on this speaker within the window, her last words there, '' when none)."""

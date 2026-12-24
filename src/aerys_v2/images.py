@@ -37,8 +37,9 @@ IMAGE_URL_RE = re.compile(
     r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/\S+?\.(?:png|jpe?g|gif|webp)(?:\?\S*)?",
     re.IGNORECASE,
 )
-MAX_IMAGES = 4
-MAX_BYTES = 5 * 1024 * 1024          # the API's per-image limit
+MAX_IMAGES = 100                     # the API's own number for one request; it was 4, and she said the fifth "didn't load"
+MAX_BYTES = 7 * 1024 * 1024          # the API takes 10 MB in base64, about 7.5 MB as a file
+MAX_TOTAL_BYTES = 21 * 1024 * 1024   # one request takes 32 MB with everything in it: 21 MB of files is 28 in base64
 FETCH_TIMEOUT_S = 10.0
 ATTACHED = "[image attached]"
 EARLIER = "[an image shared earlier]"
@@ -85,6 +86,8 @@ def video_note(link: str, watch: bool) -> str:
         return f"[a video was attached: watch it yourself with watch_video, link: {link} ]"
     return VIDEO_NOTE
 NOT_LOADED = "[an image was attached but didn't load]"
+#: 12/24: together too big for one request. She hasn't seen this one, and her image tool can open it.
+DIDNT_FIT = "[an image was attached that you have NOT seen: together they were too big for one look. analyze_image can open it]"
 #: A Telegram photo in the stored text (2026-09-29). Never its URL: a Telegram file URL
 #: carries the bot token. The gateway downloads the bytes and hands them to THIS turn
 #: through TURN_IMAGES, so the chat node can inline them like a Discord image.
@@ -281,7 +284,12 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
                           watch: bool = False) -> list[BaseMessage]:
     """The prompt for this call, with the last human message's images inlined (see the
     module docstring). Returns the prompt unchanged when there is nothing to do."""
-    last = max((i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)), default=None)
+    from aerys_v2.history import is_his
+
+    # HIS last message: the honesty gate's correction is a human message too, and it used to take his photo away (12/24).
+    last = max((i for i, m in enumerate(prompt) if is_his(m)), default=None)
+    if last is None:
+        last = max((i for i, m in enumerate(prompt) if isinstance(m, HumanMessage)), default=None)
     if last is None:
         return prompt
     out = list(prompt)
@@ -296,26 +304,42 @@ def inline_current_images(prompt: list[BaseMessage], *, fetch: Callable[[str], t
     photo = any(has_photo(t) for t in _texts(out[last].content)[:1])
     if not urls and not photo:
         return out
-    images, loaded = [], set()
+    images, loaded, too_big, room = [], set(), set(), MAX_TOTAL_BYTES
     if photo:
         # A Telegram photo: its bytes came with this turn (never a URL). Missing bytes
         # (a failed download) say so, like a Discord image that didn't load.
         sent = [(kind, data) for kind, data in TURN_IMAGES.get() if media_type_of(data) == kind][:MAX_IMAGES]
         for kind, data in sent:
+            if len(data) > room:
+                continue
+            room -= len(data)
             images.append({"type": "image", "source": {"type": "base64", "media_type": kind,
                                                        "data": base64.b64encode(data).decode("ascii")}})
-        out[last] = out[last].model_copy(update={"content": _swap_marker(out[last].content,
-                                                                         ATTACHED if sent else NOT_LOADED)})
+        unseen = len(sent) - len(images)
+        said = (ATTACHED if sent else NOT_LOADED) + (
+            f" [{unseen} more came with it that you have NOT seen: together too big for one look]" if unseen else "")
+        out[last] = out[last].model_copy(update={"content": _swap_marker(out[last].content, said)})
         urls = urls[:max(0, MAX_IMAGES - len(images))]
-    for url in urls:
-        got = fetch(url)
+    if len(urls) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=6) as side_by_side:
+            fetched = list(side_by_side.map(fetch, urls))
+    else:
+        fetched = [fetch(url) for url in urls]
+    for url, got in zip(urls, fetched):
         if got is None:
             continue
         kind, data = got
+        if len(data) > room:
+            too_big.add(url)
+            continue
+        room -= len(data)
         images.append({"type": "image", "source": {"type": "base64", "media_type": kind,
                                                    "data": base64.b64encode(data).decode("ascii")}})
         loaded.add(url)
-    content = _replace_urls(out[last].content, lambda m: ATTACHED if m.group(0) in loaded else NOT_LOADED)
+    content = _replace_urls(out[last].content, lambda m: (
+        ATTACHED if m.group(0) in loaded else DIDNT_FIT if m.group(0) in too_big else NOT_LOADED))
     blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
     out[last] = out[last].model_copy(update={"content": [*blocks, *images]})
     return out

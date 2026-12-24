@@ -1,10 +1,12 @@
 """Owner-authorized messages from Aerys's own bot; D12 identity approval and D28 guard."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import re
 import threading
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -31,8 +33,20 @@ def signed(text):
     return text + '\n-Aerys'
 
 
+#: service.MAY_HAVE_GONE and turns' failure signal read this: unknown, never "not sent".
+MAY_HAVE_GONE = 'MAY HAVE GONE: the connection to Discord'
+
+
+def certainly_not_sent(error):
+    """Why this message surely did not go, or None when it may have (12/24). A URLError that isn't an answer from
+    Discord comes from connecting; a 4xx is Discord refusing it. Anything else can come after Discord took it."""
+    if isinstance(error, urllib.error.HTTPError):
+        return f'Discord refused it (HTTP {error.code})' if 400 <= error.code < 500 else None
+    return "Discord couldn't be reached" if isinstance(error, urllib.error.URLError) else None
+
+
 class MessageSends:
-    """Test ledger. Reserve before sending; an interrupted attempt remains pending."""
+    """Test ledger, the Postgres one's rules: reserve before sending; an attempt nobody can vouch for stays pending."""
     def __init__(self):
         self.rows = []
         self.lock = threading.Lock()
@@ -45,7 +59,7 @@ class MessageSends:
         with self.lock:
             now = datetime.now(timezone.utc)
             if any(r['person'] == person and r['platform'] == platform and r['hash'] == digest
-                   and (r['status'] == 'pending' or r['time'] >= now - WINDOW) for r in self.rows):
+                   and r['status'] != 'failed' and r['time'] >= now - WINDOW for r in self.rows):
                 return None
             self.rows.append(dict(person=person, platform=platform, hash=digest, time=now, status='pending'))
             return len(self.rows)
@@ -58,8 +72,9 @@ class MessageSends:
 class PostgresMessageSends:
     """029: committed reservations serialize workers, survive crashes, and fail closed.
 
-    Pending attempts block indefinitely: delivery may have happened before a crash. Completed
-    attempts (including failures with uncertain network outcomes) block for ten minutes.
+    The same words that went, or may have (pending: a crash, a broken connection), are held for ten
+    minutes, as for email (email_sent.WINDOW; 12/24: a pending one used to hold them for good). Failed
+    means it certainly did not go, so it holds nothing.
     No message text or destination address is stored in this ledger.
     """
     def __init__(self, database_url):
@@ -83,7 +98,7 @@ class PostgresMessageSends:
                       (f'{person}:{platform}:{digest}',))
             existing = c.execute(
                 "SELECT id FROM v2_message_sends WHERE person_id = %s AND platform = %s AND words_hash = %s "
-                "AND (status = 'pending' OR attempted_at >= now() - interval '10 minutes') LIMIT 1",
+                "AND status IN ('pending', 'ok') AND attempted_at >= now() - interval '10 minutes' LIMIT 1",
                 (person, platform, digest)).fetchone()
             if existing:
                 return None
@@ -112,8 +127,6 @@ class MessageSender:
         words = str(text or '').strip()
         if not words:
             return 'NOT DONE: I need the words to send.'
-        if len(signed(words)) > 1990:
-            return 'NOT DONE: the signed message is too long for Discord; shorten it.'
         try:
             matches = self.gate.people('discord', str(to).strip().lstrip('@'))
         except Exception:
@@ -202,7 +215,7 @@ class MessageSender:
 
 
     def _deliver(self, person, platform, address, text):
-        if platform != 'discord' or not address or not text.endswith('\n-Aerys') or len(text) > 1990:
+        if platform != 'discord' or not address or not text.endswith('\n-Aerys'):
             return False, 'the approved destination or signed words are invalid'
         if person not in self.people and person != str(self.gate.owner):
             return False, 'that person is no longer on the message list'
@@ -212,20 +225,44 @@ class MessageSender:
         except Exception:
             return False, 'the message record is unavailable; nothing was sent'
         if attempt is None:
-            return False, 'these words already have a recent or unresolved send attempt; nothing was sent again'
-        try:
-            self.deliver(address, text)
-        except Exception:
+            return False, ('these exact words already went to them in the last ten minutes, or may have; '
+                           'nothing was sent again')
+        from aerys_v2.channels.splitter import split_message
+
+        # Longer than one Discord message (1990): it goes as several, one call each, so she knows which ones went.
+        parts = split_message(text, 1990) or [text]
+        for n, part in enumerate(parts):
             try:
-                self.ledger.finish(attempt, False)
-            except Exception:
-                return False, 'delivery failed or is uncertain, and its record could not be finished; do not retry'
-            return False, 'Discord delivery failed or is uncertain; do not retry now'
-        try:
-            self.ledger.finish(attempt, True)
-        except Exception:
-            return False, 'Discord accepted the message but its record could not be finished; do not resend'
+                self.deliver(address, part)
+            except Exception as e:
+                why = certainly_not_sent(e)
+                log.warning('send_message: part %d of %d did not go through (%s)', n + 1, len(parts), type(e).__name__)
+                if n:
+                    from aerys_v2.kael_line import REST_DIDNT_SEND
+
+                    self._finish(attempt, True)
+                    with contextlib.suppress(Exception):       # the person reading it is told too, as T-25 does
+                        self.deliver(address, REST_DIDNT_SEND)
+                    return False, (f'Not all sent: the first {n} of {len(parts)} messages reached them, and the rest '
+                                   f'{"did not" if why else "may not have"} ({why or type(e).__name__}). What is missing '
+                                   f'starts at: "{part[:80]}". Say so; send only the missing part if he wants it')
+                if why:
+                    self._finish(attempt, False)
+                    return False, f'{why}, so nothing went; it can be tried again'
+                # Left pending: the same words are held for ten minutes, and her record says "outcome unknown".
+                return False, (f"{MAY_HAVE_GONE} broke while sending ({type(e).__name__}). Don't send it again now; "
+                               'tell him it may or may not have arrived')
+        self._finish(attempt, True)
         return True, 'sent'
+
+    def _finish(self, attempt, ok):
+        """The record never changes what is said about the message (12/24): one that went is "sent"."""
+        for final in (False, True):
+            try:
+                return self.ledger.finish(attempt, ok)
+            except Exception:
+                if final:
+                    log.warning("send_message: couldn't finish the record of attempt %s", attempt, exc_info=True)
 
     def execute(self, row):
         args = row.args
@@ -241,8 +278,6 @@ class MessageSender:
         if not str(text or '').strip():
             return 'Not sent: I need the words to send.'
         words = signed(text)
-        if len(words) > 1990:
-            return 'Not sent: the signed message is too long for Discord; shorten it first.'
         try:
             matches = self.gate.people('discord', str(to).strip().lstrip('@'))
             destinations = {(str(p['person_id']), str(p.get('address') or '').strip()): p
@@ -274,7 +309,9 @@ class MessageSender:
                 except Exception:
                     log.debug('send_message: the turn record missed this send\'s basis', exc_info=True)
             ok, reason = self._deliver(pid, 'discord', address, words)
-            return 'Sent: the signed message went through Discord.' if ok else f'Not sent: {reason}.'
+            if ok:
+                return 'Sent: the signed message went through Discord.'
+            return f'{reason}.' if reason.startswith((MAY_HAVE_GONE, 'Not all sent:')) else f'Not sent: {reason}.'
         except Exception:
             return 'Not sent: I could not check the person or approval; nothing was sent.'
 

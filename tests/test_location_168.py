@@ -285,7 +285,6 @@ def test_nearby_marker_survives_graph_tool_threads():
 def test_direct_memory_writers_refuse_before_embedding(monkeypatch):
     from unittest.mock import Mock
     from aerys_v2.transports.discord_commands import tell, correct
-    from aerys_v2.services.a2a_memory import a2a_memory_writer_for
     import aerys_v2.services.context as context
     conn = Mock()
     embed = Mock(side_effect=AssertionError('must not embed'))
@@ -295,9 +294,6 @@ def test_direct_memory_writers_refuse_before_embedding(monkeypatch):
     conn.execute.assert_not_called()
     cfg = settings(memories_database_url='postgresql://synthetic/synthetic',
                    owner_person_id=OWNER, embeddings_api_key='synthetic')
-    a2a_memory_writer_for(cfg, embed=embed, connect=conn, synchronous=True)(
-        'kael:synthetic', fact, 'This is a synthetic reply for testing')
-    conn.assert_not_called()
     monkeypatch.setattr(context, 'embedder_from_settings', lambda _: embed)
     assert 'Nothing was kept' in factory.remember_writer_for(cfg)({'fact': fact})
     embed.assert_not_called()

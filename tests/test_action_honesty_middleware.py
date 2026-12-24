@@ -24,8 +24,8 @@ def test_armed_retry(via_ask, recovered, monkeypatch):
                       (a_tool_then_done() if recovered else [AIMessage(content="Cannot do it.")]))
     if via_ask:
         from unittest.mock import Mock
-        invoke = Mock(wraps=graph.invoke)
-        monkeypatch.setattr(graph, "invoke", invoke)
+        invoke = Mock(wraps=graph.stream)          # streamed since 12/24, so a failure can say what already ran
+        monkeypatch.setattr(graph, "stream", invoke)
         rec = Recorder()
         ask(build_graph(fake_model("unused"), soul="s"), "say hi",
             identity={"user_id": "sample", "display_name": "Caller"}, thread_id="honesty",

@@ -38,11 +38,14 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from typing import Any, Callable
 
 import httpx
 from langchain_core.runnables import RunnableConfig
+
+from aerys_v2.tools.home_control import LOOK_TIMEOUT_S, MAY_HAVE_GONE, may_have_gone
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +56,15 @@ _SERVICES = {
     "arm_away": "alarm_arm_away",
     "disarm": "alarm_disarm",
 }
+
+#: What the panel must show for each action to count as taken (12/24: "sent, HA responded 200" once passed for armed).
+_TAKEN = {
+    "arm_home": ("arming", "armed_home"),
+    "arm_away": ("arming", "armed_away"),
+    "disarm": ("disarming", "disarmed"),
+}
+#: The looks at the panel after an action whose answer didn't show it, and the wait before each.
+_LOOK_DELAYS_S = (0.8, 1.5)
 
 _REFUSE_VOICE_DISARM = (
     "REFUSED: I don't disarm the house from an open-air room microphone — a "
@@ -117,6 +129,23 @@ def build_alarm_tool(
         except Exception:
             log.warning("alarm outbox UPDATE failed for row %s", outbox_id, exc_info=True)
 
+    def _panel_shows(wanted: tuple[str, ...] = ()) -> str | None:
+        """The panel's own state, looked at until it shows one of `wanted` or the looks run out; None = can't see it."""
+        state = None
+        for delay in _LOOK_DELAYS_S if wanted else (0.0,):
+            time.sleep(delay)
+            try:
+                r = http.get(f"{base}/api/states/{entity_id}", headers=headers, timeout=LOOK_TIMEOUT_S)
+                r.raise_for_status()
+                state = r.json().get("state")
+            except (httpx.HTTPError, ValueError, AttributeError):
+                state = None
+            if state in ("unavailable", "unknown"):
+                state = None
+            if state in wanted:
+                break
+        return state
+
     @tool
     def control_alarm(action: str, config: RunnableConfig) -> str:
         """Arm, disarm, or check the house security alarm (ADT panel).
@@ -128,7 +157,9 @@ def build_alarm_tool(
         action: one of "status", "arm_home" (perimeter armed, people home),
         "arm_away" (full arm, nobody home), "disarm".
 
-        Never claim the alarm changed state unless this tool confirmed it.
+        Never claim the alarm changed state unless this tool confirmed it. "Sent,
+        not confirmed" and "MAY HAVE GONE" are not confirmed: say what the panel
+        shows, and check again with status.
         """
         act = action.strip().lower()
         identity = ((config or {}).get("configurable") or {}).get("identity") or {}
@@ -181,24 +212,46 @@ def build_alarm_tool(
             )
             r.raise_for_status()
         except httpx.HTTPError as e:
-            _receipt_close(outbox_id, "failed", error=str(e))
-            return f"The {act} FAILED — Home Assistant said: {e}."
+            if not may_have_gone(e):
+                _receipt_close(outbox_id, "failed", error=str(e))
+                now = _panel_shows()
+                return (f"The {act} FAILED — Home Assistant said: {e}. "
+                        + (f"The panel shows {now}." if now else "I can't see the panel's state."))
+            # Sent, and no answer in time: only the panel can say whether it took it (12/24).
+            now = _panel_shows(_TAKEN[act])
+            broke = type(e).__name__
+            if now in _TAKEN[act]:
+                _receipt_close(outbox_id, "succeeded", receipt={"no_answer": broke, "panel": now})
+                return f"Alarm {act} sent — the panel now reports: {now}."
+            _receipt_close(outbox_id, "failed", receipt={"no_answer": broke, "panel": now},
+                           error=f"{broke}: sent, no answer")
+            return (f"{MAY_HAVE_GONE} to Home Assistant broke ({broke}) after the {act} was sent. "
+                    + (f"The panel shows {now} right now" if now else "I can't see the panel's state right now")
+                    + "; it may still take it. Say that, and check with status before saying either.")
         try:
             changed = r.json()
         except ValueError:
             changed = None
-        _receipt_close(
-            outbox_id, "succeeded", receipt={"status_code": r.status_code, "changed": changed}
-        )
         # Report the panel's own transition when HA returned it (arming has an
-        # exit-delay window — "arming" is the honest immediate answer).
+        # exit-delay window — "arming" is the honest immediate answer); when it
+        # didn't, look at the panel. An empty 200 is not an armed house (12/24).
         new_state = None
         if isinstance(changed, list):
             for item in changed:
                 if isinstance(item, dict) and item.get("entity_id") == entity_id:
                     new_state = item.get("state")
-        if new_state:
+        if new_state not in _TAKEN[act]:
+            new_state = _panel_shows(_TAKEN[act])
+        taken = new_state in _TAKEN[act]
+        _receipt_close(
+            outbox_id, "succeeded" if taken else "failed",
+            receipt={"status_code": r.status_code, "changed": changed, "panel": new_state},
+            error=None if taken else f"accepted, but the panel shows {new_state or 'nothing'}",
+        )
+        if taken:
             return f"Alarm {act} sent — the panel now reports: {new_state}."
-        return f"Alarm {act} sent (HA responded {r.status_code})."
+        return (f"Sent, not confirmed: Home Assistant accepted the {act}, but "
+                + (f"the panel still shows {new_state}" if new_state else "I can't see the panel's state")
+                + ". Say that, never that it worked; check again with status in a moment.")
 
     return control_alarm

@@ -387,14 +387,13 @@ def test_the_card_shows_the_fact_literally_and_stores_exactly_what_it_showed():
 
 def test_a_fact_holding_a_fence_is_refused_before_any_card():
     """Codex D104 r2: what he sees must be exactly what is kept; a fence can't be shown inside the card's block.
-    #324: after only her own reads (no card) the same fact is still refused, as it was before his ruling (an open
-    question for him: the card that needed it is gone on that path)."""
-    from aerys_v2.outside_guard import REMEMBER_FENCE_AFTER_READING, REMEMBER_FENCE_REFUSAL
+    12/24: after only her own reads there is no card, so there the same fact is simply kept."""
+    from aerys_v2.outside_guard import REMEMBER_FENCE_REFUSAL
     records, row, out = _card_and_tap(TEXT, 'Use ``` fences ``` in notes.', [_page()], whose=['shared surface'])
     assert row is None and records == [] and out.content == REMEMBER_FENCE_REFUSAL
-    for fact in ('Use ``` fences ``` in notes.', 'Use `\u200b`` fences in notes.'):
-        records, row, out = _card_and_tap(TEXT, fact, [_page()])
-        assert row is None and records == [] and out.content == REMEMBER_FENCE_AFTER_READING
+    fact = 'Use ``` fences ``` in notes.'
+    records, row, out = _card_and_tap(TEXT, fact, [_page()])
+    assert row is None and [r['fact'] for r in records] == [fact] and records[0]['trust'] == 'assistant'
 
 
 def test_a_tap_alone_never_makes_a_fact_his():
@@ -488,7 +487,7 @@ def test_watcher_armed_without_home_jobs(monkeypatch):
         return 'Kept: test'
     b = Box()
     monkeypatch.setattr(hands, 'hands_gate_for', lambda settings: b.gate)
-    monkeypatch.setattr(factory, 'action_tools_for', lambda settings: [remember])
+    monkeypatch.setattr(factory, 'action_tools_for', lambda settings, **kw: [remember])
     monkeypatch.setattr(factory, '_action_engine', lambda settings, tools: (
         GenericFakeChatModel(messages=iter([])), factory.build_action_graph))
     _, graph = factory.action_stack_for(Settings(_env_file=None, anthropic_api_key='test-key'), 'test')
@@ -582,20 +581,20 @@ def test_an_approved_contact_save_uses_the_address_he_approved():
 
     class Book:
         def find(self, name):
-            return [('p-joe', 'Joe', '')]
+            return [('p-sam', 'Sam', '')]
 
         def set_email(self, pid, email):
             saved.append((pid, email))
-            return True
+            return []
 
     owner = '11111111-1111-1111-1111-111111111111'
     t = build_contact_tool(Book(), owner_person_id=owner, turn_text=CURRENT_TURN_TEXT.get)
     execute = action_executor([t])
     row = SimpleNamespace(thread_id='t', args={'tool': 'save_contact_email',
-                                               'tool_args': {'name': 'Joe', 'email': 'joe@example.com'},
+                                               'tool_args': {'name': 'Sam', 'email': 'sam@example.com'},
                                                'identity': {'user_id': owner, 'platform': 'discord'}})
     ok, said = execute(row)
-    assert ok and saved == [('p-joe', 'joe@example.com')]
+    assert ok and saved == [('p-sam', 'sam@example.com')]
 
 
 def test_an_email_after_outside_text_waits_for_his_tap_then_goes_exactly_once():
@@ -624,6 +623,19 @@ def test_an_email_after_outside_text_waits_for_his_tap_then_goes_exactly_once():
     b.watcher.tick()
     b.watcher.tick()
     assert sent == [('sam@example.com', 'Saturday', 'See you at six.', True)]
+
+
+def test_no_card_is_raised_for_an_address_that_is_not_in_the_records():
+    """12/24: "answer the plumber": he tapped Approve, and only then was the address refused."""
+    b = Box(executors={OUTSIDE_ACTION: action_executor([])})
+    ask = lambda to: outside_guard(request([ToolMessage(content='x', name='read_his_email', tool_call_id='r')],
+                                           name='send_email', args={'to': to, 'subject': 's', 'body': 'Tuesday is fine.'}),
+                                   lambda r: pytest.fail('sent'), gate=b.gate).content
+    out = ask('sam@example.com, plumber@pipes.example')
+    assert out.startswith('Not sent: that email address (plumber@pipes.example) is not one known') and 'save_contact_email' in out
+    assert not b.approval_store.rows
+    b.gate.people = lambda platform, to: 1 / 0            # records unreadable right now: his card is still raised
+    assert 'Waiting' in ask('plumber@pipes.example') and b.approval_store.rows
 
 
 def test_an_email_after_outside_text_needs_its_words_and_a_button():
@@ -1688,10 +1700,10 @@ def test_review1_one_budget_for_every_read_and_orders_end_the_wait():
         og.install_page_screen(None)
 
 
-@pytest.mark.parametrize('identity,straight', [('typed', True), ('voice', False)])
-def test_review1_both_gates_in_a_row_after_clean_reads(jev, identity, straight):
-    """The call the first gate lets through meets the home-job gate with no taint: typed goes; a strong voice
-    starting a job that writes still gets its ordinary voice card (that rule is not this one's to change)."""
+@pytest.mark.parametrize('identity', ['typed', 'voice'])
+def test_review1_both_gates_in_a_row_after_clean_reads(jev, identity):
+    """The call the first gate lets through meets the home-job gate with no taint: his typed words go, and since
+    12/24 (his 12/14 answer) so does his voice on a strong match."""
     from aerys_v2.hands_gate import home_job_middleware
     b = Box()
     who = dict(TEXT, platform='telegram') if identity == 'typed' else STRONG
@@ -1699,9 +1711,5 @@ def test_review1_both_gates_in_a_row_after_clean_reads(jev, identity, straight):
     req = _home_job_request(who, _jev_page('a fine page'))
     out = outside_guard(req, lambda r: second.wrap_tool_call(r, lambda r2: _receipt('started', name='start_async_task')),
                         gate=b.gate)
-    if straight:
-        assert out.content == 'started' and not b.approval_store.rows
-    else:
-        row = list(b.approval_store.rows.values())[0]
-        assert 'voice' in row.detail and 'outside text' not in row.detail
+    assert out.content == 'started' and not b.approval_store.rows
 

@@ -718,6 +718,31 @@ def test_home_assistants_refusal_of_a_change_comes_back_as_a_failure():
     assert classify_tool_result(out, None) == "ha_write_failed"
 
 
+def test_already_there_says_what_the_calendar_holds_not_what_was_asked(house):
+    """12/24: "Dentist, 3 to 5" was answered with "already on it, 3 to 5" while it ended at 4."""
+    house.add(CAL, "Dentist", et(2026, 12, 18, 15), et(2026, 12, 18, 16), location="Main St office")
+    ask = lambda **kw: make(house).invoke({"action": "add", "title": "Dentist", "start": "2026-12-18 15:00", **kw}, config=HIM)
+    out = ask(end="17:00")
+    assert out.startswith("Already on the personal test calendar: Dentist, Fri Dec 18, 2026, 3:00 PM to 4:00 PM Eastern, "
+                          "at Main St office. Nothing was added.")
+    assert "But not as asked (Fri Dec 18, 2026, 3:00 PM to 5:00 PM Eastern): what differs is the end." in out
+    out = ask(where="Harbor Rd", notes="bring the card")
+    assert "what differs is the place and the notes." in out
+    assert "But" not in ask() and "But" not in ask(end="16:00", where="Main St office")
+    assert not house.posts
+
+
+def test_a_change_finds_an_event_months_away_and_still_prefers_the_near_one(house):
+    house.add(CAL, "Dentist", et(2027, 3, 9, 15), et(2027, 3, 9, 16))          # NOW is 2026-12-14
+    out = make(house).invoke({"action": "change", "event": "Dentist", "start": "2027-03-10 15:00"}, config=HIM)
+    assert out.startswith("Done:") and house.ws_sent[0]["uid"] == "uid-1"
+    house.add(CAL, "Dentist", et(2026, 12, 20, 15), et(2026, 12, 20, 16))
+    out = make(house).invoke({"action": "change", "event": "Dentist", "start": "2026-12-21 15:00"}, config=HIM)
+    assert out.startswith("Done:") and house.ws_sent[1]["uid"] == "uid-2"
+    gone = make(house).invoke({"action": "change", "event": "Barber", "start": "2026-12-21 15:00"}, config=HIM)
+    assert gone.startswith("Not found: nothing called 'Barber' starts on his calendars in the next 366 days.")
+
+
 def test_two_of_one_title_are_never_guessed_between(house):
     _dentist(house)
     house.add(CAL, "Dentist", et(2026, 12, 27, 15), et(2026, 12, 27, 16))

@@ -353,6 +353,12 @@ def skill_path(slug):
     return f'/skills/{slug}/SKILL.md'
 
 
+_ID_IN_DESCRIPTION = re.compile(
+    r'\b\w{32,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{20,}\b|\b\d{9,}\b|\S+@\S+\.\w+'
+    r'|\b(?:light|switch|sensor|binary_sensor|media_player|climate|input_\w+|script|automation|person|camera|todo|calendar'
+    r'|assist_satellite|device_tracker)\.\w+', re.I)
+
+
 def validate_skill(slug, content):
     skill_path(slug)
     match = re.match(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)', content, re.S)
@@ -369,10 +375,13 @@ def validate_skill(slug, content):
     description = metadata.get('description')
     if not isinstance(description, str) or not description.strip() or len(description) > 1024:
         raise ValueError('Skill needs a plain description of at most 1024 characters.')
-    # Descriptions are always in context: reject numeric identifiers, UUIDs,
-    # entity ids, account handles, addresses and long opaque tokens.
-    if re.search(r'[\r\n\d@]|\b\w+[.:/]\w+|\b\w{32,}\b', description):
-        raise ValueError('Description must be one plain line without ids or personal values.')
+    # Descriptions are always in context, so real ids stay out: a UUID or long token, a mail address, a house entity.
+    # 12/24: a digit, a slash or "e.g." was refused too ("Print a 3D model"), against D48 ("free to create skills").
+    if re.search(r'[\r\n]', description.strip()):
+        raise ValueError('The description must be one line.')
+    found = _ID_IN_DESCRIPTION.search(description)
+    if found:
+        raise ValueError(f'The description is always in front of you, so leave this id or address out of it: {found[0]!r}.')
     return metadata
 
 

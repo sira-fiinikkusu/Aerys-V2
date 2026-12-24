@@ -45,6 +45,7 @@ class FakeHA:
         self.calls: list[tuple[str, dict]] = []
         self.search_results = SEARCH_RESULTS if search_results is None else search_results
         self.fail_play = fail_play
+        self.state = "playing"          # what the speakers show; a pause or stop changes it, as the real one's does
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -55,15 +56,19 @@ class FakeHA:
         if path == "/api/services/music_assistant/play_media":
             if self.fail_play:
                 return httpx.Response(500, text="boom")
+            self.state = "playing"
             return httpx.Response(200, json=[])
+        if path == "/api/services/music_assistant/get_library":      # an empty library, not a broken one
+            return httpx.Response(200, json={"service_response": {"items": []}})
         if path.startswith("/api/services/media_player/"):
+            self.state = {"media_pause": "paused", "media_stop": "idle"}.get(path.rsplit("/", 1)[-1], self.state)
             return httpx.Response(200, json=[])
         if path.startswith("/api/states/"):
             return httpx.Response(
                 200,
                 json={
                     "entity_id": path.rsplit("/", 1)[-1],
-                    "state": "playing",
+                    "state": self.state,
                     "attributes": {
                         "media_title": "One More Time",
                         "media_artist": "Daft Punk",
@@ -272,7 +277,7 @@ def test_ha_unreachable_is_honest_never_raises():
         client=httpx.Client(transport=httpx.MockTransport(down)),
     )
     out = tool.invoke({"operation": "play", "query": "x"}, config=cfg(OFFICE_DEV))
-    assert "unreachable" in out
+    assert "FAILED — Home Assistant said: refused" in out      # the words turns.py records as a failure (12/24)
 
 
 # ---- 2026-09-19: the owner named an ARTIST; radio mode had nothing to give ------

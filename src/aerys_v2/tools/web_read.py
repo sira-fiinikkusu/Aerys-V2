@@ -18,12 +18,15 @@ Contracts every tool here obeys (same as tools/web_search.py):
 """
 
 import ipaddress
+import logging
 from urllib.parse import unquote, urlsplit
 
 import httpx
 from langchain_core.tools import tool
 
 from aerys_v2.channels.media_detect import find_youtube_id
+
+log = logging.getLogger(__name__)
 
 # Firecrawl's hosted scrape endpoint — the caller's URL is data, never the
 # destination of our HTTP request.
@@ -151,9 +154,11 @@ def build_read_web_page_tool(*, api_key: str, client: httpx.Client | None = None
                       "maxAge": 0 if fresh else PAGE_MAX_AGE_MS},
                 timeout=READ_TIMEOUT_S,
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as e:
+            log.warning("read_web_page: the reading service is unreachable (%s)", type(e).__name__)
             return "Reading the page failed: the reading service is unreachable right now."
         if response.status_code >= 400:
+            log.warning("read_web_page: the reading service returned HTTP %s", response.status_code)
             return f"Reading the page failed: the reading service returned HTTP {response.status_code}."
         try:
             payload = response.json()

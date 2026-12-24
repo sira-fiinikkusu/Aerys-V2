@@ -196,6 +196,45 @@ def _send_parts(parts, post, *, sleep=None) -> None:
             return
 
 
+#: DM parts whose send got no answer: (channel, the words' hash) -> when it was tried first (ms). Looked up in the DM itself
+#: before the same words go again (review 12/24: with nothing given up, an answer that kept timing out was 52 copies a day).
+_NO_ANSWER: dict[tuple, float] = {}
+
+
+def _once(channel_id: str, part: str, send, history) -> None:
+    """send(), unless PART is already there from a try that got no answer; the same look follows a try that gets none now.
+    history() -> the channel's newest messages. Raises when it surely isn't there, or can't be known: the caller tries later."""
+    import hashlib
+    import time
+
+    from aerys_v2.tools.send_message import certainly_not_sent
+
+    key = (channel_id, hashlib.sha256(part.encode()).hexdigest())
+
+    def there(since_ms: float) -> bool:
+        return any(str(m.get("content") or "").strip() == part.strip()
+                   and (int(m["id"]) >> 22) + 1420070400000 >= since_ms - 5000 for m in history())
+
+    if key in _NO_ANSWER and there(_NO_ANSWER[key]):
+        _NO_ANSWER.pop(key, None)
+        return
+    started = time.time() * 1000
+    try:
+        send()
+    except Exception as e:
+        if certainly_not_sent(e) is not None:
+            raise
+        while len(_NO_ANSWER) > 200:
+            _NO_ANSWER.pop(next(iter(_NO_ANSWER)))
+        _NO_ANSWER.setdefault(key, started)
+        with contextlib.suppress(Exception):
+            if there(started):
+                _NO_ANSWER.pop(key, None)
+                return
+        raise
+    _NO_ANSWER.pop(key, None)
+
+
 def _discord_dm_send(token: str, user_id: str, text: str, *, silent: bool = False) -> None:
     """A DM from HER OWN Discord account (the soak bot). The explicit
     DiscordBot User-Agent is load-bearing — default urllib UA gets 403.
@@ -230,7 +269,13 @@ def _discord_dm_send(token: str, user_id: str, text: str, *, silent: bool = Fals
             if r.status >= 300:
                 raise RuntimeError(f"discord dm status {r.status}")
 
-    _send_parts(split_message(text, 1990) or [text[:1990]], post)
+    def history():
+        req = urllib.request.Request(f"https://discord.com/api/v10/channels/{channel_id}/messages?limit=50", headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+
+    _send_parts(split_message(text, 1990) or [text[:1990]],
+                lambda part: _once(channel_id, part, lambda: post(part), history))
 
 
 def _telegram_send(token: str, chat_id: str, text: str, *, silent: bool = False) -> None:
@@ -252,8 +297,19 @@ def _telegram_send(token: str, chat_id: str, text: str, *, silent: bool = False)
             if r.status != 200:
                 raise RuntimeError(f"telegram send status {r.status}")
 
+    def once(part):
+        """Telegram has no way to ask whether it arrived: after no answer it may have, so it isn't sent again."""
+        from aerys_v2.tools.send_message import certainly_not_sent
+
+        try:
+            post(part)
+        except Exception as e:
+            if certainly_not_sent(e) is not None:
+                raise
+            log.warning("telegram: a send got no answer (%s); it may have arrived, not sent again", type(e).__name__)
+
     # T-25: Telegram refuses a message over 4096; a long report goes as several (as on Discord).
-    _send_parts(split_message(text, 4000) or [text[:4000]], post)
+    _send_parts(split_message(text, 4000) or [text[:4000]], once)
 
 
 #: Acts these tool-less turns can't do, in her own voice: doing it now ("Withdrawing the request now",
@@ -469,7 +525,7 @@ def kael_note_for(
             # model can't see is a hole in her).
             _locked_update_state(graph, 
                 {"configurable": {"thread_id": owner_thread}},
-                {"messages": [AIMessage(content=text)]},
+                {"messages": [AIMessage(content=text, additional_kwargs=_on_her_own())]},
             )
             log.info("kael-note proactive: SPOKE (%d chars)", len(text))
         except Exception:
@@ -571,7 +627,7 @@ def family_notes_fn_for(settings) -> Callable[[dict], str] | None:
         if not rows:
             return ""
         lines = "\n".join(
-            f"- ({ts:%m-%d %H:%M}) {note}" for ts, note in reversed(rows)
+            f"- ({ts.astimezone(_EASTERN):%m-%d %H:%M}) {note}" for ts, note in reversed(rows)
         )
         return (
             "\n\n[Family-visible notes from Kael's line — things Kael chose to "
@@ -786,12 +842,20 @@ DELIVERY_LABEL = ("[A delivery notice the house sent him in your place. These ar
                   "turn could not run. What he was told:]\n")
 
 
+def _on_her_own() -> dict:
+    """The marks on a line she says unasked: private to him, not a reply, and when it was said (12/24)."""
+    from aerys_v2.services.content_privacy import UNPROMPTED_KEY
+    from aerys_v2.services.said_when import SAID_AT_KEY, said_at_now
+
+    return {CONTENT_PRIVACY_KEY: "private", UNPROMPTED_KEY: True, SAID_AT_KEY: said_at_now()}
+
+
 def _said_to_owner(graph, settings, text: str, row=None) -> None:
     """She said it, so the owner's thread must remember she said it (the continuity rule
     the proactive turn and the voice paths follow). A delivery notice is kept too, labelled as not
     hers. Fail-open: the message is already out."""
     try:
-        extra = {"reach_topic": row.topic, "reach_source": row.source} if row is not None else {}
+        extra = {**_on_her_own(), **({"reach_topic": row.topic, "reach_source": row.source} if row is not None else {})}
         if str(text or "").startswith(DELIVERY_MARK):
             text = DELIVERY_LABEL + str(text)[len(DELIVERY_MARK):]
             extra = {**extra, "delivery_notice": True}
@@ -961,7 +1025,7 @@ def ticket_relay_for(graph, settings, *, model=None, reach=None, desk=None) -> C
                 SystemMessage(content=soul + TICKET_RELAY_PROMPT),
                 HumanMessage(content=(
                     f"What Chris asked you to put to Kael ({name}): {ticket.ask}\n\n"
-                    f"Kael's answer ({ticket.status}): {ticket.answer}"
+                    f"Kael's answer ({'he closed it' if ticket.status == 'canceled' else ticket.status}): {ticket.answer}"
                 )),
             ])
             text = _reply_text(reply).strip()
@@ -1083,21 +1147,27 @@ def owner_replied_since(settings, when) -> bool:
 #: A wake-up's spoken line he didn't answer still reached him in writing (11/15, his Discord 20:25: "this
 #: follow up message is also silly"): during that run a Discord message of hers reached him, or he tapped a
 #: button card she raised in it (the card carries her words). Either way the "In case you missed" copy is noise.
-#: Both bounded to that run: a card raised during it; a message that went during it or soon after its line
-#: (a tapped card sends after the run). Unbounded, a later message made an old line look answered.
-_OWNER_TAPPED_SQL = ("SELECT 1 FROM v2_approvals WHERE decided_by = %s AND decided_at IS NOT NULL "
-                     "AND requested_at > %s AND requested_at <= %s LIMIT 1")
+#: Both belong to THAT run (12/24: the clock alone let any message of hers in twenty minutes count, so what she
+#: said to an empty room was lost): a card raised on the run's own thread, and a message sent while it ran, by a
+#: run whose log says it used send_message (the send itself records no run). A message to him never waits for a tap.
+_OWNER_TAPPED_SQL = ("SELECT 1 FROM v2_approvals a JOIN v2_gated_actions g ON g.approval_id = a.id "
+                     "WHERE a.decided_by = %s AND a.decided_at IS NOT NULL AND g.thread_id = %s "
+                     "AND a.requested_at > %s AND a.requested_at <= %s LIMIT 1")
 _OWNER_TEXTED_SQL = ("SELECT 1 FROM v2_message_sends WHERE person_id = %s AND platform = 'discord' "
-                     "AND status = 'ok' AND attempted_at > %s AND attempted_at <= %s LIMIT 1")
-#: How far before a wake-up's line its run could have started (the wake-up time limit, WakeRails.timeout),
-#: and how long after its line a message it raised can still count.
+                     "AND status = 'ok' AND attempted_at > %s AND attempted_at <= %s "
+                     "AND EXISTS (SELECT 1 FROM v2_wakeups w, jsonb_array_elements(w.run_log) e "
+                     "WHERE w.id = %s AND e->>'run' = %s AND e->'tools' ? 'send_message') LIMIT 1")
+#: A wake-up's line at the desk: which wake-up, which of its runs (wakeups.WakeUps._run).
+_WAKE_LINE_KEY = re.compile(r"wake:(\d+):(\d+)(?::house)?")
+#: How far before a wake-up's line its run could have started (the wake-up time limit, WakeRails.timeout).
 WAKE_RUN_SPAN = timedelta(minutes=10)
 
 
 def owner_saw_otherwise(settings, row, *, owner_discord=None) -> bool:
     """True when `row` is a wake-up's line and, during that run, a Discord message of hers reached him or
     he answered a button card she raised. Anything else: False (the copy decides as before)."""
-    if row.source != "wakeup" or row.created_at is None or row.spoken_at is None:
+    run = _WAKE_LINE_KEY.fullmatch(str(getattr(row, "dedupe_key", None) or ""))
+    if row.source != "wakeup" or run is None or row.created_at is None or row.spoken_at is None:
         return False
     import psycopg
 
@@ -1107,11 +1177,11 @@ def owner_saw_otherwise(settings, row, *, owner_discord=None) -> bool:
     tapper = (owner_discord or owner_id_for(settings))()
     with psycopg.connect(settings.database_url, connect_timeout=5) as conn:
         conn.read_only = True
-        if conn.execute(_OWNER_TEXTED_SQL, (str(settings.owner_person_id), run_start,
-                                            row.spoken_at + WAKE_RUN_SPAN)).fetchone():
+        if conn.execute(_OWNER_TEXTED_SQL, (str(settings.owner_person_id), run_start, row.created_at,
+                                            int(run[1]), run[2])).fetchone():
             return True
         return tapper is not None and conn.execute(
-            _OWNER_TAPPED_SQL, (str(tapper), run_start, row.created_at)).fetchone() is not None
+            _OWNER_TAPPED_SQL, (str(tapper), f"wake:{run[1]}", run_start, row.created_at)).fetchone() is not None
 
 
 def speaker_is_silent(settings, device_id, *, get=None) -> bool:

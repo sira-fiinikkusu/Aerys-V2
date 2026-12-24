@@ -23,7 +23,6 @@ from aerys_v2.transports.discord_link import (
     admin_unlink,
     generate_link_code,
     link,
-    sweep_expired,
     unlink,
 )
 
@@ -84,8 +83,7 @@ def test_link_no_code_stores_pending_link_and_replies_with_instructions():
     _, params = inserts[0]
     assert params["code"] == "ABC234"
     assert params["person_id"] == CALLER
-    # the stored platform is hardcoded 'discord' in the SQL itself
-    assert "'discord'" in inserts[0][0]
+    assert params["platform"] == "discord"
     # redemption instructions carry the code and the 10-minute TTL
     assert "ABC234" in reply
     assert "10 minutes" in reply
@@ -162,6 +160,7 @@ def test_link_merge_statement_order_and_winner_loser():
             "UPDATE platform_identities SET person_id = %(winner)s WHERE",
             "UPDATE conversations SET person_id = %(winner)s WHERE",
             "UPDATE messages SET person_id = %(winner)s WHERE",
+            "UPDATE memories m SET key_label",  # 12/24: a label both use never refuses the link
             "UPDATE memories SET person_id = %(winner)s WHERE",
             "UPDATE persons SET deleted_at = NOW() WHERE id = %(loser)s",
             "DELETE FROM pending_links WHERE code",
@@ -314,6 +313,7 @@ def test_admin_link_merge_order_discord_wins_and_dm_notify():
             "UPDATE platform_identities SET person_id = %(winner)s::uuid",
             "UPDATE conversations SET person_id = %(winner)s::uuid",
             "UPDATE messages SET person_id = %(winner)s::uuid",
+            "UPDATE memories m SET key_label",
             "UPDATE memories SET person_id = %(winner)s::uuid",
             "UPDATE persons SET deleted_at = NOW() WHERE id = %(loser)s::uuid",
             "DELETE FROM pending_links WHERE person_id = %(loser)s::uuid",
@@ -329,7 +329,7 @@ def test_admin_link_merge_order_discord_wins_and_dm_notify():
     assert result["notify"] == [
         {"platform": "discord", "user_id": "d-1", "text": ADMIN_LINK_DM_TEXT}
     ]
-    assert "unified" in result["notify"][0]["text"]
+    assert "unified" not in result["notify"][0]["text"]     # only what is true: memories, not chats
     assert "Linked" in result["reply"]
 
 
@@ -360,18 +360,6 @@ def test_admin_unlink_deletes_and_reports():
     (_, audit), = executed(conn, "INSERT INTO audit_log")
     assert audit["action"] == "admin_unlink"
     assert CALLER in audit["details"]
-
-
-# ---- sweep -------------------------------------------------------------------
-
-
-def test_sweep_expired_deletes_only_expired_rows():
-    conn = FakeConn(routes=[("expires_at < NOW()", [("x",), ("y",)])])
-    deleted = sweep_expired(conn)
-    (sql, params), = conn.calls
-    assert sql == "DELETE FROM pending_links WHERE expires_at < NOW()"
-    assert params is None
-    assert deleted == 2  # rowcount passthrough for cron logging
 
 
 def test_handlers_never_swallow_db_errors():

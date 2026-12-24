@@ -372,7 +372,7 @@ def imap_login_factory(
     def _connect() -> Any:
         import imaplib
 
-        client = imaplib.IMAP4_SSL(host, port)
+        client = imaplib.IMAP4_SSL(host, port, timeout=30)      # without it a dropped line held the watcher for good (12/24)
         client.login(user, password)
         return client
 
