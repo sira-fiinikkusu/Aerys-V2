@@ -25,8 +25,9 @@ log = logging.getLogger(__name__)
 
 REFRESH_AFTER_S = 50 * 60       # of the hour it is kept for; a check a minute never misses it
 KEPT_S = 59 * 60                # past this it has gone cold: a refresh would only pay for reading it again
-MIN_CHARS = 40_000              # a short opening costs nothing to read again
-MAX_HEADS = 4                   # conversation and action, private and shared
+MIN_TOKENS = 15_000             # what the service kept for the call, TOOLS INCLUDED: less is quick to read again. (Counting the
+                                # opening's own letters was wrong: hers are 9,000 to 18,000, the 25,000 tokens of tools stand before it.)
+MAX_HEADS = 6                   # conversation and action, his, hers and the shared room's
 ASK = {"type": "text", "text": "\n(No one is talking. Answer with a single full stop.)"}
 
 
@@ -52,15 +53,17 @@ class HeadKeeper:
         self._stop = threading.Event()
         self._night = False                     # the last check was outside the hours
 
-    def note(self, key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None]) -> None:
-        """A person's turn just used this opening. ASK sends a refresh through the pool that turn used: usage counts, or
+    def note(self, key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None], kept_tokens: int) -> None:
+        """A person's turn just used this opening, and the service holds KEPT_TOKENS of that call. ASK sends a refresh through the pool that turn used: usage counts, or
         None when the pool is busy (a turn is on it: try again at the next check). Openings are told apart by their text."""
         head = blocks[0] if blocks else {}
-        if "cache_control" not in head or len(head.get("text", "")) < MIN_CHARS or len(blocks) < 2:
+        if "cache_control" not in head or kept_tokens < MIN_TOKENS or len(blocks) < 2:
             return
         now = self._clock()
         key = (*key, hashlib.sha256(head["text"].encode()).hexdigest()[:16])
         with self._lock:
+            if key not in self._heads:
+                log.info("warm head: keeping one more (%d letters, %d tokens with her tools)", len(head["text"]), kept_tokens)
             self._heads[key] = _Head(dict(head), ask, now, now)
             for old in sorted(self._heads, key=lambda k: self._heads[k].talked)[:-MAX_HEADS]:
                 del self._heads[old]
@@ -147,7 +150,7 @@ def on() -> bool:
     return _KEEPER is not None
 
 
-def note(key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None]) -> None:
+def note(key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None], kept_tokens: int) -> None:
     """Called after a successful model call. Only a turn somebody is waiting on counts (TURN_FLAGS, as plan_key)."""
     if _KEEPER is None:
         return
@@ -156,6 +159,6 @@ def note(key: tuple, blocks: list[dict], ask: Callable[[list[dict]], dict | None
     if TURN_FLAGS.get() is None:
         return
     try:
-        _KEEPER.note(key, blocks, ask)
+        _KEEPER.note(key, blocks, ask, kept_tokens)
     except Exception:  # noqa: BLE001
         log.warning("warm head: not noted", exc_info=True)

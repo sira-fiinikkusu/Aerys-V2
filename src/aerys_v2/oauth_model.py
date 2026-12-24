@@ -1125,7 +1125,7 @@ class ClaudeOAuthChatModel(BaseChatModel):
                     if close is not None:
                         close()
                 _accepted(attempt, refused)
-                self._note_head(attempt, self._warm_partial)
+                self._note_head(attempt, self._warm_partial, out)
                 break
             except CacheMarkRefused:
                 if said or last:
@@ -1167,16 +1167,22 @@ class ClaudeOAuthChatModel(BaseChatModel):
                 speculation.hold_current()      # a second call of an early voice run waits for the router's chat
                 continue
             _accepted(attempt, refused)
-            self._note_head(attempt, self._warm)
+            self._note_head(attempt, self._warm, out)
             return out
         return self._query(ladder[-1])
 
-    def _note_head(self, blocks: list[dict], pool: "_WarmClient | None") -> None:
-        """This opening is warm now; keep it so while people are about (warm_heads.py; nothing unless switched on)."""
+    def _note_head(self, blocks: list[dict], pool: "_WarmClient | None", out) -> None:
+        """This opening is warm now; keep it so while people are about (warm_heads.py; nothing unless switched on).
+        OUT is what the call gave back. Nothing in here may cost her the turn."""
         from aerys_v2 import warm_heads
 
         if warm_heads.on() and pool is not None:
-            warm_heads.note((_schema_key(self.model, self.bound_tools),), blocks, pool.refresh)
+            try:
+                usage = (out[2] or {}).get("usage") or {}
+                kept = sum(int(usage.get(k) or 0) for k in ("cache_read_input_tokens", "cache_creation_input_tokens"))
+                warm_heads.note((_schema_key(self.model, self.bound_tools),), blocks, pool.refresh, kept)
+            except Exception:  # noqa: BLE001
+                log.warning("warm head: not noted", exc_info=True)
 
     def _query(self, prompt):
         if self._warm is None:
