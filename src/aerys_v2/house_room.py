@@ -36,6 +36,8 @@ HOUSE_HOUSEHOLD_KEY = "house_household"
 #: row then carries HOUSE_UNPLACED_MARKER, so the house room labels it "unknown voice" whatever identity answered it.
 HOUSE_UNPLACED_KEY = "house_unplaced"
 HOUSE_UNPLACED_MARKER = "voice_unplaced"
+#: Turn-row markers of a line that was filed under somebody by default only: shown as an unknown voice.
+BY_DEFAULT_ONLY = frozenset({"voice_owner_assumed", HOUSE_UNPLACED_MARKER})
 #: Turn-row marker for a line answered in a SHARED posture. Only these lines are read back into a shared place: a line
 #: said while the place was private (him alone, answered from his private memory) never reaches a room that is shared
 #: now, even though it was said at the same satellite minutes before.
@@ -164,7 +166,8 @@ def household_only(events, now: float, window_s: float, household) -> bool:
 
 
 HOUSE_ROOM_TURNS_SQL = """\
-SELECT channel_id, display_name, person_id, platform_identity, input_text, emitted_reply, degraded, created_at
+SELECT channel_id, display_name, person_id, platform_identity, input_text, emitted_reply, degraded, created_at,
+       raw_reply, classifier_intent, tool_calls
 FROM v2_turns
 WHERE channel = 'voice' AND channel_id = ANY(%(devices)s)
   AND created_at > NOW() - make_interval(mins => %(minutes)s)
@@ -199,7 +202,7 @@ def speaker_label(person_id, display_name, degraded, names: dict) -> str:
     """The speaker as voice ID placed them: a person's configured name, else UNKNOWN_VOICE. A line that was someone's
     by default only (VOICE_OWNER_ASSUMED, HOUSE_UNPLACED) or answered as a pseudo person is never a name."""
     pid = str(person_id or "").strip()
-    if not pid or _markers(degraded) & {"voice_owner_assumed", HOUSE_UNPLACED_MARKER}:
+    if not pid or _markers(degraded) & BY_DEFAULT_ONLY:
         return UNKNOWN_VOICE
     name = names.get(pid)
     if name:
@@ -210,13 +213,58 @@ def speaker_label(person_id, display_name, degraded, names: dict) -> str:
     return shown or UNKNOWN_VOICE
 
 
-def format_house_room(rows, place_of, names: dict) -> str:
-    """Rows (newest first, as HOUSE_ROOM_TURNS_SQL returns) -> chronological, place- and speaker-labelled lines."""
+def someone_elses(row, person) -> bool:
+    """Whether this room line may be another person's words: filed under someone else, or a voice nobody placed that was
+    only answered as PERSON by default (it is shown as "unknown voice", so it counts as one)."""
+    return str(row[2] or "") != str(person or "") or bool(
+        _markers(row[6]) & BY_DEFAULT_ONLY)
+
+
+def spoken_after(reply, degraded, raw_reply, intent) -> str:
+    """What she said aloud after her first line on a two-line voice turn ("One second", then the answer), or ''. A line
+    that was held back is not something the room heard. 12/23: the room showed only "One second", so asked to undo what
+    she had just told them, she could not see that she had told them anything."""
+    from aerys_v2.sleep import second_line
+
+    two = second_line({"channel": "voice", "degraded": sorted(_markers(degraded)), "raw_reply": raw_reply,
+                       "emitted_reply": reply, "classifier_intent": intent})
+    from aerys_v2.ambient import QUIET_ACTED_REPLY
+
+    return _clip(two[0]) if two is not None and not two[1] and two[0] != QUIET_ACTED_REPLY else ""
+
+
+def what_ran(tool_calls) -> str:
+    """The tools of a turn and whether each worked, as her recap says it: "manage_list (worked)"."""
+    if isinstance(tool_calls, str):
+        import json
+
+        try:
+            tool_calls = json.loads(tool_calls)
+        except ValueError:
+            return ""
+    out = []
+    for call in tool_calls if isinstance(tool_calls, list) else []:
+        if isinstance(call, dict) and call.get("name"):
+            how = ("may have gone, it broke midway" if call.get("uncertain") else "worked" if call.get("ok")
+                   else f"FAILED: {call.get('error_class') or 'error'}")
+            out.append(f"{call['name']} ({how})")
+    return ", ".join(out)
+
+
+def format_house_room(rows, place_of, names: dict, acts: bool = False) -> str:
+    """Rows (newest first, as HOUSE_ROOM_TURNS_SQL returns) -> chronological, place- and speaker-labelled lines. ACTS
+    (her recap only) adds the time and the tools that ran."""
     lines: list[str] = []
-    for device, display_name, person_id, _platform, input_text, reply, degraded, _at in reversed(rows or []):
+    for row in reversed(rows or []):
+        device, display_name, person_id, _platform, input_text, reply, degraded, at = row[:8]
+        raw_reply, intent, tool_calls = (*row[8:11], None, None, None)[:3]
         place = place_of(device)
         who = speaker_label(person_id, display_name, degraded, names)
         text = _clip(input_text)
+        if acts and hasattr(at, "astimezone"):
+            from aerys_v2.reach import EASTERN
+
+            place = f"{at.astimezone(EASTERN):%H:%M} {place}"
         if "ambient_quiet" in _markers(degraded):
             lines.append(f"[{place}] {who}: {QUIET_LINE}")      # never its words, even if a row held them (12/18)
         elif text:
@@ -226,6 +274,12 @@ def format_house_room(rows, place_of, names: dict) -> str:
         said = _clip(reply)
         if said:
             lines.append(f"[{place}] Aerys: {said}")
+        after = spoken_after(reply, degraded, raw_reply, intent) if "ambient_quiet" not in _markers(degraded) else ""
+        if after:
+            lines.append(f"[{place}] Aerys{', then' if said else ''}: {after}")
+        ran = what_ran(tool_calls) if acts else ""
+        if ran:
+            lines.append(f"[{place}] (you ran: {ran})")
     return "\n".join(lines)
 
 

@@ -363,6 +363,9 @@ class Settings(BaseSettings):
     voice_house_room_turns: int = Field(default=12, ge=1, le=40)
     voice_house_room_minutes: int = Field(default=45, ge=1, le=1440)
     voice_house_shared_minutes: int = Field(default=10, ge=1, le=240)
+    # #330 (12/23): how far back she may look at what she did in a shared room when asked ("undo that"). 0 = as far as
+    # the room block itself reads there (voice_house_shared_minutes, the window Chris approved).
+    voice_house_recap_minutes: int = Field(default=0, ge=0, le=720)
     # #344 (Chris 12/21 12:19): the household shelf (services/household.py). A fact about the shared home or its pets
     # (memories.scope = 'household', migration 043 on the aerys database, applied BEFORE this goes on) stays on its
     # author and may also be read by the other verified household members, on a private turn or in a household-only
