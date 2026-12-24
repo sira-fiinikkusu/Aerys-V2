@@ -15,7 +15,8 @@ while he was elsewhere, and plain counts:
                 "could this potentially be included on the catch up while you were gone")), newest first: the words the room heard,
                 clipped. Never the text that followed them, never anything that went to him as text only,
                 never a greeting.
-    waiting     how many things she still has to tell him (held for the night, a meeting, company)
+    waiting     how many things she still has to tell him (held for the night, a meeting, company), never
+                her welcome-home hello, which is about to be said
     approvals   how many approval buttons wait for his tap (the count, never what they are for)
 
 Nothing is shown while he has company set. Read-only: nothing here changes when or whether anything is
@@ -105,8 +106,10 @@ class PostgresAwaySource:
                 "SELECT source, headline, spoken_at FROM v2_reachouts WHERE status = 'sent' AND spoken_at >= %s "
                 "AND surface LIKE 'room:%%' AND NOT text_only AND source = ANY(%s) ORDER BY spoken_at DESC LIMIT %s",
                 (since, sorted(SHOWN), MAX_LINES * 2)).fetchall()
+            # Her welcome-home hello is queued for the seconds before she says it, just as this is read
+            # (12/12 13:41: the card said one thing was held, and nothing was).
             waiting = conn.execute(
-                "SELECT count(*) FROM v2_reachouts WHERE status = 'queued' "
+                "SELECT count(*) FROM v2_reachouts WHERE status = 'queued' AND source <> 'welcome' "
                 "AND (expires_at IS NULL OR expires_at > %s)", (now,)).fetchone()[0]
             approvals = conn.execute(
                 "SELECT count(*) FROM v2_approvals WHERE status = 'pending' AND expires_at > %s "

@@ -35,15 +35,19 @@ ROOMS_HINT = ('(unmute email); "stop telling me about the rooms" or "I don\'t ne
               'rooms: your notes when a room stays too hot, cold, damp or dry). One room only: rooms:<room>. For a '
               'while: "I\'m cooking, just FYI" is action quiet (not mute), topic rooms:kitchen, hours 2: it ends on '
               'its own. For good: "the sunroom gets hot, stop telling me" is mute rooms:sunroom.')
+#: What she brings him from her own time (findings.py), the same way: a topic only when it's on.
+FINDS = "finds"
+FINDS_AFTER = "when I get home\")."
+FINDS_HINT = ('when I get home"), or finds (what you bring him from your own time: "stop sending me the things you find").')
 
 
-def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=False):
+def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=False, finds=False):
     """rooms: False/() = the room notes are off (the tool reads exactly as before); True or the room names = the
     'rooms' topic, plus 'rooms:<room>' for each named room (#296 follow-up, Chris 12/04 16:04 "individual rooms")."""
     from langchain_core.tools import tool
 
     room_names = tuple(rooms) if isinstance(rooms, (list, tuple, set, frozenset)) else ()
-    topics = TOPICS + (((ROOMS,) + tuple(f"{ROOMS}:{r}" for r in room_names)) if rooms else ())
+    topics = TOPICS + (((ROOMS,) + tuple(f"{ROOMS}:{r}" for r in room_names)) if rooms else ()) + ((FINDS,) if finds else ())
 
     now = clock or (lambda: datetime.now(timezone.utc))
 
@@ -176,4 +180,6 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
 
     if rooms:
         reach_prefs.description = reach_prefs.description.replace("(unmute email).", ROOMS_HINT, 1)
+    if finds:
+        reach_prefs.description = reach_prefs.description.replace(FINDS_AFTER, FINDS_HINT, 1)
     return reach_prefs

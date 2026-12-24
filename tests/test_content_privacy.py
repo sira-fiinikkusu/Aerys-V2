@@ -458,3 +458,30 @@ def test_content_privacy_fn_for_arming():
         types.SimpleNamespace(anthropic_api_key=SecretStr("sk-test"), tier_fast_model="claude-haiku-4-5")
     )
     assert callable(fn)
+
+
+def test_his_answer_to_a_line_she_sent_on_her_own_stays_private(monkeypatch):
+    # The judge reads "oh nice, when?" and her "Thursday, the bridge", not the private line they are about (12/24).
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage
+
+    from aerys_v2 import service
+    from aerys_v2.services.content_privacy import UNPROMPTED_KEY
+
+    monkeypatch.setattr(service, "_RETAG_BACKOFF_S", 0.001)
+    judged, retagged = [], []
+
+    def run(before):
+        said = HumanMessage(content="oh nice, when?", id="mid-1", additional_kwargs={CONTENT_PRIVACY_KEY: "public"})
+        graph = SimpleNamespace(get_state=lambda cfg: SimpleNamespace(values={"messages": [*before, said]}),
+                                update_state=lambda *a, **k: retagged.append(1))
+        service._reclassify_content_privacy(graph, {"configurable": {"thread_id": "person:p1"}}, "mid-1", "oh nice, when?",
+                                            "Thursday, the bridge", classifier=lambda t: judged.append(t) or "public")
+        time.sleep(0.3)
+
+    run([AIMessage(content="The bridge closes.", additional_kwargs={UNPROMPTED_KEY: True})])
+    assert judged == [] and retagged == []
+    run([AIMessage(content="an ordinary answer")])
+    assert len(judged) == 1 and retagged
+

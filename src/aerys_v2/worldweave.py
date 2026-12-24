@@ -27,8 +27,9 @@ Two parts, kept apart on purpose (the 12/13 lesson: her variance must never be s
                            writes for herself afterwards.
 
 Shadow means: the row is saved to v2_world and nothing else happens. No ask(), no v2_turns row (so the extractor never
-mines a headline or a note as his fact), no thread, no memory write, no message. What she would bring him is recorded,
-never sent. No surface or rule may ever parse her paragraph; surfaces read the snapshot.
+mines a headline or a note as his fact), no thread, no memory write, no message. What she would bring him is recorded
+and never sent from here (findings.py brings it to him, on its own switch). No surface or rule may ever parse her
+paragraph; surfaces read the snapshot.
 """
 from __future__ import annotations
 
@@ -704,5 +705,5 @@ def run_sitting(settings, sitting: str, *, dry_run: bool = False, now: datetime 
         log.warning("worldweave: the %s sitting couldn't be saved (%s)", sitting, type(e).__name__)
         return {"status": "unsaved"}
     log.info("worldweave: %s sitting saved (#%s, %d words, %d looks%s)", sitting, row[0], len(out["paragraph"].split()),
-             len(out["reads"]), ", with a line for him (not sent: shadow)" if out["would_tell"] else "")
+             len(out["reads"]), ", with a line for him" if out["would_tell"] else "")
     return {"status": "saved", "id": row[0], "words": len(out["paragraph"].split()), "looks": len(out["reads"])}

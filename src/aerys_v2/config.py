@@ -508,6 +508,13 @@ class Settings(BaseSettings):
     # Where music goes for turns with no originating device (text/DM/CLI).
     # None = those callers are asked to name a speaker instead of guessing.
     ha_music_default_player: str | None = None
+    # Whose music plays when someone else at home asks (owner 12/05: "her voice controls her spotify"): csv of
+    # "person_id=username/instance_id". username is that person's own Music Assistant user, whom Home Assistant's
+    # Music Assistant actions act as; instance_id is their Spotify source there ("spotify--AbCd1234"), used to check
+    # that what came back is theirs. Only for people other than the owner. Empty = everyone at home plays from the
+    # owner's library, exactly as before. Music Assistant keeps the libraries apart, not the brain: the owner's source
+    # must not be shared with that user, nor theirs with anyone else.
+    music_accounts: str = ""
     # His phone's media (board #264): the Home Assistant notify service name (no "notify." prefix)
     # and the phone app's media-session sensor entity. Both set = she can pause/resume/stop/skip what
     # is playing on his phone when he asks. Empty (the default) = no reach to the phone.
@@ -619,6 +626,11 @@ class Settings(BaseSettings):
     # Step 1 (mood.py; Chris 12/21 19:25): her latest mood paragraph rides her chats, only when she is alone with him
     # (his DMs, desk and lens; never voice, a room, or a turn she starts). Off until he turns it on.
     worldweave_mood: bool = False
+    # What she writes "For Chris" at the end of a sitting is brought to him (findings.py; Chris 12/24, asked if she may:
+    # "sure"): in her own words, through the reach-out desk, written to him and never said aloud. Set it for all
+    # her containers (.env): only --serve brings them, but "stop sending me these" is heard on Discord and Telegram too.
+    # The first run starts at the newest sitting. Off = the line is only saved, as before.
+    worldweave_tells: bool = False
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8
@@ -915,6 +927,10 @@ class Settings(BaseSettings):
     # switch the lights in any room, and some rooms are lit through smart plugs. csv of switch ids;
     # only ones that are also on ha_canary_entities count. Every other switch stays his alone.
     ha_guest_light_switches: str = ""
+    # The whole house (owner 12/14: "13. yeah lets do it"): on his own turns home_control changes anything Home
+    # Assistant has, by its exact id (tools/home_control.py whole_house_tool). ha_canary_entities stays the names she
+    # knows, and all that a guest, the household, an unplaced voice or a wake-up reaches. Off = the known list only.
+    ha_whole_house: bool = False
     # csv of "device_id=domain.service" pairs for SPEAKERLESS voice devices
     # (e-ink displays): a follow-up for a mapped device is WRITTEN to its
     # screen via that HA service (an ESPHome user action, e.g.
@@ -981,6 +997,11 @@ class Settings(BaseSettings):
     # watch_video exists on the action path; unset = she can't watch videos and says so (images.VIDEO_NOTE).
     eyes_url: str = ""
     eyes_token: SecretStr | None = None
+    # #305 Cut, step 1 (owner 12/24): she cuts a clip out of a video and sends it to his Discord DM. Off by default.
+    video_clips: bool = False
+    # The most Discord takes in one file from a bot (its developer docs, "Uploading Files": 20 MiB unless a server or
+    # Nitro raises it; no call tells a bot the number for a DM). Its own refusal of a file still decides.
+    discord_file_mb: float = 20.0
 
     # ---- EMAIL (her own mailbox — scope decided 2026-07-11) -------------------
     # Aerys's OWN Gmail account over IMAP/SMTP with an app password — the
@@ -1103,6 +1124,25 @@ def speaker_person_map(settings: "Settings") -> dict[str, str]:
             log.warning("voice_speaker_persons: skipping malformed entry %r", item)
             continue
         out[name] = person
+    return out
+
+
+def music_account_map(settings: "Settings") -> dict[str, tuple[str, str]]:
+    """music_accounts ('<person_id>=<username>/<instance_id>,...') -> {person_id: (username, instance_id)}. A malformed
+    entry, or one for the owner (his asks stay as they are), is skipped with a warning that doesn't repeat it."""
+    out: dict[str, tuple[str, str]] = {}
+    for n, item in enumerate((settings.music_accounts or "").split(","), 1):
+        if not item.strip():
+            continue
+        person, sep, account = item.partition("=")
+        username, slash, instance = account.partition("/")
+        person, username, instance = person.strip(), username.strip(), instance.strip()
+        if not (sep and slash and person and username and re.fullmatch(r"[a-z_]+--\w+", instance)):
+            log.warning("music_accounts: skipping malformed entry %d", n)
+        elif person == str(settings.owner_person_id or ""):
+            log.warning("music_accounts: skipping entry %d: the owner's own music needs none", n)
+        else:
+            out[person] = (username, instance)
     return out
 
 

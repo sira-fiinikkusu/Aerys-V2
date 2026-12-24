@@ -305,6 +305,9 @@ WORDS = {
     "recall_video": lambda a: f"looked up '{_a(a, 'words')}' in her video library",
     "read_video_text": lambda a: "read the text shown on screen in a video he sent",
     "find_in_video": lambda a: f"searched a video he sent for '{_a(a, 'words')}' in what's said and shown",
+    "send_video_clip": lambda a: ("sent Chris " + (f"the picture at {_a(a, 'still')} of a video" if _a(a, "still") else
+                                                   f"the part of a video from {_a(a, 'start') or 'its start'} to "
+                                                   f"{_a(a, 'end') or 'its end'}") + " in his Discord DM"),
     "watch_video": lambda a: ("watched a video he sent (its frames and what was said)"
                               + (f" from {_a(a, 'start') or 'the start'} to {_a(a, 'end') or 'the end'}"
                                  if _a(a, "start") or _a(a, "end") else "")),

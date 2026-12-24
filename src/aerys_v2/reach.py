@@ -206,7 +206,7 @@ def stamped(row) -> str:
 
 #: What she says about a moment ("the sunroom is at 88", "a Tornado Warning is out for here"): when it could only go hours
 #: later, it says when it was so (review 12/24; nothing is given up any more, so it can come after a long outage).
-OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch"})
+OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch", "finding"})
 OLD_AFTER = timedelta(hours=2)
 
 
@@ -1197,19 +1197,23 @@ class ReachDesk:
         return None
 
     def reserve_for_brief(self, since: datetime, until: datetime, *, reason: str = "carried by the morning brief",
-                          skip_topics: tuple = (), hold_until: datetime | None = None) -> list[Reach]:
+                          skip_topics: tuple = (), hold_until: datetime | None = None,
+                          written: bool = False) -> list[Reach]:
         """The routine items held since `since` that a brief may carry, reserved for it: each
         waits until `until` (the brief's cutoff), so the watcher can't also send it while she
         composes. Not what has expired or what he's muted since (those the watcher drops), nor
         what another carrier holds right now (exclusive). If the brief never goes, they go on
         their own at `until` (or `hold_until` when given: the overnight note takes everything the
-        night held but lets it go at the fixed morning hour)."""
+        night held but lets it go at the fixed morning hour). A text_only item is only for a `written`
+        carrier: her brief and her hello are said aloud, and have what they carry in front of them."""
         with self.lock:
             now = self.clock()
             muted = muted_topics(self.store.prefs(self.budget_default), now)
             out = []
             for r in self.store.foldable(since, until, now):
                 if self._delivered(r.id) or topic_muted(r.topic, muted) or r.topic in skip_topics:
+                    continue
+                if r.text_only and not written:
                     continue
                 if r.expires_at is not None and now >= _utc(r.expires_at):
                     continue
@@ -1251,7 +1255,7 @@ class ReachDesk:
         # items only at or after T, so the two can never both deliver.
         released_at = self._fallback_at(now)
         held = self.reserve_for_brief(since, now + timedelta(days=1), reason=OVERNIGHT_CARRIED,
-                                      skip_topics=CHECK_IN_TOPICS, hold_until=released_at)
+                                      skip_topics=CHECK_IN_TOPICS, hold_until=released_at, written=True)
         carried = {r.id for r in held}
         released = 0
         with self.lock:

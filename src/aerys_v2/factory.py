@@ -2834,6 +2834,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 ) if e.strip()),
                 private_entities=private_entities,
                 owner_person_id=str(settings.owner_person_id or ""),
+                places=settings.ha_whole_house,
             )
         )
         # #323 (owner 12/13): her own routines, through Home Assistant's own editor. Not for a guest
@@ -3036,6 +3037,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             # the origin-device default reuses the HA_SATELLITE_MAP csv parser —
             # one format for every device_id=entity map.
             from aerys_v2.tools.music import build_music_tool
+            from aerys_v2.config import music_account_map
             from aerys_v2.tools.music_mcp import ma_for
             from aerys_v2.dj import store_for
 
@@ -3053,6 +3055,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     phone_media_sensor=settings.ha_phone_media_sensor,
                     phone_spotify_player=settings.ha_phone_spotify_player,
                     phone_spotify_source=settings.ha_phone_spotify_source,
+                    accounts=music_account_map(settings),     # someone else's own Spotify, for what they ask
                 )
             )
 
@@ -3080,7 +3083,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
     if settings.eyes_url and settings.eyes_token is not None:
         # #305: she watches videos herself (frames + what is said), the heavy work on the forge.
         from aerys_v2.tools.video import (build_find_in_video_tool, build_grab_still_tool, build_recall_video_tool,
-                                          build_video_text_tool, build_watch_video_tool)
+                                          build_send_video_clip_tool, build_video_text_tool, build_watch_video_tool)
 
         # #305 step 2: her video library (aerys_v2, migration 037), when her database is configured. Owner-side for
         # now, like her other writes (log_gap, cart links): a guest's videos are watched but not kept (the owner's call).
@@ -3103,6 +3106,14 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             video_memory.configure(library=library, memory_writer=remember_writer_for(settings),
                                    judge=video_judge_for(settings), narrator=video_narrator_for(settings),
                                    owner=settings.owner_person_id)
+        if settings.video_clips and not guest and settings.owner_person_id and settings.discord_bot_token is not None:
+            # #305 Cut, step 1 (owner 12/24): part of a video to his Discord DM. His alone (owner_only.OWNER_ONLY, and
+            # the tool asks too); the bytes go forge -> here -> Discord, and only the send is recorded (v2_file_sends).
+            from aerys_v2.tools.send_file import FileSends, PostgresFileSends, deliver_for
+            tools.append(build_send_video_clip_tool(
+                base_url=settings.eyes_url, token=eyes_key, owner_person_id=str(settings.owner_person_id),
+                deliver=deliver_for(settings), max_bytes=int(settings.discord_file_mb * 1024 * 1024),
+                ledger=PostgresFileSends(settings.database_url) if settings.database_url else FileSends()))
 
     if guest and settings.ha_token is not None:
         # A guest's voice may ask for the house's local weather (owner decision 2026-11-28, after
@@ -3286,7 +3297,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 
         tools.append(build_reach_prefs_tool(PostgresReachStore(settings.database_url),
                                             default_budget=settings.reach_daily_budget,
-                                            rooms=_climate_room_names(settings)))   # #296: the topics exist only when on
+                                            rooms=_climate_room_names(settings),   # #296: the topics exist only when on
+                                            finds=getattr(settings, "worldweave_tells", False) is True))
         if settings.followups:
             # CHECK BACK (board #176, Stage 2; the owner's C, 11/08): when he says yes to her
             # offer, or asks her to check on him, she writes it down here and the follow-ups
@@ -3508,13 +3520,17 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     # D84 widened (owner 12/05): his vault on the MAIN graph only, on the surfaces he named and for him only
     # (vault_reach.py). The wake, return and guest graphs keep `tools` as they were.
     main_tools, vault_reach = tools, None
+    if settings.ha_whole_house:
+        # The main graph only, like the vault below; inside it, only his own turns (home_control._his_turn).
+        from aerys_v2.tools.home_control import whole_house_tool
+        main_tools = [whole_house_tool(t) if t.name == "home_control" else t for t in tools]
     from aerys_v2.vault_reach import vault_channels_for, vault_reach_middleware
     vault_channels = vault_channels_for(settings)
     if vault_channels and settings.owner_person_id is not None:
         from aerys_v2.tools.vault_search import vault_tools_for
         vault_tools = vault_tools_for(settings)
         if vault_tools:
-            main_tools = [*tools, *vault_tools]
+            main_tools = [*main_tools, *vault_tools]
             vault_reach = vault_reach_middleware(vault_channels, settings.owner_person_id)
             log.info("vault search on her main graph | surfaces: %s | him only", ", ".join(sorted(vault_channels)))
     models, build = _action_engine(settings, main_tools)
@@ -3713,6 +3729,7 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
     home_tool = next((t for t in tools if getattr(t, "name", "") == "home_control"), None)
     canary = canary_set(settings.ha_canary_entities)
     action_graph.home_control_tool = home_tool
+    action_graph.whole_house = settings.ha_whole_house       # service._direct_device_seed
     action_graph.device_targets = (
         device_target_choices(canary, aliases=room_aliases(settings.ha_room_aliases))
         if home_tool is not None else {}
