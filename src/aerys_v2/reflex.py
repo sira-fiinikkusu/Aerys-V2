@@ -198,6 +198,30 @@ def speaker_is_unknown(context: dict) -> bool:
     return bool(spk.get('demoted', True))
 
 
+#: Jev's own word for a line said to somebody else in the room.
+ANOTHER_PERSON = 'another_person'
+#: The bar both judges already share for calling a line not hers (reflex_unaddressed_agree_floor's default).
+ELSEWHERE_FLOOR = 0.6
+
+
+def heard_elsewhere(record, text: str, floor: float = ELSEWHERE_FLOOR) -> bool:
+    """Jev's first choice was that this line was said to another person, sure enough, and nothing speaks against it: her
+    name isn't in it and it isn't a short follow-up to her. 12/23: a wake word that went off by itself brought in "bring
+    X a coffee next time"; Jev said another person at 0.69 but was unsure of the KIND of line, so the router decided,
+    which never hears this, and it became a chore on the family's list. Never a reason to drop: of 15 such lines since
+    September at least four were hers. She is told, and decides."""
+    from aerys_v2.ambient import names_her
+
+    if not isinstance(record, dict) or record.get('unaddressed_bypass'):
+        return False
+    who = (record.get('jev') or {}).get('addressee') if isinstance(record.get('jev'), dict) else None
+    try:
+        return (isinstance(who, dict) and who.get('choice') == ANOTHER_PERSON
+                and float(who.get('background') or 0) >= floor and not names_her(text))
+    except (TypeError, ValueError):
+        return False
+
+
 def unaddressed_bypass(text: str, context: dict) -> str | None:
     """Identities enforced in code (jaggedness #8): a reply given right after she asked a
     question, or a few words right after any line of hers, is never dropped as background."""
@@ -623,6 +647,18 @@ class LiveReflexRecord:
             self._thread.join(self._join_s)
             self.record['router'] = _router_verdict(self._box.get('decision'))
         return self.record
+
+
+class WithoutWords:
+    """A judge's record (live or shadow) for the row of a line that wasn't for her: every score stays, a line written
+    for it does not (it can echo what was heard)."""
+
+    def __init__(self, rec):
+        self._rec = rec
+
+    def collect(self) -> dict:
+        record = self._rec.collect() or {}
+        return {k: ({**v, 'ack': ''} if isinstance(v, dict) and 'ack' in v else v) for k, v in record.items() if k != 'ack'}
 
 
 def live_router_for(

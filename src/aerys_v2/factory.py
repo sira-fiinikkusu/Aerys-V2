@@ -1988,17 +1988,26 @@ VOICE_MISHEARD_SEARCH = (
     "misheard word ('flights') and say that's what you searched; if nothing fits, say you couldn't find it. "
 )
 
+_VOICE_ACTION_REST = (
+    VOICE_MISHEARD_SEARCH +
+    "Only if the command truly can't or shouldn't be done, call no_action with the problem in one plain "
+    "sentence. Your answer is spoken aloud{after}: plain speech, the answer first, never "
+    "lists, headings, links or markdown. Say less rather than more: two or three sentences "
+    "is usually right, and you may go longer when the answer truly needs it. "
+    + VOICE_RECIPIENT_RULE
+)
 VOICE_ACK_OVERLAY = (
     "This command arrived by voice and you have already said, out loud: {ack!r}. This channel is one-way: "
     "they can't answer a question from you, so don't ask one, except for an unknown recipient. If the "
     "wording looks slightly off or self-contradictory ('one' heard as 'on'), do the reading that fits what "
     "you already said. "
-    + VOICE_MISHEARD_SEARCH +
-    "Only if the command truly can't or shouldn't be done, call no_action with the problem in one plain "
-    "sentence. Your answer is spoken aloud after that acknowledgment: plain speech, the answer first, never "
-    "lists, headings, links or markdown. Say less rather than more: two or three sentences "
-    "is usually right, and you may go longer when the answer truly needs it. "
-    + VOICE_RECIPIENT_RULE
+    + _VOICE_ACTION_REST.replace("{after}", " after that acknowledgment")
+)
+#: #330 (12/23): the same turn when it may have been said to someone else. There her first line is held until she reaches
+#: for a tool, and a question of hers opens the mic again, so "you already said" and "don't ask" would both be untrue.
+VOICE_UNSURE_OVERLAY = (
+    "This line arrived by voice. Nothing has been said out loud yet, and they can answer you if you ask. "
+    + _VOICE_ACTION_REST.replace("{after}", "")
 )
 
 
@@ -2054,6 +2063,33 @@ AMBIENT_QUIET_ACTION_OVERLAY = (
     "as the reason, then reply with exactly <<QUIET>> and nothing else. Nothing more is spoken and the moment passes. "
     "Don't ask what they meant when it wasn't for you. If it was for you, do it as you normally would."
 )
+
+
+# #330 (12/23): a line the first check heard as said to somebody else, on a turn that would DO something. The wake word can
+# go off by itself, and then nothing had ever told her so: "bring X a coffee next time", said in the room, became a chore
+# on the family's list. Facts, and the choice is hers; a real one among these was "look that up and send it to ...".
+HEARD_ELSEWHERE_OVERLAY = (
+    "One more thing about this line: the first check heard it as said to another person in the room. {how}You are the "
+    "judge. If it plainly wasn't meant for you, do nothing: call no_action with "
+    "exactly <<QUIET>> as the reason, then reply with exactly <<QUIET>> and nothing else. If it was for you, do it as "
+    "you normally would. If you can't tell: something small that anyone can undo at once (a light, the volume), just do "
+    "it; something that stays or reaches somebody (a list, a message, a reminder), ask in a few words whether that was "
+    "for you before you do it."
+)
+HEARD_ELSEWHERE_WOKEN = "It came in on your wake word, which can go off by itself. "
+HEARD_ELSEWHERE_ROOM = "Nobody said your name in it. "
+
+
+def ambient_action_block(identity: dict) -> str:
+    """What a voice action pass is told about who a line was for: the open-mic paragraph, the said-to-someone-else one,
+    or both; '' on an ordinary turn."""
+    if identity.get("ambient") is not True or is_lens_surface(identity):
+        return ""
+    elsewhere, woken = identity.get("heard_elsewhere") is True, identity.get("woken") is True
+    out = "" if woken else f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY}"
+    if elsewhere:
+        out += "\n\n" + HEARD_ELSEWHERE_OVERLAY.format(how=HEARD_ELSEWHERE_WOKEN if woken else HEARD_ELSEWHERE_ROOM)
+    return out
 
 
 # Appended when identity.surface == 'lens' (state.is_lens_surface): the G2
@@ -2493,9 +2529,10 @@ def _action_prompt_builder(
         # other tells it there is no speech in the path.
         thread = ((config or {}).get("configurable") or {}).get("thread_id", "")
         if spoken_ack:
-            ack_block = f"\n\n{VOICE_ACK_OVERLAY.format(ack=spoken_ack)}"
-            if identity.get("voice") and identity.get("ambient") is True and not is_lens_surface(identity):
-                ack_block += f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY}"
+            unsure = identity.get("voice") and identity.get("heard_elsewhere") is True and not is_lens_surface(identity)
+            ack_block = "\n\n" + (VOICE_UNSURE_OVERLAY if unsure else VOICE_ACK_OVERLAY.format(ack=spoken_ack))
+            if identity.get("voice"):
+                ack_block += ambient_action_block(identity)
         elif identity.get("voice"):
             # Voice-always-action banter branch: no ack was spoken (synchronous
             # single-reply turn) — style the reply for voice instead.
