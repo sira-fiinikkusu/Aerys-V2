@@ -74,7 +74,14 @@ from aerys_v2.turns import (
 from aerys_v2.services.context import RECALLED
 from aerys_v2.speculation import SpeculationAbandoned, SpeculationGate
 from aerys_v2.written_calls import WRITTEN_CALL_MARKER, has_written_call, strip_written_calls
-from aerys_v2.reflex import REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE, error_result
+from aerys_v2.reflex import (REFLEX_LAST_REPLY, REFLEX_RECENT, REFLEX_ROOM, REFLEX_SINCE_S, LAST_REFLEX, REFLEX_SURFACE,
+                              WithoutWords, error_result, heard_elsewhere)
+
+
+def _no_words(reflex: object) -> object:
+    """The judge's record for the row of a line that wasn't for her: its scores, never a line written about the words."""
+    rec = reflex if reflex is not None else LAST_REFLEX.get(None)
+    return WithoutWords(rec) if callable(getattr(rec, "collect", None)) else {}
 
 
 def _direct_silent_ack() -> bool:
@@ -1864,9 +1871,9 @@ def _ask_turn(
             )
             _note_outcome(thread_id, "dropped as background speech")
             _fire_turn_record(
-                record_turn, config, text,
+                record_turn, config, "",      # not for her: the row keeps no words (Chris 12/18)
                 int((time.monotonic() - started) * 1000),
-                reflex=shadow,
+                reflex=_no_words(shadow),
                 classifier_intent="unaddressed",
                 raw_reply="", emitted_reply="",
                 extra_degraded=[DROPPED_UNADDRESSED_MARKER],
@@ -1891,9 +1898,9 @@ def _ask_turn(
                          thread_id, said_to_her)
                 _note_outcome(thread_id, "dropped as background speech")
                 _fire_turn_record(
-                    record_turn, config, text,
+                    record_turn, config, "",      # not for her: the row keeps no words (Chris 12/18)
                     int((time.monotonic() - started) * 1000),
-                    reflex=shadow,
+                    reflex=_no_words(shadow),
                     classifier_intent="unaddressed",
                     raw_reply="", emitted_reply="",
                     extra_degraded=[DROPPED_UNADDRESSED_MARKER, LENS_HEARD_SKIP_MARKER],
@@ -3773,7 +3780,7 @@ def _voice_parallel_start(
             )
         _fire_turn_record(
             record_turn, config, "", int((time.monotonic() - started) * 1000),
-            reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply=said,
+            reflex=_no_words(box.get("reflex")), classifier_intent="unaddressed", raw_reply="", emitted_reply=said,
             extra_degraded=[AMBIENT_QUIET_MARKER, *marks],
         )
 
@@ -4220,14 +4227,25 @@ def _voice_parallel_start(
             )
             _note_outcome(thread_key, "dropped as background speech")
             _fire_turn_record(
-                record_turn, config, text,
+                record_turn, config, "",      # not for her: the row keeps no words (Chris 12/18)
                 int((time.monotonic() - started) * 1000),
-                reflex=reflex,
+                reflex=_no_words(reflex),
                 classifier_intent="unaddressed",
                 raw_reply="", emitted_reply="",
                 extra_degraded=[DROPPED_UNADDRESSED_MARKER],
             )
             return ""
+        if decision.route == "action" and not _direct_silent_ack() and heard_elsewhere(
+                getattr(box["reflex"], "record", None), text):
+            # #330 (12/23): it sounded as if it was said to someone else. She gets the room line's last look: she is
+            # told, judges before anything is said aloud, may let it pass (no words kept), or asks if it was for her.
+            log.info("voice route decision | thread=%s sounded said to someone else; she judges", thread_key)
+            box["reflex"].record["heard_elsewhere"] = True       # on the row, whatever she decides
+            ambient_turn = True
+            real_configurable = {**real_configurable, "identity": {
+                **(real_configurable.get("identity") or {}), "ambient": True, "heard_elsewhere": True,
+                "woken": not ((real_configurable.get("identity") or {}).get("ambient") is True)}}
+            config = {**config, "configurable": real_configurable}
         if decision.route == "action":
             _abandon()
             log.info(
@@ -4369,8 +4387,8 @@ def _voice_parallel_start(
         _face(face_push, "idle")
         _fire_turn_record(
             record_turn, config, "", int((time.monotonic() - started) * 1000),
-            # reflex={}: the live reflex record carries the router's ack, which can echo the words (review 12/20).
-            reflex={}, classifier_intent="unaddressed", raw_reply="", emitted_reply="",
+            # its scores only: the live record carries the router's ack, which can echo the words (review 12/20).
+            reflex=_no_words(box.get("reflex")), classifier_intent="unaddressed", raw_reply="", emitted_reply="",
             extra_degraded=[AMBIENT_QUIET_MARKER, *gate_degraded],
         )
         return ""
