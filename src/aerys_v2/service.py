@@ -335,7 +335,8 @@ def _fire_turn_record(
             # What the graph read of the room for THIS turn, via the shared holder.
             room_context=(configurable.get("room_sink") or {}).get("room"),
             reflex=reflex if isinstance(reflex, dict) else None,
-            recalled=RECALLED.get(None),
+            # #330: room words that weren't for her leave nothing behind, not even which memories they matched.
+            recalled=None if AMBIENT_QUIET_MARKER in (fields.get("extra_degraded") or ()) else RECALLED.get(None),
             keep_seen=_keeps_seen(configurable.get("identity") or {}, configurable.get("thread_id")),
             **fields,  # type: ignore[arg-type]
         )

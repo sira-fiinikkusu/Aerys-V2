@@ -25,7 +25,7 @@ from aerys_v2.router import RouteDecision
 from aerys_v2.services import context, household as hh
 from aerys_v2.services.context import MEMORIES_HEAD, RECALLED, WordRecall, build_word_context
 from aerys_v2.services.household import HOUSEHOLD_SQL, HOUSEHOLD_WORDS_SQL
-from aerys_v2.services.memory import MEMORY_WORDS_SQL, recall_words
+from aerys_v2.services.memory import MEMORY_WORDS_SQL, RETRIEVE_LIMIT, recall_words
 from test_voice_router_parallel import Script
 from test_warm_start import CHRIS as OWNER, Kept, SAM, SAT, Stack, VOICE
 
@@ -456,6 +456,20 @@ def test_words_decide_the_order_not_the_date():
     for sql in (MEMORY_WORDS_SQL, HOUSEHOLD_WORDS_SQL):
         assert "ts_rank(d.doc, q.any_word, 1) AS combined_score" in sql and "NOW()" not in sql
     assert "NOW()" in HOUSEHOLD_SQL, "typed talk keeps its own order"
+
+
+def test_the_word_searches_keep_the_fences_of_their_siblings():
+    """The stand-in database filters by the parameters, so the statements' own fences are pinned here."""
+    mine, shelf = (" ".join(sql.split()) for sql in (MEMORY_WORDS_SQL, HOUSEHOLD_WORDS_SQL))
+    for part in ("WHERE m.person_id = %(person_id)s::uuid", "AND m.deleted_at IS NULL",
+                 "AND m.privacy_level = ANY(%(levels)s)", "AND d.doc @@ q.any_word", f"LIMIT {RETRIEVE_LIMIT}"):
+        assert part in mine, part
+    for part in ("WHERE m.scope = 'household'", "AND m.person_id = ANY(%(household_ids)s::uuid[])",
+                 "AND m.deleted_at IS NULL", "AND d.doc @@ q.any_word", "m.key_label NOT LIKE 'a2a\\_%%'",
+                 "m.key_label NOT LIKE 'skill.%%'", "m.key_label NOT LIKE 'aerys.%%'",
+                 "AND m.source_platform IS DISTINCT FROM 'kael_line'", f"LIMIT {hh.HOUSEHOLD_LIMIT}"):
+        assert part in shelf, part
+    assert " OR " not in mine.split("WHERE", 1)[1]
 
 
 def test_the_memories_she_was_shown_are_noted_for_the_turn():
