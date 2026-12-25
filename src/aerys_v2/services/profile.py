@@ -106,9 +106,14 @@ def get_profile(conn: Any, person_id: str, privacy_context: str = "public") -> d
     Returns the same shape the webhook returned:
     `{"profile": {"display_name": str|None, "lines": [...], "cold_start": bool}}`.
     """
-    rows = conn.execute(
-        PROFILE_SQL, {"pid": person_id, "pctx": privacy_context}
-    ).fetchall()
+    return profile_from_rows(conn.execute(*profile_query(person_id, privacy_context)).fetchall())
+
+
+def profile_query(person_id: str, privacy_context: str) -> tuple[str, dict]:
+    return PROFILE_SQL, {"pid": person_id, "pctx": privacy_context}
+
+
+def profile_from_rows(rows) -> dict:
     claims = [dict(zip(_COLUMNS, row)) for row in rows]
     return format_profile_context(select_claims(claims))
 
