@@ -1432,8 +1432,8 @@ def _stated_question(fact: str) -> dict:
 
 
 def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: float = 2.0, client=None) -> StatedCheck:
-    """One Jev request per message, one Noul per fact. Any failure is None for every fact (never a
-    yes, never a no): the caller then keeps nothing, which is the old behaviour."""
+    """One Jev request per message, one Noul per fact; what got no answer is asked once more, right away. Still none is
+    None for that fact (never a yes, never a no): the caller then holds the conversation (#324)."""
     if client is None:
         from typesafe_sdk import RetryPolicy, TypeSafeClient
 
@@ -1442,21 +1442,24 @@ def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: floa
     def check(message: str, facts: list[str], said_on: str | None = None) -> list:
         if not facts:
             return []
-        questions = {f"f{i}": _stated_question(f) for i, f in enumerate(facts)}
         state = {"message": message, "said_on": said_on} if said_on else {"message": message}
-        try:
-            answers = client.system_one(state=state, questions=questions, model=model).answers
-        except Exception:  # noqa: BLE001
-            log.warning("stated-as-true check unavailable", exc_info=True)
-            return [None] * len(facts)
-        out = []
-        for i in range(len(facts)):
+        out: list = [None] * len(facts)
+        for _ in range(2):
+            questions = {f"f{i}": _stated_question(f) for i, f in enumerate(facts) if out[i] is None}
+            if not questions:
+                break
             try:
-                v = answers[f"f{i}"].noul
-                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0
-                out.append(float(v) if ok else None)
+                answers = client.system_one(state=state, questions=questions, model=model).answers
             except Exception:  # noqa: BLE001
-                out.append(None)
+                log.warning("stated-as-true check unavailable", exc_info=True)
+                continue
+            for name in questions:
+                try:
+                    v = answers[name].noul
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
+                        out[int(name[1:])] = float(v)
+                except Exception:  # noqa: BLE001
+                    pass
         return out
 
     return check
@@ -1964,6 +1967,9 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
     Each skip is counted (stats["unquoted"]) and logged by its key only, never the
     fact. Runs in both loops and before the portable review inbox, which is a writer
     too. The explicit remember tool never passes through here: his words are the source.
+
+    A fact in a question line whose stated-as-true check gave no answer is counted in stats["stated_unavailable"];
+    the caller then holds the whole conversation behind the watermark (unanswered).
     """
     his = model_messages(group)
     hers = her_messages(group)
@@ -2006,7 +2012,7 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
         facts = [c.get("value_text") or "" for c in cands]
         try:
             # #262: a seam without said_on (tests) is detected, not caught, so a real TypeError inside the check
-            # is never retried; any failure is 'unavailable' for every fact (the caller then keeps nothing).
+            # is never retried; any failure is 'unavailable' for every fact (the caller then holds the conversation).
             if _takes_said_on(stated):
                 scores = stated(asking[where]["content"], facts, said_on=said_on) or []
             else:
@@ -2027,6 +2033,11 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
             else:
                 stats["stated_refused"] = stats.get("stated_refused", 0) + 1
     return kept
+
+
+def unanswered(stats: dict) -> int:
+    """How many facts so far in this source's pass got no answer from the stated-as-true check."""
+    return stats.get("stated_unavailable", 0)
 
 
 def _read_reply(reply: LlmReply, rejected: dict, his_own: bool) -> list[dict] | None:
@@ -2231,7 +2242,13 @@ def run_extraction(
                 failed_row_ids.update(m["id"] for m in group["messages"])
                 continue
             stats["observations"] += len(observations)
+            before = unanswered(stats)
             observations = quoted_observations(observations, group, stats, stated)
+            if unanswered(stats) > before:
+                log.warning("staging held: the stated-as-true check is unavailable")
+                stats["held"] += 1
+                failed_row_ids.update(m["id"] for m in group["messages"])
+                continue
             # The same password-or-code check every live writer has (Codex review of bfcbc24: staging kept words
             # without it). Checked for the whole group BEFORE anything is staged: an unavailable check holds the
             # group behind the watermark (fail closed, Chris 12/04 10:50); a secret drops that observation.
@@ -2440,7 +2457,16 @@ def run_live_extraction(
                 continue
             stats["observations"] += len(observations)
             # No quote, no memory — before the review inbox too, which is a writer.
+            before = unanswered(stats)
             quoted = quoted_observations(observations, group, stats, stated)
+            if waiting := unanswered(stats) - before:
+                # #324: held like a memory whose password check is down (Chris 12/04 10:50), and before anything of the
+                # group is written: it is read again whole next run, and a second reading would double its events.
+                log.warning("memory held: the stated-as-true check is unavailable")
+                stats["held"] += waiting
+                summary["held_total"] += waiting
+                failed_row_ids.update(m["id"] for m in group["messages"])
+                continue
             stats["skipped"] += len(observations) - len(quoted)
             summary["skipped_total"] += len(observations) - len(quoted)
             observations = quoted
