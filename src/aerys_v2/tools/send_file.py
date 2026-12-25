@@ -38,8 +38,12 @@ SENT_TOOL_NAME = "files_sent_to_chris"
 #: at once, a run resumed after a crash), and goes once.
 SAME_SEND_MINUTES = 3
 EASTERN = ZoneInfo("America/New_York")
-#: The home server refuses more (413); a bot's Discord upload limit is above it.
-MAX_BYTES = 8 * 1024 * 1024
+#: What Telegram takes from a bot (its Bot API: 50 MB), a little under, for the message around it. Discord's is a setting
+#: (discord_file_mb, her video clips use it too). Both were 8 MB here, Discord's limit of old, so a video she made stayed
+#: on her machine (#324 item 15).
+TELEGRAM_BYTES = 50 * 1000 * 1000 - 65_536
+#: How she tells her home server what she can take. An older one doesn't know it and stops at 8 MB (413).
+ROOM_HEADER, SIZE_HEADER = "X-File-Room", "X-File-Size"
 #: Her workspace on her home machine: absolute paths inside it are sent as relative ones.
 HOME_WORKSPACE = "/home/hands/work"
 NOTE_CHARS = 900
@@ -48,6 +52,16 @@ DISCORD_API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (aerys-files, 1.0)"   # the default UA gets 403 from Discord (kael_line)
 
 Deliver = Callable[[str, str, bytes, str], None]
+
+
+def _too_big(rel: str, size, surface: str, room: int) -> str:
+    """The plain facts: how big it is, what the place takes, and what can still be done."""
+    size = int(size) if str(size or "").isdigit() else 0
+    # No size: her home server is from before it could say one, and it stopped at its own 8 MB.
+    said = (f"it is {size / 1e6:.0f} MB, and {surface.title()} takes {room / 1e6:.0f} MB from me"
+            if size else "it is too big for a message")
+    return (f"NOT SENT: {said}. It is safe at {rel} in my home workspace. A job there can make it smaller (a video, "
+            "pictures) or split it; tell him so.")
 
 
 def _relative(path) -> str:
@@ -250,14 +264,14 @@ def _where(surface: str) -> str:
 
 def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str, deliver: Deliver,
                          get: Callable | None = None, ledger: FileSends | None = None,
-                         now: Callable[[], datetime] | None = None):
+                         now: Callable[[], datetime] | None = None, discord_bytes: int = 20 * 1024 * 1024):
     """The tool, closed over her home server and a delivery leg. get(url, headers) and now() are the
     test seams. ledger: the record of sends (#187); None keeps no record and guards nothing."""
     import httpx
 
     base = str(home_url).rstrip("/")
     headers = {"Authorization": f"Bearer {home_token}"}
-    fetch = get or (lambda url, hdrs: httpx.get(url, headers=hdrs, timeout=30.0))
+    fetch = get or (lambda url, hdrs: httpx.get(url, headers=hdrs, timeout=60.0))
     clock = now or (lambda: datetime.now(timezone.utc))
 
     @tool(TOOL_NAME)
@@ -269,7 +283,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         job's return of yours, when a file is worth landing in his Discord DM right away. The file must be in
         your home workspace; use the path your home job reported (absolute or relative to the
         workspace). It goes to him alone, on the surface he asked from (Telegram if he asked on
-        Telegram, else his Discord DM), up to 8 MB. If he asks what you sent him, that's
+        Telegram, else his Discord DM), up to what that place takes; a bigger one comes back
+        with its size and what can be done. If he asks what you sent him, that's
         files_sent_to_chris, not this.
 
         path: the file's path in your home workspace. Required.
@@ -310,24 +325,25 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
             if prev is not None:
                 return (f"ALREADY SENT: {prev.name} ({prev.bytes} bytes) went to {_where(prev.surface)} at "
                         f"{_when(prev.sent_at, clock())}. It's there: that was this same send. To send another copy, call with again=true.")
+        surface = "telegram" if str(identity.get("platform") or "").strip().lower() == "telegram" else "discord"
+        room = TELEGRAM_BYTES if surface == "telegram" else discord_bytes
         try:
-            r = fetch(f"{base}/files/{quote(rel, safe='/')}", headers)
+            r = fetch(f"{base}/files/{quote(rel, safe='/')}", {**headers, ROOM_HEADER: str(room)})
         except Exception as e:
             log.warning("send_file: home machine unreachable (%s)", type(e).__name__)
             return f"NOT SENT: I couldn't reach my home machine ({type(e).__name__}); try again in a moment."
         if r.status_code == 404:
             return f"NOT SENT: there's no file at {rel} in my home workspace (check the path my job reported)."
         if r.status_code == 413:
-            return "NOT SENT: that file is over 8 MB, too big to send in a message."
+            return _too_big(rel, (r.headers or {}).get(SIZE_HEADER), surface, room)
         if r.status_code in (401, 403):
             return "NOT SENT: my home machine refused the request (its key didn't match)."
         if r.status_code != 200:
             return f"NOT SENT: my home machine answered HTTP {r.status_code}."
         data = bytes(r.content or b"")
-        if len(data) > MAX_BYTES:
-            return "NOT SENT: that file is over 8 MB, too big to send in a message."
+        if len(data) > room:
+            return _too_big(rel, len(data), surface, room)
         name = _name((r.headers or {}).get("X-File-Name"), rel)
-        surface = "telegram" if str(identity.get("platform") or "").strip().lower() == "telegram" else "discord"
         try:
             deliver(surface, name, data, " ".join(str(note or "").split())[:NOTE_CHARS])
         except Exception as e:

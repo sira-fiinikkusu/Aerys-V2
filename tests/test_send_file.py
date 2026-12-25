@@ -24,7 +24,7 @@ from pydantic import ConfigDict, SecretStr
 from aerys_v2.action_loop import AgentToolModels, build_agent_action_graph
 from aerys_v2.home_jobs import HOME_JOBS_OVERLAY
 from aerys_v2.tools.send_file import (
-    MAX_BYTES,
+    TELEGRAM_BYTES,
     TOOL_NAME,
     build_send_file_tool,
     deliver_for,
@@ -74,7 +74,7 @@ def test_a_file_from_her_home_workspace_lands_in_his_discord_dm():
     assert said.startswith("SENT") and "esphome-voice-satellite-fixed-ip.md" in said
     ((url, headers),) = rig.got
     assert url == f"{HOME_URL}/files/esphome-voice-satellite-fixed-ip.md"      # workspace paths go relative
-    assert headers == {"Authorization": "Bearer home-api-token"}
+    assert headers == {"Authorization": "Bearer home-api-token", "X-File-Room": str(20 * 1024 * 1024)}
     assert rig.sent == [("discord", "esphome-voice-satellite-fixed-ip.md", HOWTO, "Here's the how-to.")]
 
 
@@ -84,7 +84,7 @@ def test_asked_on_telegram_it_goes_to_his_telegram():
     assert rig.sent[0][0] == "telegram"
 
 
-@pytest.mark.parametrize("status, words", [(404, "no file"), (413, "over 8 MB"), (401, "refused"), (500, "HTTP 500")])
+@pytest.mark.parametrize("status, words", [(404, "no file"), (413, "too big for a message"), (401, "refused"), (500, "HTTP 500")])
 def test_a_file_her_home_machine_wont_give_is_never_called_sent(status, words):
     rig = Rig(Resp(status))
     said = rig.call(DISCORD)
@@ -98,8 +98,24 @@ def test_an_unreachable_home_machine_is_not_sent_too():
 
 
 def test_a_file_over_the_cap_is_refused_even_if_the_server_sent_it():
-    rig = Rig(Resp(200, b"x" * (MAX_BYTES + 1), {"X-File-Name": "big.bin"}))
-    assert "over 8 MB" in rig.call(DISCORD) and rig.sent == []
+    rig = Rig(Resp(200, b"x" * (20 * 1024 * 1024 + 1), {"X-File-Name": "big.bin"}))
+    assert "Discord takes 21 MB" in rig.call(DISCORD) and rig.sent == []
+
+
+def test_the_video_she_made_goes_as_far_as_each_place_takes_it():
+    """#324 item 15: 12 MB stayed on her machine, although Discord takes 20 and Telegram 50."""
+    rig = Rig(Resp(200, b"x" * 12_000_000, {"X-File-Name": "vacation.mp4"}))
+    assert rig.call(DISCORD, path="vacation.mp4").startswith("SENT") and rig.sent[0][1] == "vacation.mp4"
+    rig = Rig(Resp(200, b"x" * 40_000_000, {"X-File-Name": "vacation.mp4"}))
+    assert rig.call(TELEGRAM, path="vacation.mp4").startswith("SENT")
+    assert rig.got[0][1]["X-File-Room"] == str(TELEGRAM_BYTES)
+
+
+def test_too_big_says_how_big_where_it_lies_and_what_can_be_done():
+    rig = Rig(Resp(413, headers={"X-File-Size": "143000000"}))
+    said = rig.call(DISCORD, path="/home/hands/work/clips/vacation.mp4")
+    assert said.startswith("NOT SENT") and "143 MB" in said and "clips/vacation.mp4" in said and "smaller" in said
+    assert rig.sent == []
 
 
 def test_when_discord_wont_take_it_she_says_so():

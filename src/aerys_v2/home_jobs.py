@@ -886,7 +886,8 @@ def home_jobs_for(settings, *, environ=None) -> HomeJobs | None:
         owner = str(settings.owner_person_id)
         sends = PostgresFileSends(settings.database_url)    # #187: the record, and the resend guard
         files = send_file_middleware(build_send_file_tool(home_url=url, home_token=token.get_secret_value(),
-                                                          owner_person_id=owner, deliver=deliver, ledger=sends),
+                                                          owner_person_id=owner, deliver=deliver, ledger=sends,
+                                                          discord_bytes=int(getattr(settings, "discord_file_mb", 20.0) * 1024 * 1024)),
                                      owner, sent_tool=build_files_sent_tool(ledger=sends, owner_person_id=owner))
     jobs = build_home_jobs(url=url, token=token.get_secret_value(),
                            ledger=PostgresHomeTaskLedger(settings.database_url),
