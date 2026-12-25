@@ -352,7 +352,10 @@ SELECT
   t.sealed_room AS sealed_room,
   -- D97 (2026-11-25): her reply on the same turn. Her own words, kept as hers (aerys.*), never his.
   -- 12/24: by voice that is often only her short first line ("Let me check"); what she then said is in raw_reply.
-  CASE WHEN t.channel = 'voice' AND COALESCE(t.raw_reply, '') NOT IN ('', COALESCE(t.emitted_reply, ''))
+  -- 12/25 (#324): never her reply on a turn that looked up where he is, refusals and unknown outcomes included: it can
+  -- hold his position. The audit stores tool names, not location payloads. His own line on that turn is read like any other.
+  CASE WHEN COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb THEN NULL
+       WHEN t.channel = 'voice' AND COALESCE(t.raw_reply, '') NOT IN ('', COALESCE(t.emitted_reply, ''))
         AND (t.classifier_intent = 'action' OR COALESCE(t.degraded, '[]'::jsonb) @> '["voice_handoff"]'::jsonb)
         AND COALESCE(t.degraded, '[]'::jsonb)::text NOT LIKE '%%followup_unsaid_%%'
        THEN COALESCE(t.emitted_reply, '') || ' ' || t.raw_reply ELSE t.emitted_reply END AS reply
@@ -360,9 +363,6 @@ FROM v2_turns t
 WHERE t.person_id IS NOT NULL
   AND t.guard_verdict IS DISTINCT FROM 'portable_untrusted'
   AND t.channel IS DISTINCT FROM 'sentinel'
-  -- Fail closed on every nearby call, including refusals/unknown outcomes.
-  -- The audit stores tool names but not location payloads; no schema change needed.
-  AND NOT COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb
   -- D2 (Chris 2026-11-08): a voice turn that stayed the owner's only by default
   -- (untagged, or the recognizer unsure) never becomes his memory.
   AND NOT COALESCE(t.degraded, '[]'::jsonb) @> '["voice_owner_assumed"]'::jsonb
@@ -561,6 +561,72 @@ def values_similar(a: str, b: str, *, threshold: float = VALUE_SIMILARITY_THRESH
     return SequenceMatcher(None, a_n, b_n).ratio() >= threshold
 
 
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+          r"|nov(?:ember)?|dec(?:ember)?)")
+_COUNTS = {w: str(n) for n, w in enumerate("two three four five six seven eight nine ten eleven twelve".split(), 2)}
+_WEEKDAY = re.compile(r"\b(mon|tues|wednes|thurs|fri|satur|sun)days?\b", re.I)
+_WEEKDAY_SHORT = re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:s|rs|urs)?\b(?!day)")
+_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\b\.?", re.I)
+_DATED = re.compile(r"\b(" + _MONTH + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+((?:19|20)\d\d)\b)?", re.I)
+#: "6 January" and "1/6" are "Jan 6"; "8 may" is no date, "8 May" is.
+_DAY_FIRST = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?((?!may\b)" + _MONTH + r"|(?-i:May))\b\.?(,?\s+(?:19|20)\d\d\b)?", re.I)
+_SLASHED = re.compile(r"(?<![\d/])(1[0-2]|0?[1-9])/(3[01]|[12]\d|0?[1-9])(?:/((?:19|20)?\d\d))?(?![\d/])")
+_MONTH_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_NOON, _MIDNIGHT = re.compile(r"\b(?:12\s+)?noon\b", re.I), re.compile(r"\b(?:12\s+)?midnight\b", re.I)
+_NUMBER = re.compile(r"\d+(?:[.:]\d+)*")
+#: A first word is somebody's name, not a verb, when a verb or 's follows it ("Jenna visited", "Jenna's shower").
+_LEADS_AS_NAME = re.compile(r"^[A-Z][\w-]*(?:'s\b|\s+(?:is|was|has|had|and|will|went|came|said|told|\w{2,}ed)\b)")
+_NEVER_A_NAME = frozenset("i a an the he she they we it his her their our my this that got was is has had went "
+                          "aerys am pm".split())
+
+
+def _particulars(text: str) -> tuple[set[str], set[str], set[str], set[str]]:
+    """(numbers and weekdays, years said with a date, names, every word), written one way whatever way they were said."""
+    text = unicodedata.normalize("NFKC", text).translate(_QUOTE_FOLD)
+    marks: set[str] = set()
+    years: set[str] = set()
+
+    def take(pattern, name):
+        nonlocal text
+        marks.update(name(m) for m in pattern.finditer(text))
+        text = pattern.sub(" ", text)
+
+    words = {re.sub(r"'s?$", "", w) for w in re.findall(r"[\w']+", text.casefold())}
+    text = _DAY_FIRST.sub(lambda m: f"{m.group(2)} {m.group(1)}{m.group(3) or ''}", text)
+    text = _SLASHED.sub(lambda m: f"{_MONTH_NAMES[int(m.group(1)) - 1]} {int(m.group(2))}"
+                        + (f", {m.group(3) if len(m.group(3)) == 4 else '20' + m.group(3)}" if m.group(3) else ""), text)
+    text = _MIDNIGHT.sub("12 am", _NOON.sub("12 pm", text))
+    years.update(m.group(3) for m in _DATED.finditer(text) if m.group(3))
+    take(_DATED, lambda m: f"{m.group(1).lower()[:3]} {int(m.group(2))}")
+    take(_WEEKDAY, lambda m: m.group(1).lower()[:3])
+    take(_WEEKDAY_SHORT, lambda m: m.group(1).lower())
+    take(_CLOCK, lambda m: f"{int(m.group(1))}:{m.group(2) or '00'}{m.group(3).lower()}")
+    names = set()
+    for sentence in re.split(r"[.!?:;]\s+", text):
+        for i, token in enumerate(re.findall(r"[\w'-]+", sentence)):
+            low = re.sub(r"'s?$", "", token).casefold()
+            if not token[0].isupper() or low in _NEVER_A_NAME or low in _COUNTS:
+                continue
+            if i and re.fullmatch(_MONTH, low):
+                marks.add(low[:3])
+            elif i or _LEADS_AS_NAME.match(sentence.strip()):
+                names.update(p for p in low.split("-") if p)
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    take(_NUMBER, lambda m: m.group(0))
+    marks.update(_COUNTS[w] for w in re.findall(r"[a-z]+", text.lower()) if w in _COUNTS)
+    return marks, years, names, words
+
+
+def same_particulars(a: str, b: str) -> bool:
+    """#324, for keys that add up: does every name, number and weekday in one stand in the other? "Went to the beach with
+    Jenna" and "... with Priya" are spelled alike and are two days. A year only one of them gives with its date is
+    the same date said in full."""
+    marks_a, years_a, names_a, words_a = _particulars(a)
+    marks_b, years_b, names_b, words_b = _particulars(b)
+    return (marks_a == marks_b and (not years_a or not years_b or years_a == years_b)
+            and names_a <= words_b and names_b <= words_a)
+
+
 # Keep this gate independent of the extraction model's phrasing. Log only the
 # verdict, never the testimony. Source questions are filtered before LLM calls too.
 # A yes/no question opens with the auxiliary itself — "do you know my birthday",
@@ -626,45 +692,122 @@ def asks(text: str | None) -> bool:
 
 
 _EXPLICIT_REMEMBER = re.compile(r"^(?:please\s+)?remember\s+that\b", re.I)
-_TEST_SOURCE = re.compile(
-    # a leading greeting and/or the assistant's name never hides a probe ("hey Aerys, without telling me…")
-    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
-    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b"
-    r"|do you (?:remember|recall|know) (?:what|my|the)\b"
-    r"|(?:memory|recall) test\b|testing (?:your|the) (?:memory|recall)\b"
-    r"|just (?:reply|say|answer) (?:yes or no|yes|no)\b"
-    r"|without telling me what it is\b|what do you (?:know|remember) about me\b)",
-    re.I,
-)
-_PROBE_ASKS = re.compile(r"do you (?:remember|recall|know)|what do you (?:know|remember) about me", re.I)
+#: One clause that does nothing but probe her memory, and the small clauses that ride along with one.
+_PROBE = re.compile(
+    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b.*"
+    r"|do you (?:remember|recall|know) what\b.*"
+    # "do you know my sister she got married": a person's news behind the opener
+    r"|do you (?:remember|recall|know) (?:my|the)\b(?:(?!\b(?:he|she|they)\b).)*"
+    r"|what do you (?:know|remember) about me"
+    r"|(?:memory|recall) test|testing (?:your|the) (?:memory|recall)"
+    r"|just (?:reply|say|answer) (?:with )?(?:yes or no|yes|no)(?: if you (?:know|remember|recall)\b.*)?"
+    r"|without telling me what it is)", re.I)
+_PROBE_ASIDE = re.compile(
+    r"(?:(?:reply|say|answer) (?:with )?)?(?:yes or no|yes|no)|(?:please )?don'?t tell me (?:what it is|the answer)", re.I)
+#: Something told in the same breath: "do you know my birthday and I also got promoted".
+_AND_TELLS = re.compile(
+    r"\b(?:and|but|because|since|so|also|btw|by the way)\s+(?:(?:by the way|btw|also)\s+)?(?:(?:i|we|he|she|they)\b"
+    r"|(?:my|our)(?:\s+[\w']+){1,4}?\s+(?:is|are|was|were|has|had|have|got|\w{2,}ed)\b)", re.I)
+_HAIL = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|so|alright)\b\s*)+", re.I)
+_CALLED = re.compile(r"my (?:friend|dear|love)|[\w']+(?: dear)?", re.I)
 _GREETINGS = frozenset("hey hi hello yo ping test".split())
 
 
+def _only_probes(text: str) -> bool:
+    """Is every clause of this line a memory probe? One clause that is anything else and the line is more than a probe."""
+    clauses = [c.strip() for c in re.split(r"[.?!,;\n\u2026]+|\s[-\u2013\u2014]+\s", text.replace("\u2019", "'")) if c.strip()]
+    if not clauses:
+        return False
+    # a leading greeting and/or the assistant's name never hides a probe ("hey Aerys, without telling me…")
+    clauses[0] = _HAIL.sub("", clauses[0])
+    if len(clauses) > 1 and (not clauses[0] or (_CALLED.fullmatch(clauses[0]) and not _PROBE.fullmatch(clauses[0]))):
+        clauses = clauses[1:]
+    return any(_PROBE.fullmatch(c) for c in clauses) and all(
+        (_PROBE.fullmatch(c) and not _AND_TELLS.search(c)) or _PROBE_ASIDE.fullmatch(c)
+        or (_WH.match(c) and asks(c)) for c in clauses)
+
+
+def _bare(text: str | None) -> str:
+    return " ".join(re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip()).split())
+
+
+#: "Memory test. My favorite color is purple, say it back": what follows an announced test is planted for it, true or not,
+#: so none of the line is his word. Announced means the opener stands alone: "memory test results came back" is news.
+_TEST_ANNOUNCED = re.compile(
+    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
+    r"(?:(?:memory|recall) test|testing (?:your|the) (?:memory|recall)|just (?:reply|say|answer) (?:yes or no|yes|no)"
+    r"|without telling me what it is)"
+    # ...or runs straight on into what is planted, as speech and quick typing do ("memory test my favorite color is purple")
+    r"\s*(?:$|[^\w\s]|\b(?:my|our|i|im|we|what|who|where|when|how|do|say|tell|repeat|time|numbers?|\d+)\b)", re.I)
+#: How a line that tests her memory begins, whatever else is in it.
+_PROBE_OPENER = re.compile(
+    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
+    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b"
+    r"|(?P<asks>do you (?:remember|recall|know) (?:what|my|the)\b|what do you (?:know|remember) about me\b)"
+    r"|(?:memory|recall) test\b|testing (?:your|the) (?:memory|recall)\b"
+    r"|just (?:reply|say|answer) (?:yes or no|yes|no)\b"
+    r"|without telling me what it is\b)", re.I)
+
+
+def recites_after(text: str | None) -> bool:
+    """Does she recite her memories in her answer to this line? One he deleted could come back from there as something she
+    told him, so that answer is neither shown nor quoted, also when the line has more in it ("what do you know about me
+    so far"). His own line is judged by test_shaped."""
+    text = _bare(text)
+    return bool(_PROBE_OPENER.match(text)) or _only_probes(text)
+
+
+def memory_test_led(text: str | None) -> bool:
+    """A memory test with its instructions ("Memory test, please list..."), for the Kael line, where the exchange itself
+    would be the memory. News behind "do you remember my friend Sam?" (a real sentence after the question) is not one."""
+    text = _bare(text)
+    probe = _PROBE_OPENER.match(text)
+    if probe and probe.group("asks"):
+        rest = text.partition("?")[2].strip()
+        return len(rest.split()) < 4 or rest.endswith("?") or bool(_PROBE_OPENER.match(rest))
+    return bool(probe)
+
+
 def test_shaped(text: str | None) -> bool:
-    """Recognize probe-purpose source turns, never an incidental 'test' word."""
-    text = re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip())
-    text = " ".join(text.split())
+    """A line that is nothing but a memory probe or a bare greeting, or that announces a test (_TEST_ANNOUNCED), never an
+    incidental 'test' word.
+
+    #324: any other line with anything more in it ("Do you remember my friend Sam? He got engaged") is not one, whatever it opens
+    with. It goes to the model, as an asking line when it is a question."""
+    text = _bare(text)
     if _EXPLICIT_REMEMBER.match(text):
         return False
     words = re.findall(r"\w+", text.casefold())
     greeting = 0 < len(words) <= 3 and (
         all(word in _GREETINGS for word in words) or words == ["hello", "world"]
     )
-    probe = _TEST_SOURCE.match(text)
-    if probe and _PROBE_ASKS.search(probe.group(0)):
-        # 12/24 read-through: "Do you remember my friend Sam? He just got engaged" is news behind an opener. The line
-        # stays (as an asking line, whose stated facts are judged) when a real sentence follows the question.
-        rest = text.partition("?")[2].strip()
-        if len(rest.split()) >= 4 and not rest.endswith("?") and not _TEST_SOURCE.match(rest):
-            return False
-    return greeting or bool(probe)
+    return greeting or bool(_TEST_ANNOUNCED.match(text)) or _only_probes(text)
 
 
 _TEST_WORD = re.compile(r"\b(?:test|testing|uat|probe|probing)\b", re.I)
-_TEST_SUBJECT = re.compile(
-    r"\b(?:assistant|system|ai|bot|chatbot|claude|chatgpt|memory|recall|action graph)\b", re.I,
-)
-_ASSISTANT_SUBJECT = re.compile(r"\b(?:assistant|ai|bot|chatbot|claude|chatgpt|action graph)\b", re.I)
+#: Her, by name or by role: never "a new assistant" or "the assistant manager", and never a chatbot he tests at work.
+_HER = (r"(?:aerys(?:['\u2019]s?)?|(?:the|this|his|her|their|my)\s+(?:ai\s+)?assistant(?:['\u2019]s)?"
+        r"(?!\s+(?:manager|coach|principal|professor|director|editor|teacher|attorney)\b)"
+        r"|assistant(?:['\u2019]s)?\s+(?:memory|recall))(?!\w)")
+_HOW_OFTEN = r"(?:again|often|sometimes|now|today|tonight|tomorrow|daily|weekly|more|every|this|next)"
+_TESTS = r"(?:testing|tested|tests?|probing|probed|evaluating|evaluated)"
+#: #324: SHE is what is being tested ("testing the assistant's memory", "UAT with the assistant", "Aerys memory test").
+_TESTS_HER = re.compile(
+    r"\b" + _TESTS + r"\s+(?:(?:out|how|well|whether|if|what|the|new|of|on|in|with|for|memory|recall|voice|features?)\s+){0,6}?" + _HER
+    + r"|\b(?:uat|probes?|verification|evaluation)\s+(?:on|of|with|for|against)\s+" + _HER
+    + r"|\b" + _HER + r"\s+(?:(?:memory|recall|voice)\s+)?(?:tests?|testing|uat)\b", re.I)
+#: The same without naming her, as a summary of test chatter puts it ("Completed memory testing", "Probing the system").
+#: A person's own "a memory test", a memory foam mattress and "the billing system" are none of these.
+_TESTS_HER_MEMORY = re.compile(
+    r"\b" + _TESTS + r"\s+(?:(?:of|the|ai|his|her|your|(?:ai|system|bot|chatbot)['\u2019]s)\s+){0,3}(?:memory|recall)\b"
+    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by|of|" + _HOW_OFTEN + r")\b)"
+    r"|(?<!\ba\s)\bmemory\s+(?:tests?|testing)\b|\brecall\s+(?:tests?|testing)\b"
+    # somebody takes a memory test at the clinic; he runs one on her
+    r"|\b(?:ran|runs?|running|did|does|doing|conduct\w*)\s+a\s+memory\s+test\b(?!\s+at\b)", re.I)
+_TESTS_THE_SYSTEM = re.compile(
+    r"\b(?:" + _TESTS + r"|uat)\s+(?:(?:on|of|with)\s+)?(?:(?:the|this)\s+(?:ai\s+)?(?:ai|system|bot|chatbot)"
+    r"|an?\s+ai\s+(?:assistant|system|bot|chatbot))\s*(?=$|[.;,]|\b" + _HOW_OFTEN + r"\b)"
+    r"|\b(?:testing|tested|uat)\s+(?:(?:with|on)\s+)?(?:claude|chatgpt)\b(?!\s+code)", re.I)
 _OTHER_TEST_DOMAIN = re.compile(r"\b(?:blood|medical|clinical|cognitive|hardware|ram)\b", re.I)
 _GRAPH_VERIFICATION = re.compile(r"\b(?:live )?verification of (?:the )?action graph\b", re.I)
 _PERSON_FACT = re.compile(
@@ -674,24 +817,22 @@ _PERSON_FACT = re.compile(
 
 
 def _test_only_observation(key: str | None, value: str) -> bool:
-    """Narrow backstop for model summaries of assistant testing, not all tests.
+    """Narrow backstop for model summaries of testing HER, not all tests.
 
-    Underscores delimit words in labels (e.g. interest.ai_memory_testing).
-    A work label is no exemption for a pure assistant verification summary.
+    #324: a test word beside "system", "AI" or "memory" used to be enough, which threw away his work ("running UAT on the
+    billing system") and Mom's memory test. Now she has to be what is tested: by name, role or memory, or, away from work,
+    as "the system", the bare wording a summary of test chatter uses.
     An independent person-fact clause may survive; the prompt asks the model
     to extract that fact alone. Ambiguous prose remains the model's decision.
     """
-    if (key or "").split(".", 1)[0] not in {
-        "decision", "interest", "emotional", "technical", "preference", "work", "event",
-    }:
+    category = (key or "").split(".", 1)[0]
+    if category not in {"decision", "interest", "emotional", "technical", "preference", "work", "event"}:
         return False
     value = value.removeprefix(f"{key}: ")
-    text = f"{(key or '').replace('_', ' ')} {value}"
-    # 'Memory' and 'system' also describe clinical and hardware tests. Those
-    # are not assistant probes unless an assistant is actually the subject.
-    if _OTHER_TEST_DOMAIN.search(value) and not _ASSISTANT_SUBJECT.search(text):
-        return False
-    if not ((_TEST_WORD.search(text) and _TEST_SUBJECT.search(text)) or _GRAPH_VERIFICATION.search(value)):
+    # At work a chatbot, an AI or a system is what he is paid to test.
+    unnamed = ((_TESTS_HER_MEMORY.search(value) or _TESTS_THE_SYSTEM.search(value)) and not _OTHER_TEST_DOMAIN.search(value)
+               and not (category == "work" and re.search(r"\b(?:ai|system|bot|chatbot|claude|chatgpt)\b", value, re.I)))
+    if not (_TESTS_HER.search(value) or unnamed or _GRAPH_VERIFICATION.search(value)):
         return False
     clauses = re.split(r"[.;\n]|\s+(?:and|but)\s+", value, flags=re.I)
     return not any(
@@ -718,7 +859,10 @@ _ERRAND_RECEIPT = re.compile(
     r"(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:on|off)\b"
     # ...or said the other way round: "the office lights were turned off", "requested the lights be turned on"
     r"|\b(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:(?:be|been|was|were|got|get)\s+)?"
-    r"(?:turned|switched)\s+(?:on|off)\b",
+    r"(?:turned|switched)\s+(?:on|off)\b"
+    # "put milk on the list": which list is said by nothing but the request itself, so only a line that is all request
+    r"|^\W*(?:(?:please|can you|could you|aerys|asked(?: aerys)? to)\W+)*(?:add(?:ed)?|put)\s+[^.,;\n]{1,80}?\s(?:to|on|onto)\s+"
+    r"(?:the|my|our|his|her|their)\s+list(?=\W*(?:please\W*)?$)",
     re.I,
 )
 #: A lasting signal in the same words keeps it: "always buys oat creamer, added it to the list" is a taste.
@@ -730,22 +874,81 @@ _LASTING = re.compile(
 _STANDING = re.compile(r"\b(?:wants?|wanted|would like|whenever|when|routine|schedule[sd]?)\b", re.I)
 #: Something else he states beside the request ("..., I'm allergic to dairy"): a subject and at least two more words.
 _OTHER_STATEMENT = re.compile(r"\b(?:i|we|he|she|they)(?:'m|'ve|'d|'re|'s)?\s+\w[\w']*\s+\w", re.I)
+#: The same in a saved fact, which leaves the subject out or names it ("Has surgery on Jan 6, set a reminder for it").
+_SAYS_IT_IS = re.compile(r"\b(?:is|are|was|were|has)\s+\w", re.I)
+#: Keys a habit guessed from a request lands under ("Goes through creamer regularly"): the quote alone decides there.
+_GUESSED_HABIT = ("preference.", "interest.", "basic.item_")
 
 
-def _receipt_only(text: str | None) -> bool:
+def _receipt_only(text: str | None, *, fact: bool = False) -> bool:
     """These words are an errand and nothing more: the receipt shape, no lasting or standing word, and nothing else
-    stated once the receipt itself is taken out."""
+    stated once the receipt itself is taken out. fact: the words are the saved sentence, not his."""
     text = text or ""
     if not _ERRAND_RECEIPT.search(text) or _LASTING.search(text) or _STANDING.search(text):
         return False
-    return not _OTHER_STATEMENT.search(_ERRAND_RECEIPT.sub(" ", text))
+    rest = _ERRAND_RECEIPT.sub(" , ", text)
+    return not (_OTHER_STATEMENT.search(rest) or (fact and _SAYS_IT_IS.search(rest)))
+
+
+#: What the request is for ("a reminder tomorrow to take my meds", "a timer for the pasta") is the errand itself, however
+#: the fact puts it ("Taking his meds", "Doing laundry").
+_WHAT_FOR = re.compile(
+    r"(?:\s+(?:today|tonight|tomorrow|at\s+[\d:]+(?:\s*[ap]m)?|in\s+\w+\s+\w+|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day))*"
+    r"\s+(?P<how>to|for|about)\b(?:(?!\s(?:because|since)\b)[^.,;\n])*", re.I)
+#: ...but for somebody's occasion with its day ("for Mom's surgery on Jan 6"), which is news about them.
+#: Nobody named: only what is plainly an occasion counts ("the dentist appointment on Friday", never "my oil change friday").
+_SOMEBODYS = re.compile(
+    r"\b(?:his|her|their|\w+['\u2019]s|with\s+\w+|(?:mom|dad|mother|father|sister|brother|wife|husband|son|daughter)s?)\s+\w"
+    r"|\b(?:surgery|operation|procedure|appointment|interview|flight|trip|vacation|birthday|anniversary|wedding|party|shower"
+    r"|graduation|exam|test|scan|mri|ct|biopsy|colonoscopy|chemo\w*|dialysis|replacement|hearing|deposition|court|funeral|concert"
+    r"|game|recital|visit|reunion|dinner|date|checkup|physical|therapy|closing|move|(?:first|last)\s+day|new\s+job)\b", re.I)
+_ON_A_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|" + _MONTH + r"\.?\s+\d{1,2}|\d{1,2}/\d{1,2})\b", re.I)
+#: Words beside a request that tell something, rather than name one more thing to do or buy ("laundry at 5", "and eggs").
+_TELLS = re.compile(r"\b(?:is|are|was|were|has|have|had|got|\w+[^e\W]ed)\b|\b(?:i|we|he|she|they)(?:['\u2019]\w+)?\s+\w", re.I)
+_ONE_MORE = re.compile(r"^\s*(?:and|plus|also|with)\b|\b(?:too|also|as\s+well)\s*$", re.I)
+_CLOCK_SET = re.compile(r"\b(?:timer|alarm|reminder)s?\b", re.I)
+_REMIND_ME = re.compile(r"\bremind\s+me\b(?=\s)", re.I)
+_NOT_ABOUT_HIM = frozenset(
+    "a an the is are was were be been am pm my our his her their your i we he she they you me him us them it this that for to "
+    "of on at in by and or with from please can could aerys asked ask needs need wants set add put today tonight tomorrow "
+    "morning afternoon evening night monday tuesday wednesday thursday friday saturday sunday january february march april "
+    "may june july august september october november december jan feb mar apr jun jul aug sep sept oct nov dec has have had "
+    "reminder reminders alarm alarms timer list".split())
+
+
+def _fact_beside_errand(fact: str | None, quote: str | None) -> bool:
+    """#324: "Mom has surgery on Jan 6" out of "set a reminder for Mom's surgery on Jan 6". The request is an errand; the
+    fact is not, when it is about something the line says besides the request and what the request is for."""
+    def words(text: str) -> set[str]:
+        return {w for w in re.findall(r"[^\W\d_]+", re.sub(r"['\u2019]s\b", "", text.lower()))} - _NOT_ABOUT_HIM
+
+    def occasion(text: str) -> bool:
+        return bool(_SOMEBODYS.search(text) and _ON_A_DAY.search(text))
+
+    # Cut at each request; every piece between two is read once, so a long line stays cheap.
+    quote = quote or ""
+    requests = [(m.start(), m.end(), bool(_CLOCK_SET.search(m.group(0)))) for m in _ERRAND_RECEIPT.finditer(quote)]
+    beside, end, after = [], 0, None
+    for start, stop, clock in [*requests, (len(quote), len(quote), None)]:
+        pieces = _REMIND_ME.split(quote[end:start])
+        for i, piece in enumerate(pieces):
+            why = _WHAT_FOR.match(piece) if i or after is not None else None
+            if why:
+                if why.group("how").lower() != "to" and occasion(why.group(0)):
+                    beside.append(why.group(0))
+                piece = piece[why.end():]
+            strict = clock if after is None else after       # what stands beside "set a reminder" is what to be reminded of
+            beside += [c for c in re.split(r"[.,;\n]+", piece)
+                       if _TELLS.search(c) or occasion(c) or not (strict or _ONE_MORE.search(c))]
+        end, after = stop, clock
+    return bool(words(fact or "") & words(" , ".join(beside)))
 
 
 def errand_shaped(key: str | None, value_text: str | None, source_text: str | None = None) -> bool:
     """An errand or action receipt, not a memory (Chris 12/21).
 
-    True when the value or the quoted source is ONLY a list add, a timer/alarm/reminder set or a device switched
-    (_receipt_only): a lasting word ("always"), a standing want or routine ("wants ... at 11 pm") or anything else
+    True when the saved sentence is ONLY a list add, a timer/alarm/reminder set or a device switched (_receipt_only), or
+    when the quoted source is and the fact only repeats it or guesses a habit from it (#324): a lasting word ("always"), a standing want or routine ("wants ... at 11 pm") or anything else
     stated beside it ("put puppy food on the list, we adopted a puppy today") keeps it, because a drop here is for
     good. The model's context line is never read: it narrates how a fact came up, so "came up while adding it to the
     list" never sinks a taste stated in his own words. Her promises (aerys.promised.*) are hers to keep and stay.
@@ -753,7 +956,10 @@ def errand_shaped(key: str | None, value_text: str | None, source_text: str | No
     """
     if (key or "").startswith(("aerys.promised.", "aerys.standing.")):
         return False
-    return _receipt_only(value_text) or _receipt_only(source_text)
+    if _receipt_only(value_text, fact=True):
+        return True
+    return _receipt_only(source_text) and ((key or "").startswith(_GUESSED_HABIT)
+                                           or not _fact_beside_errand(value_text, source_text))
 
 
 def canonical_key(key: str | None, value: str) -> str | None:
@@ -809,6 +1015,9 @@ def at_least_as_specific(value: str, current: str) -> bool:
     return new[0] >= old[0] and new[1] >= old[1]
 
 
+_NOT_ASKED = object()
+
+
 def triage_memory(
     conn: Any,
     *,
@@ -835,6 +1044,7 @@ def triage_memory(
     scope: str | None = None,
     scope_private: bool = False,
     scope_explicit: bool = False,
+    secret: object = _NOT_ASKED,
 ) -> str:
     """The "Insert Memory" node's real dedup branch, ported to prod `memories`.
 
@@ -848,6 +1058,9 @@ def triage_memory(
     his_own (12/14, item 23): set by code only, when the memory comes from Chris's own verified turn (the remember
     tool's is_his_own_turn, or an extractor group of his own rows: his_group); then a place may land, and it lands
     PRIVATE whatever the room (a place is never public). Every other caller keeps the old block.
+
+    secret (#324): what memory_secret_kind answered for these very fields a moment ago. Only the live extraction pass
+    gives it, which asks about everything before it writes anything; every other caller leaves it out and is asked here.
 
     owner_asked: only the remember tool's writer passes it, when the owner asked in his own words to keep this
     (secret_guard.memory_secret_kind: Jev's said-code question skipped, the shapes still refuse). The extractor
@@ -878,7 +1091,9 @@ def triage_memory(
         privacy_level = PRIVATE_LEVEL     # 12/14 (item 23): a memory holding a place never lands public
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
-    if owner_asked is True:
+    if secret is not _NOT_ASKED:
+        kind = secret
+    elif owner_asked is True:
         # 12/04: the owner's ask covers only the words he approved (value_text/content, the remember tool's fact).
         # Generated metadata (the model's key_label) and anything else keep the full check (Codex on b52ed4a).
         kind = (memory_secret_kind(key_label, context, source_text, event_date)
@@ -911,7 +1126,7 @@ def triage_memory(
     if (mined_from_turn or portable_session) and (
         test_shaped(source_text or (value_text if portable_session else None))
         or (not _EXPLICIT_REMEMBER.match((source_text or value_text).strip())
-            and _test_only_observation(key_label, content))
+            and _test_only_observation(key_label, value_text))
     ):
         log.warning("memory skipped: test-shaped observation")
         return "skipped"
@@ -1003,7 +1218,7 @@ def triage_memory(
 
     if append:
         # D97: events, interests and her own words add up. A near-identical restatement
-        # refreshes its row; anything else is a new row beside the others.
+        # with the same names, numbers and days refreshes its row; anything else is a new row beside the others.
         for found in conn.execute(TRIAGE_SELECT_ALL_SQL,
                                   {"person_id": person_id, "key_label": key_label}).fetchall():
             row_id, row_content = found[0], found[1]
@@ -1012,7 +1227,7 @@ def triage_memory(
             # Codex r4: the same description on two DIFFERENT dates is two occurrences (a concert on
             # Nov 1 and again on Nov 20), never a restatement of one.
             dated_apart = bool(row_date and event_date) and str(row_date).strip().lower() != str(event_date).strip().lower()
-            if values_similar(row_value, value_text) and not dated_apart:
+            if values_similar(row_value, value_text) and same_particulars(row_value, value_text) and not dated_apart:
                 if mined_from_turn and not (source_text and source_text.strip()) and not at_least_as_specific(value_text, row_value):
                     log.warning("memory skipped: weaker same-key observation")
                     return "skipped"
@@ -1235,12 +1450,10 @@ PRIVATE_LEVEL = "private"
 HER_PREFIX = "aerys."
 #: One value is current: a new value replaces the old (the original triage rule).
 STATE_PREFIXES = ("basic.", "user.", "work.", "vehicle.", "relationship.", "preference.", "interest.")
-#: Distinct items add up with their dates; only a near-identical restatement refreshes one.
+#: Distinct items add up with their dates; only a near-identical restatement refreshes one (same_particulars).
 #: interest.* stays single-valued ("interest.beverage" is his favourite drink, one current value);
 #: a specific interest gets its own subject in the key instead (the prompt's rule).
 APPEND_PREFIXES = ("event.", HER_PREFIX)
-#: Her long replies are shown clipped to the extractor; the quote gate checks her FULL reply.
-HER_REPLY_HEAD = HER_REPLY_TAIL = 1500
 #: How many of the person's live memories the extractor is shown (the KNOWN list).
 KNOWN_LIMIT = 20
 #: Each one whole (remember.FACT_LIMIT): at 200 a fact could be replaced for a part she never showed (review 12/24).
@@ -1249,13 +1462,39 @@ KNOWN_CHARS = 900
 #: video_library; triage refuses the prefix to every other writer.
 VIDEO_KEY_PREFIX = "aerys.watched.video_"
 #: Her capability claims are stale beliefs (#182): never kept as memories. The same pattern
-#: as service._EARLIER_CANT (tests/test_d97_her_words.py keeps the two identical).
+#: as service._EARLIER_CANT (tests/test_d97_her_words.py keeps the two identical). This one reads her own
+#: words (video_memory's note); a mined fact is judged by _SHE_CANT below.
 _HER_CANT = re.compile(
     r"\bI(?:[\'’]m\s+(?:not\s+able|unable)|(?:\s+really)?\s+(?:can(?:not|[\'’]t|\s+not)|"
     r"could(?:n[\'’]t|\s+not)|am\s+(?:not\s+able|unable)|(?:do\s+not|don[\'’]t)\s+have\s+"
     r"(?:a\s+way|any\s+way|access|the\s+ability)|have\s+no\s+way))\b",
     re.IGNORECASE,
 )
+
+
+#: #324: the same belief in a saved sentence about her ("Aerys told him she can't open that site"). Somebody else's can't
+#: ("Aerys told him he can't return it"), a hedge ("couldn't confirm the hours") and "can't wait" are not it.
+_ACCESS = r"(?:a\s+way|any\s+way|access|the\s+ability)"
+_ABILITY = (
+    r"(?:\s+(?:really|still|currently|just))?"
+    r"(?:\s+(?:can(?:not|['\u2019]t|\s+not)|(?:am|is)\s+(?:not\s+able|unable)|isn['\u2019]t\s+able"
+    r"|(?:do|does)(?:\s+not|n['\u2019]t)\s+have\s+" + _ACCESS + r"|(?:has|have)\s+no\s+(?:way|access|ability)"
+    r"|lacks?\s+" + _ACCESS + r")|['\u2019](?:m|s)\s+(?:not\s+able|unable))\b"
+    r"(?!\s+(?:to\s+)?(?:wait|confirm|verify|be\s+(?:sure|certain)|say|promise|guarantee|imagine|believe|help\s+but"
+    r"|recommend|stress|tell\s+for\s+sure)\b)")
+#: A look that failed on what she can't reach ("couldn't read his calendar") is the same belief; one that only came back
+#: unsure ("couldn't confirm the holiday hours") is an honest hedge.
+_ABILITY = ("(?:" + _ABILITY + r"|\s+could(?:n['\u2019]t|\s+not)\b(?!\s+(?:confirm|verify|find|determine|say|tell|wait|recommend"
+            r"|be\s+(?:sure|certain)|agree|help\s+but|believe|imagine|promise|guarantee)\b))")
+_SHE_CANT = re.compile(
+    r"(?:\bI|^\W*Aerys\b:?(?:\s+(?:told\s+\w+|says?|said|explained|mentioned|noted|admitted|warned|answered|replied|let"
+    r"|him|know|that|also|has|once|\w+ly))*(?:\s+(?:she|I))?)" + _ABILITY, re.I)
+#: "she can't" anywhere in the saved sentence can be his sister's; it is Aerys's when her own line says "I can't".
+_A_SHE_CANT, _I_CANT = re.compile(r"\bshe" + _ABILITY, re.I), re.compile(r"\bI" + _ABILITY, re.I)
+
+
+def _her_ability(value: str, quote: str) -> bool:
+    return bool(_SHE_CANT.search(value) or (_A_SHE_CANT.search(value) and _I_CANT.search(quote)))
 
 
 def is_her_key(key) -> bool:
@@ -1291,23 +1530,18 @@ def replace_allowed(new_key, old_key) -> bool:
     return True
 
 
-def clip_reply(text: str | None) -> str:
-    """Her reply as the extractor sees it: whole when short, head and tail when long."""
-    text = (text or "").strip()
-    if len(text) <= HER_REPLY_HEAD + HER_REPLY_TAIL:
-        return text
-    return f"{text[:HER_REPLY_HEAD]} …[middle of her reply omitted]… {text[-HER_REPLY_TAIL:]}"
-
-
 def her_messages(group: dict) -> list[dict]:
-    """Her FULL replies in the group, as the quote gate checks them (aerys.* facts only)."""
+    """Her FULL replies in the group, as the quote gate checks them (aerys.* facts only), but those where she recites."""
     return [{"content": m["reply"], "created_at": m.get("created_at"), "speaker_name": "Aerys"}
-            for m in group["messages"] if isinstance(m.get("reply"), str) and m["reply"].strip()]
+            for m in group["messages"] if isinstance(m.get("reply"), str) and m["reply"].strip()
+            and not recites_after(m.get("content"))]
 
 
 # --- M1 (2026-11-25, #259): a fact he STATES inside a question --------------------------------
 #: (his message, facts, said_on) -> one probability per fact that he states it as true, None where unknown.
 StatedCheck = Callable[..., list]
+#: The service says the request itself is wrong (too long, malformed), which no later pass changes: not an outage.
+STATED_UNREADABLE = -1.0
 #: Jev's judgement is the input; keeping is decided here (the TypeSafe rule). 0.7, the default.
 STATED_YES = 0.7
 STATED_MODEL = "jev-1.14.0"
@@ -1333,8 +1567,9 @@ def _stated_question(fact: str) -> dict:
 
 
 def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: float = 2.0, client=None) -> StatedCheck:
-    """One Jev request per message, one Noul per fact. Any failure is None for every fact (never a
-    yes, never a no): the caller then keeps nothing, which is the old behaviour."""
+    """One Jev request per message, one Noul per fact; what got no answer is asked once more, right away. Still none is
+    None for that fact (never a yes, never a no): the caller then holds the conversation (#324). A request the service
+    turns down as wrong in itself is STATED_UNREADABLE for every fact: those are not kept, and nothing waits for them."""
     if client is None:
         from typesafe_sdk import RetryPolicy, TypeSafeClient
 
@@ -1343,21 +1578,27 @@ def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: floa
     def check(message: str, facts: list[str], said_on: str | None = None) -> list:
         if not facts:
             return []
-        questions = {f"f{i}": _stated_question(f) for i, f in enumerate(facts)}
         state = {"message": message, "said_on": said_on} if said_on else {"message": message}
-        try:
-            answers = client.system_one(state=state, questions=questions, model=model).answers
-        except Exception:  # noqa: BLE001
-            log.warning("stated-as-true check unavailable", exc_info=True)
-            return [None] * len(facts)
-        out = []
-        for i in range(len(facts)):
+        out: list = [None] * len(facts)
+        for _ in range(2):
+            questions = {f"f{i}": _stated_question(f) for i, f in enumerate(facts) if out[i] is None}
+            if not questions:
+                break
             try:
-                v = answers[f"f{i}"].noul
-                ok = isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0
-                out.append(float(v) if ok else None)
-            except Exception:  # noqa: BLE001
-                out.append(None)
+                answers = client.system_one(state=state, questions=questions, model=model).answers
+            except Exception as e:  # noqa: BLE001
+                if getattr(e, "status", None) in (400, 413, 422):
+                    log.warning("stated-as-true check can't read this message (%s); its facts are not kept", e.status)
+                    return [STATED_UNREADABLE] * len(facts)
+                log.warning("stated-as-true check unavailable", exc_info=True)
+                continue
+            for name in questions:
+                try:
+                    v = answers[name].noul
+                    if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
+                        out[int(name[1:])] = float(v)
+                except Exception:  # noqa: BLE001
+                    pass
         return out
 
     return check
@@ -1374,20 +1615,21 @@ def transcript_turns(group: dict) -> list[dict]:
     """What the extraction model is shown, in order: each of his lines and her reply to it.
 
     His question-shaped lines ride along as CONTEXT ONLY (so her answer makes sense); the
-    quote gate never accepts them as a source. A memory probe (test-shaped) and her reply
-    to it are left out entirely, as before."""
+    quote gate never accepts them as a source. A memory probe or a bare greeting of his is left out.
+    Her reply is left out where she recites her memories (recites_after); her answer to a greeting
+    stays, she can promise something in it (#324)."""
     turns = []
     for m in group["messages"]:
         content = m.get("content") or ""
         if test_shaped(content):
-            continue
-        if kaels_line(m):
+            pass
+        elif kaels_line(m):
             turns.append({**m, "role": "kael", "speaker_name": "Kael"})
         else:
             turns.append({**m, "role": "context" if question_shaped(content) else "him"})
         reply = m.get("reply")
-        if isinstance(reply, str) and reply.strip():
-            turns.append({"content": clip_reply(reply), "created_at": m.get("created_at"),
+        if isinstance(reply, str) and reply.strip() and not recites_after(content):
+            turns.append({"content": reply.strip(), "created_at": m.get("created_at"),
                           "speaker_name": "Aerys", "role": "aerys"})
     return turns
 
@@ -1676,6 +1918,22 @@ def _safe_watermark(rows: list[dict], failed_row_ids: set[str], after: str) -> s
     return max(older, key=_inserted_at)["created_at_raw"]
 
 
+def _rows_that_wait(rows: list[dict], groups: list[dict], failed_row_ids: set[str]) -> set[str]:
+    """Every row to leave for the next pass when some group's reading failed or got no answer (#324).
+
+    The mark stops below the first of them, so whatever is written from beyond it would be read and written again every
+    pass: a reworded event doubles, a memory he deleted comes back. So a group with any row from there on waits too, and
+    pulls the stop down to its own first row, until every group is wholly on one side."""
+    waiting = set(failed_row_ids)
+    while waiting:
+        first = min(_inserted_at(r) for r in rows if r["id"] in waiting)
+        beyond = {m["id"] for g in groups if any(_inserted_at(m) >= first for m in g["messages"]) for m in g["messages"]}
+        if beyond <= waiting:
+            break
+        waiting |= beyond
+    return waiting
+
+
 def _inserted_at(row: dict):
     """When the row was WRITTEN (created_at_raw), which is what the watermark stores and the source query filters
     on. A portable turn's created_at is its observation time, often hours earlier than its insert (Codex review
@@ -1718,7 +1976,9 @@ def known_memories(conn: Any, group: dict, embedder: Embedder | None, *, limit: 
             # a batch that carries one goes without the KNOWN list, as before D95-B.
             log.info("known-memories lookup skipped: the batch carries a %s", secret_kind(whole))
             return []
-        text = whole[:4000]
+        # His lines first: one long reply of hers must not fill the lookup before anything he said.
+        turns = sorted(transcript_turns(group), key=lambda t: t["role"] == "aerys")
+        text = build_transcript(turns)[:4000]
         levels = ["public", "private"] if group.get("privacy_level") == PRIVATE_LEVEL or group.get("sealed") else ["public"]
         rows = conn.execute(KNOWN_SQL, {"person_id": group["person_id"], "levels": levels,
                                         "embedding": embedding_to_pgvector(embedder(text)),
@@ -1865,6 +2125,9 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
     Each skip is counted (stats["unquoted"]) and logged by its key only, never the
     fact. Runs in both loops and before the portable review inbox, which is a writer
     too. The explicit remember tool never passes through here: his words are the source.
+
+    A fact in a question line whose stated-as-true check gave no answer is counted in stats["stated_unavailable"];
+    the caller then holds the whole conversation behind the watermark (unanswered).
     """
     his = model_messages(group)
     hers = her_messages(group)
@@ -1885,7 +2148,7 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
                 continue
         # D97 I1: his facts quote HIS lines, her words quote HER full replies. Never across.
         if source_quote_found(quote, hers if mine else his):
-            if mine and any(_HER_CANT.search(t or "") for t in (quote, obs.get("value_text"))):
+            if mine and _her_ability(obs.get("value_text") or "", quote or ""):
                 stats["her_cant"] = stats.get("her_cant", 0) + 1   # I3: a stale belief
                 continue
             if mine and not (obs.get("value_text") or "").lstrip().lower().startswith("aerys"):
@@ -1907,7 +2170,7 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
         facts = [c.get("value_text") or "" for c in cands]
         try:
             # #262: a seam without said_on (tests) is detected, not caught, so a real TypeError inside the check
-            # is never retried; any failure is 'unavailable' for every fact (the caller then keeps nothing).
+            # is never retried; any failure is 'unavailable' for every fact (the caller then holds the conversation).
             if _takes_said_on(stated):
                 scores = stated(asking[where]["content"], facts, said_on=said_on) or []
             else:
@@ -1918,6 +2181,8 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
         for obs, p in zip(cands, list(scores) + [None] * (len(cands) - len(scores))):
             if p is None:
                 stats["stated_unavailable"] = stats.get("stated_unavailable", 0) + 1
+            elif p == STATED_UNREADABLE:
+                stats["stated_unreadable"] = stats.get("stated_unreadable", 0) + 1
             elif p >= STATED_YES:
                 stats["stated_kept"] = stats.get("stated_kept", 0) + 1
                 # Codex M1 r1: only what Jev judged is stored. Context and a separate date were never
@@ -1930,11 +2195,33 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
     return kept
 
 
+def unanswered(stats: dict) -> int:
+    """How many facts so far in this source's pass got no answer from the stated-as-true check."""
+    return stats.get("stated_unavailable", 0)
+
+
 def _read_reply(reply: LlmReply, rejected: dict, his_own: bool) -> list[dict] | None:
     """parse_observations, except that an EMPTY list from a cut-off reply is no answer: the thinking used up the room
     before a word was written (12/24 read-through), and the batch would count as "nothing to remember"."""
     observations = parse_observations(reply.text, rejected, his_own=his_own)
     return None if reply.truncated and not observations else observations
+
+
+def _halves(messages: list[dict]) -> tuple[list[dict], list[dict]] | None:
+    """A run of messages in two, or None when it can't be cut. #324: her replies are shown whole, so one long reply can
+    carry more facts than an answer has room for; alone, it is cut at the line or sentence end nearest its middle."""
+    if len(messages) > 1:
+        mid = len(messages) // 2
+        return messages[:mid], messages[mid:]
+    text = messages[0]["content"]
+    if messages[0].get("role") != "aerys":
+        return None
+    for ends in (r"\n+", r"[.!?]\s+"):
+        cuts = [m.end() for m in re.finditer(ends, text) if text[:m.end()].strip() and text[m.end():].strip()]
+        if cuts:
+            at = min(cuts, key=lambda c: abs(c - len(text) // 2))
+            return [{**messages[0], "content": text[:at].strip()}], [{**messages[0], "content": text[at:].strip()}]
+    return None
 
 
 def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequence[dict] = (),
@@ -1945,8 +2232,9 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
     #173 (2026-11-07): one dense 2.2 kB turn (~26 facts) truncated under the schema
     AND plain, and the held watermark would have pulled every later turn of his into
     the same ever-growing group. A group still cut off after the plain retry is now
-    split in half and each half extracted on its own, recursively. Only a SINGLE
-    message that still truncates holds the watermark, and the stall alarm sees it.
+    split in half and each half extracted on its own, recursively (_halves). Only a SINGLE
+    message of his, or one sentence of hers, that still truncates holds the watermark, and
+    the stall alarm sees it.
     """
     prompt = (
         known_block(known)
@@ -1973,15 +2261,15 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
                     len(messages))
         reply = _call_llm(llm, system, prompt, plain=True)
         observations = _read_reply(reply, rejected, his_own)
-        if observations is None and reply.truncated and len(messages) > 1:
+        halves = _halves(messages) if observations is None and reply.truncated else None
+        if halves:
             stats["splits"] = stats.get("splits", 0) + 1
-            mid = len(messages) // 2
             log.warning("extraction still truncated plain — splitting the group (%d -> %d + %d)",
-                        len(messages), mid, len(messages) - mid)
-            first, reply = _extract_messages(llm, messages[:mid], stats, known, his_own=his_own, system=system)
+                        len(messages), len(halves[0]), len(halves[1]))
+            first, reply = _extract_messages(llm, halves[0], stats, known, his_own=his_own, system=system)
             if first is None:
                 return None, reply
-            second, reply = _extract_messages(llm, messages[mid:], stats, known, his_own=his_own, system=system)
+            second, reply = _extract_messages(llm, halves[1], stats, known, his_own=his_own, system=system)
             if second is None:
                 return None, reply
             return first + second, reply
@@ -2114,7 +2402,13 @@ def run_extraction(
                 failed_row_ids.update(m["id"] for m in group["messages"])
                 continue
             stats["observations"] += len(observations)
+            before = unanswered(stats)
             observations = quoted_observations(observations, group, stats, stated)
+            if unanswered(stats) > before:
+                log.warning("staging held: the stated-as-true check is unavailable")
+                stats["held"] += 1
+                failed_row_ids.update(m["id"] for m in group["messages"])
+                continue
             # The same password-or-code check every live writer has (Codex review of bfcbc24: staging kept words
             # without it). Checked for the whole group BEFORE anything is staged: an unavailable check holds the
             # group behind the watermark (fail closed, Chris 12/04 10:50); a secret drops that observation.
@@ -2241,7 +2535,9 @@ def run_live_extraction(
     table) — see run_extraction's docstring for the LIMIT-tie and
     parse-failure hazards those close. A group whose reply fails to parse
     here triages ZERO observations and never pulls the watermark past its
-    own messages, exactly as in shadow mode.
+    own messages, exactly as in shadow mode. Unlike shadow mode, whose staging
+    may repeat a row, nothing from beyond such a group is written until the
+    watermark can move past it (_rows_that_wait).
     """
     holder = ensure_lease_holder(staging_conn)
     if holder != "brain":
@@ -2299,6 +2595,8 @@ def run_live_extraction(
         failed_row_ids: set[str] = set()
         shelf_on = bool(household is not None and getattr(household, "enabled", False))
 
+        # #324: read and check every group first, write after: what a held group makes wait is known only then.
+        ready = []
         for group in groups:
             # Only a group with something to extract earns the KNOWN lookup (and its embedding):
             # a memory probe's group is skipped untouched, as before.
@@ -2323,17 +2621,41 @@ def run_live_extraction(
                 continue
             stats["observations"] += len(observations)
             # No quote, no memory — before the review inbox too, which is a writer.
+            before = unanswered(stats)
             quoted = quoted_observations(observations, group, stats, stated)
-            stats["skipped"] += len(observations) - len(quoted)
-            summary["skipped_total"] += len(observations) - len(quoted)
-            observations = quoted
-
-            for obs in observations:
+            held = unanswered(stats) - before
+            checked = []
+            for obs in quoted if not held else ():
                 content, event_date = _compose_content(obs)
+                secret = memory_secret_kind(obs.get("key_label"), obs.get("value_text") or "", content, obs.get("context"),
+                                            obs.get("source_text"), event_date)
+                if secret == UNCHECKED_KIND:
+                    held = 1
+                    break
+                checked.append((obs, content, event_date, secret))
+            if held:
+                # A check was down (the password check: Chris 12/04 10:50; the stated-as-true one: #324): the whole
+                # conversation is read again next run.
+                log.warning("memory held: a check is unavailable")
+                stats["held"] += held
+                summary["held_total"] += held
+                failed_row_ids.update(m["id"] for m in group["messages"])
+                continue
+            ready.append((group, checked, len(observations) - len(quoted), known_keys, his_own, verified))
+
+        failed_row_ids = _rows_that_wait(rows, groups, failed_row_ids)
+        for group, checked, unquoted, known_keys, his_own, verified in ready:
+            if any(m["id"] in failed_row_ids for m in group["messages"]):
+                stats["groups_waiting"] = stats.get("groups_waiting", 0) + 1
+                continue
+            stats["skipped"] += unquoted
+            summary["skipped_total"] += unquoted
+            for obs, content, event_date, secret in checked:
                 # embedding computed FRESH every write — never cached/reused,
                 # so an UPDATEd memory's embedding never silently goes stale.
                 portable = group["source_platform"] == "portable"
-                if portable and quarantine_hook is not None:
+                # A named code never goes to the review inbox either: triage refuses and counts it.
+                if portable and quarantine_hook is not None and not secret:
                     try:
                         quarantine_hook(staging_conn, group, obs, content, event_date)
                         stats["quarantined"] = stats.get("quarantined", 0) + 1
@@ -2372,6 +2694,7 @@ def run_live_extraction(
                     replace_id=replace_id,
                     outcome=outcome,
                     his_own=his_own,
+                    secret=secret,
                     **(household_write_args(household, group, obs, verified=verified) if shelf_on else {}),
                 )
                 if replace_id:
@@ -2380,9 +2703,6 @@ def run_live_extraction(
                 stat_key = _TRIAGE_STAT_KEYS[action]
                 stats[stat_key] += 1
                 summary[f"{stat_key}_total"] += 1
-                if action == "held":
-                    # the code check was down: retry this whole conversation next run (Chris 12/04 10:50)
-                    failed_row_ids.update(m["id"] for m in group["messages"])
 
         watermark_raw = _safe_watermark(rows, failed_row_ids, after)
         save_watermark(staging_conn, name, watermark_raw)

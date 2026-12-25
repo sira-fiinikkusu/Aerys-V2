@@ -19,7 +19,7 @@ from aerys_v2.services.memory import format_memory_context
 from aerys_v2.workers import extraction as ex
 from aerys_v2.workers.extraction import (
     EXTRACTION_SYSTEM_PROMPT, SOURCE_COLUMNS, V2_TURNS_SQL, PROD_MESSAGES_SQL,
-    clip_reply, her_messages, known_block, known_memories, quoted_observations,
+    her_messages, known_block, known_memories, quoted_observations,
     run_live_extraction, transcript_turns, triage_memory, build_transcript,
 )
 from test_extraction import CHRIS, FakeConn, FakeLlm, lease_conn, row
@@ -77,12 +77,11 @@ def test_transcript_shows_his_line_then_her_reply_and_questions_as_context_only(
     assert "Biscuit" not in text   # a probe and her answer to it are never shown
 
 
-def test_a_long_reply_is_clipped_for_the_model_but_the_gate_checks_all_of_it():
+def test_a_long_reply_is_shown_whole_and_the_gate_checks_all_of_it():
     middle = "The Sunday shift for Admon is 8 am to 4 pm."
     reply = ("a" * 2000) + " " + middle + " " + ("b" * 2000)
-    shown = clip_reply(reply)
-    assert middle not in shown and "middle of her reply omitted" in shown
     g = group(msg("ok", reply=reply))
+    assert transcript_turns(g)[-1]["content"] == reply
     assert her_messages(g)[0]["content"] == reply
     stats = {}
     kept = quoted_observations([obs("aerys.told.shift", "Aerys told him Admon's Sunday shift", middle)], g, stats)

@@ -751,7 +751,8 @@ def day_turns(v2_conn, person_id: str, day: date, *, test_bodies=(), sealed_ids=
     params = rs.history_params(scope, test_bodies=test_bodies, sealed_ids=sealed_ids, since=start, until=end,
                                limit=400)
     rows = v2_conn.execute(rs.HISTORY_DATES_SQL, params).fetchall()
-    out = [dict(zip(rs._HISTORY_COLUMNS, r)) for r in rows]
+    # A turn that looked up where he is stays out of her note whole: what the tool answered is kept beside it (SEEN_SQL).
+    out = [r for r in (dict(zip(rs._HISTORY_COLUMNS, r)) for r in rows) if not rs.reply_withheld(r)]
     # Her full answer on a two-line voice turn (see TWO_LINE_INTENTS). Read here, for these turns only: recall's
     # own query is shared with her search of old chats and is left as it is.
     ids = [int(r["id"]) for r in out if r.get("id") is not None]

@@ -311,10 +311,13 @@ def test_triage_direct_call_guard():
     conn.execute.assert_not_called()
 
 
-def test_extraction_query_excludes_nearby_provenance():
+def test_extraction_query_leaves_out_her_reply_on_a_nearby_turn():
     from aerys_v2.workers.extraction import V2_TURNS_SQL
     # SQL contract only; PostgreSQL execution is verified by the deployment runner.
-    assert '''AND NOT COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb''' in V2_TURNS_SQL
+    nearby = '''COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb'''
+    reply, source = V2_TURNS_SQL.split("FROM v2_turns t")
+    assert f"CASE WHEN {nearby} THEN NULL" in reply and reply.index(nearby) < reply.index("emitted_reply")
+    assert nearby not in source          # his own line on that turn is read (#324)
 
 
 def test_later_turn_city_repeat_stays_private(monkeypatch):
