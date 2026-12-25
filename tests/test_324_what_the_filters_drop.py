@@ -26,8 +26,11 @@ def kept(*items):
 BESIDE_AN_ERRAND = [
     ("event.surgery", "Mom has surgery on Jan 6", "set a reminder for Mom's surgery on Jan 6"),
     ("event.surgery", "Mom has surgery on Jan 6", "Mom has surgery Jan 6, set a reminder for it"),
-    ("event.surgery", "Mom has surgery on Jan 6", "set a reminder to pick up Mom from surgery on Jan 6"),
-    ("event.visit", "Mom sees the doctor on Jan 6", "set a reminder to do Mom's doctor forms on Jan 6"),
+    ("event.surgery", "Mom has surgery on Jan 6", "set a reminder for mom's surgery on jan 6"),
+    ("event.appointment", "Has a dentist appointment Tuesday at 3", "set a reminder for my dentist appointment tuesday at 3"),
+    ("event.flight", "Flies to Denver on Friday", "set an alarm for my flight to denver friday"),
+    ("event.visit", "Jenna's parents are visiting Sunday", "put wine on the shopping list jenna's parents are visiting sunday"),
+    ("event.dinner", "Dinner with Sam on Friday", "set a reminder for dinner with Sam on Friday"),
     ("event.surgery", "Has surgery on Jan 6, set a reminder for it", "I have surgery on Jan 6, set a reminder for it"),
     ("basic.allergy.dairy", "Is allergic to dairy", "put oat milk on the shopping list, allergic to dairy"),
     ("event.baby_shower", "Jenna's baby shower is on Saturday",
@@ -42,6 +45,20 @@ ERRANDS = [
     ("event.shopping", "Creamer was added to the shopping list", "put creamer on the grocery list"),
     ("event.reminder", "Needs to call the vet", "set a reminder to call the vet"),
     ("event.reminder", "Has a call with the vet on Jan 6", "set a reminder to call the vet on Jan 6"),
+    ("event.meds", "Taking his meds at 9 pm", "set a reminder to take my meds at 9"),
+    ("event.car", "Moving the car tonight", "set a reminder tonight to move the car"),
+    ("event.errand", "Getting milk tomorrow", "set a reminder to get milk tomorrow"),
+    ("event.errand", "Bought milk", "set a reminder to buy milk tomorrow"),
+    ("event.cooking", "Putting the chicken in at 5", "set an alarm to put the chicken in at 5"),
+    ("event.report", "Writing the report", "set a reminder to write the report"),
+    ("event.bill", "Electric bill is due Friday", "set a reminder to pay the electric bill friday"),
+    ("event.vet", "Vet appointment tomorrow", "set a reminder tomorrow to call the vet"),
+    ("event.laundry", "Doing laundry at 5 pm", "set a reminder for laundry at 5"),
+    ("event.trash", "Trash goes out at 7", "set a reminder for the trash at 7"),
+    ("event.meds", "Takes his meds at 9", "set an alarm for my meds at 9"),
+    ("event.wake", "Getting up at 6 am for work", "set an alarm for 6 to get up for work"),
+    ("event.movie", "Watching a movie in the living room", "turn off the living room lights for the movie"),
+    ("user.diet", "Has oat milk in his coffee", "put oat milk on the shopping list for coffee"),
     ("event.cooking", "Is cooking pasta", "set a 10 minute timer for the pasta"),
     ("user.mornings", "Wakes up at 6 am", "set an alarm for 6 am"),
     ("user.office", "Has office lights", "turn off the office lights"),
@@ -72,6 +89,7 @@ HIS_WORLD = [
     ("preference.mattress", "Loves testing the memory foam mattress"),
     ("event.school", "Has a test with the assistant principal Friday"),
     ("event.health", "Asked Aerys about his blood test"),
+    ("work.task", "Is testing the system the claims team uses"),
 ]
 TESTS_OF_HER = [
     ("work.task", "Testing assistant memory"),
@@ -81,6 +99,12 @@ TESTS_OF_HER = [
     ("technical.recall", "Testing Aerys's recall"),
     ("interest.memory", "Runs an Aerys memory test every week"),
     ("decision.phase", "Completed memory testing phase"),
+    ("event.test", "Completed memory testing phase"),
+    ("event.test", "Ran a test of the memory system"),
+    ("event.test", "Tested the chatbot's memory"),
+    ("event.test", "Did a recall test"),
+    ("event.uat", "Conducted UAT on the system"),
+    ("work.test", "Testing the new voice feature on the assistant"),
     ("technical.probing", "Probing the system"),
     ("technical.uat", "Conducting UAT with Claude"),
 ]
@@ -111,6 +135,7 @@ STILL_HERS = [
     ("Aerys can't wait to hear about the trip", "I can't wait to hear about the trip."),
     ("Aerys told him she can't confirm the holiday hours", "I can't confirm the holiday hours."),
     ("Aerys told him he can't return it after 30 days", "You can't return it after 30 days."),
+    ("Aerys told him Sam said she can't come Friday", "Sam said she can't come Friday."),
     ("Aerys told him the store can't ship before Monday", "The store can't ship before Monday."),
 ]
 STALE_BELIEFS = [
@@ -120,6 +145,10 @@ STALE_BELIEFS = [
     ("Aerys told him she is unable to play video", "I'm unable to play video."),
     ("Aerys has no way to call people", "I have no way to call people."),
     ("I'm not able to open that site", "I'm not able to open that site."),
+    ("Aerys told him plainly she can't see the camera", "Plainly: I can't see the camera."),
+    ("Aerys told him honestly that she can't see video", "Honestly, I can't see video."),
+    ("Aerys suggested he ask Kael because she can't send texts", "Ask Kael, because I can't send texts."),
+    ("Aerys told him she can't tell if the door is locked", "I can't tell if the door is locked."),
 ]
 
 

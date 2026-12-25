@@ -777,16 +777,17 @@ _HER = (r"(?:aerys(?:['\u2019]s?)?|(?:the|this|his|her|their|my)\s+(?:ai\s+)?ass
 _TESTS = r"(?:testing|tested|tests?|probing|probed|evaluating|evaluated)"
 #: #324: SHE is what is being tested ("testing the assistant's memory", "UAT with the assistant", "Aerys memory test").
 _TESTS_HER = re.compile(
-    r"\b" + _TESTS + r"\s+(?:(?:out|how|well|whether|if|what|the|new|of|on|in|with|for|memory|recall|voice|features?)\s+){0,4}?" + _HER
+    r"\b" + _TESTS + r"\s+(?:(?:out|how|well|whether|if|what|the|new|of|on|in|with|for|memory|recall|voice|features?)\s+){0,6}?" + _HER
     + r"|\b(?:uat|probes?|verification|evaluation)\s+(?:on|of|with|for|against)\s+" + _HER
     + r"|\b" + _HER + r"\s+(?:(?:memory|recall|voice)\s+)?(?:tests?|testing|uat)\b", re.I)
 #: The same without naming her, as a summary of test chatter puts it ("Completed memory testing", "Probing the system").
 #: A person's own "a memory test", a memory foam mattress and "the billing system" are none of these.
-_TESTS_HER_UNNAMED = re.compile(
-    r"\b" + _TESTS + r"\s+(?:(?:of|the|ai|his|her|your)\s+){0,3}(?:memory|recall)\b"
-    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by)\b)"
-    r"|(?<!\ba\s)\b(?:memory|recall)\s+(?:tests?|testing)\b"
-    r"|\b(?:testing|tested|probing|probed|evaluating|evaluated)\s+(?:the|this)\s+(?:ai|system|bot|chatbot)\s*(?=$|[.;,])"
+_TESTS_HER_MEMORY = re.compile(
+    r"\b" + _TESTS + r"\s+(?:(?:of|the|ai|his|her|your|(?:ai|system|bot|chatbot)['\u2019]s)\s+){0,3}(?:memory|recall)\b"
+    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by|of)\b)"
+    r"|(?<!\ba\s)\bmemory\s+(?:tests?|testing)\b|\brecall\s+(?:tests?|testing)\b", re.I)
+_TESTS_THE_SYSTEM = re.compile(
+    r"\b(?:testing|tested|probing|probed|evaluating|evaluated|uat)\s+(?:(?:on|with)\s+)?(?:the|this)\s+(?:ai|system|bot|chatbot)\s*(?=$|[.;,])"
     r"|\b(?:testing|tested|uat)\s+(?:(?:with|on)\s+)?(?:claude|chatgpt)\b(?!\s+code)", re.I)
 _OTHER_TEST_DOMAIN = re.compile(r"\b(?:blood|medical|clinical|cognitive|hardware|ram)\b", re.I)
 _GRAPH_VERIFICATION = re.compile(r"\b(?:live )?verification of (?:the )?action graph\b", re.I)
@@ -800,8 +801,8 @@ def _test_only_observation(key: str | None, value: str) -> bool:
     """Narrow backstop for model summaries of testing HER, not all tests.
 
     #324: a test word beside "system", "AI" or "memory" used to be enough, which threw away his work ("running UAT on the
-    billing system") and Mom's memory test. Now she has to be what is tested: by name or role under any key, or, away from
-    work and events, in the bare wording a summary of test chatter uses.
+    billing system") and Mom's memory test. Now she has to be what is tested: by name, role or memory, or, away from work,
+    as "the system", the bare wording a summary of test chatter uses.
     An independent person-fact clause may survive; the prompt asks the model
     to extract that fact alone. Ambiguous prose remains the model's decision.
     """
@@ -809,7 +810,7 @@ def _test_only_observation(key: str | None, value: str) -> bool:
     if category not in {"decision", "interest", "emotional", "technical", "preference", "work", "event"}:
         return False
     value = value.removeprefix(f"{key}: ")
-    unnamed = (category not in {"work", "event"} and _TESTS_HER_UNNAMED.search(value)
+    unnamed = ((_TESTS_HER_MEMORY.search(value) or (category != "work" and _TESTS_THE_SYSTEM.search(value)))
                and not _OTHER_TEST_DOMAIN.search(value))
     if not (_TESTS_HER.search(value) or unnamed or _GRAPH_VERIFICATION.search(value)):
         return False
@@ -869,9 +870,15 @@ def _receipt_only(text: str | None, *, fact: bool = False) -> bool:
     return not (_OTHER_STATEMENT.search(rest) or (fact and _SAYS_IT_IS.search(rest)))
 
 
-#: What a timer is for is part of the errand; a time or a day alone says nothing about him.
-_TIMER_FOR = re.compile(r"\b(timers?)\s+(?:for|to)\b[^.,;\n]*", re.I)
-_REMINDED_TO = re.compile(r"\b(?:reminder|alarm)s?\s+(?:for\s+\w+\s+)?to\s+(\w+)", re.I)
+#: What the request is for ("a reminder tomorrow to take my meds", "a timer for the pasta") is the errand itself, however
+#: the fact puts it ("Taking his meds", "Doing laundry").
+_WHAT_FOR = re.compile(
+    r"^(?:\s+(?:today|tonight|tomorrow|at\s+[\d:]+(?:\s*[ap]m)?|in\s+\w+\s+\w+|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day))*"
+    r"\s+(?P<how>to|for|about)\b(?:(?!\s(?:because|since)\b)[^.,;\n])*", re.I)
+#: ...but for somebody's occasion with its day ("for Mom's surgery on Jan 6"), which is news about them.
+_SOMEBODYS = re.compile(r"\b(?:my|our|his|her|their|\w+['\u2019]s|with\s+\w+|(?:mom|dad|mother|father|sister|brother|wife|husband|son"
+                        r"|daughter)s?)\s+\w", re.I)
+_ON_A_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|" + _MONTH + r"\.?\s+\d{1,2}|\d{1,2}/\d{1,2})\b", re.I)
 _NOT_ABOUT_HIM = frozenset(
     "a an the is are was were be been am pm my our his her their your i we he she they you me him us them it this that for to "
     "of on at in by and or with from please can could aerys asked ask needs need wants set add put today tonight tomorrow "
@@ -882,16 +889,18 @@ _NOT_ABOUT_HIM = frozenset(
 
 def _fact_beside_errand(fact: str | None, quote: str | None) -> bool:
     """#324: "Mom has surgery on Jan 6" out of "set a reminder for Mom's surgery on Jan 6". The request is an errand; the
-    fact is not, when it is about something the line says besides the request itself. The task he is to be reminded of
-    ("to call the vet") is the errand again."""
+    fact is not, when it is about something the line says besides the request and what the request is for."""
     def words(text: str) -> set[str]:
         return {w for w in re.findall(r"[^\W\d_]+", re.sub(r"['\u2019]s\b", "", text.lower()))} - _NOT_ABOUT_HIM
 
-    quote, fact_words = _TIMER_FOR.sub(r"\1", quote or ""), words(fact or "")
-    task = _REMINDED_TO.search(quote)
-    if task and any(re.fullmatch(re.escape(task.group(1).lower()) + r"(?:e?s|e?d|ing)?", w) for w in fact_words):
-        return False
-    return bool(fact_words & words(_ERRAND_RECEIPT.sub(" , ", quote)))
+    beside, end = [], 0
+    for request in _ERRAND_RECEIPT.finditer(quote or ""):
+        beside.append(quote[end:request.start()])
+        end = request.end()
+        why = _WHAT_FOR.match(quote[end:])
+        if why and (why.group("how").lower() == "to" or not (_SOMEBODYS.search(why.group(0)) and _ON_A_DAY.search(why.group(0)))):
+            end += why.end()
+    return bool(words(fact or "") & words(" , ".join([*beside, (quote or "")[end:]])))
 
 
 def errand_shaped(key: str | None, value_text: str | None, source_text: str | None = None) -> bool:
@@ -1416,14 +1425,22 @@ _HER_CANT = re.compile(
 #: #324: the same belief in a saved sentence about her ("Aerys told him she can't open that site"). Somebody else's can't
 #: ("Aerys told him he can't return it"), one look that failed ("couldn't confirm the hours") and "can't wait" are not it.
 _ACCESS = r"(?:a\s+way|any\s+way|access|the\s+ability)"
-_SHE_CANT = re.compile(
-    r"(?:\bI|^\W*Aerys\b:?(?:\s+(?:told\s+\w+|says?|said|explained|mentioned|noted|admitted|warned|answered|replied|let"
-    r"|him|know|that|also|has|once))*(?:\s+(?:she|I))?)(?:\s+(?:really|still|currently|just))?"
+_ABILITY = (
+    r"(?:\s+(?:really|still|currently|just))?"
     r"(?:\s+(?:can(?:not|['\u2019]t|\s+not)|(?:am|is)\s+(?:not\s+able|unable)|isn['\u2019]t\s+able"
     r"|(?:do|does)(?:\s+not|n['\u2019]t)\s+have\s+" + _ACCESS + r"|(?:has|have)\s+no\s+(?:way|access|ability)"
     r"|lacks?\s+" + _ACCESS + r")|['\u2019](?:m|s)\s+(?:not\s+able|unable))\b"
     r"(?!\s+(?:to\s+)?(?:wait|confirm|verify|be\s+(?:sure|certain)|say|promise|guarantee|imagine|believe|help\s+but"
-    r"|recommend|stress|agree|tell\s+(?:if|whether|for\s+sure))\b)", re.I)
+    r"|recommend|stress|tell\s+for\s+sure)\b)")
+_SHE_CANT = re.compile(
+    r"(?:\bI|^\W*Aerys\b:?(?:\s+(?:told\s+\w+|says?|said|explained|mentioned|noted|admitted|warned|answered|replied|let"
+    r"|him|know|that|also|has|once|\w+ly))*(?:\s+(?:she|I))?)" + _ABILITY, re.I)
+#: "she can't" anywhere in the saved sentence can be his sister's; it is Aerys's when her own line says "I can't".
+_A_SHE_CANT, _I_CANT = re.compile(r"\bshe" + _ABILITY, re.I), re.compile(r"\bI" + _ABILITY, re.I)
+
+
+def _her_ability(value: str, quote: str) -> bool:
+    return bool(_SHE_CANT.search(value) or (_A_SHE_CANT.search(value) and _I_CANT.search(quote)))
 
 
 def is_her_key(key) -> bool:
@@ -2055,7 +2072,7 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
                 continue
         # D97 I1: his facts quote HIS lines, her words quote HER full replies. Never across.
         if source_quote_found(quote, hers if mine else his):
-            if mine and _SHE_CANT.search(obs.get("value_text") or ""):
+            if mine and _her_ability(obs.get("value_text") or "", quote or ""):
                 stats["her_cant"] = stats.get("her_cant", 0) + 1   # I3: a stale belief
                 continue
             if mine and not (obs.get("value_text") or "").lstrip().lower().startswith("aerys"):
