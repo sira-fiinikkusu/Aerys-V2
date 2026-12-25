@@ -561,6 +561,63 @@ def values_similar(a: str, b: str, *, threshold: float = VALUE_SIMILARITY_THRESH
     return SequenceMatcher(None, a_n, b_n).ratio() >= threshold
 
 
+_MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+          r"|nov(?:ember)?|dec(?:ember)?)")
+_COUNTS = {w: str(n) for n, w in enumerate("two three four five six seven eight nine ten eleven twelve".split(), 2)}
+_WEEKDAY = re.compile(r"\b(mon|tues|wednes|thurs|fri|satur|sun)days?\b", re.I)
+_WEEKDAY_SHORT = re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:s|rs|urs)?\b(?!day)")
+_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\b\.?", re.I)
+_DATED = re.compile(r"\b(" + _MONTH + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+((?:19|20)\d\d)\b)?", re.I)
+_NUMBER = re.compile(r"\d+(?:[.:]\d+)*")
+#: A first word is somebody's name, not a verb, when a verb or 's follows it ("Jenna visited", "Jenna's shower").
+_LEADS_AS_NAME = re.compile(r"^[A-Z][\w-]*(?:'s\b|\s+(?:is|was|has|had|and|will|went|came|said|told|\w{2,}ed)\b)")
+_NEVER_A_NAME = frozenset("i a an the he she they we it his her their our my this that got was is has had went "
+                          "aerys am pm".split())
+
+
+def _particulars(text: str) -> tuple[set[str], set[str], set[str], set[str]]:
+    """(numbers and weekdays, years said with a date, names, every word), written one way whatever way they were said."""
+    text = unicodedata.normalize("NFKC", text).translate(_QUOTE_FOLD)
+    marks: set[str] = set()
+    years: set[str] = set()
+
+    def take(pattern, name):
+        nonlocal text
+        marks.update(name(m) for m in pattern.finditer(text))
+        text = pattern.sub(" ", text)
+
+    words = {re.sub(r"'s?$", "", w) for w in re.findall(r"[\w']+", text.casefold())}
+    years.update(m.group(3) for m in _DATED.finditer(text) if m.group(3))
+    take(_DATED, lambda m: f"{m.group(1).lower()[:3]} {int(m.group(2))}")
+    take(_WEEKDAY, lambda m: m.group(1).lower()[:3])
+    take(_WEEKDAY_SHORT, lambda m: m.group(1).lower())
+    take(_CLOCK, lambda m: f"{int(m.group(1))}:{m.group(2) or '00'}{m.group(3).lower()}")
+    names = set()
+    for sentence in re.split(r"[.!?:;]\s+", text):
+        for i, token in enumerate(re.findall(r"[\w'-]+", sentence)):
+            low = re.sub(r"'s?$", "", token).casefold()
+            if not token[0].isupper() or low in _NEVER_A_NAME or low in _COUNTS:
+                continue
+            if i and re.fullmatch(_MONTH, low):
+                marks.add(low[:3])
+            elif i or _LEADS_AS_NAME.match(sentence.strip()):
+                names.update(p for p in low.split("-") if p)
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    take(_NUMBER, lambda m: m.group(0))
+    marks.update(_COUNTS[w] for w in re.findall(r"[a-z]+", text.lower()) if w in _COUNTS)
+    return marks, years, names, words
+
+
+def same_particulars(a: str, b: str) -> bool:
+    """#324, for keys that add up: does every name, number and weekday in one stand in the other? "Went to the beach with
+    Jenna" and "... with Priya" are spelled alike and are two days. A year only one of them gives with its date is
+    the same date said in full."""
+    marks_a, years_a, names_a, words_a = _particulars(a)
+    marks_b, years_b, names_b, words_b = _particulars(b)
+    return (marks_a == marks_b and (not years_a or not years_b or years_a == years_b)
+            and names_a <= words_b and names_b <= words_a)
+
+
 # Keep this gate independent of the extraction model's phrasing. Log only the
 # verdict, never the testimony. Source questions are filtered before LLM calls too.
 # A yes/no question opens with the auxiliary itself — "do you know my birthday",
@@ -1098,7 +1155,7 @@ def triage_memory(
 
     if append:
         # D97: events, interests and her own words add up. A near-identical restatement
-        # refreshes its row; anything else is a new row beside the others.
+        # with the same names, numbers and days refreshes its row; anything else is a new row beside the others.
         for found in conn.execute(TRIAGE_SELECT_ALL_SQL,
                                   {"person_id": person_id, "key_label": key_label}).fetchall():
             row_id, row_content = found[0], found[1]
@@ -1107,7 +1164,7 @@ def triage_memory(
             # Codex r4: the same description on two DIFFERENT dates is two occurrences (a concert on
             # Nov 1 and again on Nov 20), never a restatement of one.
             dated_apart = bool(row_date and event_date) and str(row_date).strip().lower() != str(event_date).strip().lower()
-            if values_similar(row_value, value_text) and not dated_apart:
+            if values_similar(row_value, value_text) and same_particulars(row_value, value_text) and not dated_apart:
                 if mined_from_turn and not (source_text and source_text.strip()) and not at_least_as_specific(value_text, row_value):
                     log.warning("memory skipped: weaker same-key observation")
                     return "skipped"
@@ -1330,7 +1387,7 @@ PRIVATE_LEVEL = "private"
 HER_PREFIX = "aerys."
 #: One value is current: a new value replaces the old (the original triage rule).
 STATE_PREFIXES = ("basic.", "user.", "work.", "vehicle.", "relationship.", "preference.", "interest.")
-#: Distinct items add up with their dates; only a near-identical restatement refreshes one.
+#: Distinct items add up with their dates; only a near-identical restatement refreshes one (same_particulars).
 #: interest.* stays single-valued ("interest.beverage" is his favourite drink, one current value);
 #: a specific interest gets its own subject in the key instead (the prompt's rule).
 APPEND_PREFIXES = ("event.", HER_PREFIX)
