@@ -709,10 +709,24 @@ def test_shaped(text: str | None) -> bool:
 
 
 _TEST_WORD = re.compile(r"\b(?:test|testing|uat|probe|probing)\b", re.I)
-_TEST_SUBJECT = re.compile(
-    r"\b(?:assistant|system|ai|bot|chatbot|claude|chatgpt|memory|recall|action graph)\b", re.I,
-)
-_ASSISTANT_SUBJECT = re.compile(r"\b(?:assistant|ai|bot|chatbot|claude|chatgpt|action graph)\b", re.I)
+#: Her, by name or by role: never "a new assistant" or "the assistant manager", and never a chatbot he tests at work.
+_HER = (r"(?:aerys(?:['\u2019]s?)?|(?:the|this|his|her|their|my)\s+(?:ai\s+)?assistant(?:['\u2019]s)?"
+        r"(?!\s+(?:manager|coach|principal|professor|director|editor|teacher|attorney)\b)"
+        r"|assistant(?:['\u2019]s)?\s+(?:memory|recall))(?!\w)")
+_TESTS = r"(?:testing|tested|tests?|probing|probed|evaluating|evaluated)"
+#: #324: SHE is what is being tested ("testing the assistant's memory", "UAT with the assistant", "Aerys memory test").
+_TESTS_HER = re.compile(
+    r"\b" + _TESTS + r"\s+(?:(?:out|how|well|whether|if|what|the|new|of|on|in|with|for|memory|recall|voice|features?)\s+){0,4}?" + _HER
+    + r"|\b(?:uat|probes?|verification|evaluation)\s+(?:on|of|with|for|against)\s+" + _HER
+    + r"|\b" + _HER + r"\s+(?:(?:memory|recall|voice)\s+)?(?:tests?|testing|uat)\b", re.I)
+#: The same without naming her, as a summary of test chatter puts it ("Completed memory testing", "Probing the system").
+#: A person's own "a memory test", a memory foam mattress and "the billing system" are none of these.
+_TESTS_HER_UNNAMED = re.compile(
+    r"\b" + _TESTS + r"\s+(?:(?:of|the|ai|his|her|your)\s+){0,3}(?:memory|recall)\b"
+    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by)\b)"
+    r"|(?<!\ba\s)\b(?:memory|recall)\s+(?:tests?|testing)\b"
+    r"|\b(?:testing|tested|probing|probed|evaluating|evaluated)\s+(?:the|this)\s+(?:ai|system|bot|chatbot)\s*(?=$|[.;,])"
+    r"|\b(?:testing|tested|uat)\s+(?:(?:with|on)\s+)?(?:claude|chatgpt)\b(?!\s+code)", re.I)
 _OTHER_TEST_DOMAIN = re.compile(r"\b(?:blood|medical|clinical|cognitive|hardware|ram)\b", re.I)
 _GRAPH_VERIFICATION = re.compile(r"\b(?:live )?verification of (?:the )?action graph\b", re.I)
 _PERSON_FACT = re.compile(
@@ -722,24 +736,21 @@ _PERSON_FACT = re.compile(
 
 
 def _test_only_observation(key: str | None, value: str) -> bool:
-    """Narrow backstop for model summaries of assistant testing, not all tests.
+    """Narrow backstop for model summaries of testing HER, not all tests.
 
-    Underscores delimit words in labels (e.g. interest.ai_memory_testing).
-    A work label is no exemption for a pure assistant verification summary.
+    #324: a test word beside "system", "AI" or "memory" used to be enough, which threw away his work ("running UAT on the
+    billing system") and Mom's memory test. Now she has to be what is tested: by name or role under any key, or, away from
+    work and events, in the bare wording a summary of test chatter uses.
     An independent person-fact clause may survive; the prompt asks the model
     to extract that fact alone. Ambiguous prose remains the model's decision.
     """
-    if (key or "").split(".", 1)[0] not in {
-        "decision", "interest", "emotional", "technical", "preference", "work", "event",
-    }:
+    category = (key or "").split(".", 1)[0]
+    if category not in {"decision", "interest", "emotional", "technical", "preference", "work", "event"}:
         return False
     value = value.removeprefix(f"{key}: ")
-    text = f"{(key or '').replace('_', ' ')} {value}"
-    # 'Memory' and 'system' also describe clinical and hardware tests. Those
-    # are not assistant probes unless an assistant is actually the subject.
-    if _OTHER_TEST_DOMAIN.search(value) and not _ASSISTANT_SUBJECT.search(text):
-        return False
-    if not ((_TEST_WORD.search(text) and _TEST_SUBJECT.search(text)) or _GRAPH_VERIFICATION.search(value)):
+    unnamed = (category not in {"work", "event"} and _TESTS_HER_UNNAMED.search(value)
+               and not _OTHER_TEST_DOMAIN.search(value))
+    if not (_TESTS_HER.search(value) or unnamed or _GRAPH_VERIFICATION.search(value)):
         return False
     clauses = re.split(r"[.;\n]|\s+(?:and|but)\s+", value, flags=re.I)
     return not any(
@@ -766,7 +777,10 @@ _ERRAND_RECEIPT = re.compile(
     r"(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:on|off)\b"
     # ...or said the other way round: "the office lights were turned off", "requested the lights be turned on"
     r"|\b(?:lights?|lamps?|fans?|tv|heater|plugs?|music)\s+(?:(?:be|been|was|were|got|get)\s+)?"
-    r"(?:turned|switched)\s+(?:on|off)\b",
+    r"(?:turned|switched)\s+(?:on|off)\b"
+    # "put milk on the list": which list is said by nothing but the request itself, so only a line that is all request
+    r"|^\W*(?:(?:please|can you|could you|aerys|asked(?: aerys)? to)\W+)*(?:add(?:ed)?|put)\s+[^.,;\n]{1,80}?\s(?:to|on|onto)\s+"
+    r"(?:the|my|our|his|her|their)\s+list(?=\W*(?:please\W*)?$)",
     re.I,
 )
 #: A lasting signal in the same words keeps it: "always buys oat creamer, added it to the list" is a taste.
@@ -778,22 +792,52 @@ _LASTING = re.compile(
 _STANDING = re.compile(r"\b(?:wants?|wanted|would like|whenever|when|routine|schedule[sd]?)\b", re.I)
 #: Something else he states beside the request ("..., I'm allergic to dairy"): a subject and at least two more words.
 _OTHER_STATEMENT = re.compile(r"\b(?:i|we|he|she|they)(?:'m|'ve|'d|'re|'s)?\s+\w[\w']*\s+\w", re.I)
+#: The same in a saved fact, which leaves the subject out or names it ("Has surgery on Jan 6, set a reminder for it").
+_SAYS_IT_IS = re.compile(r"\b(?:is|are|was|were|has)\s+\w", re.I)
+#: Keys a habit guessed from a request lands under ("Goes through creamer regularly"): the quote alone decides there.
+_GUESSED_HABIT = ("preference.", "interest.", "basic.item_")
 
 
-def _receipt_only(text: str | None) -> bool:
+def _receipt_only(text: str | None, *, fact: bool = False) -> bool:
     """These words are an errand and nothing more: the receipt shape, no lasting or standing word, and nothing else
-    stated once the receipt itself is taken out."""
+    stated once the receipt itself is taken out. fact: the words are the saved sentence, not his."""
     text = text or ""
     if not _ERRAND_RECEIPT.search(text) or _LASTING.search(text) or _STANDING.search(text):
         return False
-    return not _OTHER_STATEMENT.search(_ERRAND_RECEIPT.sub(" ", text))
+    rest = _ERRAND_RECEIPT.sub(" , ", text)
+    return not (_OTHER_STATEMENT.search(rest) or (fact and _SAYS_IT_IS.search(rest)))
+
+
+#: What a timer is for is part of the errand; a time or a day alone says nothing about him.
+_TIMER_FOR = re.compile(r"\b(timers?)\s+(?:for|to)\b[^.,;\n]*", re.I)
+_REMINDED_TO = re.compile(r"\b(?:reminder|alarm)s?\s+(?:for\s+\w+\s+)?to\s+(\w+)", re.I)
+_NOT_ABOUT_HIM = frozenset(
+    "a an the is are was were be been am pm my our his her their your i we he she they you me him us them it this that for to "
+    "of on at in by and or with from please can could aerys asked ask needs need wants set add put today tonight tomorrow "
+    "morning afternoon evening night monday tuesday wednesday thursday friday saturday sunday january february march april "
+    "may june july august september october november december jan feb mar apr jun jul aug sep sept oct nov dec has have had "
+    "reminder reminders alarm alarms timer list".split())
+
+
+def _fact_beside_errand(fact: str | None, quote: str | None) -> bool:
+    """#324: "Mom has surgery on Jan 6" out of "set a reminder for Mom's surgery on Jan 6". The request is an errand; the
+    fact is not, when it is about something the line says besides the request itself. The task he is to be reminded of
+    ("to call the vet") is the errand again."""
+    def words(text: str) -> set[str]:
+        return {w for w in re.findall(r"[^\W\d_]+", re.sub(r"['\u2019]s\b", "", text.lower()))} - _NOT_ABOUT_HIM
+
+    quote, fact_words = _TIMER_FOR.sub(r"\1", quote or ""), words(fact or "")
+    task = _REMINDED_TO.search(quote)
+    if task and any(re.fullmatch(re.escape(task.group(1).lower()) + r"(?:e?s|e?d|ing)?", w) for w in fact_words):
+        return False
+    return bool(fact_words & words(_ERRAND_RECEIPT.sub(" , ", quote)))
 
 
 def errand_shaped(key: str | None, value_text: str | None, source_text: str | None = None) -> bool:
     """An errand or action receipt, not a memory (Chris 12/21).
 
-    True when the value or the quoted source is ONLY a list add, a timer/alarm/reminder set or a device switched
-    (_receipt_only): a lasting word ("always"), a standing want or routine ("wants ... at 11 pm") or anything else
+    True when the saved sentence is ONLY a list add, a timer/alarm/reminder set or a device switched (_receipt_only), or
+    when the quoted source is and the fact only repeats it or guesses a habit from it (#324): a lasting word ("always"), a standing want or routine ("wants ... at 11 pm") or anything else
     stated beside it ("put puppy food on the list, we adopted a puppy today") keeps it, because a drop here is for
     good. The model's context line is never read: it narrates how a fact came up, so "came up while adding it to the
     list" never sinks a taste stated in his own words. Her promises (aerys.promised.*) are hers to keep and stay.
@@ -801,7 +845,10 @@ def errand_shaped(key: str | None, value_text: str | None, source_text: str | No
     """
     if (key or "").startswith(("aerys.promised.", "aerys.standing.")):
         return False
-    return _receipt_only(value_text) or _receipt_only(source_text)
+    if _receipt_only(value_text, fact=True):
+        return True
+    return _receipt_only(source_text) and ((key or "").startswith(_GUESSED_HABIT)
+                                           or not _fact_beside_errand(value_text, source_text))
 
 
 def canonical_key(key: str | None, value: str) -> str | None:
@@ -959,7 +1006,7 @@ def triage_memory(
     if (mined_from_turn or portable_session) and (
         test_shaped(source_text or (value_text if portable_session else None))
         or (not _EXPLICIT_REMEMBER.match((source_text or value_text).strip())
-            and _test_only_observation(key_label, content))
+            and _test_only_observation(key_label, value_text))
     ):
         log.warning("memory skipped: test-shaped observation")
         return "skipped"
@@ -1295,13 +1342,27 @@ KNOWN_CHARS = 900
 #: video_library; triage refuses the prefix to every other writer.
 VIDEO_KEY_PREFIX = "aerys.watched.video_"
 #: Her capability claims are stale beliefs (#182): never kept as memories. The same pattern
-#: as service._EARLIER_CANT (tests/test_d97_her_words.py keeps the two identical).
+#: as service._EARLIER_CANT (tests/test_d97_her_words.py keeps the two identical). This one reads her own
+#: words (video_memory's note); a mined fact is judged by _SHE_CANT below.
 _HER_CANT = re.compile(
     r"\bI(?:[\'’]m\s+(?:not\s+able|unable)|(?:\s+really)?\s+(?:can(?:not|[\'’]t|\s+not)|"
     r"could(?:n[\'’]t|\s+not)|am\s+(?:not\s+able|unable)|(?:do\s+not|don[\'’]t)\s+have\s+"
     r"(?:a\s+way|any\s+way|access|the\s+ability)|have\s+no\s+way))\b",
     re.IGNORECASE,
 )
+
+
+#: #324: the same belief in a saved sentence about her ("Aerys told him she can't open that site"). Somebody else's can't
+#: ("Aerys told him he can't return it"), one look that failed ("couldn't confirm the hours") and "can't wait" are not it.
+_ACCESS = r"(?:a\s+way|any\s+way|access|the\s+ability)"
+_SHE_CANT = re.compile(
+    r"(?:\bI|^\W*Aerys\b:?(?:\s+(?:told\s+\w+|says?|said|explained|mentioned|noted|admitted|warned|answered|replied|let"
+    r"|him|know|that|also|has|once))*(?:\s+(?:she|I))?)(?:\s+(?:really|still|currently|just))?"
+    r"(?:\s+(?:can(?:not|['\u2019]t|\s+not)|(?:am|is)\s+(?:not\s+able|unable)|isn['\u2019]t\s+able"
+    r"|(?:do|does)(?:\s+not|n['\u2019]t)\s+have\s+" + _ACCESS + r"|(?:has|have)\s+no\s+(?:way|access|ability)"
+    r"|lacks?\s+" + _ACCESS + r")|['\u2019](?:m|s)\s+(?:not\s+able|unable))\b"
+    r"(?!\s+(?:to\s+)?(?:wait|confirm|verify|be\s+(?:sure|certain)|say|promise|guarantee|imagine|believe|help\s+but"
+    r"|recommend|stress|agree|tell\s+(?:if|whether|for\s+sure))\b)", re.I)
 
 
 def is_her_key(key) -> bool:
@@ -1923,7 +1984,7 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
                 continue
         # D97 I1: his facts quote HIS lines, her words quote HER full replies. Never across.
         if source_quote_found(quote, hers if mine else his):
-            if mine and any(_HER_CANT.search(t or "") for t in (quote, obs.get("value_text"))):
+            if mine and _SHE_CANT.search(obs.get("value_text") or ""):
                 stats["her_cant"] = stats.get("her_cant", 0) + 1   # I3: a stale belief
                 continue
             if mine and not (obs.get("value_text") or "").lstrip().lower().startswith("aerys"):
