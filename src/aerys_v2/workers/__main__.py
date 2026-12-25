@@ -224,7 +224,10 @@ def _check_stalled(summary: dict) -> None:
     had_rows = any((s or {}).get("rows") for s in sources.values())
     watermarks = {n: (s or {}).get("watermark") for n, s in sources.items()}
     previous, _last_watermarks = _last_watermarks, watermarks
-    if summary.get("inserted_total") or not had_rows:
+    # #324: a conversation held at the same place pass after pass is a stall, whatever was written elsewhere meanwhile.
+    held_in_place = any((s or {}).get("held") and n in previous and watermarks.get(n) == previous.get(n)
+                        for n, s in sources.items())
+    if (summary.get("inserted_total") and not held_in_place) or not had_rows:
         _zero_insert_streak = 0
         return
     # 2026-10-04 (Chris chose it): rows that MOVE the line and simply hold nothing worth
@@ -246,6 +249,7 @@ def _check_stalled(summary: dict) -> None:
         "consecutive_passes": _zero_insert_streak,
         "rows_read": {n: (s or {}).get("rows") for n, s in sources.items()},
         "parse_failures": {n: (s or {}).get("parse_failures") for n, s in sources.items()},
+        "held": {n: (s or {}).get("held") for n, s in sources.items()},
         "watermarks": {n: (s or {}).get("watermark") for n, s in sources.items()},
     })
     if _stall_alarm is not None and _zero_insert_streak in (STALL_PASSES, STALL_PASSES * 4, STALL_PASSES * 8):
@@ -267,14 +271,15 @@ def _rejection_counts(summary: dict) -> tuple[int, int, dict]:
     """(proposed, lost, by_source): what the model proposed, and how much of it was
     refused for a reason that can hide a real fact: a question-shaped value, context or
     quote, a quote not found in his messages, or a "did he state it?" check that gave no
-    answer (#324: held and read again, so a service that stays down is heard). Location, secret and test refusals are
+    answer or can't read the message (#324). Location, secret and test refusals are
     intended and are not counted as lost."""
     proposed = lost = 0
     by_source = {}
     for name, s in (summary.get("sources") or {}).items():
         s = s or {}
         refused = s.get("rejected") or {}
-        source_lost = refused.get("question", 0) + s.get("unquoted", 0) + s.get("stated_unavailable", 0)
+        source_lost = refused.get("question", 0) + s.get("unquoted", 0)
+        source_lost += s.get("stated_unavailable", 0) + s.get("stated_unreadable", 0)
         source_proposed = s.get("observations", 0) + sum(refused.values())
         proposed, lost = proposed + source_proposed, lost + source_lost
         by_source[name] = {"proposed": source_proposed, "lost": source_lost}

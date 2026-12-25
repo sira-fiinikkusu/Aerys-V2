@@ -974,6 +974,9 @@ def at_least_as_specific(value: str, current: str) -> bool:
     return new[0] >= old[0] and new[1] >= old[1]
 
 
+_NOT_ASKED = object()
+
+
 def triage_memory(
     conn: Any,
     *,
@@ -1000,6 +1003,7 @@ def triage_memory(
     scope: str | None = None,
     scope_private: bool = False,
     scope_explicit: bool = False,
+    secret: object = _NOT_ASKED,
 ) -> str:
     """The "Insert Memory" node's real dedup branch, ported to prod `memories`.
 
@@ -1013,6 +1017,9 @@ def triage_memory(
     his_own (12/14, item 23): set by code only, when the memory comes from Chris's own verified turn (the remember
     tool's is_his_own_turn, or an extractor group of his own rows: his_group); then a place may land, and it lands
     PRIVATE whatever the room (a place is never public). Every other caller keeps the old block.
+
+    secret (#324): what memory_secret_kind answered for these very fields a moment ago. Only the live extraction pass
+    gives it, which asks about everything before it writes anything; every other caller leaves it out and is asked here.
 
     owner_asked: only the remember tool's writer passes it, when the owner asked in his own words to keep this
     (secret_guard.memory_secret_kind: Jev's said-code question skipped, the shapes still refuse). The extractor
@@ -1043,7 +1050,9 @@ def triage_memory(
         privacy_level = PRIVATE_LEVEL     # 12/14 (item 23): a memory holding a place never lands public
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
-    if owner_asked is True:
+    if secret is not _NOT_ASKED:
+        kind = secret
+    elif owner_asked is True:
         # 12/04: the owner's ask covers only the words he approved (value_text/content, the remember tool's fact).
         # Generated metadata (the model's key_label) and anything else keep the full check (Codex on b52ed4a).
         kind = (memory_secret_kind(key_label, context, source_text, event_date)
@@ -1486,6 +1495,8 @@ def her_messages(group: dict) -> list[dict]:
 # --- M1 (2026-11-25, #259): a fact he STATES inside a question --------------------------------
 #: (his message, facts, said_on) -> one probability per fact that he states it as true, None where unknown.
 StatedCheck = Callable[..., list]
+#: The service says the request itself is wrong (too long, malformed), which no later pass changes: not an outage.
+STATED_UNREADABLE = -1.0
 #: Jev's judgement is the input; keeping is decided here (the TypeSafe rule). 0.7, the default.
 STATED_YES = 0.7
 STATED_MODEL = "jev-1.14.0"
@@ -1512,7 +1523,8 @@ def _stated_question(fact: str) -> dict:
 
 def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: float = 2.0, client=None) -> StatedCheck:
     """One Jev request per message, one Noul per fact; what got no answer is asked once more, right away. Still none is
-    None for that fact (never a yes, never a no): the caller then holds the conversation (#324)."""
+    None for that fact (never a yes, never a no): the caller then holds the conversation (#324). A request the service
+    turns down as wrong in itself is STATED_UNREADABLE for every fact: those are not kept, and nothing waits for them."""
     if client is None:
         from typesafe_sdk import RetryPolicy, TypeSafeClient
 
@@ -1529,7 +1541,10 @@ def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: floa
                 break
             try:
                 answers = client.system_one(state=state, questions=questions, model=model).answers
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                if getattr(e, "status", None) in (400, 413, 422):
+                    log.warning("stated-as-true check can't read this message (%s); its facts are not kept", e.status)
+                    return [STATED_UNREADABLE] * len(facts)
                 log.warning("stated-as-true check unavailable", exc_info=True)
                 continue
             for name in questions:
@@ -1858,6 +1873,22 @@ def _safe_watermark(rows: list[dict], failed_row_ids: set[str], after: str) -> s
     return max(older, key=_inserted_at)["created_at_raw"]
 
 
+def _rows_that_wait(rows: list[dict], groups: list[dict], failed_row_ids: set[str]) -> set[str]:
+    """Every row to leave for the next pass when some group's reading failed or got no answer (#324).
+
+    The mark stops below the first of them, so whatever is written from beyond it would be read and written again every
+    pass: a reworded event doubles, a memory he deleted comes back. So a group with any row from there on waits too, and
+    pulls the stop down to its own first row, until every group is wholly on one side."""
+    waiting = set(failed_row_ids)
+    while waiting:
+        first = min(_inserted_at(r) for r in rows if r["id"] in waiting)
+        beyond = {m["id"] for g in groups if any(_inserted_at(m) >= first for m in g["messages"]) for m in g["messages"]}
+        if beyond <= waiting:
+            break
+        waiting |= beyond
+    return waiting
+
+
 def _inserted_at(row: dict):
     """When the row was WRITTEN (created_at_raw), which is what the watermark stores and the source query filters
     on. A portable turn's created_at is its observation time, often hours earlier than its insert (Codex review
@@ -2105,6 +2136,8 @@ def quoted_observations(observations: list[dict], group: dict, stats: dict,
         for obs, p in zip(cands, list(scores) + [None] * (len(cands) - len(scores))):
             if p is None:
                 stats["stated_unavailable"] = stats.get("stated_unavailable", 0) + 1
+            elif p == STATED_UNREADABLE:
+                stats["stated_unreadable"] = stats.get("stated_unreadable", 0) + 1
             elif p >= STATED_YES:
                 stats["stated_kept"] = stats.get("stated_kept", 0) + 1
                 # Codex M1 r1: only what Jev judged is stored. Context and a separate date were never
@@ -2457,7 +2490,9 @@ def run_live_extraction(
     table) — see run_extraction's docstring for the LIMIT-tie and
     parse-failure hazards those close. A group whose reply fails to parse
     here triages ZERO observations and never pulls the watermark past its
-    own messages, exactly as in shadow mode.
+    own messages, exactly as in shadow mode. Unlike shadow mode, whose staging
+    may repeat a row, nothing from beyond such a group is written until the
+    watermark can move past it (_rows_that_wait).
     """
     holder = ensure_lease_holder(staging_conn)
     if holder != "brain":
@@ -2515,6 +2550,8 @@ def run_live_extraction(
         failed_row_ids: set[str] = set()
         shelf_on = bool(household is not None and getattr(household, "enabled", False))
 
+        # #324: read and check every group first, write after: what a held group makes wait is known only then.
+        ready = []
         for group in groups:
             # Only a group with something to extract earns the KNOWN lookup (and its embedding):
             # a memory probe's group is skipped untouched, as before.
@@ -2541,20 +2578,34 @@ def run_live_extraction(
             # No quote, no memory — before the review inbox too, which is a writer.
             before = unanswered(stats)
             quoted = quoted_observations(observations, group, stats, stated)
-            if waiting := unanswered(stats) - before:
-                # #324: held like a memory whose password check is down (Chris 12/04 10:50), and before anything of the
-                # group is written: it is read again whole next run, and a second reading would double its events.
-                log.warning("memory held: the stated-as-true check is unavailable")
-                stats["held"] += waiting
-                summary["held_total"] += waiting
+            held = unanswered(stats) - before
+            checked = []
+            for obs in quoted if not held else ():
+                content, event_date = _compose_content(obs)
+                secret = memory_secret_kind(obs.get("key_label"), obs.get("value_text") or "", content, obs.get("context"),
+                                            obs.get("source_text"), event_date)
+                if secret == UNCHECKED_KIND:
+                    held = 1
+                    break
+                checked.append((obs, content, event_date, secret))
+            if held:
+                # A check was down (the password check: Chris 12/04 10:50; the stated-as-true one: #324): the whole
+                # conversation is read again next run.
+                log.warning("memory held: a check is unavailable")
+                stats["held"] += held
+                summary["held_total"] += held
                 failed_row_ids.update(m["id"] for m in group["messages"])
                 continue
-            stats["skipped"] += len(observations) - len(quoted)
-            summary["skipped_total"] += len(observations) - len(quoted)
-            observations = quoted
+            ready.append((group, checked, len(observations) - len(quoted), known_keys, his_own, verified))
 
-            for obs in observations:
-                content, event_date = _compose_content(obs)
+        failed_row_ids = _rows_that_wait(rows, groups, failed_row_ids)
+        for group, checked, unquoted, known_keys, his_own, verified in ready:
+            if any(m["id"] in failed_row_ids for m in group["messages"]):
+                stats["groups_waiting"] = stats.get("groups_waiting", 0) + 1
+                continue
+            stats["skipped"] += unquoted
+            summary["skipped_total"] += unquoted
+            for obs, content, event_date, secret in checked:
                 # embedding computed FRESH every write — never cached/reused,
                 # so an UPDATEd memory's embedding never silently goes stale.
                 portable = group["source_platform"] == "portable"
@@ -2597,6 +2648,7 @@ def run_live_extraction(
                     replace_id=replace_id,
                     outcome=outcome,
                     his_own=his_own,
+                    secret=secret,
                     **(household_write_args(household, group, obs, verified=verified) if shelf_on else {}),
                 )
                 if replace_id:
@@ -2605,9 +2657,6 @@ def run_live_extraction(
                 stat_key = _TRIAGE_STAT_KEYS[action]
                 stats[stat_key] += 1
                 summary[f"{stat_key}_total"] += 1
-                if action == "held":
-                    # the code check was down: retry this whole conversation next run (Chris 12/04 10:50)
-                    failed_row_ids.update(m["id"] for m in group["messages"])
 
         watermark_raw = _safe_watermark(rows, failed_row_ids, after)
         save_watermark(staging_conn, name, watermark_raw)

@@ -8,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from aerys_v2.workers import extraction as ex
 from aerys_v2.workers.extraction import jev_stated_check, run_extraction, run_live_extraction
-from test_extraction import CHRIS, FakeConn, FakeLlm, lease_conn, row
+from test_extraction import CHRIS, FakeConn, FakeCursor, FakeLlm, lease_conn, row
 
 VISIT = "My sister Jenna is visiting on Friday, can you remind me to clean?"
 FACTS = [{"key_label": "event.visit", "value_text": "His sister Jenna is visiting on Friday", "context": "", "event_date": "",
@@ -91,3 +92,142 @@ def test_a_check_that_stays_down_reaches_the_same_alarm(monkeypatch):
     assert len(sent) == 1 and '"rejected": 2' in sent[0]
     wm._check_rejections({"sources": {"v2_turns": {"observations": 3, "stated_refused": 3}}})      # a "no" is no outage
     assert wm._reject_streak == 0
+
+
+def test_a_message_the_service_can_never_read_is_not_kept_and_holds_nothing(monkeypatch):
+    from aerys_v2.workers import __main__ as wm
+
+    class TooLong(Exception):
+        status = 400
+
+    class Down(Exception):
+        status = 529
+
+    client = Jev(TooLong())
+    summary, stats, written = one_pass(jev_stated_check("k", client=client))
+    assert stats["watermark"] == RAW and stats["held"] == 0 and written == ["vehicle.truck"] and len(client.asked) == 1
+    assert stats["stated_unreadable"] == 1 and "stated_refused" not in stats
+    assert wm._rejection_counts(summary)[1] == 1                    # if it says so to everything, the alarm hears it
+    summary, stats, written = one_pass(jev_stated_check("k", client=Jev(Down(), Down())))
+    assert stats["watermark"] == AFTER and stats["held"] == 1
+
+
+# ---- what a held conversation makes wait -------------------------------------------------------------------------------
+
+OTHER = "99999999-8888-7777-6666-555555555555"
+
+
+class Days:
+    """v2_turns and the memories table over several hourly passes: rows come back until the mark is past them."""
+
+    def __init__(self, *rows):
+        self.rows, self.mark, self.memories = list(rows), AFTER, []
+
+    def read(self, sql, params=None):
+        if "FROM v2_writer_lease" in sql:
+            return [("brain",)]
+        if "pg_try_advisory_xact_lock" in sql:
+            return [(True,)]
+        if "INTO v2_extraction_watermark" in sql and params["source"] == "v2_turns":
+            self.mark = params["raw"]
+        if "SELECT last_processed_at" in sql:
+            return [(self.mark,)] if params["source"] == "v2_turns" else []
+        if "FROM v2_turns t" in sql:
+            return [r for r in self.rows if r[6] > params["after"]]
+        return []
+
+    def write(self, sql, params=None):
+        if sql.lstrip().startswith("INSERT INTO memories"):
+            self.memories.append(params["content"])
+            return [(str(len(self.memories)),)]
+        return []
+
+    def run(self, llm, stated=None):
+        def conn(answer):
+            return SimpleNamespace(execute=lambda sql, params=None: FakeCursor(answer(sql, params)))
+        return run_live_extraction(FakeConn(), conn(self.read), conn(self.write), llm, lambda t: [0.5],
+                                   stated=stated)["sources"]["v2_turns"]
+
+
+def at(minute, person, text, id):
+    return row(person, text, id=id, raw=f"2026-12-20 12:{minute:02d}:00.000001+00", platform="discord_dm")
+
+
+def reworded(hour):
+    """The model words the same event anew every pass."""
+    said = ["Went kayaking with Priya at the lake", "Kayaked at the lake with Priya", "Was out on the lake with Priya in a kayak"][hour]
+    fact = {"key_label": "event.kayaking", "value_text": said, "source_text": "I went kayaking with Priya at the lake"}
+
+    def llm(system, user, **_):
+        found = [f for f in [*FACTS, fact, EARLY] if f["source_text"] in user]
+        return ex.LlmReply(json.dumps(found), False)
+    return llm
+
+
+EARLY = {"key_label": "event.move", "value_text": "Moved to Riverton", "source_text": "I moved to Riverton"}
+
+
+@pytest.mark.parametrize("which", ["stated", "password", "truncated"])
+def test_nothing_beyond_a_held_conversation_is_written_until_the_mark_can_pass_it(which, monkeypatch):
+    from aerys_v2.services import secret_guard as sg
+
+    down = {"now": True}
+    if which == "password":
+        monkeypatch.setattr(sg, "_said_check", lambda text: None if "Jenna" in text and down["now"] else 0.0)
+    stated = (lambda m, f: [None if which == "stated" and down["now"] else 0.95] * len(f))
+    days = Days(at(0, OTHER, "I moved to Riverton", "0"), at(1, CHRIS, VISIT, "1"), at(2, CHRIS, "I drive a Ram", "2"),
+                at(3, OTHER + "0", "I went kayaking with Priya at the lake", "3"))
+
+    def model(hour):
+        words = reworded(hour)
+        return lambda system, user, **k: (ex.LlmReply("[{", True) if which == "truncated" and down["now"] and "Jenna" in user
+                                          else words(system, user))
+    for hour in range(2):
+        stats = days.run(model(hour), stated)
+        # written: what lies wholly before the held conversation, once; the mark stands exactly behind it
+        assert days.memories == ["event.move: Moved to Riverton"] and days.mark == days.rows[0][6]
+    assert stats["held"] == (which != "truncated") and stats["groups_waiting"] == 1
+    down["now"] = False
+    stats = days.run(model(2), stated)
+    assert days.mark == days.rows[3][6] and stats["held"] == 0
+    assert sorted(m.split(":")[0] for m in days.memories) == ["event.kayaking", "event.move", "event.visit", "vehicle.truck"]
+
+
+def test_a_conversation_that_reaches_around_the_held_one_waits_with_its_first_line():
+    """OTHER spoke before and after it: his first line can't be passed, so what lies between THAT and the held one isn't
+    written either, though it is wholly before the held one."""
+    days = Days(at(0, OTHER + "0", "I moved to Riverton", "0"), at(1, OTHER, "I drive a Ram", "1"),
+                at(2, OTHER + "1", "I went kayaking with Priya at the lake", "2"), at(3, CHRIS, VISIT, "3"),
+                at(4, OTHER, "that was that", "4"))
+    stats = days.run(reworded(0), lambda m, f: [None] * len(f))
+    assert days.memories == ["event.move: Moved to Riverton"] and days.mark == days.rows[0][6] and stats["groups_waiting"] == 2
+
+
+def test_the_password_question_is_asked_once_and_a_code_is_still_refused(monkeypatch):
+    from aerys_v2.services import secret_guard as sg
+
+    asked = []
+    monkeypatch.setattr(sg, "_said_check", lambda text: asked.append(text) or (0.99 if "Riverton" in text else 0.0))
+    days = Days(at(0, OTHER, "I moved to Riverton", "0"), at(3, CHRIS, "I went kayaking with Priya at the lake", "3"))
+    stats = days.run(reworded(0))
+    assert days.memories == ["event.kayaking: Went kayaking with Priya at the lake"] and stats["skipped"] == 1 and len(asked) == 2
+
+
+def test_a_hold_that_stays_is_heard_whatever_else_was_written(monkeypatch):
+    from aerys_v2.workers import __main__ as wm
+
+    sent = []
+    monkeypatch.setattr(wm, "_stall_alarm", sent.append)
+    monkeypatch.setattr(wm, "_zero_insert_streak", 0)
+    monkeypatch.setattr(wm, "_last_watermarks", {})
+
+    def hour(mark, held=1, inserted=1):
+        wm._check_stalled({"inserted_total": inserted, "sources": {"v2_turns": {"rows": 4, "held": held, "watermark": mark}}})
+    for mark in "abcdef":
+        hour(mark)                       # held, but moving: each outage was over by the next pass
+    assert sent == []
+    for _ in range(wm.STALL_PASSES):
+        hour("f")
+    assert len(sent) == 1 and '"held": {"v2_turns": 1}' in sent[0]
+    hour("g", held=0)
+    assert wm._zero_insert_streak == 0
