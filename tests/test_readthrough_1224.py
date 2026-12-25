@@ -75,7 +75,7 @@ def test_news_behind_do_you_remember_is_kept_as_an_asking_line():
     assert not ex.test_shaped("Do you remember my friend Sam? He just got engaged to Robin")
     assert not ex.test_shaped("What do you know about me? By the way I start my new job Monday")
     for probe in ("Do you remember what my truck is?", "do you know my birthday? just say yes or no",
-                  "Do you remember my friend Sam? What is his name?", "memory test. just say yes or no"):
+                  "Do you remember my friend Sam? What is his name?", "memory test. My favorite color is blue, say it back"):
         assert ex.test_shaped(probe), probe
 
 

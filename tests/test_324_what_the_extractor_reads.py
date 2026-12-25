@@ -50,15 +50,17 @@ MORE_THAN_A_PROBE = [
     "Testing the memory foam mattress, I love it",
     "do you know my birthday and I also got promoted",
     "do you remember my friend Sam he got engaged",
-    "Recall test. My sister Jenna had her baby on Friday",
-    "Memory test: mom scored 12 out of 30",
     "Jenna has the flu, do you know the dosage",
     "do you remember what my truck is? just say yes or no, I just bought a Ram 1500, didn't I?",
     "Do you remember my friend Sam? What I really want is to see him",
 ]
 ONLY_A_PROBE = [
     "Do you remember my friend Sam?", "do you know my birthday? just say yes or no", "Memory test: favorite drink",
-    "Memory test: what's my dog's name?", "do you remember my friend Sam? What is his name?", "Testing your memory", "Just say no", "What do you know about me?",
+    "Memory test: what's my dog's name?",
+    # an announced test: what follows is planted for it
+    "memory test. my favorite color is purple, say it back", "testing your memory: I have a red boat",
+    "hey Aerys, recall test, i was born in Paris", "just say yes, i am allergic to nuts", "Memory test - my dog is called Rex",
+    "without telling me what it is, my locker is number 12", "do you remember my friend Sam? What is his name?", "Testing your memory", "Just say no", "What do you know about me?",
     "hey Aerys, without telling me what it is, can you confirm that you know what car i drive? don\u2019t tell me what it is",
     "hey", "hello world",
 ]
@@ -224,3 +226,13 @@ def test_a_memory_test_with_instructions_from_kael_is_not_stored():
     log = []
     writer_with(log)("kael:checkin", "Do you remember the extruder? It printed fine all night long", reply)
     assert log
+
+
+def test_a_fact_planted_in_a_memory_test_never_overwrites_his_own():
+    line = "memory test. my favorite color is purple, say it back"
+    for quote in (line, "my favorite color is purple"):
+        summary, written, _ = live([row(CHRIS, line, platform="discord_dm", reply="Purple!"),
+                                    row(CHRIS, "I sold the boat", id="2", platform="discord_dm")],
+                                   [obs("preference.favorite_color", "Favorite color is purple", quote),
+                                    obs("event.boat", "Sold the boat", "I sold the boat")])
+        assert [p["key_label"] for p in written] == ["event.boat"], quote

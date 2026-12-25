@@ -699,10 +699,7 @@ _PROBE = re.compile(
     # "do you know my sister she got married": a person's news behind the opener
     r"|do you (?:remember|recall|know) (?:my|the)\b(?:(?!\b(?:he|she|they)\b).)*"
     r"|what do you (?:know|remember) about me"
-    # "Memory test: favorite drink" names a topic; "Memory test: mom scored low" tells something
-    r"|(?:memory|recall) test(?:\s*:\s*(?:(?:what|which|who|whose|where|when|how)\b.*"
-    r"|(?!.*\b(?:i|we|he|she|they|it|is|are|was|were|has|had|have|got|did|\w{2,}ed)\b).+))?"
-    r"|testing (?:your|the) (?:memory|recall)"
+    r"|(?:memory|recall) test|testing (?:your|the) (?:memory|recall)"
     r"|just (?:reply|say|answer) (?:with )?(?:yes or no|yes|no)(?: if you (?:know|remember|recall)\b.*)?"
     r"|without telling me what it is)", re.I)
 _PROBE_ASIDE = re.compile(
@@ -734,6 +731,12 @@ def _bare(text: str | None) -> str:
     return " ".join(re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip()).split())
 
 
+#: "Memory test. My favorite color is purple, say it back": what follows an announced test is planted for it, true or not,
+#: so none of the line is his word. Announced means the opener stands alone: "memory test results came back" is news.
+_TEST_ANNOUNCED = re.compile(
+    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
+    r"(?:(?:memory|recall) test|testing (?:your|the) (?:memory|recall)|just (?:reply|say|answer) (?:yes or no|yes|no)"
+    r"|without telling me what it is)\s*(?:$|[^\w\s])", re.I)
 #: How a line that tests her memory begins, whatever else is in it.
 _PROBE_OPENER = re.compile(
     r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
@@ -764,9 +767,10 @@ def memory_test_led(text: str | None) -> bool:
 
 
 def test_shaped(text: str | None) -> bool:
-    """A line that is nothing but a memory probe or a bare greeting, never an incidental 'test' word.
+    """A line that is nothing but a memory probe or a bare greeting, or that announces a test (_TEST_ANNOUNCED), never an
+    incidental 'test' word.
 
-    #324: a line with anything more in it ("Do you remember my friend Sam? He got engaged") is not one, whatever it opens
+    #324: any other line with anything more in it ("Do you remember my friend Sam? He got engaged") is not one, whatever it opens
     with. It goes to the model, as an asking line when it is a question."""
     text = _bare(text)
     if _EXPLICIT_REMEMBER.match(text):
@@ -775,7 +779,7 @@ def test_shaped(text: str | None) -> bool:
     greeting = 0 < len(words) <= 3 and (
         all(word in _GREETINGS for word in words) or words == ["hello", "world"]
     )
-    return greeting or _only_probes(text)
+    return greeting or bool(_TEST_ANNOUNCED.match(text)) or _only_probes(text)
 
 
 _TEST_WORD = re.compile(r"\b(?:test|testing|uat|probe|probing)\b", re.I)
