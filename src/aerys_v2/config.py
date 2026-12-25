@@ -877,6 +877,10 @@ class Settings(BaseSettings):
     # Only on the streaming voice door and only with voice on the oauth pool (speculation.enabled_for): there an
     # early call is cancelled for real. VOICE_ROUTER_PARALLEL=false: the reply starts after the router, as before.
     voice_router_parallel: bool = True
+    # #324: her long-term memory in a spoken conversation, for a voice the recognizer placed (voice_recall.py). Her first
+    # pass gets the memories found by the sentence's own words (about 45 ms, no outside call); once a tool has run, the
+    # full recall, as in typed talk. VOICE_FULL_RECALL=false: the short profile only, as before.
+    voice_full_recall: bool = True
     # #330 (Chris 12/18): a satellite listening WITHOUT a wake word (its "Listen without wake word" switch on; HA's
     # aerys_conversation sends ambient=true). ambient.py decides at the door, before the turn exists. A cold sentence
     # is answered at or above answer_at (answer_named_at when her name is in it); within follow_up_s of her last reply

@@ -4133,6 +4133,9 @@ def _voice_parallel_start(
     # the lock above: her first sentence went out (box["streamed"]) or the short line did (box["handed_off"]).
     sink = VOICE_STREAM_SINK.get()
     spoken = None
+    from aerys_v2 import voice_recall
+
+    recall = voice_recall.begin(action_graph, real_configurable, started)       # #324: None = the profile, as before
     if sink is not None:
         from aerys_v2.voice_stream import SpokenStream
 
@@ -4143,6 +4146,8 @@ def _voice_parallel_start(
                 if box.get("handed_off") or box.get("self_handoff"):
                     return False
                 box["streamed"] = True
+            if recall is not None:
+                recall.spoke()
             sink(piece)
             return True
 
@@ -4172,6 +4177,8 @@ def _voice_parallel_start(
         )
 
     run_config = config if spec is None else _speculative_config(config, spec)
+    if recall is not None:      # on this run alone: an action's own run, and the thread's reads and writes, never see it
+        run_config = {**run_config, "configurable": {**run_config["configurable"], voice_recall.CONFIG_KEY: recall}}
 
     def _run(messages: list) -> dict:
         if spoken is None and getattr(action_graph, "action_loop", None) == "agent":
@@ -4259,6 +4266,8 @@ def _voice_parallel_start(
             out = e
         if spec is not None and not spec.wait():
             return          # it finished before the verdict, and the verdict was not chat: nothing is published
+        if recall is not None:
+            recall.log()
         # The fallback flag lives in THIS thread's copied context: carry it out either way.
         fallback = bool(LOCAL_FALLBACK_FIRED.get())
         with lock:
