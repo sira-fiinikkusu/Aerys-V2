@@ -67,15 +67,14 @@ def test_the_prompt_teaches_her_prefix_and_the_speaker_rule():
 def test_transcript_shows_his_line_then_her_reply_and_questions_as_context_only():
     g = group(msg("I sold the truck last week.", reply="Good call. I'd list the trailer next."),
               msg("Can you make me a shift sheet?", reply="Sunday: Admon 8 am - 4 pm."),
-              msg("do you remember what my dog is called", reply="Biscuit. I'll book his bath."))   # a memory probe
+              msg("do you remember what my dog is called", reply="Biscuit."))   # a memory probe
     turns = transcript_turns(g)
-    assert [t["role"] for t in turns] == ["him", "aerys", "context", "aerys", "aerys"]
+    assert [t["role"] for t in turns] == ["him", "aerys", "context", "aerys"]
     text = build_transcript(turns)
     assert "[Chris]: I sold the truck last week." in text
     assert "[Aerys]: Good call. I'd list the trailer next." in text
     assert "[Chris] (asking; a fact he states inside may be quoted, never what he asks): Can you make me a shift sheet?" in text
-    assert "do you remember what my dog" not in text   # a probe is never shown; what she answered is hers (#324)
-    assert text.endswith("[Aerys]: Biscuit. I'll book his bath.")
+    assert "Biscuit" not in text   # a probe and her answer to it are never shown
 
 
 def test_a_long_reply_is_shown_whole_and_the_gate_checks_all_of_it():

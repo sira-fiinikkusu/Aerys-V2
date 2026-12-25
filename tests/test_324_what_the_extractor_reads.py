@@ -95,9 +95,11 @@ def test_her_promise_after_a_bare_greeting_is_kept_and_his_hey_is_not_shown():
     assert "[Aerys]: Morning!" in llm.calls[0][1] and "]: hey" not in llm.calls[0][1]
 
 
-def test_a_probe_line_is_still_no_source_even_with_her_reply_shown():
-    g = group(msg("do you know my favorite drink?", reply="Hibiscus tea."))
-    assert [t["role"] for t in transcript_turns(g)] == ["aerys"]
+def test_what_she_recites_to_a_probe_is_never_shown_but_her_answer_to_a_greeting_is():
+    """A fact he deleted could otherwise come back as something she told him: a probe is where she recites."""
+    g = group(msg("do you know my favorite drink?", reply="Hibiscus tea."),
+              msg("hey", reply="Morning! I'll check on the furnace part and tell you by noon."))
+    assert [(t["role"], t["content"][:8]) for t in transcript_turns(g)] == [("aerys", "Morning!")]
     his = obs("interest.beverage", "Favorite drink is hibiscus tea", "Hibiscus tea")
     assert quoted_observations([his], g, {}, lambda m, f: [1.0]) == []
 

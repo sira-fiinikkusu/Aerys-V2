@@ -749,13 +749,22 @@ def _only_probes(text: str) -> bool:
         or (_WH.match(c) and question_shaped(c)) for c in clauses)
 
 
+def _bare(text: str | None) -> str:
+    return " ".join(re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip()).split())
+
+
+def probe_shaped(text: str | None) -> bool:
+    """A line that is nothing but a memory probe (test_shaped without the greetings)."""
+    text = _bare(text)
+    return not _EXPLICIT_REMEMBER.match(text) and _only_probes(text)
+
+
 def test_shaped(text: str | None) -> bool:
     """A line that is nothing but a memory probe or a bare greeting, never an incidental 'test' word.
 
     #324: a line with anything more in it ("Do you remember my friend Sam? He got engaged") is not one, whatever it opens
     with. It goes to the model, as an asking line when it is a question."""
-    text = re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip())
-    text = " ".join(text.split())
+    text = _bare(text)
     if _EXPLICIT_REMEMBER.match(text):
         return False
     words = re.findall(r"\w+", text.casefold())
@@ -1533,11 +1542,14 @@ def transcript_turns(group: dict) -> list[dict]:
     """What the extraction model is shown, in order: each of his lines and her reply to it.
 
     His question-shaped lines ride along as CONTEXT ONLY (so her answer makes sense); the
-    quote gate never accepts them as a source. His memory probe or bare greeting (test-shaped)
-    is left out; her reply to it stays, because she can promise something there (#324)."""
+    quote gate never accepts them as a source. A memory probe and her reply to it are left out: she
+    recites her memories there, and one he deleted could come back as something she told him. Of a
+    bare greeting only his line is left out; she can promise something in her reply (#324)."""
     turns = []
     for m in group["messages"]:
         content = m.get("content") or ""
+        if probe_shaped(content):
+            continue
         if test_shaped(content):
             pass
         elif kaels_line(m):
