@@ -598,6 +598,8 @@ def question_shaped(text: str | None) -> bool:
         return False
     if text.endswith("?"):
         return True
+    if _states_plainly(text):
+        return False
     if _YES_NO.match(text) and not _STATES_IT.match(text):
         return True
     return bool(_WH.match(text)) and not _ENDS_STATEMENT.search(text)
@@ -617,6 +619,32 @@ _ASKS_IT = re.compile(
     r"|(?:\s+(?!(?:i|you|he|she|it|we|they|this|that|there)\b)\w+)?\s+(?:is|are|do|does|did|can|could|would|will|should|was|were)\b(?=.*[^.!\u2026\s]\s*$)))", re.I | re.S)
 
 
+#: #324: a statement of his that only OPENS like a question, told by what it says and not by its last full stop, which he
+#: often leaves out. asks() can't tell these from "Can Rowan drive", so each needs its own sign of a statement: a wish
+#: with the subject left out, "what I want ... is <something>", "when I was ten we <did something>".
+_WH_WORD = r"(?:what|which|who|whom|whose|when|where|why|how)"
+_WHO = r"(?:i|we|he|she|they)"
+_REPORTS = r"(?:said|says?|tells?|told|thinks?|thought|knows?|knew|believes?|hears?|heard)"
+_WISHES = re.compile(r"^(?:would\s+(?:(?:really|also)\s+)?(?:love|like|prefer|hate|enjoy|appreciate)"
+                     r"|could\s+(?:(?:really|also)\s+)?(?:use|go\s+for))\b", re.I)
+_WHAT_I_IS = re.compile(
+    r"^" + _WH_WORD + r"\s+" + _WHO + r"(?:['\u2019]\w+)?\s+(?:(?!\b(?:" + _WH_WORD + "|" + _REPORTS
+    + r"|if|that|because|while|and)\b).)+?(?<!\bi\s)(?<!\bhe\s)(?<!\bshe\s)(?<!\bit\s)(?<!\bwe\s)(?<!\bthey\s)"
+    r"(?<!\byou\s)\b(?:is|was|are|were)\s+\S", re.I | re.S)
+_WHEN_I_WE = re.compile(
+    r"^when\s+" + _WHO + r"(?:['\u2019]\w+)?\s+(?:(?!\b(?:" + _WH_WORD + "|" + _REPORTS + r"|if|that)\b).)+?\s"
+    + _WHO + r"(?:['\u2019]\w+)?\s+\w", re.I | re.S)
+#: Any of these in the line and it still asks something: a subject turned round behind an auxiliary, or a wish to know.
+_ASKS_ANYWHERE = re.compile(
+    r"\b(?:do|does|did|is|are|am|was|were|can|could|would|will|should|have|has)(?:n?['\u2019]?t)?\s+"
+    r"(?:i|you|he|she|it|we|they)\b|\bto\s+(?:know|ask|find\s+out|hear)\b|\bwonder", re.I)
+
+
+def _states_plainly(text: str) -> bool:
+    return bool((_WISHES.match(text) or _WHAT_I_IS.match(text) or _WHEN_I_WE.match(text))
+                and not _ASKS_ANYWHERE.search(text))
+
+
 def asks(text: str | None) -> bool:
     """question_shaped for words somebody already WROTE as a fact: a memory's value, its context line, a quote cut out
     of a line of his, what she keeps on purpose. Those leave the subject out ("Is allergic to peanuts", "When talking
@@ -626,22 +654,49 @@ def asks(text: str | None) -> bool:
 
 
 _EXPLICIT_REMEMBER = re.compile(r"^(?:please\s+)?remember\s+that\b", re.I)
-_TEST_SOURCE = re.compile(
-    # a leading greeting and/or the assistant's name never hides a probe ("hey Aerys, without telling me…")
-    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
-    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b"
-    r"|do you (?:remember|recall|know) (?:what|my|the)\b"
-    r"|(?:memory|recall) test\b|testing (?:your|the) (?:memory|recall)\b"
-    r"|just (?:reply|say|answer) (?:yes or no|yes|no)\b"
-    r"|without telling me what it is\b|what do you (?:know|remember) about me\b)",
-    re.I,
-)
-_PROBE_ASKS = re.compile(r"do you (?:remember|recall|know)|what do you (?:know|remember) about me", re.I)
+#: One clause that does nothing but probe her memory, and the small clauses that ride along with one.
+_PROBE = re.compile(
+    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b.*"
+    r"|do you (?:remember|recall|know) what\b.*"
+    # "do you know my sister she got married": a person's news behind the opener
+    r"|do you (?:remember|recall|know) (?:my|the)\b(?:(?!\b(?:he|she|they)\b).)*"
+    r"|what do you (?:know|remember) about me"
+    # "Memory test: favorite drink" names a topic; "Memory test: mom scored low" tells something
+    r"|(?:memory|recall) test(?:\s*:\s*(?:(?:what|which|who|whose|where|when|how)\b.*"
+    r"|(?!.*\b(?:i|we|he|she|they|it|is|are|was|were|has|had|have|got|did|\w{2,}ed)\b).+))?"
+    r"|testing (?:your|the) (?:memory|recall)"
+    r"|just (?:reply|say|answer) (?:with )?(?:yes or no|yes|no)(?: if you (?:know|remember|recall)\b.*)?"
+    r"|without telling me what it is)", re.I)
+_PROBE_ASIDE = re.compile(
+    r"(?:(?:reply|say|answer) (?:with )?)?(?:yes or no|yes|no)|(?:please )?don'?t tell me (?:what it is|the answer)", re.I)
+#: Something told in the same breath: "do you know my birthday and I also got promoted".
+_AND_TELLS = re.compile(
+    r"\b(?:and|but|because|since|so|also|btw|by the way)\s+(?:(?:by the way|btw|also)\s+)?(?:(?:i|we|he|she|they)\b"
+    r"|(?:my|our)(?:\s+[\w']+){1,4}?\s+(?:is|are|was|were|has|had|have|got|\w{2,}ed)\b)", re.I)
+_HAIL = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|so|alright)\b\s*)+", re.I)
+_CALLED = re.compile(r"my (?:friend|dear|love)|[\w']+(?: dear)?", re.I)
 _GREETINGS = frozenset("hey hi hello yo ping test".split())
 
 
+def _only_probes(text: str) -> bool:
+    """Is every clause of this line a memory probe? One clause that is anything else and the line is more than a probe."""
+    clauses = [c.strip() for c in re.split(r"[.?!,;\n\u2026]+|\s[-\u2013\u2014]+\s", text.replace("\u2019", "'")) if c.strip()]
+    if not clauses:
+        return False
+    # a leading greeting and/or the assistant's name never hides a probe ("hey Aerys, without telling me…")
+    clauses[0] = _HAIL.sub("", clauses[0])
+    if len(clauses) > 1 and (not clauses[0] or (_CALLED.fullmatch(clauses[0]) and not _PROBE.fullmatch(clauses[0]))):
+        clauses = clauses[1:]
+    return any(_PROBE.fullmatch(c) for c in clauses) and all(
+        (_PROBE.fullmatch(c) and not _AND_TELLS.search(c)) or _PROBE_ASIDE.fullmatch(c)
+        or (_WH.match(c) and question_shaped(c)) for c in clauses)
+
+
 def test_shaped(text: str | None) -> bool:
-    """Recognize probe-purpose source turns, never an incidental 'test' word."""
+    """A line that is nothing but a memory probe or a bare greeting, never an incidental 'test' word.
+
+    #324: a line with anything more in it ("Do you remember my friend Sam? He got engaged") is not one, whatever it opens
+    with. It goes to the model, as an asking line when it is a question."""
     text = re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip())
     text = " ".join(text.split())
     if _EXPLICIT_REMEMBER.match(text):
@@ -650,14 +705,7 @@ def test_shaped(text: str | None) -> bool:
     greeting = 0 < len(words) <= 3 and (
         all(word in _GREETINGS for word in words) or words == ["hello", "world"]
     )
-    probe = _TEST_SOURCE.match(text)
-    if probe and _PROBE_ASKS.search(probe.group(0)):
-        # 12/24 read-through: "Do you remember my friend Sam? He just got engaged" is news behind an opener. The line
-        # stays (as an asking line, whose stated facts are judged) when a real sentence follows the question.
-        rest = text.partition("?")[2].strip()
-        if len(rest.split()) >= 4 and not rest.endswith("?") and not _TEST_SOURCE.match(rest):
-            return False
-    return greeting or bool(probe)
+    return greeting or _only_probes(text)
 
 
 _TEST_WORD = re.compile(r"\b(?:test|testing|uat|probe|probing)\b", re.I)
@@ -1239,8 +1287,6 @@ STATE_PREFIXES = ("basic.", "user.", "work.", "vehicle.", "relationship.", "pref
 #: interest.* stays single-valued ("interest.beverage" is his favourite drink, one current value);
 #: a specific interest gets its own subject in the key instead (the prompt's rule).
 APPEND_PREFIXES = ("event.", HER_PREFIX)
-#: Her long replies are shown clipped to the extractor; the quote gate checks her FULL reply.
-HER_REPLY_HEAD = HER_REPLY_TAIL = 1500
 #: How many of the person's live memories the extractor is shown (the KNOWN list).
 KNOWN_LIMIT = 20
 #: Each one whole (remember.FACT_LIMIT): at 200 a fact could be replaced for a part she never showed (review 12/24).
@@ -1289,14 +1335,6 @@ def replace_allowed(new_key, old_key) -> bool:
     if is_taste_key(new_key) or is_taste_key(old_key):
         return new_key == old_key
     return True
-
-
-def clip_reply(text: str | None) -> str:
-    """Her reply as the extractor sees it: whole when short, head and tail when long."""
-    text = (text or "").strip()
-    if len(text) <= HER_REPLY_HEAD + HER_REPLY_TAIL:
-        return text
-    return f"{text[:HER_REPLY_HEAD]} …[middle of her reply omitted]… {text[-HER_REPLY_TAIL:]}"
 
 
 def her_messages(group: dict) -> list[dict]:
@@ -1374,20 +1412,20 @@ def transcript_turns(group: dict) -> list[dict]:
     """What the extraction model is shown, in order: each of his lines and her reply to it.
 
     His question-shaped lines ride along as CONTEXT ONLY (so her answer makes sense); the
-    quote gate never accepts them as a source. A memory probe (test-shaped) and her reply
-    to it are left out entirely, as before."""
+    quote gate never accepts them as a source. His memory probe or bare greeting (test-shaped)
+    is left out; her reply to it stays, because she can promise something there (#324)."""
     turns = []
     for m in group["messages"]:
         content = m.get("content") or ""
         if test_shaped(content):
-            continue
-        if kaels_line(m):
+            pass
+        elif kaels_line(m):
             turns.append({**m, "role": "kael", "speaker_name": "Kael"})
         else:
             turns.append({**m, "role": "context" if question_shaped(content) else "him"})
         reply = m.get("reply")
         if isinstance(reply, str) and reply.strip():
-            turns.append({"content": clip_reply(reply), "created_at": m.get("created_at"),
+            turns.append({"content": reply.strip(), "created_at": m.get("created_at"),
                           "speaker_name": "Aerys", "role": "aerys"})
     return turns
 
@@ -1937,6 +1975,23 @@ def _read_reply(reply: LlmReply, rejected: dict, his_own: bool) -> list[dict] | 
     return None if reply.truncated and not observations else observations
 
 
+def _halves(messages: list[dict]) -> tuple[list[dict], list[dict]] | None:
+    """A run of messages in two, or None when it can't be cut. #324: her replies are shown whole, so one long reply can
+    carry more facts than an answer has room for; alone, it is cut at the line or sentence end nearest its middle."""
+    if len(messages) > 1:
+        mid = len(messages) // 2
+        return messages[:mid], messages[mid:]
+    text = messages[0]["content"]
+    if messages[0].get("role") != "aerys":
+        return None
+    for ends in (r"\n+", r"[.!?]\s+"):
+        cuts = [m.end() for m in re.finditer(ends, text) if text[:m.end()].strip() and text[m.end():].strip()]
+        if cuts:
+            at = min(cuts, key=lambda c: abs(c - len(text) // 2))
+            return [{**messages[0], "content": text[:at].strip()}], [{**messages[0], "content": text[at:].strip()}]
+    return None
+
+
 def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequence[dict] = (),
                       *, his_own: bool = False,
                       system: str = EXTRACTION_SYSTEM_PROMPT) -> tuple[list[dict] | None, LlmReply]:
@@ -1945,8 +2000,9 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
     #173 (2026-11-07): one dense 2.2 kB turn (~26 facts) truncated under the schema
     AND plain, and the held watermark would have pulled every later turn of his into
     the same ever-growing group. A group still cut off after the plain retry is now
-    split in half and each half extracted on its own, recursively. Only a SINGLE
-    message that still truncates holds the watermark, and the stall alarm sees it.
+    split in half and each half extracted on its own, recursively (_halves). Only a SINGLE
+    message of his, or one sentence of hers, that still truncates holds the watermark, and
+    the stall alarm sees it.
     """
     prompt = (
         known_block(known)
@@ -1973,15 +2029,15 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
                     len(messages))
         reply = _call_llm(llm, system, prompt, plain=True)
         observations = _read_reply(reply, rejected, his_own)
-        if observations is None and reply.truncated and len(messages) > 1:
+        halves = _halves(messages) if observations is None and reply.truncated else None
+        if halves:
             stats["splits"] = stats.get("splits", 0) + 1
-            mid = len(messages) // 2
             log.warning("extraction still truncated plain — splitting the group (%d -> %d + %d)",
-                        len(messages), mid, len(messages) - mid)
-            first, reply = _extract_messages(llm, messages[:mid], stats, known, his_own=his_own, system=system)
+                        len(messages), len(halves[0]), len(halves[1]))
+            first, reply = _extract_messages(llm, halves[0], stats, known, his_own=his_own, system=system)
             if first is None:
                 return None, reply
-            second, reply = _extract_messages(llm, messages[mid:], stats, known, his_own=his_own, system=system)
+            second, reply = _extract_messages(llm, halves[1], stats, known, his_own=his_own, system=system)
             if second is None:
                 return None, reply
             return first + second, reply

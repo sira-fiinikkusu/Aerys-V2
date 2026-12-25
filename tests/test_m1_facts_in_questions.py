@@ -79,8 +79,8 @@ def test_a_fact_from_an_ordinary_line_never_waits_on_jev():
 
 def test_a_memory_probe_line_is_never_a_candidate():
     stated = Stated(0.99)
-    probe = "do you remember what my truck is? just say yes or no, I just bought a Ram 1500, didn't I?"
-    assert quoted_observations([obs("vehicle.truck", "Bought a Ram 1500", "I just bought a Ram 1500")],
+    probe = "do you remember what truck I just bought? just say yes or no"
+    assert quoted_observations([obs("vehicle.truck", "Just bought a truck", "truck I just bought")],
                                group(probe), {}, stated) == []
     assert stated.calls == []
 
