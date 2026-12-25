@@ -568,6 +568,11 @@ _WEEKDAY = re.compile(r"\b(mon|tues|wednes|thurs|fri|satur|sun)days?\b", re.I)
 _WEEKDAY_SHORT = re.compile(r"\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:s|rs|urs)?\b(?!day)")
 _CLOCK = re.compile(r"\b(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\b\.?", re.I)
 _DATED = re.compile(r"\b(" + _MONTH + r")\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+((?:19|20)\d\d)\b)?", re.I)
+#: "6 January" and "1/6" are "Jan 6"; "8 may" is no date, "8 May" is.
+_DAY_FIRST = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?((?!may\b)" + _MONTH + r"|(?-i:May))\b\.?(,?\s+(?:19|20)\d\d\b)?", re.I)
+_SLASHED = re.compile(r"(?<![\d/])(1[0-2]|0?[1-9])/(3[01]|[12]\d|0?[1-9])(?:/((?:19|20)?\d\d))?(?![\d/])")
+_MONTH_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_NOON, _MIDNIGHT = re.compile(r"\b(?:12\s+)?noon\b", re.I), re.compile(r"\b(?:12\s+)?midnight\b", re.I)
 _NUMBER = re.compile(r"\d+(?:[.:]\d+)*")
 #: A first word is somebody's name, not a verb, when a verb or 's follows it ("Jenna visited", "Jenna's shower").
 _LEADS_AS_NAME = re.compile(r"^[A-Z][\w-]*(?:'s\b|\s+(?:is|was|has|had|and|will|went|came|said|told|\w{2,}ed)\b)")
@@ -587,6 +592,10 @@ def _particulars(text: str) -> tuple[set[str], set[str], set[str], set[str]]:
         text = pattern.sub(" ", text)
 
     words = {re.sub(r"'s?$", "", w) for w in re.findall(r"[\w']+", text.casefold())}
+    text = _DAY_FIRST.sub(lambda m: f"{m.group(2)} {m.group(1)}{m.group(3) or ''}", text)
+    text = _SLASHED.sub(lambda m: f"{_MONTH_NAMES[int(m.group(1)) - 1]} {int(m.group(2))}"
+                        + (f", {m.group(3) if len(m.group(3)) == 4 else '20' + m.group(3)}" if m.group(3) else ""), text)
+    text = _MIDNIGHT.sub("12 am", _NOON.sub("12 pm", text))
     years.update(m.group(3) for m in _DATED.finditer(text) if m.group(3))
     take(_DATED, lambda m: f"{m.group(1).lower()[:3]} {int(m.group(2))}")
     take(_WEEKDAY, lambda m: m.group(1).lower()[:3])
