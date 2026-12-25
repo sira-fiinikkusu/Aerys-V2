@@ -655,8 +655,6 @@ def question_shaped(text: str | None) -> bool:
         return False
     if text.endswith("?"):
         return True
-    if _states_plainly(text):
-        return False
     if _YES_NO.match(text) and not _STATES_IT.match(text):
         return True
     return bool(_WH.match(text)) and not _ENDS_STATEMENT.search(text)
@@ -674,32 +672,6 @@ _ASKS_IT = re.compile(
     r"|(?:is|are|can|could|would|will|should)(?:n?['\u2019]t)?\s+(?:i|you|he|she|it|we|they|there)\b"
     r"|(?:what|which|who|whom|whose|where|when|why|how)(?:['\u2019]s\s"
     r"|(?:\s+(?!(?:i|you|he|she|it|we|they|this|that|there)\b)\w+)?\s+(?:is|are|do|does|did|can|could|would|will|should|was|were)\b(?=.*[^.!\u2026\s]\s*$)))", re.I | re.S)
-
-
-#: #324: a statement of his that only OPENS like a question, told by what it says and not by its last full stop, which he
-#: often leaves out. asks() can't tell these from "Can Rowan drive", so each needs its own sign of a statement: a wish
-#: with the subject left out, "what I want ... is <something>", "when I was ten we <did something>".
-_WH_WORD = r"(?:what|which|who|whom|whose|when|where|why|how)"
-_WHO = r"(?:i|we|he|she|they)"
-_REPORTS = r"(?:said|says?|tells?|told|thinks?|thought|knows?|knew|believes?|hears?|heard)"
-_WISHES = re.compile(r"^(?:would\s+(?:(?:really|also)\s+)?(?:love|like|prefer|hate|enjoy|appreciate)"
-                     r"|could\s+(?:(?:really|also)\s+)?(?:use|go\s+for))\b", re.I)
-_WHAT_I_IS = re.compile(
-    r"^" + _WH_WORD + r"\s+" + _WHO + r"(?:['\u2019]\w+)?\s+(?:(?!\b(?:" + _WH_WORD + "|" + _REPORTS
-    + r"|if|that|because|while|and)\b).)+?(?<!\bi\s)(?<!\bhe\s)(?<!\bshe\s)(?<!\bit\s)(?<!\bwe\s)(?<!\bthey\s)"
-    r"(?<!\byou\s)\b(?:is|was|are|were)\s+\S", re.I | re.S)
-_WHEN_I_WE = re.compile(
-    r"^when\s+" + _WHO + r"(?:['\u2019]\w+)?\s+(?:(?!\b(?:" + _WH_WORD + "|" + _REPORTS + r"|if|that)\b).)+?\s"
-    + _WHO + r"(?:['\u2019]\w+)?\s+\w", re.I | re.S)
-#: Any of these in the line and it still asks something: a subject turned round behind an auxiliary, or a wish to know.
-_ASKS_ANYWHERE = re.compile(
-    r"\b(?:do|does|did|is|are|am|was|were|can|could|would|will|should|have|has)(?:n?['\u2019]?t)?\s+"
-    r"(?:i|you|he|she|it|we|they)\b|\bto\s+(?:know|ask|find\s+out|hear)\b|\bwonder", re.I)
-
-
-def _states_plainly(text: str) -> bool:
-    return bool((_WISHES.match(text) or _WHAT_I_IS.match(text) or _WHEN_I_WE.match(text))
-                and not _ASKS_ANYWHERE.search(text))
 
 
 def asks(text: str | None) -> bool:
@@ -746,17 +718,40 @@ def _only_probes(text: str) -> bool:
         clauses = clauses[1:]
     return any(_PROBE.fullmatch(c) for c in clauses) and all(
         (_PROBE.fullmatch(c) and not _AND_TELLS.search(c)) or _PROBE_ASIDE.fullmatch(c)
-        or (_WH.match(c) and question_shaped(c)) for c in clauses)
+        or (_WH.match(c) and asks(c)) for c in clauses)
 
 
 def _bare(text: str | None) -> str:
     return " ".join(re.sub(r"^\[Portable observation time: [^\]]+\]\s*", "", (text or "").strip()).split())
 
 
-def probe_shaped(text: str | None) -> bool:
-    """A line that is nothing but a memory probe (test_shaped without the greetings)."""
+#: How a line that tests her memory begins, whatever else is in it.
+_PROBE_OPENER = re.compile(
+    r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
+    r"(?:(?:can|could) you confirm (?:that )?you (?:know|remember)\b"
+    r"|(?P<asks>do you (?:remember|recall|know) (?:what|my|the)\b|what do you (?:know|remember) about me\b)"
+    r"|(?:memory|recall) test\b|testing (?:your|the) (?:memory|recall)\b"
+    r"|just (?:reply|say|answer) (?:yes or no|yes|no)\b"
+    r"|without telling me what it is\b)", re.I)
+
+
+def recites_after(text: str | None) -> bool:
+    """Does she recite her memories in her answer to this line? One he deleted could come back from there as something she
+    told him, so that answer is neither shown nor quoted, also when the line has more in it ("what do you know about me
+    so far"). His own line is judged by test_shaped."""
     text = _bare(text)
-    return not _EXPLICIT_REMEMBER.match(text) and _only_probes(text)
+    return bool(_PROBE_OPENER.match(text)) or _only_probes(text)
+
+
+def memory_test_led(text: str | None) -> bool:
+    """A memory test with its instructions ("Memory test, please list..."), for the Kael line, where the exchange itself
+    would be the memory. News behind "do you remember my friend Sam?" (a real sentence after the question) is not one."""
+    text = _bare(text)
+    probe = _PROBE_OPENER.match(text)
+    if probe and probe.group("asks"):
+        rest = text.partition("?")[2].strip()
+        return len(rest.split()) < 4 or rest.endswith("?") or bool(_PROBE_OPENER.match(rest))
+    return bool(probe)
 
 
 def test_shaped(text: str | None) -> bool:
@@ -1465,9 +1460,10 @@ def replace_allowed(new_key, old_key) -> bool:
 
 
 def her_messages(group: dict) -> list[dict]:
-    """Her FULL replies in the group, as the quote gate checks them (aerys.* facts only)."""
+    """Her FULL replies in the group, as the quote gate checks them (aerys.* facts only), but those where she recites."""
     return [{"content": m["reply"], "created_at": m.get("created_at"), "speaker_name": "Aerys"}
-            for m in group["messages"] if isinstance(m.get("reply"), str) and m["reply"].strip()]
+            for m in group["messages"] if isinstance(m.get("reply"), str) and m["reply"].strip()
+            and not recites_after(m.get("content"))]
 
 
 # --- M1 (2026-11-25, #259): a fact he STATES inside a question --------------------------------
@@ -1542,14 +1538,12 @@ def transcript_turns(group: dict) -> list[dict]:
     """What the extraction model is shown, in order: each of his lines and her reply to it.
 
     His question-shaped lines ride along as CONTEXT ONLY (so her answer makes sense); the
-    quote gate never accepts them as a source. A memory probe and her reply to it are left out: she
-    recites her memories there, and one he deleted could come back as something she told him. Of a
-    bare greeting only his line is left out; she can promise something in her reply (#324)."""
+    quote gate never accepts them as a source. A memory probe or a bare greeting of his is left out.
+    Her reply is left out where she recites her memories (recites_after); her answer to a greeting
+    stays, she can promise something in it (#324)."""
     turns = []
     for m in group["messages"]:
         content = m.get("content") or ""
-        if probe_shaped(content):
-            continue
         if test_shaped(content):
             pass
         elif kaels_line(m):
@@ -1557,7 +1551,7 @@ def transcript_turns(group: dict) -> list[dict]:
         else:
             turns.append({**m, "role": "context" if question_shaped(content) else "him"})
         reply = m.get("reply")
-        if isinstance(reply, str) and reply.strip():
+        if isinstance(reply, str) and reply.strip() and not recites_after(content):
             turns.append({"content": reply.strip(), "created_at": m.get("created_at"),
                           "speaker_name": "Aerys", "role": "aerys"})
     return turns
@@ -1889,7 +1883,9 @@ def known_memories(conn: Any, group: dict, embedder: Embedder | None, *, limit: 
             # a batch that carries one goes without the KNOWN list, as before D95-B.
             log.info("known-memories lookup skipped: the batch carries a %s", secret_kind(whole))
             return []
-        text = whole[:4000]
+        # His lines first: one long reply of hers must not fill the lookup before anything he said.
+        turns = sorted(transcript_turns(group), key=lambda t: t["role"] == "aerys")
+        text = build_transcript(turns)[:4000]
         levels = ["public", "private"] if group.get("privacy_level") == PRIVATE_LEVEL or group.get("sealed") else ["public"]
         rows = conn.execute(KNOWN_SQL, {"person_id": group["person_id"], "levels": levels,
                                         "embedding": embedding_to_pgvector(embedder(text)),

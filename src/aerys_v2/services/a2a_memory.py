@@ -35,7 +35,7 @@ from typing import Callable
 
 from aerys_v2.services.secret_guard import memory_secret_kind, secret_kind
 from aerys_v2.services.memory import HOUSE_TZ, embedding_to_pgvector, openrouter_embedder
-from aerys_v2.workers.extraction import test_shaped
+from aerys_v2.workers.extraction import memory_test_led, test_shaped
 
 log = logging.getLogger(__name__)
 
@@ -132,7 +132,7 @@ def a2a_memory_writer_for(
             return
         if not str(kael_text).strip() or not str(reply_text).strip():
             return
-        if test_shaped(kael_text) or len(str(reply_text).split()) <= 3:
+        if test_shaped(kael_text) or memory_test_led(kael_text) or len(str(reply_text).split()) <= 3:
             return
         # #257 (Chris 12/03 19:49): a key or card number on either side, or in the thread id (it lands in the
         # memory's context), is not kept. Only eligible Kael exchanges get here, and only the local shape check

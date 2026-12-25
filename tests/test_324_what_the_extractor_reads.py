@@ -54,10 +54,11 @@ MORE_THAN_A_PROBE = [
     "Memory test: mom scored 12 out of 30",
     "Jenna has the flu, do you know the dosage",
     "do you remember what my truck is? just say yes or no, I just bought a Ram 1500, didn't I?",
+    "Do you remember my friend Sam? What I really want is to see him",
 ]
 ONLY_A_PROBE = [
     "Do you remember my friend Sam?", "do you know my birthday? just say yes or no", "Memory test: favorite drink",
-    "Memory test: what's my dog's name?", "Testing your memory", "Just say no", "What do you know about me?",
+    "Memory test: what's my dog's name?", "do you remember my friend Sam? What is his name?", "Testing your memory", "Just say no", "What do you know about me?",
     "hey Aerys, without telling me what it is, can you confirm that you know what car i drive? don\u2019t tell me what it is",
     "hey", "hello world",
 ]
@@ -95,54 +96,56 @@ def test_her_promise_after_a_bare_greeting_is_kept_and_his_hey_is_not_shown():
     assert "[Aerys]: Morning!" in llm.calls[0][1] and "]: hey" not in llm.calls[0][1]
 
 
-def test_what_she_recites_to_a_probe_is_never_shown_but_her_answer_to_a_greeting_is():
-    """A fact he deleted could otherwise come back as something she told him: a probe is where she recites."""
-    g = group(msg("do you know my favorite drink?", reply="Hibiscus tea."),
-              msg("hey", reply="Morning! I'll check on the furnace part and tell you by noon."))
-    assert [(t["role"], t["content"][:8]) for t in transcript_turns(g)] == [("aerys", "Morning!")]
-    his = obs("interest.beverage", "Favorite drink is hibiscus tea", "Hibiscus tea")
-    assert quoted_observations([his], g, {}, lambda m, f: [1.0]) == []
+# ---- her recitals ----------------------------------------------------------------------------------------------------
+
+SHE_RECITES = [
+    "what do you know about me so far", "What do you know about me? Be honest.", "do you remember my birthday? just testing you",
+    "do you know my sister and where she lives?", "memory test what is my sister's name", "memory test. name my cats",
+    "testing your memory again", "just say yes please", "can you confirm you know my birthday? just yes or no",
+    "hey what do you remember about me so far", "Do you remember my friend Sam? He got engaged", "do you know my birthday?",
+    "[Portable observation time: 2026-12-20T15:00:00Z] what do you know about me these days",
+]
 
 
-# ---- item 75: a statement that only opens like a question ----------------------------------------------------------
+def test_where_she_recites_her_answer_is_neither_shown_nor_quoted_whatever_else_the_line_holds():
+    """A fact he deleted could come back from there as something she told him."""
+    said = "Your sister Jenna lives in Ohio."
+    told = obs("aerys.told.sister", "Aerys told him his sister Jenna lives in Ohio", said)
+    for line in SHE_RECITES:
+        g = group(msg(line, reply=said))
+        assert "aerys" not in [t["role"] for t in transcript_turns(g)], line
+        assert quoted_observations([dict(told)], g, {}, lambda m, f: [1.0]) == [], line
+    for line in ("hey", "where does my sister live?", "I have a memory test on Friday"):
+        g = group(msg(line, reply=said))
+        assert transcript_turns(g)[-1]["role"] == "aerys" and len(quoted_observations([dict(told)], g, {})) == 1, line
+    # his own line stays, with what it tells
+    assert transcript_turns(group(msg(SHE_RECITES[10], reply=said)))[0]["content"] == SHE_RECITES[10]
 
-STATEMENTS = [
+
+# ---- item 75: a line that opens like a question is asked about, never taken at its word --------------------------------
+
+OPENS_LIKE_A_QUESTION = [
     "What I really want for Christmas is a new telescope", "When I was ten we lived in Ohio",
     "Would love to visit Japan someday", "Could use a new pair of running shoes, I'm a size 11",
-    "How I take my coffee is black with sugar", "What he wants is a quiet dinner", "When we moved here I had two dogs",
-    "When I\u2019m tired I like tea",
 ]
-REAL_QUESTIONS = [
-    "Can Rowan drive", "Could Sam drive us", "Would Jenna mind", "would he like tea", "could it rain", "what I should buy",
-    "how my sister is doing", "how my little sister is doing", "what he is doing", "how I get to the station",
-    "where my keys are", "when my appointment is", "when I get there should I call", "when he calls what do I say",
-    "when we get there do we need tickets", "when he said he was coming", "how I know my dad is coming",
-    "What I want to know is where my keys are", "what she is allergic to", "what he wants for dinner",
-    "What I really want for Christmas is a new telescope, can you tell Sam", "Would love to know what he said",
-    "what kind of dog does he have", "how many people are coming", "What I really want is a new telescope?",
-    "When I was ten, where did we live",
+QUESTIONS_AND_GUESSES = [
+    "where i parked is level 3 or 4", "when we lived in ohio i had a dog named what", "what i might do is quit my job",
+    "what we're getting mom for christmas is the scarf or the mug", "when i was a kid we lived in what town again",
+    "what i keep forgetting is my sisters birthday", "when i was a pirate i had a parrot", "would like my blood type please",
+    "what i probably have is the flu", "when i get rich we buy an island", "could use some help figuring out if I'm allergic to shrimp",
 ]
 
 
-def test_a_statement_that_opens_like_a_question_is_a_statement_and_a_question_is_not():
-    assert [t for t in STATEMENTS if ex.question_shaped(t)] == []
-    assert [t for t in REAL_QUESTIONS if not ex.question_shaped(t)] == []
-
-
-def test_a_wish_and_a_childhood_home_are_kept_with_the_check_off_and_a_question_never_is():
-    summary, written, _ = live(
-        [row(CHRIS, STATEMENTS[0], id="1", platform="discord_dm"), row(CHRIS, STATEMENTS[1], id="2", platform="discord_dm"),
-         row(CHRIS, "what he wants for dinner is still a secret, would Jenna mind pizza?", id="3", platform="discord_dm")],
-        [obs("preference.gift", "Wants a new telescope for Christmas", STATEMENTS[0]),
-         obs("event.childhood", "Lived in Ohio at age ten", STATEMENTS[1], event_date="2001"),
-         obs("preference.food.pizza", "Jenna doesn't mind pizza", "Jenna mind pizza")])
-    assert [(p["key_label"], p["event_date"]) for p in written] == [("preference.gift", None), ("event.childhood", "2001")]
-
-
-def test_her_remember_tool_takes_the_same_statements():
-    from aerys_v2.tools.remember import QUESTION_REFUSAL, refusal_for
-
-    assert refusal_for(STATEMENTS[0]) is None and refusal_for("would Jenna mind") == QUESTION_REFUSAL
+def test_such_a_line_waits_for_the_check_and_is_kept_once_it_says_yes():
+    lines = OPENS_LIKE_A_QUESTION + QUESTIONS_AND_GUESSES
+    for line in lines:
+        g, stats = group(msg(line)), {}
+        assert [t["role"] for t in transcript_turns(g)] == ["context"], line
+        fact, asked = obs("preference.x", "Something he said", line), []
+        judged = lambda message, facts: asked.append(message) or [0.95 if line in OPENS_LIKE_A_QUESTION else 0.1]  # noqa: E731
+        assert len(quoted_observations([dict(fact)], g, stats, judged)) == (line in OPENS_LIKE_A_QUESTION), line
+        assert asked == [line]
+        assert quoted_observations([dict(fact)], g, stats, lambda m, f: [None]) == [] and stats["stated_unavailable"] == 1
 
 
 # ---- item 16: her long replies, whole --------------------------------------------------------------------------------
@@ -196,3 +199,28 @@ def test_his_own_line_is_never_cut_in_two(his):
     assert ex._halves([msg("one sentence only") | {"role": "aerys"}]) is None
     two = [msg("a", at=T0), msg("b", at=T0 + timedelta(seconds=1))]
     assert ex._halves(two) == (two[:1], two[1:])
+
+
+def test_her_long_reply_never_pushes_his_later_line_out_of_the_known_lookup():
+    sent = []
+    g = group(msg("plan it", reply=plan(12)), msg("My knee doctor is Dr. Patel now.", reply="Noted."))
+    ex.known_memories(FakeConn(), g, lambda text: sent.append(text) or [0.5])
+    assert "Patel" in sent[0] and "plan it" in sent[0] and "Day 1:" in sent[0]
+    # a card number anywhere in her reply still keeps the whole batch from the embedder, beyond the cut too
+    sent.clear()
+    ex.known_memories(FakeConn(), group(msg("ok", reply=plan(12) + " 4111 1111 1111 1111")), lambda text: sent.append(text) or [0.5])
+    assert sent == []
+
+
+def test_a_memory_test_with_instructions_from_kael_is_not_stored():
+    from test_a2a_memory import writer_with
+
+    reply = "He likes hibiscus tea, and the boat is in the yard."
+    for line in ("Memory test, please list what you remember about Alex", "do you remember the boat? just testing you",
+                 "testing your memory, tell me about the truck"):
+        log = []
+        writer_with(log)("kael:checkin", line, reply)
+        assert log == [], line
+    log = []
+    writer_with(log)("kael:checkin", "Do you remember the extruder? It printed fine all night long", reply)
+    assert log
