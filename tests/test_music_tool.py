@@ -13,6 +13,7 @@ every failure shape.
 import json
 
 import httpx
+import pytest
 
 from aerys_v2.tools.home_control import WRITE_OK_PREFIX
 from aerys_v2.tools.music import build_music_tool
@@ -79,7 +80,7 @@ class FakeHA:
         return httpx.Response(404)
 
 
-def make_tool(ha: FakeHA, *, default_player=None, players=PLAYERS):
+def make_tool(ha: FakeHA, *, default_player=None, players=PLAYERS, room_of=None):
     return build_music_tool(
         base_url="http://ha.test:8123",
         token="t",
@@ -87,6 +88,7 @@ def make_tool(ha: FakeHA, *, default_player=None, players=PLAYERS):
         players=players,
         default_player=default_player,
         client=httpx.Client(transport=httpx.MockTransport(ha)),
+        room_of=room_of,
     )
 
 
@@ -148,6 +150,60 @@ def test_no_device_falls_back_to_default_player():
     assert out.startswith(WRITE_OK_PREFIX)
     play = next(b for p, b in ha.calls if p.endswith("/play_media"))
     assert play["entity_id"] == "media_player.office_satellite"
+
+
+# ---- speakers by their rooms (#353) -----------------------------------------------------------------------------
+
+KITCHEN_DEV = "dev-kitchen"
+BY_ROOM = {OFFICE_DEV: "media_player.office_satellite",
+           KITCHEN_DEV: "media_player.home_assistant_voice_0925b6_media_player_2"}
+ROOMS = {OFFICE_DEV: "office", KITCHEN_DEV: "kitchen"}
+
+
+@pytest.mark.parametrize("target", ["kitchen", "the kitchen", "in the kitchen", "Kitchen speaker"])
+def test_a_room_finds_its_speaker_whatever_its_entity_is_called(target):
+    ha = FakeHA()
+    out = make_tool(ha, players=BY_ROOM, room_of=ROOMS.get).invoke(
+        {"operation": "play", "query": "one more time", "target": target}, config=cfg(OFFICE_DEV))
+    assert out.startswith(WRITE_OK_PREFIX) and "on kitchen speaker" in out and "0925b6" not in out
+    assert next(b for p, b in ha.calls if p.endswith("/play_media"))["entity_id"] == BY_ROOM[KITCHEN_DEV]
+
+
+def test_an_unknown_room_lists_the_rooms_there_are():
+    ha = FakeHA()
+    tool = make_tool(ha, players=BY_ROOM, room_of=ROOMS.get)
+    for target in ("bathroom", "the speaker"):
+        out = tool.invoke({"operation": "play", "query": "x", "target": target}, config=cfg(OFFICE_DEV))
+        assert f"don't have a speaker called '{target}'" in out and "kitchen speaker, office speaker" in out
+    assert ha.calls == []
+
+
+def test_a_room_that_cannot_be_read_costs_only_the_name():
+    ha = FakeHA()
+    out = make_tool(ha, players=BY_ROOM, room_of=lambda d: None).invoke(
+        {"operation": "play", "query": "one more time", "target": "office"}, config=cfg(KITCHEN_DEV))
+    assert out.startswith(WRITE_OK_PREFIX) and "office satellite" in out
+
+
+def test_two_speakers_in_one_room_keep_their_own_names_and_she_asks():
+    ha = FakeHA()
+    out = make_tool(ha, players=BY_ROOM, room_of=lambda d: "den").invoke(
+        {"operation": "play", "query": "x", "target": "den"}, config=cfg(OFFICE_DEV))
+    assert "matches more than one speaker" in out and "office satellite" in out and ha.calls == []
+
+
+def test_his_never_on_her_own_list_holds_under_the_room_name_too():
+    from aerys_v2 import wakeups as wk
+
+    ha = FakeHA()
+    tool = make_tool(ha, players=BY_ROOM, room_of=ROOMS.get)
+    alone = {"configurable": {"identity": {"user_id": "person-1", "platform": "wake", "unattended": True}}}
+    try:
+        for word in ("kitchen", "0925b6"):
+            wk.set_autonomy_blocked(word)
+            assert tool.invoke({"operation": "volume", "target": "kitchen", "query": "20"}, config=alone) == wk.NOT_ON_ITS_OWN
+    finally:
+        wk.set_autonomy_blocked("")
 
 
 # ---- play resolution -------------------------------------------------------------

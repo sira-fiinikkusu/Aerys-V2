@@ -9,6 +9,7 @@ canvas; each node function is a Code node that receives state instead of $json.
 import logging
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable
@@ -322,6 +323,25 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
     people.with_memo = people_with_memo
     context_fn.people = people
     return context_fn
+
+
+def word_context_fn_for(settings: Settings):
+    """context_fn_for's sibling for her first pass by voice (voice_recall.py): the memories come from the sentence's own
+    words, so nothing outside the house is asked. Returns a WordRecall; None when memories are off."""
+    if settings.memories_database_url is None:
+        return None
+    from aerys_v2.services.context import WordRecall, build_word_context
+
+    def word_context(person_id: str, query_text: str, privacy_context: str = "public", household: tuple = ()):
+        try:
+            with reading(settings.memories_database_url) as conn:
+                return build_word_context(person_id, query_text, conn, privacy_context=privacy_context,
+                                          household=tuple(household))
+        except Exception:
+            log.warning("word-recall connect failed for person %s", person_id, exc_info=True)
+            return WordRecall("", note="failed")
+
+    return word_context
 
 
 def thread_id_of(config) -> str:
@@ -2468,8 +2488,10 @@ def _action_prompt_builder(
     fn(messages, config) -> (prompt, specialist, fast).
 
     conversational_context_fn (D79): her FULL long-term memory (embedding-backed, the chat node's
-    seam) for a one-loop conversation turn (configurable text_one_loop, not specialist). Every other
-    turn keeps context_fn, the profile-only seam, exactly as before."""
+    seam) for a one-loop conversation turn (configurable text_one_loop, not specialist), and for a
+    placed voice's conversation from its second pass on (configurable voice_recall, voice_recall.py;
+    its first pass finds memories by words). Every other turn keeps context_fn, the profile-only seam,
+    exactly as before."""
 
     def assemble(messages: list, config: RunnableConfig) -> tuple[list, bool, bool]:
         # Same identity rule as the chat node: from per-call config, never state.
@@ -2559,8 +2581,14 @@ def _action_prompt_builder(
             if latest is not None:
                 content = latest.content
                 query_text = content if isinstance(content, str) else str(content)
+            # A placed voice's conversation (#324): by words on her first pass, the full recall on the later ones.
+            recall = None if specialist else configurable.get("voice_recall")
+            look_up = memoized(memory_fn, memo)
+            if recall is not None and recall.on:
+                look_up = partial(recall.block, first=bool(messages) and messages[-1] is latest,
+                                  full=conversational_context_fn)
             try:
-                block = memoized(memory_fn, memo)(
+                block = look_up(
                     str(identity.get("user_id", "")),
                     query_text,
                     identity.get("privacy_context", "public"),
@@ -3060,6 +3088,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     phone_spotify_player=settings.ha_phone_spotify_player,
                     phone_spotify_source=settings.ha_phone_spotify_source,
                     accounts=music_account_map(settings),     # someone else's own Spotify, for what they ask
+                    # Its speakers by the room they stand in (#353), the lookup the timers use.
+                    room_of=_shared_timer_helper(settings, "rooms", lambda: satellite_room_fn_for(settings)),
                 )
             )
 
@@ -3622,6 +3652,12 @@ def action_stack_for(settings: Settings, soul: str, room_context_fn: RoomContext
         main_tools,
         **main_build,
     )
+    # A placed voice's conversation gets her memories too (#324). Only this graph: no guest or unplaced voice runs on it.
+    from aerys_v2.voice_recall import VoiceRecall
+
+    action_graph.voice_recall = VoiceRecall(
+        words=word_context_fn_for(settings) if settings.voice_full_recall else None,
+        shared_surfaces=frozenset(_parse_shared_surfaces(settings.ha_shared_surface_ids)))
     # A HOME JOB REPORTING BACK TO HER (board #276; home_job_her_turn): the turn she takes on a returned
     # job runs on a graph of its own, built by this same builder with ALL these same tools and her full
     # memory, the house tools carrying the D54 rules for a run he isn't in (wakeups.return_tools). Off

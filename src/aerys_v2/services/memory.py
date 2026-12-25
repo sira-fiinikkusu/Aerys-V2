@@ -173,6 +173,35 @@ _COLUMNS = (
 )
 
 
+#: A memory's own words for a word search: English stemming, with the key's "_" and "." read as spaces ("pet.vet_visit"
+#: holds "vet"). OFFSET 0 keeps Postgres from working the text out a second time for the ranking.
+WORDS_FROM = """\
+CROSS JOIN (SELECT to_tsquery('english', %(words)s) AS any_word) q
+CROSS JOIN LATERAL (SELECT to_tsvector('english', translate(m.content, '_.', '  ')) AS doc OFFSET 0) d"""
+
+#: How well a memory fits the words: rows holding more of them, and saying little else, come first. No recency boost: the
+#: rank's differences are so small that the boost decided instead of the words (12/25, 90 spoken sentences: one of the
+#: three closest memories found in 23 of 25 that fit well, 17 with the boost, no length weighing and a word list).
+WORDS_RANK = "ts_rank(d.doc, q.any_word, 1)"
+
+#: MEMORY_SQL by words instead of closeness (by voice, before she has said anything: no outside call): the same person,
+#: levels, columns and row limit. Any of the words counts.
+MEMORY_WORDS_SQL = f"""\
+SELECT
+  m.id, m.person_id, m.content, m.source_platform, m.privacy_level, m.created_at,
+  {WORDS_RANK} AS combined_score,
+  m.key_label, m.context, m.category
+FROM memories m
+{WORDS_FROM}
+WHERE m.person_id = %(person_id)s::uuid
+  AND m.deleted_at IS NULL
+  AND m.privacy_level = ANY(%(levels)s)
+  AND d.doc @@ q.any_word
+ORDER BY combined_score DESC, m.created_at DESC
+LIMIT {RETRIEVE_LIMIT}
+"""
+
+
 def combined_score(cosine_similarity: float, age_seconds: float) -> float:
     """Reference implementation of the SQL scoring math — kept for tests and parity.
 
@@ -231,6 +260,10 @@ def retrieve_memories(
             "levels": levels,
         },
     ).fetchall()
+    return memory_rows(rows)
+
+
+def memory_rows(rows) -> list[dict]:
     return [dict(zip(_COLUMNS, row)) for row in rows]
 
 
@@ -321,6 +354,17 @@ def search_words(query: str) -> list[str]:
         if word not in _SEARCH_STOP and word not in out:
             out.append(word)
     return out[:8]
+
+
+RECALL_WORDS_MAX = 40
+
+
+def recall_words(sentence: str) -> str:
+    """The sentence's words as a tsquery that any one of them satisfies ('birthday | want'), '' when it has none.
+    Letters and digits only, so nothing said can be read as query syntax. Postgres drops the empty words ('the', 'my')
+    itself. No list of ours on top: on 90 of the owner's spoken sentences (12/25) dropping 'tell', 'know', 'Aerys' and
+    the like lost memories the full recall ranks first."""
+    return " | ".join(list(dict.fromkeys(re.findall(r"[^\W_]+", (sentence or "").lower())))[:RECALL_WORDS_MAX])
 
 
 def search_memories(

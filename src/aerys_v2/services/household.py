@@ -186,12 +186,25 @@ def ensure(settings: Any) -> Household:
 _UNSURE_SPEAKER = ("carried", "unsure", "demoted", "household")
 
 
+def voice_unplaced(ident: dict) -> str:
+    """'' unless something on the line says voice ID did not place it as the person it is answered as; then why."""
+    from aerys_v2.house_room import HOUSE_NEUTRAL_KEY, HOUSE_UNPLACED_KEY
+    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+
+    if ident.get(VOICE_OWNER_ASSUMED_KEY) or ident.get(HOUSE_UNPLACED_KEY) or ident.get(HOUSE_NEUTRAL_KEY):
+        return "voice ID did not place this line"
+    speaker = ident.get("speaker") if isinstance(ident.get("speaker"), dict) else {}
+    if any(speaker.get(k) for k in _UNSURE_SPEAKER) or speaker.get(SPEAKER_LEANS_OWNER) \
+            or speaker.get("band") == "unsure":
+        return "voice ID is not sure who this is"
+    return ""
+
+
 def closed_because(identity: dict | None, thread_id: str = "", household: Household | None = None) -> str:
     """'' when the shelf may open for this turn; otherwise why not, in plain words (for logs and tests)."""
-    from aerys_v2.house_room import (HOUSE_HOUSEHOLD_KEY, HOUSE_NEUTRAL_KEY, HOUSE_PLACE_KEY, HOUSE_UNPLACED_KEY,
-                                     SHARED_PLACE)
+    from aerys_v2.house_room import HOUSE_HOUSEHOLD_KEY, HOUSE_PLACE_KEY, SHARED_PLACE
     from aerys_v2.services.recall_search import unsure_who
-    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY, is_voice_turn
+    from aerys_v2.state import is_voice_turn
 
     hh = household or _CURRENT
     ident = identity if isinstance(identity, dict) else {}
@@ -203,13 +216,7 @@ def closed_because(identity: dict | None, thread_id: str = "", household: Househ
         return "this is Kael's line"
     if ident.get("unattended") or str(ident.get("platform") or "").lower() == "wake" or ident.get("home_job_return"):
         return "nobody is talking (a wake-up or a job)"
-    if ident.get(VOICE_OWNER_ASSUMED_KEY) or ident.get(HOUSE_UNPLACED_KEY) or ident.get(HOUSE_NEUTRAL_KEY):
-        return "voice ID did not place this line"
-    speaker = ident.get("speaker") if isinstance(ident.get("speaker"), dict) else {}
-    if any(speaker.get(k) for k in _UNSURE_SPEAKER) or speaker.get(SPEAKER_LEANS_OWNER) \
-            or speaker.get("band") == "unsure":
-        return "voice ID is not sure who this is"
-    why = unsure_who(ident, thread_id, hh.shared_surfaces)
+    why = voice_unplaced(ident) or unsure_who(ident, thread_id, hh.shared_surfaces)
     if why:
         return why
     if ident.get("privacy_context") == "private":
@@ -324,22 +331,26 @@ def may_forget(row_scope: object, caller: object, household: Household | None = 
 
 # --- the read ---------------------------------------------------------------------------------------------------------
 
-def _household_sql() -> str:
-    from aerys_v2.services.memory import RECENCY_WEIGHT, RECENCY_WINDOW_S, SIM_WEIGHT
+def _household_sql(*, by_words: bool = False) -> str:
+    from aerys_v2.services.memory import RECENCY_WEIGHT, RECENCY_WINDOW_S, SIM_WEIGHT, WORDS_FROM, WORDS_RANK
 
+    closeness = f"""(1 - (m.embedding <=> %(embedding)s::vector))
+  * ({SIM_WEIGHT} + {RECENCY_WEIGHT} * LEAST(1.0, GREATEST(0.0,
+      1 - EXTRACT(EPOCH FROM (NOW() - m.created_at)) / {RECENCY_WINDOW_S}.0
+    )))"""
+    score = WORDS_RANK if by_words else closeness
+    source = f"FROM memories m\n{WORDS_FROM}" if by_words else "FROM memories m"
+    found = "d.doc @@ q.any_word" if by_words else "m.embedding IS NOT NULL"
     return f"""\
 SELECT
   m.id, m.person_id, m.content, m.source_platform, m.privacy_level, m.created_at,
-  (1 - (m.embedding <=> %(embedding)s::vector))
-  * ({SIM_WEIGHT} + {RECENCY_WEIGHT} * LEAST(1.0, GREATEST(0.0,
-      1 - EXTRACT(EPOCH FROM (NOW() - m.created_at)) / {RECENCY_WINDOW_S}.0
-    ))) AS combined_score,
+  {score} AS combined_score,
   m.key_label, m.category, m.scope
-FROM memories m
+{source}
 WHERE m.scope = 'household'
   AND m.person_id = ANY(%(household_ids)s::uuid[])
   AND m.deleted_at IS NULL
-  AND m.embedding IS NOT NULL
+  AND {found}
   AND (m.key_label IS NULL OR (m.key_label NOT LIKE 'a2a\\_%%' AND m.key_label NOT LIKE 'skill.%%'
                                AND m.key_label NOT LIKE 'aerys.%%'))
   AND m.source_platform IS DISTINCT FROM 'kael_line'
@@ -352,6 +363,8 @@ LIMIT {HOUSEHOLD_LIMIT}
 #: caller's own private-level household rows do not come through MEMORY_SQL, and privacy_level is not the household
 #: signal (everything said in a DM is stored private). Deduplicated against the caller's shown lines by id.
 HOUSEHOLD_SQL = _household_sql()
+#: The same rows found by words (memory.MEMORY_WORDS_SQL's sibling), for her first answer by voice.
+HOUSEHOLD_WORDS_SQL = _household_sql(by_words=True)
 _HOUSEHOLD_COLUMNS = ("id", "person_id", "content", "source_platform", "privacy_level", "created_at",
                       "combined_score", "key_label", "category", "scope")
 
@@ -361,7 +374,10 @@ def retrieve_household(conn: Any, embedding: str, household_ids: Sequence[str]) 
     ids = [i for i in (norm_id(h) for h in household_ids or ()) if i]
     if conn is None or not ids or not embedding:
         return []
-    rows = conn.execute(HOUSEHOLD_SQL, {"embedding": embedding, "household_ids": ids}).fetchall()
+    return household_rows(conn.execute(HOUSEHOLD_SQL, {"embedding": embedding, "household_ids": ids}).fetchall())
+
+
+def household_rows(rows: Iterable) -> list[dict]:
     return [dict(zip(_HOUSEHOLD_COLUMNS, row)) for row in rows]
 
 

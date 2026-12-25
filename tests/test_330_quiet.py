@@ -73,6 +73,22 @@ def test_quiet_streamed_turn_says_nothing_keeps_nothing_and_leaves_a_wordless_re
     assert turns[-1]["emitted_reply"] == "" and turns[-1]["raw_reply"] == ""
 
 
+def test_which_memories_the_rooms_words_matched_is_not_kept_either(monkeypatch):
+    """#324: by voice his words find memories before she decides whether they were for her."""
+    from aerys_v2.services.context import note_recalled
+
+    class Recalls(ScriptedLoop):
+        def _play(self, messages):
+            note_recalled(["mem-1"])
+            yield from super()._play(messages)
+
+    monkeypatch.setattr(factory, "_OWNER_ID", CHRIS["user_id"])        # what she saw is kept for the owner's turns only
+    *_, turns, _msgs = turn(monkeypatch, Recalls([(QUIET_MARKER, None, None)]), sink=False)
+    assert AMBIENT_QUIET_MARKER in turns[-1]["degraded"] and "mem-1" not in json.dumps(turns[-1], default=str)
+    *_, turns, _msgs = turn(monkeypatch, Recalls([("Twelve it is.", None, None)]), sink=False, thread="voice:quiet-2")
+    assert "mem-1" in json.dumps(turns[-1], default=str), "a turn that was hers keeps them"
+
+
 def test_quiet_after_her_tag_is_held_and_never_spoken(monkeypatch):
     out, said, *_ , msgs = turn(monkeypatch, ScriptedLoop([("[softly] <<QUIET>>", None, None)]))
     assert out == "" and said == [] and msgs == []

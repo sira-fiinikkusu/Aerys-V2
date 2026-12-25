@@ -85,7 +85,7 @@ def test_service_ask_opens_a_fresh_list_per_turn_and_the_recorder_passes_it_on()
 
     from aerys_v2 import service
     src = inspect.getsource(service)
-    assert src.count("RECALLED.set([])") == 1 and "recalled=RECALLED.get(None)" in src
+    assert src.count("RECALLED.set([])") == 1 and "else RECALLED.get(None)," in src
     # the fresh list is opened beside the other per-turn resets, at the start of every turn
     assert "LAST_REFLEX.set(None)\n        RECALLED.set([])" in src
 
