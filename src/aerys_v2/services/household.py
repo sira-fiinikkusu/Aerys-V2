@@ -332,18 +332,19 @@ def may_forget(row_scope: object, caller: object, household: Household | None = 
 # --- the read ---------------------------------------------------------------------------------------------------------
 
 def _household_sql(*, by_words: bool = False) -> str:
-    from aerys_v2.services.memory import RECENCY_WEIGHT, RECENCY_WINDOW_S, SIM_WEIGHT, WORDS_FROM
+    from aerys_v2.services.memory import RECENCY_WEIGHT, RECENCY_WINDOW_S, SIM_WEIGHT, WORDS_FROM, WORDS_RANK
 
-    score = "ts_rank(d.doc, q.any_word)" if by_words else "(1 - (m.embedding <=> %(embedding)s::vector))"
+    closeness = f"""(1 - (m.embedding <=> %(embedding)s::vector))
+  * ({SIM_WEIGHT} + {RECENCY_WEIGHT} * LEAST(1.0, GREATEST(0.0,
+      1 - EXTRACT(EPOCH FROM (NOW() - m.created_at)) / {RECENCY_WINDOW_S}.0
+    )))"""
+    score = WORDS_RANK if by_words else closeness
     source = f"FROM memories m\n{WORDS_FROM}" if by_words else "FROM memories m"
     found = "d.doc @@ q.any_word" if by_words else "m.embedding IS NOT NULL"
     return f"""\
 SELECT
   m.id, m.person_id, m.content, m.source_platform, m.privacy_level, m.created_at,
-  {score}
-  * ({SIM_WEIGHT} + {RECENCY_WEIGHT} * LEAST(1.0, GREATEST(0.0,
-      1 - EXTRACT(EPOCH FROM (NOW() - m.created_at)) / {RECENCY_WINDOW_S}.0
-    ))) AS combined_score,
+  {score} AS combined_score,
   m.key_label, m.category, m.scope
 {source}
 WHERE m.scope = 'household'

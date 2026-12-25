@@ -24,7 +24,8 @@ from aerys_v2.config import Settings
 from aerys_v2.router import RouteDecision
 from aerys_v2.services import context, household as hh
 from aerys_v2.services.context import MEMORIES_HEAD, RECALLED, WordRecall, build_word_context
-from aerys_v2.services.memory import recall_words
+from aerys_v2.services.household import HOUSEHOLD_SQL, HOUSEHOLD_WORDS_SQL
+from aerys_v2.services.memory import MEMORY_WORDS_SQL, recall_words
 from test_voice_router_parallel import Script
 from test_warm_start import CHRIS as OWNER, Kept, SAM, SAT, Stack, VOICE
 
@@ -431,24 +432,30 @@ def test_one_line_per_turn_with_times_and_counts_and_none_of_the_words(world, ca
     stack.steps = 0
     speak(stack, "How are you?", early=False)
     (line,) = lines(caplog)
-    assert "0 rows (no words to look for) | full recall: not needed | first words: not streamed, ready at " in line
+    assert "2 rows | full recall: not needed | first words: not streamed, ready at " in line
 
 
 @pytest.mark.parametrize("said,words", [
-    ("Hey Aerys, what did I want for my birthday?", "want | birthday"),
-    ("What's Jenna's favorite tea?", "jenna | favorite | tea"),
-    ("How are you?", ""), ("Tell me about it, please.", ""), ("", ""),
-    ("I can\u2019t find what we\u2019ve planned", "find | planned"),
+    ("What did I want for my birthday?", "what | did | i | want | for | my | birthday"),
+    ("Tell me, tell me", "tell | me"),                                  # each word once, and none held back
+    ("", ""), ("?!", ""),
     ("tea & (cake | ! 'pie') :* <-> \\ 7", "tea | cake | pie | 7"),       # nothing said is query syntax
 ])
 def test_the_words_she_looks_for(said, words):
     assert recall_words(said) == words
 
 
-def test_a_sentence_without_content_words_asks_for_the_profile_alone():
+def test_a_sentence_without_a_single_word_asks_for_the_profile_alone():
     db = Db()
-    got = build_word_context(SAM, "How are you?", db, privacy_context="private")
+    got = build_word_context(SAM, "...?", db, privacy_context="private")
     assert got == WordRecall("• Name of 2222", 0, "no words to look for") and len(db.log) == 1
+
+
+def test_words_decide_the_order_not_the_date():
+    """12/25: the recency boost outweighed the words (17 of 25 well-fitting sentences found, 23 without it)."""
+    for sql in (MEMORY_WORDS_SQL, HOUSEHOLD_WORDS_SQL):
+        assert "ts_rank(d.doc, q.any_word, 1) AS combined_score" in sql and "NOW()" not in sql
+    assert "NOW()" in HOUSEHOLD_SQL, "typed talk keeps its own order"
 
 
 def test_the_memories_she_was_shown_are_noted_for_the_turn():

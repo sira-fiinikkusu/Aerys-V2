@@ -179,15 +179,17 @@ WORDS_FROM = """\
 CROSS JOIN (SELECT to_tsquery('english', %(words)s) AS any_word) q
 CROSS JOIN LATERAL (SELECT to_tsvector('english', translate(m.content, '_.', '  ')) AS doc OFFSET 0) d"""
 
+#: How well a memory fits the words: rows holding more of them, and saying little else, come first. No recency boost: the
+#: rank's differences are so small that the boost decided instead of the words (12/25, 90 spoken sentences: one of the
+#: three closest memories found in 23 of 25 that fit well, 17 with the boost, no length weighing and a word list).
+WORDS_RANK = "ts_rank(d.doc, q.any_word, 1)"
+
 #: MEMORY_SQL by words instead of closeness (by voice, before she has said anything: no outside call): the same person,
-#: levels, columns, recency boost and row limit. Any of the words counts; ts_rank puts the rows holding more of them first.
+#: levels, columns and row limit. Any of the words counts.
 MEMORY_WORDS_SQL = f"""\
 SELECT
   m.id, m.person_id, m.content, m.source_platform, m.privacy_level, m.created_at,
-  ts_rank(d.doc, q.any_word)
-  * ({SIM_WEIGHT} + {RECENCY_WEIGHT} * LEAST(1.0, GREATEST(0.0,
-      1 - EXTRACT(EPOCH FROM (NOW() - m.created_at)) / {RECENCY_WINDOW_S}.0
-    ))) AS combined_score,
+  {WORDS_RANK} AS combined_score,
   m.key_label, m.context, m.category
 FROM memories m
 {WORDS_FROM}
@@ -354,29 +356,15 @@ def search_words(query: str) -> list[str]:
     return out[:8]
 
 
-#: Postgres's English stop words: asked for on their own they match nothing, so a sentence of only these needs no query.
-_ENGLISH_STOP = frozenset(
-    "i me my myself we our ours ourselves you your yours yourself yourselves he him his himself she her hers herself it "
-    "its itself they them their theirs themselves what which who whom this that these those am is are was were be been "
-    "being have has had having do does did doing a an the and but if or because as until while of at by for with about "
-    "against between into through during before after above below to from up down in out on off over under again further "
-    "then once here there when where why how all any both each few more most other some such no nor not only own same so "
-    "than too very s t can will just don should now".split())
-#: Said to her in nearly every spoken sentence, and in too many memories to say anything about which one fits.
-_SPOKEN_FILLER = frozenset("aerys hey hi hello ok okay yeah please thanks thank".split())
-_CONTRACTED = re.compile(r"\b\w+n['\u2019]t\b|['\u2019](?:s|re|ve|ll|d|m)\b", re.I)
-RECALL_WORDS_MAX = 30
+RECALL_WORDS_MAX = 40
 
 
 def recall_words(sentence: str) -> str:
-    """The sentence's content words as a tsquery that any one of them satisfies ('birthday | want'), '' when it has
-    none. Letters and digits only, so nothing said can be read as query syntax."""
-    out: list[str] = []
-    for word in re.findall(r"[^\W_]+", _CONTRACTED.sub(" ", (sentence or "").lower())):
-        if ((len(word) > 1 or word.isdigit()) and word not in _ENGLISH_STOP and word not in _SEARCH_STOP
-                and word not in _SPOKEN_FILLER and word not in out):
-            out.append(word)
-    return " | ".join(out[:RECALL_WORDS_MAX])
+    """The sentence's words as a tsquery that any one of them satisfies ('birthday | want'), '' when it has none.
+    Letters and digits only, so nothing said can be read as query syntax. Postgres drops the empty words ('the', 'my')
+    itself. No list of ours on top: on 90 of the owner's spoken sentences (12/25) dropping 'tell', 'know', 'Aerys' and
+    the like lost memories the full recall ranks first."""
+    return " | ".join(list(dict.fromkeys(re.findall(r"[^\W_]+", (sentence or "").lower())))[:RECALL_WORDS_MAX])
 
 
 def search_memories(
