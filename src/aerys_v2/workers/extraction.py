@@ -787,6 +787,7 @@ _TEST_WORD = re.compile(r"\b(?:test|testing|uat|probe|probing)\b", re.I)
 _HER = (r"(?:aerys(?:['\u2019]s?)?|(?:the|this|his|her|their|my)\s+(?:ai\s+)?assistant(?:['\u2019]s)?"
         r"(?!\s+(?:manager|coach|principal|professor|director|editor|teacher|attorney)\b)"
         r"|assistant(?:['\u2019]s)?\s+(?:memory|recall))(?!\w)")
+_HOW_OFTEN = r"(?:again|often|sometimes|now|today|tonight|tomorrow|daily|weekly|more|every|this|next)"
 _TESTS = r"(?:testing|tested|tests?|probing|probed|evaluating|evaluated)"
 #: #324: SHE is what is being tested ("testing the assistant's memory", "UAT with the assistant", "Aerys memory test").
 _TESTS_HER = re.compile(
@@ -797,10 +798,13 @@ _TESTS_HER = re.compile(
 #: A person's own "a memory test", a memory foam mattress and "the billing system" are none of these.
 _TESTS_HER_MEMORY = re.compile(
     r"\b" + _TESTS + r"\s+(?:(?:of|the|ai|his|her|your|(?:ai|system|bot|chatbot)['\u2019]s)\s+){0,3}(?:memory|recall)\b"
-    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by|of)\b)"
-    r"|(?<!\ba\s)\bmemory\s+(?:tests?|testing)\b|\brecall\s+(?:tests?|testing)\b", re.I)
+    r"(?=\W*$|\s*[.;,]|\s+(?:test\w*|recall|capabilit\w+|functions?|features?|system|phase|with|by|of|" + _HOW_OFTEN + r")\b)"
+    r"|(?<!\ba\s)\bmemory\s+(?:tests?|testing)\b|\brecall\s+(?:tests?|testing)\b"
+    # somebody takes a memory test at the clinic; he runs one on her
+    r"|\b(?:ran|runs?|running|did|does|doing|conduct\w*)\s+a\s+memory\s+test\b(?!\s+at\b)", re.I)
 _TESTS_THE_SYSTEM = re.compile(
-    r"\b(?:testing|tested|probing|probed|evaluating|evaluated|uat)\s+(?:(?:on|with)\s+)?(?:the|this)\s+(?:ai|system|bot|chatbot)\s*(?=$|[.;,])"
+    r"\b(?:" + _TESTS + r"|uat)\s+(?:(?:on|of|with)\s+)?(?:(?:the|this)\s+(?:ai\s+)?(?:ai|system|bot|chatbot)"
+    r"|an?\s+ai\s+(?:assistant|system|bot|chatbot))\s*(?=$|[.;,]|\b" + _HOW_OFTEN + r"\b)"
     r"|\b(?:testing|tested|uat)\s+(?:(?:with|on)\s+)?(?:claude|chatgpt)\b(?!\s+code)", re.I)
 _OTHER_TEST_DOMAIN = re.compile(r"\b(?:blood|medical|clinical|cognitive|hardware|ram)\b", re.I)
 _GRAPH_VERIFICATION = re.compile(r"\b(?:live )?verification of (?:the )?action graph\b", re.I)
@@ -823,8 +827,9 @@ def _test_only_observation(key: str | None, value: str) -> bool:
     if category not in {"decision", "interest", "emotional", "technical", "preference", "work", "event"}:
         return False
     value = value.removeprefix(f"{key}: ")
-    unnamed = ((_TESTS_HER_MEMORY.search(value) or (category != "work" and _TESTS_THE_SYSTEM.search(value)))
-               and not _OTHER_TEST_DOMAIN.search(value))
+    # At work a chatbot, an AI or a system is what he is paid to test.
+    unnamed = ((_TESTS_HER_MEMORY.search(value) or _TESTS_THE_SYSTEM.search(value)) and not _OTHER_TEST_DOMAIN.search(value)
+               and not (category == "work" and re.search(r"\b(?:ai|system|bot|chatbot|claude|chatgpt)\b", value, re.I)))
     if not (_TESTS_HER.search(value) or unnamed or _GRAPH_VERIFICATION.search(value)):
         return False
     clauses = re.split(r"[.;\n]|\s+(?:and|but)\s+", value, flags=re.I)
@@ -886,12 +891,21 @@ def _receipt_only(text: str | None, *, fact: bool = False) -> bool:
 #: What the request is for ("a reminder tomorrow to take my meds", "a timer for the pasta") is the errand itself, however
 #: the fact puts it ("Taking his meds", "Doing laundry").
 _WHAT_FOR = re.compile(
-    r"^(?:\s+(?:today|tonight|tomorrow|at\s+[\d:]+(?:\s*[ap]m)?|in\s+\w+\s+\w+|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day))*"
+    r"(?:\s+(?:today|tonight|tomorrow|at\s+[\d:]+(?:\s*[ap]m)?|in\s+\w+\s+\w+|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day))*"
     r"\s+(?P<how>to|for|about)\b(?:(?!\s(?:because|since)\b)[^.,;\n])*", re.I)
 #: ...but for somebody's occasion with its day ("for Mom's surgery on Jan 6"), which is news about them.
-_SOMEBODYS = re.compile(r"\b(?:my|our|his|her|their|\w+['\u2019]s|with\s+\w+|(?:mom|dad|mother|father|sister|brother|wife|husband|son"
-                        r"|daughter)s?)\s+\w", re.I)
+#: "my oil change friday" is a task again, so of his own only what is plainly an occasion counts.
+_SOMEBODYS = re.compile(
+    r"\b(?:his|her|their|\w+['\u2019]s|with\s+\w+|(?:mom|dad|mother|father|sister|brother|wife|husband|son|daughter)s?)\s+\w"
+    r"|\b(?:my|our)\s+(?:[\w-]+\s+){0,3}?(?:surgery|operation|procedure|appointment|interview|flight|trip|vacation|birthday"
+    r"|anniversary|wedding|party|shower|graduation|exam|test|scan|biopsy|hearing|funeral|concert|game|recital|visit|reunion"
+    r"|dinner|date|checkup|physical|therapy|first\s+day)\b", re.I)
 _ON_A_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|" + _MONTH + r"\.?\s+\d{1,2}|\d{1,2}/\d{1,2})\b", re.I)
+#: Words beside a request that tell something, rather than name one more thing to do or buy ("laundry at 5", "and eggs").
+_TELLS = re.compile(r"\b(?:is|are|was|were|has|have|had|got|\w+[^e\W]ed)\b|\b(?:i|we|he|she|they)(?:['\u2019]\w+)?\s+\w", re.I)
+_ONE_MORE = re.compile(r"^\s*(?:and|plus|also|with)\b|\b(?:too|also|as\s+well)\s*$", re.I)
+_CLOCK_SET = re.compile(r"\b(?:timer|alarm|reminder)s?\b", re.I)
+_REMIND_ME = re.compile(r"\bremind\s+me\b(?=\s)", re.I)
 _NOT_ABOUT_HIM = frozenset(
     "a an the is are was were be been am pm my our his her their your i we he she they you me him us them it this that for to "
     "of on at in by and or with from please can could aerys asked ask needs need wants set add put today tonight tomorrow "
@@ -906,14 +920,26 @@ def _fact_beside_errand(fact: str | None, quote: str | None) -> bool:
     def words(text: str) -> set[str]:
         return {w for w in re.findall(r"[^\W\d_]+", re.sub(r"['\u2019]s\b", "", text.lower()))} - _NOT_ABOUT_HIM
 
-    beside, end = [], 0
-    for request in _ERRAND_RECEIPT.finditer(quote or ""):
-        beside.append(quote[end:request.start()])
-        end = request.end()
-        why = _WHAT_FOR.match(quote[end:])
-        if why and (why.group("how").lower() == "to" or not (_SOMEBODYS.search(why.group(0)) and _ON_A_DAY.search(why.group(0)))):
-            end += why.end()
-    return bool(words(fact or "") & words(" , ".join([*beside, (quote or "")[end:]])))
+    def occasion(text: str) -> bool:
+        return bool(_SOMEBODYS.search(text) and _ON_A_DAY.search(text))
+
+    # Cut at each request; every piece between two is read once, so a long line stays cheap.
+    quote = quote or ""
+    requests = [(m.start(), m.end(), bool(_CLOCK_SET.search(m.group(0)))) for m in _ERRAND_RECEIPT.finditer(quote)]
+    beside, end, after = [], 0, None
+    for start, stop, clock in [*requests, (len(quote), len(quote), None)]:
+        pieces = _REMIND_ME.split(quote[end:start])
+        for i, piece in enumerate(pieces):
+            why = _WHAT_FOR.match(piece) if i or after is not None else None
+            if why:
+                if why.group("how").lower() != "to" and occasion(why.group(0)):
+                    beside.append(why.group(0))
+                piece = piece[why.end():]
+            strict = clock if after is None else after       # what stands beside "set a reminder" is what to be reminded of
+            beside += [c for c in re.split(r"[.,;\n]+", piece)
+                       if _TELLS.search(c) or occasion(c) or not (strict or _ONE_MORE.search(c))]
+        end, after = stop, clock
+    return bool(words(fact or "") & words(" , ".join(beside)))
 
 
 def errand_shaped(key: str | None, value_text: str | None, source_text: str | None = None) -> bool:
@@ -1445,7 +1471,7 @@ _HER_CANT = re.compile(
 
 
 #: #324: the same belief in a saved sentence about her ("Aerys told him she can't open that site"). Somebody else's can't
-#: ("Aerys told him he can't return it"), one look that failed ("couldn't confirm the hours") and "can't wait" are not it.
+#: ("Aerys told him he can't return it"), a hedge ("couldn't confirm the hours") and "can't wait" are not it.
 _ACCESS = r"(?:a\s+way|any\s+way|access|the\s+ability)"
 _ABILITY = (
     r"(?:\s+(?:really|still|currently|just))?"
@@ -1454,6 +1480,10 @@ _ABILITY = (
     r"|lacks?\s+" + _ACCESS + r")|['\u2019](?:m|s)\s+(?:not\s+able|unable))\b"
     r"(?!\s+(?:to\s+)?(?:wait|confirm|verify|be\s+(?:sure|certain)|say|promise|guarantee|imagine|believe|help\s+but"
     r"|recommend|stress|tell\s+for\s+sure)\b)")
+#: A look that failed on what she can't reach ("couldn't read his calendar") is the same belief; one that only came back
+#: unsure ("couldn't confirm the holiday hours") is an honest hedge.
+_ABILITY = ("(?:" + _ABILITY + r"|\s+could(?:n['\u2019]t|\s+not)\b(?!\s+(?:confirm|verify|find|determine|say|tell|wait|recommend"
+            r"|be\s+(?:sure|certain)|agree|help\s+but|believe|imagine|promise|guarantee)\b))")
 _SHE_CANT = re.compile(
     r"(?:\bI|^\W*Aerys\b:?(?:\s+(?:told\s+\w+|says?|said|explained|mentioned|noted|admitted|warned|answered|replied|let"
     r"|him|know|that|also|has|once|\w+ly))*(?:\s+(?:she|I))?)" + _ABILITY, re.I)
@@ -2622,7 +2652,8 @@ def run_live_extraction(
                 # embedding computed FRESH every write — never cached/reused,
                 # so an UPDATEd memory's embedding never silently goes stale.
                 portable = group["source_platform"] == "portable"
-                if portable and quarantine_hook is not None:
+                # A named code never goes to the review inbox either: triage refuses and counts it.
+                if portable and quarantine_hook is not None and not secret:
                     try:
                         quarantine_hook(staging_conn, group, obs, content, event_date)
                         stats["quarantined"] = stats.get("quarantined", 0) + 1

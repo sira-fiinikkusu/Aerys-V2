@@ -30,6 +30,12 @@ BESIDE_AN_ERRAND = [
     ("event.appointment", "Has a dentist appointment Tuesday at 3", "set a reminder for my dentist appointment tuesday at 3"),
     ("event.flight", "Flies to Denver on Friday", "set an alarm for my flight to denver friday"),
     ("event.visit", "Jenna's parents are visiting Sunday", "put wine on the shopping list jenna's parents are visiting sunday"),
+    ("event.surgery", "Mom has surgery on Jan 6", "remind me that mom has surgery jan 6 and set an alarm"),
+    ("event.anniversary", "Anniversary is June 3", "set a reminder for our anniversary june 3"),
+    ("event.interview", "Job interview on Monday", "set a reminder for my job interview monday"),
+    ("event.surgery", "Had knee surgery", "turn off the bedroom lights, resting after knee surgery"),
+    ("home.pool", "The pool was drained", "the pool was drained, set a reminder to fill it"),
+    ("event.puppy", "Adopted a puppy", "add puppy food to the shopping list and we adopted a puppy today"),
     ("event.dinner", "Dinner with Sam on Friday", "set a reminder for dinner with Sam on Friday"),
     ("event.surgery", "Has surgery on Jan 6, set a reminder for it", "I have surgery on Jan 6, set a reminder for it"),
     ("basic.allergy.dairy", "Is allergic to dairy", "put oat milk on the shopping list, allergic to dairy"),
@@ -59,6 +65,12 @@ ERRANDS = [
     ("event.wake", "Getting up at 6 am for work", "set an alarm for 6 to get up for work"),
     ("event.movie", "Watching a movie in the living room", "turn off the living room lights for the movie"),
     ("user.diet", "Has oat milk in his coffee", "put oat milk on the shopping list for coffee"),
+    ("event.vet", "Vet call tomorrow", "remind me to call the vet tomorrow and set an alarm"),
+    ("event.call", "Calling Mom on Friday", "remind me to call mom friday and set an alarm"),
+    ("event.laundry", "Doing laundry at 5", "laundry at 5, set a reminder"),
+    ("user.needs", "Needs eggs", "add milk to the shopping list and eggs"),
+    ("user.needs", "Needs eggs", "add milk to the shopping list, eggs too"),
+    ("event.car", "Oil change on Friday", "set a reminder for my oil change friday"),
     ("event.cooking", "Is cooking pasta", "set a 10 minute timer for the pasta"),
     ("user.mornings", "Wakes up at 6 am", "set an alarm for 6 am"),
     ("user.office", "Has office lights", "turn off the office lights"),
@@ -90,6 +102,12 @@ HIS_WORLD = [
     ("event.school", "Has a test with the assistant principal Friday"),
     ("event.health", "Asked Aerys about his blood test"),
     ("work.task", "Is testing the system the claims team uses"),
+    ("work.task", "Is testing the system again tomorrow"),
+    ("work.task", "Tests the chatbot's memory often"),
+    ("work.task", "Is testing an AI assistant"),
+    ("technical.project", "Is testing an AI assistant for the claims team"),
+    ("event.health", "Did a memory test at the clinic"),
+    ("event.health", "Passed a memory test"),
 ]
 TESTS_OF_HER = [
     ("work.task", "Testing assistant memory"),
@@ -103,6 +121,12 @@ TESTS_OF_HER = [
     ("event.test", "Ran a test of the memory system"),
     ("event.test", "Tested the chatbot's memory"),
     ("event.test", "Did a recall test"),
+    ("event.test", "Ran a memory test"),
+    ("technical.test", "Testing an AI assistant"),
+    ("technical.test", "Running a test on the AI system"),
+    ("decision.test", "Decided to test the system again tomorrow"),
+    ("preference.testing", "Prefers testing the AI's memory"),
+    ("technical.test", "Tests the chatbot's memory often"),
     ("event.uat", "Conducted UAT on the system"),
     ("work.test", "Testing the new voice feature on the assistant"),
     ("technical.probing", "Probing the system"),
@@ -148,6 +172,8 @@ STALE_BELIEFS = [
     ("Aerys told him plainly she can't see the camera", "Plainly: I can't see the camera."),
     ("Aerys told him honestly that she can't see video", "Honestly, I can't see video."),
     ("Aerys suggested he ask Kael because she can't send texts", "Ask Kael, because I can't send texts."),
+    ("Aerys told him she couldn't read his calendar", "I couldn't read your calendar."),
+    ("Aerys told him she could not open the door lock", "I could not open the door lock."),
     ("Aerys told him she can't tell if the door is locked", "I can't tell if the door is locked."),
 ]
 
@@ -164,3 +190,33 @@ def test_an_honest_hedge_is_kept_and_a_stale_cant_is_not():
 def test_a_curly_apostrophe_hides_nothing_and_somebody_elses_cant_is_no_belief_of_hers(value):
     assert ex._SHE_CANT.search(value)
     assert not ex._SHE_CANT.search("Aerys told him Sam said she can\u2019t come Friday")
+
+
+def test_a_very_long_errand_is_judged_quickly_and_the_same():
+    """Every request used to read on to the end of the line: two seconds at this size."""
+    import time
+
+    for request in ("set a timer for x ", "set a reminder for Jenna's visit friday ", "remind me to x set an alarm "):
+        line = request * (20000 // len(request))
+        start = time.process_time()
+        beside = ex._fact_beside_errand("Jenna is visiting on Friday", line)
+        assert time.process_time() - start < 0.5 and beside == ("Jenna" in request)
+
+
+# ---- the review inbox ------------------------------------------------------------------------------------------------
+
+def test_a_named_code_never_reaches_the_review_inbox(monkeypatch):
+    from aerys_v2.services import secret_guard as sg
+    from test_extraction import CHRIS, FakeLlm, lease_conn, row
+
+    inbox = []
+    monkeypatch.setattr(ex, "portable_quarantine_hook", lambda: lambda conn, group, item, content, date: inbox.append(content))
+    monkeypatch.setattr(sg, "_said_check", lambda text: 0.99 if "tulip" in text else 0.0)
+    rows = [row(CHRIS, "the shed opens with tulip", id="1", platform="portable"), row(CHRIS, "I sold the boat", id="2", platform="portable")]
+    write = FakeConn()
+    summary = ex.run_live_extraction(
+        FakeConn(), lease_conn(holder="brain", routes=[("FROM v2_turns", rows)]), write,
+        FakeLlm([json.dumps([obs("user.shed", "The shed opens with tulip", "the shed opens with tulip"),
+                             obs("event.boat", "Sold the boat", "I sold the boat")])]), lambda text: [0.5])
+    assert inbox == ["event.boat: Sold the boat"] and write.calls == []
+    assert summary["sources"]["v2_turns"]["skipped"] == 1
