@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, messages_from_dict, messages_to_dict
+from langchain_core.messages import HumanMessage, SystemMessage, messages_from_dict, messages_to_dict
 
 TRACES = os.environ.get("AB_TRACE_URL", "http://127.0.0.1:6006/v1/projects/default/spans")
 CALLER = "\nThe current caller is "

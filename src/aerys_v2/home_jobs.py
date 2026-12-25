@@ -116,7 +116,7 @@ HOME_LOCAL_DESCRIPTION = (
     "one. It never moves to your usual model by itself. When it finishes, a different model, in the cloud on his plan, "
     "reads the request and the finished files once before the job counts as done. If he wants a job to stay entirely at "
     "home, or it holds something plainly private (health, money, family papers), put the line \"Keep at home\" on its own in "
-    "the job: then nobody else reads it, and the report says so."
+    "the job: then no other model works on it or reads its files."
 )
 #: A household member's own project (D19 slice 4): the same home machine, her own folder there.
 MEMBER_DESCRIPTION = (
@@ -152,7 +152,10 @@ HOME_LOCAL_OVERLAY = (
     "that job goes on by itself on the local model, or waits for whichever of the two is back first. He is told when that "
     "happens, and your usual model reads the local work before the job counts as done, so don't start it again (when the plan is out for "
     "days, the report comes first and says nobody else has read it yet). For a job that must stay on "
-    "your usual model, put the line \"Usual model only\" on its own in it."
+    "your usual model, put the line \"Usual model only\" on its own in it. The line \"Keep at home\" works in a job for home "
+    "and for home_local: from then on only the free local model works on that job. When it can't, the job waits or asks "
+    "him. His answer goes to the job: if he says Claude may do it or read it, update_async_task with the line \"Claude may "
+    "read this\" on its own. That line is his word alone. If he only says keep going, continue_home_job."
 )
 
 
@@ -734,7 +737,6 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
     from langgraph.types import Command
 
     update_tool = next(t for t in subagents.tools if t.name == UPDATE)
-    failure = "NOT DONE: couldn't reach the home machine; nothing changed."
 
     def continue_home_job(task_id: str, runtime: ToolRuntime):
         failure = "NOT DONE: couldn't reach the home machine; nothing changed."

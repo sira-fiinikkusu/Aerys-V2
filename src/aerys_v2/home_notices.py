@@ -62,6 +62,8 @@ ABOUT_CHARS = 160
 RESULT_CHARS = 1500
 #: The home server's own few sentences about a job that goes on without the plan (#335).
 TELL_CHARS = 600
+#: Its own question about a job he keeps at home (#335): said whole, or he wouldn't know what he can answer.
+ASK_CHARS = 1200
 #: T-25 (11/18): his text copy carries her whole report, a failed job's too (Chris, 11/11); the Discord sender
 #: splits it into messages. It was still cut at 6,000 characters with only a "…" until 12/24: nobody asked for that.
 EASTERN = ZoneInfo("America/New_York")
@@ -330,6 +332,9 @@ def parse(payload) -> dict:
         metadata = dict(metadata)
         metadata["summary"] = clip_report(payload.get("summary", metadata.get("summary")), 2000)
         metadata["reason"] = clip(payload.get("reason", metadata.get("reason")), 300)
+        if metadata.pop("ask", None) and (ask := clip_report((payload.get("metadata") or {}).get("ask"), ASK_CHARS)):
+            # The question comes first in its summary too (for a brain that didn't know `ask`): it is said once.
+            metadata["ask"], metadata["summary"] = ask, metadata["summary"].removeprefix(ask).strip()
         for key in ("seconds_used", "steps_used"):
             value = payload.get(key, metadata.get(key))
             metadata.pop(key, None)
@@ -554,6 +559,8 @@ class HomeNotices:
         log.info("home progress: run %s goes on without the plan; %s", run_id, "he is told" if row else "already told")
 
     def _headline(self, notice: Notice, job: Job) -> str:
+        if notice.status == "check_in" and notice.metadata.get("ask"):
+            return notice.metadata["ask"]       # #335: a question of its own, not the end of its time
         job = replace(job, task=plain_task(job.task))       # never the brain's own rewrite request (#276)
         task = about(job.task)
         if notice.status != "success":

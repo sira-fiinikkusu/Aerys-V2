@@ -25,7 +25,6 @@ is rationed by the deep_allowed gate — cap reached means the turn quietly runs
 standard and the downgrade is logged, never an error to the caller.
 """
 
-import concurrent.futures
 import contextlib
 import contextvars
 import json
@@ -53,7 +52,6 @@ from aerys_v2.services.presence import TRAVEL_ZONE
 from aerys_v2.tools.remember import CURRENT_TURN_TEXT
 from aerys_v2.router import (
     DEFAULT_TIER,
-    FALLBACK_ACK,
     HANDOFF_MARKER,
     RouteDecision,
     normalize_tier,
@@ -4298,8 +4296,6 @@ def _voice_parallel_start(
             _she_just_spoke(followup, final, device_id, time.monotonic() - handed)
         unheard = _bring_unheard(real_configurable.get("identity") or {}, final) if followup == FOLLOWUP_FAILED else ""
         # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
-        from aerys_v2.factory import reply_refused
-
         # #340 r3: after a refusal her thread keeps only the honest answer, not what the refused pass said first.
         heard = f"{box['spoken']} {final}" if box.get("spoken") and not box.get("spoken_refused") else final
         _locked_update_state(           # #209: after the hand-off, a background write on his thread

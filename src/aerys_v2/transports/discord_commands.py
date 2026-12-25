@@ -56,8 +56,7 @@ from typing import Any, Callable, Sequence
 
 from aerys_v2.services.location_guard import (LOCATION_REFUSAL, has_place, location_memory_blocked,
                                               place_observation_blocked)
-from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text,
-                                            secret_kind)
+from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text)
 from aerys_v2.services.memory import embedding_to_pgvector
 
 Embedder = Callable[[str], Sequence[float]]

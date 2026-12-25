@@ -36,7 +36,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.services.location_guard import LOCATION_TURN, location_memory_blocked, LOCATION_REFUSAL
-from aerys_v2.services.secret_guard import (CHECK_DOWN_REFUSAL, SECRET_REFUSAL, memory_secret_kind,
+from aerys_v2.services.secret_guard import (CHECK_DOWN_REFUSAL, memory_secret_kind,
                                             owner_asked_to_keep_this, owner_may_lift, refusal_text)
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface
 from aerys_v2.workers.extraction import KEY_LABEL_PATTERN, question_shaped

@@ -42,9 +42,7 @@ from aerys_v2.transports.discord_gateway import (
 
 log = logging.getLogger(__name__)
 
-# Telegram's hard per-message limit — NOT Discord's 2000 (see splitter.py's
-# TELEGRAM_LIMIT; duplicated here as a plain constant so this transport doesn't
-# need to reach into the Output Router's module for one number).
+# Telegram's hard per-message limit — NOT Discord's 2000 (splitter.DISCORD_LIMIT).
 TELEGRAM_MESSAGE_LIMIT = 4096
 #: Photos sent together arrive as separate messages with one media_group_id: the album is whole when none has come for this long.
 ALBUM_WAIT_S = 1.0

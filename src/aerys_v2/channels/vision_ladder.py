@@ -4,9 +4,8 @@ n8n mapping: in Aerys V1, image analysis is an `n8n-nodes-base.httpRequestTool`
 (typeVersion 4.2) wired to each tier's AI Agent via an ai_tool connection. The whole
 request build is one `jsonBody` expression evaluated at tool-call time, with the LLM
 supplying `image_url` and `prompt` through `$fromAI(...)`. Here that expression becomes
-`build_vision_body()`, the node's credential + URL + method become
-`build_vision_request()`, and the upstream "Detect Media Type" Code node becomes
-`detect_media_kind()`.
+`build_vision_body()`, the node's credential becomes `build_auth_headers()`, and the
+upstream "Detect Media Type" Code node becomes `detect_media_kind()`.
 
 Despite the filename, there is deliberately NO model ladder in this module: all three
 tier agents (Sonnet lGjy9sHqbwOh7J50, Opus nGKpHpzfZZ1XRSxV, Gemini PDpiLfZCXqEGGbiD)
@@ -16,9 +15,9 @@ the Core Agent router level (opus -> sonnet -> gemini), which swaps which AGENT
 sub-workflow runs — never which vision model is called. So: one constant, no fallback
 logic here; tier fallback stays in the router.
 
-Everything in this file is PURE — no network, no filesystem. A transport layer takes
-the dict from `build_vision_request()`, performs the actual POST, and feeds the parsed
-JSON back through `extract_description()` / `explain_vision_http_error()`.
+Everything in this file is PURE — no network, no filesystem. tools/media.py
+makes the actual POST and feeds the parsed JSON back through `extract_description()` /
+`explain_vision_http_error()`.
 """
 
 import re
@@ -28,33 +27,10 @@ from urllib.parse import urlsplit
 # Constants — the parts of the n8n node that were configuration, not code.
 # ---------------------------------------------------------------------------
 
-# The tool's function name as the LLM sees it. CLAUDE.md quirk: the system prompt says
-# "use the matching tool (image, youtube, pdf, ...)" — if the registered tool name
-# doesn't match, the model can't find it and hallucinates having called it. In n8n this
-# matching is fragile (the toolWorkflow `name` property is hidden at typeVersion 2.2);
-# in Python we just name it correctly and pin it with a test.
-TOOL_NAME = "image"
-
-# Verbatim from the live node's toolDescription — load-bearing for reliable invocation.
-# CLAUDE.md quirk: generic "call this for images" fails; the concrete
-# `https://cdn.discordapp.com/attachments/` trigger string and the "ZERO visual
-# capability" framing are what make the model actually call the tool. Do not soften.
-TOOL_DESCRIPTION = """Analyze an image. CALL THIS TOOL IMMEDIATELY when:
-- A Discord CDN URL appears (https://cdn.discordapp.com/attachments/...)
-- The user asks you to look at, describe, or analyze an image
-- Any image URL is shared in conversation
-
-You have ZERO visual capability without this tool. You cannot see images directly. Even if you think you know what the image contains, you MUST call this tool.
-
-Returns: A description and analysis of the image."""
-
 # Must be the UNDATED slug. CLAUDE.md quirk: OpenRouter routes
 # "anthropic/claude-sonnet-4.6" fine but the dated ID format fails. One constant,
 # no ladder — see module docstring.
 VISION_MODEL = "anthropic/claude-sonnet-4.6"
-
-# The n8n node's `url` parameter. OpenAI-compatible chat completions endpoint.
-OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # The n8n jsonBody's max_tokens — caps spend per image description.
 VISION_MAX_TOKENS = 6000     # a dense page is well past the old 1,024 (about 750 words)
@@ -78,24 +54,12 @@ _EXTENSION_KINDS = {
     ".txt": "text_file",
 }
 
-# MIME fallback for URLs with no telling extension. CLAUDE.md quirk: the guild adapter
-# stores the attachment's MIME under `type` (NOT `content_type`) — see attachment_mime().
+# MIME fallback for URLs with no telling extension.
 _MIME_KINDS = {
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
     "text/plain": "text_file",
 }
-
-
-def attachment_mime(attachment: dict) -> str | None:
-    """Read the MIME type off a guild-adapter attachment object.
-
-    CLAUDE.md quirk: the guild adapter stores content type as `type`, not
-    `content_type`. In n8n, Detect Media Type nodes that read `$json.content_type`
-    silently got undefined and mis-routed everything. Centralizing the field name here
-    means exactly one place breaks (loudly, via tests) if the adapter shape changes.
-    """
-    return attachment.get("type")
 
 
 def detect_media_kind(url: str, mime_type: str | None = None) -> str:
@@ -174,24 +138,6 @@ def build_auth_headers(api_key: str) -> dict:
     if not key:
         raise ValueError("OpenRouter API key is required for the vision tool")
     return {"Authorization": f"Bearer {key}"}
-
-
-def build_vision_request(
-    image_url: str, prompt: str | None = None, *, api_key: str
-) -> dict:
-    """The full HTTP call as data — everything the transport layer needs to POST.
-
-    n8n mapping: this is the whole Tool: Image node flattened into a dict:
-    method/url from the node parameters, headers from the credential, json from the
-    jsonBody expression. `responseFormat: json` from the node's options means the
-    transport should parse the response as JSON and hand it to extract_description().
-    """
-    return {
-        "method": "POST",
-        "url": OPENROUTER_CHAT_URL,
-        "headers": build_auth_headers(api_key),
-        "json": build_vision_body(image_url, prompt),
-    }
 
 
 # ---------------------------------------------------------------------------

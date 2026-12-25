@@ -35,7 +35,6 @@ REFLEX_ROOM: contextvars.ContextVar[dict] = contextvars.ContextVar('reflex_room'
 
 log = logging.getLogger(__name__)
 _LIVE_WARNED = False
-_LIVE_LOCK = threading.Lock()
 
 # Raw typed questions are part of the SDK contract. Keeping the rubric here also
 # lets offline fakes exercise the exact payload without importing a provider.
@@ -257,7 +256,7 @@ PRIVACY_QUESTION = {
 # Offline on 92 hand-labelled turns the noul above hid 17 public turns at its 0.9 bar
 # because its answers cluster just under it; this Choice caught the same private turns
 # (1/1 clear, 5/5 borderline), hid 2, and names its reason. Evidence only until rescored
-# on a held-out week. Private = p(ordinary) < PRIVACY_ORDINARY_FLOOR.
+# on a held-out week. Private = p(ordinary) below REFLEX_PRIVACY_VOTE_BELOW (config.py).
 PRIVACY_CATEGORY_QUESTION = {
     'type': 'choice',
     'instructions': 'What is the most sensitive thing in this exchange, if it were repeated aloud in a shared family room?',
@@ -274,7 +273,6 @@ PRIVACY_CATEGORY_QUESTION = {
         'secret': 'a password, code, PIN, key, account number or exact address',
     },
 }
-PRIVACY_ORDINARY_FLOOR = 0.5
 
 
 def error_result(exc: Exception) -> dict:

@@ -16,6 +16,7 @@ import time
 import logging
 import unicodedata
 import uuid
+from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -213,6 +214,9 @@ class AskRequest(BaseModel):
     # #330: the satellite heard this WITHOUT a wake word (its "Listen without wake word" switch was on). Set by HA's
     # aerys_conversation from the switch at turn time. The door's ambient gate decides before the turn exists.
     ambient: bool | None = None
+    # T-44 (12/24), measure only: how loud the sentence arrived (aerys_speaker_stt/level.py). Logged, never decided on;
+    # Any, so an odd value costs the log line and never the turn.
+    mic_level: Any = None
 
 
 class DeskRequest(BaseModel):
@@ -247,6 +251,18 @@ class StoppedRequest(BaseModel):
 JUST_STOPPED_S = 3.0
 #: a wake-word notice older than this is stale (HA and the rack are on one LAN, both on NTP)
 STOPPED_STALE_S = 10.0
+
+
+def _log_mic_level(device_id, level) -> None:
+    """T-44: one line of numbers per spoken sentence, right before the gate's own line for it. Never words."""
+    if not isinstance(level, dict):
+        return
+    try:
+        speech, noise, snr, peak, seconds = (float(level[k]) for k in ("speech", "noise", "snr", "peak", "seconds"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return
+    log.info("voice: mic level on %s: speech=%.1f noise=%.1f snr=%.1f peak=%.1f dB, %.1fs", device_id, speech, noise,
+             snr, peak, seconds)
 
 
 def _log_speaker_verdict(device_id, speaker, identity, who, owner_turn, carried) -> None:
@@ -333,7 +349,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
               a2a_memory_fn=None, settings=None, speaker_redirect=None, satellite_voice=None,
               kael_tickets=None, home_notice_fn=None, home_webhook_token: str | None = None,
               guest_clock=None, desk_token: str | None = None, conversation_cue_fn=None,
-              conversation_summary_fn=None, ambient_gate=None, heard_cue_fn=None) -> FastAPI:
+              conversation_summary_fn=None, ambient_gate=None, heard_cue_fn=None,
+              mic_room_fn=None) -> FastAPI:
     """App factory — ask_fn injected like every other transport (testable with fakes).
 
     owner_person_id: when set, every authed HTTP caller IS the owner. The Bearer
@@ -384,6 +401,11 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         from aerys_v2.heard_cue import heard_cue_for
 
         heard_cue_fn = heard_cue_for(settings)
+    if mic_room_fn is None:
+        # #330 (12/24): None unless ha_token and voice_ambient_room_sensors are both set.
+        from aerys_v2.mic_room import mic_room_fn_for
+
+        mic_room_fn = mic_room_fn_for(settings)
 
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
     # #330: whose named voice may use the no-wake-word room: the owner always, plus voice_ambient_people (Chris 12/19).
@@ -913,6 +935,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
+        if is_voice:
+            _log_mic_level(body.device_id, body.mic_level)      # ahead of every early return below: skipped lines too
         from aerys_v2.ambient import echoes_her, names_her, only_her_name, says_her_real_name
 
         # Her name said to her counts only in HIS voice (Chris 12/18 19:54, option 2 of 3: "your voice only" for the
@@ -1081,6 +1105,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if (owner_person_id and identity.get("user_id") == http_user_id
                     and identity.get(VOICE_OWNER_ASSUMED_KEY)):
                 thread_id = guest_thread(body.device_id, UNPLACED_VOICE_ID)
+        if ambient and mic_room_fn is not None and identity.get("user_id") in ambient_people:
+            # #330 (12/24): last, so it never stands before a "stop" or the heard cue. Who is in which room is for the
+            # household's own voices, never for a guest who said her name.
+            empty = mic_room_fn(body.device_id)
+            if empty:
+                identity["mic_room_empty"] = empty
         reply = ask_fn(body.text, identity, thread_id)
         if ambient and not str(reply or "").strip():
             # #330: nothing to say (she stayed quiet, or the turn was a cancel or a silent command). No follow-up

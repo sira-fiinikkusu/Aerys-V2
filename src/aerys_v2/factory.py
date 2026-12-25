@@ -6,7 +6,6 @@ built ONCE at startup into objects the rest of the app calls. The graph is the w
 canvas; each node function is a Code node that receives state instead of $json.
 """
 
-import contextvars
 import logging
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -17,7 +16,6 @@ from zoneinfo import ZoneInfo
 
 import anthropic
 import httpx
-from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -244,8 +242,6 @@ def context_fn_for(settings: Settings, *, profile_only: bool = False) -> Context
     """
     if settings.memories_database_url is None:
         return None
-    import psycopg
-
     from aerys_v2.services.context import build_context, embedder_from_settings
     from aerys_v2.warm_heads import looking
 
@@ -1217,8 +1213,6 @@ def gaps_reader_for(settings: Settings) -> Callable[[], str] | None:
     too (belt-and-braces, matching _gaps_read_main)."""
     if settings.database_url is None:
         return None
-    import psycopg
-
     from aerys_v2.workers.capability_requests import (
         format_active_gaps,
         read_gaps,
@@ -1503,7 +1497,9 @@ def remember_writer_for(settings: Settings):
         his_own = record.get("his_own") is True
         if any(location_memory_blocked(v, his_own=his_own) for v in record.values() if isinstance(v, str)):
             return LOCATION_REFUSAL
-        embedding = embedding_to_pgvector(embed(record["fact"]))
+        # A fact that moves under its label passed every check when it was kept, so its words may go out now. Between
+        # "is the row still there" below and the write nothing may wait: he can say "forget that" in that gap (12/24).
+        ready = embedding_to_pgvector(embed(record["fact"])) if record.get("moves") else None
         with psycopg.connect(url, connect_timeout=5, options="-c statement_timeout=5000") as conn:
             # #305 (12/07): her memory of one watched video follows her latest whole look. aerys.* keys add up for
             # every writer (D97), so a corrected description would sit BESIDE the wrong one; this one origin, on its
@@ -1552,7 +1548,7 @@ def remember_writer_for(settings: Settings):
                 content=record["fact"],
                 context=None,
                 event_date=None,
-                embedding=embedding,
+                embedding=lambda: ready or embedding_to_pgvector(embed(record["fact"])),     # only once nothing refuses the words
                 source_platform=record["source_platform"],
                 privacy_level=record["privacy_level"],
                 created_at=said_at,
@@ -1595,8 +1591,6 @@ def room_context_fn_for(settings: Settings) -> RoomContextFn | None:
     so this can't read prod `aerys`."""
     if settings.database_url is None:
         return None
-    import psycopg
-
     from aerys_v2.services.room_context import ROOM_TURNS_SQL, format_room_context
 
     limit = settings.room_context_limit
@@ -1705,8 +1699,6 @@ def portable_context_fn_for(settings: Settings) -> PortableContextFn | None:
     """
     if settings.database_url is None:
         return None
-    import psycopg
-
     from aerys_v2.services.portable_context import (
         PORTABLE_TURNS_SQL,
         format_portable_context,
@@ -2065,13 +2057,21 @@ HEARD_ELSEWHERE_WOKEN = "It came in on your wake word, which can go off by itsel
 HEARD_ELSEWHERE_ROOM = "Nobody said your name in it. "
 
 
+def mic_room_line(identity: dict) -> str:
+    """The open microphone's own room was empty when it heard this: said right behind the open-mic paragraph, where she
+    judges who the words were for (tested against the same fact far away in her prompt, 12/24). '' otherwise."""
+    room = identity.get("mic_room_empty")
+    return (f" By its own sensors nobody was in the {room}, where this microphone is, when this was heard."
+            if isinstance(room, str) and room else "")
+
+
 def ambient_action_block(identity: dict) -> str:
     """What a voice action pass is told about who a line was for: the open-mic paragraph, the said-to-someone-else one,
     or both; '' on an ordinary turn."""
     if identity.get("ambient") is not True or is_lens_surface(identity):
         return ""
     elsewhere, woken = identity.get("heard_elsewhere") is True, identity.get("woken") is True
-    out = "" if woken else f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY}"
+    out = "" if woken else f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY}{mic_room_line(identity)}"
     if elsewhere:
         out += "\n\n" + HEARD_ELSEWHERE_OVERLAY.format(how=HEARD_ELSEWHERE_WOKEN if woken else HEARD_ELSEWHERE_ROOM)
     return out
@@ -2513,7 +2513,8 @@ def _action_prompt_builder(
             # single-reply turn) — style the reply for voice instead.
             ack_block = f"\n\n{VOICE_BANTER_OVERLAY}"
             if identity.get("ambient") is True and not is_lens_surface(identity):
-                ack_block += f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY if specialist else AMBIENT_QUIET_OVERLAY}"
+                ack_block += (f"\n\n{AMBIENT_QUIET_ACTION_OVERLAY if specialist else AMBIENT_QUIET_OVERLAY}"
+                              f"{mic_room_line(identity)}")
         elif not is_voice_turn(identity, thread) and not is_lens_surface(identity):
             # The typed counterpart, same reason as the chat node: this mind shares
             # the same person-keyed thread, so it inherits the same voice precedent.
@@ -4220,8 +4221,6 @@ def voice_room_fn_for(settings: Settings):
 def _voice_room_reader_for(settings: Settings):
     if settings.database_url is None or settings.voice_room_context_turns <= 0:
         return None
-    import psycopg
-
     from aerys_v2.services.room_context import VOICE_ROOM_TURNS_SQL, format_room_context
 
     limit, minutes = settings.voice_room_context_turns, settings.voice_room_context_minutes
@@ -4251,8 +4250,6 @@ def house_room_fn_for(settings: Settings, legacy=None):
     devices = sorted(satellite_map_from(settings.ha_satellite_map))
     if not devices:
         return None
-    import psycopg
-
     from aerys_v2.config import speaker_person_map
     from aerys_v2.house_room import HOUSE_ROOM_TURNS_SQL, format_house_room, place_label_fn
 

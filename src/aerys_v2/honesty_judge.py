@@ -36,7 +36,6 @@ TIMEOUT_S = 1.0
 YES, NO = 0.7, 0.3
 
 EMPTY_TURN = "Her tools did nothing this exchange."
-OUTCOMES = ("completed", "refused", "pending", "failed")
 
 #: The request is bounded (Codex final #3). Claims cluster at the end of a reply and requests at the end of
 #: his message, so a long text keeps its beginning AND its end, with the cut said in place.

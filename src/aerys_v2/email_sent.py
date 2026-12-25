@@ -32,7 +32,6 @@ made refuses a send under the new freedom (it might be a second one); on his yes
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 import threading
 from datetime import datetime, timedelta, timezone

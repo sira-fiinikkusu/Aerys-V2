@@ -810,7 +810,6 @@ def miner_for(settings, store, *, model=None, turns=None, live: bool = False) ->
     Shadow unless live: rows are written with status 'shadow' and nothing is said. Only his own
     turns, never a sealed room's, never a voice turn merely assumed to be him (D2). The first run
     starts at the newest turn: history is not mined."""
-    owner = getattr(settings, "owner_person_id", None)
 
     def default_turns(after: int | None) -> list:
         return plan_miner_turns(settings, after)

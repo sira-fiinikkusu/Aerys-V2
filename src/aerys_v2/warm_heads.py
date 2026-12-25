@@ -181,10 +181,13 @@ class HeadKeeper:
             old = self._heads.get(key)
             if old is None:
                 log.info("warm head: keeping one more (%d letters, %d tokens with her tools)", len(head["text"]), kept_tokens)
-            if old is not None and old.proven:      # still the one that was proven; only the pool may be another
-                recipe = {**old.recipe, "partial": bool(old.recipe.get("partial") or (recipe or {}).get("partial"))}
+            if old is not None and old.recipe:
                 # Two pools share his opening, and one process is made ready after a restart. Once it was spoken aloud, it
                 # is the speaking pool's: that is the answer somebody stands and waits for.
+                aloud = bool(old.recipe.get("partial") or (recipe or {}).get("partial"))
+                if old.proven:                      # still the one that was proven; only the pool may be another
+                    recipe = old.recipe
+                recipe = recipe and {**recipe, "partial": aloud}
             self._heads[key] = _Head(dict(head), ask, now, now, recipe, True if old and old.proven else None)
             for old in sorted(self._heads, key=lambda k: self._heads[k].talked)[:-MAX_HEADS]:
                 del self._heads[old]

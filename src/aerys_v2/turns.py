@@ -28,7 +28,6 @@ import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, VOICE_OWNER_ASSUMED_MARKER, is_desk_surface, is_voice_turn
 
@@ -591,7 +590,8 @@ def build_turn_row(
         # so the house room labels it "unknown voice" whoever answered it.
         extra_degraded = [*(extra_degraded or []), "voice_unplaced"]
     if identity.get("house_place") == "shared":
-        # #343: answered in a shared posture; only such lines are read back into a shared place (house_room.py).
+        # #343: answered in a shared posture. Only these lines are read back into a shared place (house_room.py): one said
+        # while the place was private never reaches a room that is shared now, even at the same satellite minutes later.
         extra_degraded = [*(extra_degraded or []), "house_shared"]
     user_id = str(identity.get("user_id") or "").strip()
     is_uuid = _is_uuid(user_id)

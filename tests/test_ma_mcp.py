@@ -9,7 +9,7 @@ import pytest
 
 from aerys_v2.tools.music import build_music_tool
 from aerys_v2.tools.music_mcp import ALLOWED, MusicAssistantError, MusicAssistantMCP, ma_for
-from test_dj_phase_a import HA, OWNER, PLAYER, PRIVATE, Private
+from test_dj_phase_a import HA, OWNER, PLAYER, PRIVATE, Private, SlowHA, beside
 
 warnings.simplefilter("ignore")      # LangChainBetaWarning from langchain.mcp
 
@@ -254,6 +254,21 @@ def test_new_playlist_and_the_playlist_cache_is_refreshed():
     assert ("playlists_create_playlist", {"name": "Coding Example"}) in ma.calls
     tool.invoke({"operation": "my_playlists"})
     assert len([c for c in ha.calls if c[0] == "get_library"]) > len(reads)     # read again, so it shows up
+
+
+def test_a_list_on_its_way_while_a_playlist_is_made_is_read_again():
+    """The list was asked for before the playlist existed: kept, it would hide the new one for five minutes."""
+    ha, ma = SlowHA("playlist"), MA()
+    tool = music(ha, ma)
+    reading, _ = beside(lambda: tool.invoke({"operation": "my_playlists"}))
+    assert ha.asked.wait(10)
+    making, said = beside(lambda: tool.invoke({"operation": "new_playlist", "query": "Coding Example"}))
+    making.join(0.5)
+    ha.go.set()
+    reading.join(10); making.join(10)
+    assert said[0].startswith("Done: made the playlist")
+    tool.invoke({"operation": "my_playlists"})
+    assert ha.reads("playlist") == 2
 
 
 def test_recently_played_and_queue_read_his_music():

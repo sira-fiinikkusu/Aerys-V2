@@ -38,7 +38,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
 from aerys_v2.followups import CHECK_IN_TOPICS, DATA_ONLY
-from aerys_v2.reach import (EASTERN, OVERNIGHT_SOURCE, Reach, ReachEvent, basis_of, muted_topics, stamped,
+from aerys_v2.reach import (EASTERN, OVERNIGHT_SOURCE, ReachEvent, basis_of, muted_topics, stamped,
                             told_quietly)
 
 log = logging.getLogger(__name__)

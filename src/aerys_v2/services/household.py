@@ -42,7 +42,6 @@ from aerys_v2.services.memory import house_day, without_key
 log = logging.getLogger(__name__)
 
 PERSON_SCOPE, HOUSEHOLD_SCOPE = "person", "household"
-SCOPES = (PERSON_SCOPE, HOUSEHOLD_SCOPE)
 #: Lines of other members' household facts per turn, after the dedup against the caller's own lines.
 HOUSEHOLD_CAP = 5
 HOUSEHOLD_LIMIT = 10

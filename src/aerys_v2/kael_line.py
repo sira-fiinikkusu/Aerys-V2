@@ -606,7 +606,6 @@ def family_notes_fn_for(settings) -> Callable[[dict], str] | None:
     """
     if settings.database_url is None or settings.owner_person_id is None:
         return None
-    import psycopg
 
     owner = settings.owner_person_id
     database_url = settings.database_url

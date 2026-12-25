@@ -14,7 +14,6 @@ from zoneinfo import ZoneInfo
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolRuntime
 
-from aerys_v2.hands_gate import MESSAGE
 from aerys_v2.outside_guard import note_basis, sources_for
 from aerys_v2.state import is_voice_turn
 

@@ -32,7 +32,6 @@ dependencies = [
     { name = "fastapi" },
     { name = "langchain", extra = ["mcp"] },
     { name = "langchain-anthropic" },
-    { name = "langchain-claude-cli" },
     { name = "langchain-core" },
     { name = "langchain-openai" },
     { name = "langgraph" },
@@ -69,7 +68,6 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "langchain", extras = ["mcp"], specifier = ">=1.4.9,<2" },
     { name = "langchain-anthropic", specifier = ">=1.7.10" },
-    { name = "langchain-claude-cli", specifier = "==1.2.1" },
     { name = "langchain-core", specifier = ">=1.7.6" },
     { name = "langchain-openai", specifier = ">=1.4.1" },
     { name = "langgraph", specifier = ">=1.2.20" },
@@ -1536,19 +1534,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/cc/10/4fe4b78ec3f539447fa4774c5e8ef4ffa27c3394c1d93df646418cc97a5a/langchain_anthropic-1.7.10.tar.gz", hash = "sha256:72869686960b3d6665f99e7c91c9f6dd4a1d9ccf73d23edd8702eb603cc2e498", size = 768017, upload-time = "2026-11-04T16:50:53.531Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c4/5f/145e047dffdb6778dd633c484f7c176dad6a8a99e11b156321ac2b3b147f/langchain_anthropic-1.7.10-py3-none-any.whl", hash = "sha256:9ba64332784bddedabbeb24f5f5759f2d0dfe58244e0ef07e313e039b21ecb1f", size = 65780, upload-time = "2026-11-04T16:50:52.027Z" },
-]
-
-[[package]]
-name = "langchain-claude-cli"
-version = "1.2.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "claude-agent-sdk" },
-    { name = "langchain-core" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/94/1b/829756ea79d66d8ffdd133655dc6de58ffc029201806def6fc7696b0008f/langchain_claude_cli-1.2.1.tar.gz", hash = "sha256:4d334d918eabe915f9398ad05a28a521f7c7b70e8f9358d1f1d68dbc7190f103", size = 104172, upload-time = "2026-08-24T12:11:17.519Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/01/42241bbcfb9cb3a3734a2f4c181005813a9bdd84cb1ec17412cbe0c18a9f/langchain_claude_cli-1.2.1-py3-none-any.whl", hash = "sha256:15cc0fc94b38d9a9caacb90692269f70f0fb5370fa5935153dbdb055638e3fd3", size = 57593, upload-time = "2026-08-24T12:11:16.224Z" },
 ]
 
 [[package]]
