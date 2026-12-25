@@ -282,6 +282,41 @@ def test_a_check_in_that_cant_be_read_is_still_told_with_its_own_summary():
     assert home.desk.store.rows[1].detail == "Two of five rooms are done." and home.notices.store.open() == []
 
 
+KEPT_ASK = ('Your job at home ("Sort the family papers") is paused. You asked to keep it at home, and the free local model couldn\'t '
+            "do it: it is too big for it. I haven't given it to Claude. If Claude may do it and read its files, say \"Claude may read "
+            'this". Or say keep going, and I try the local model again, or say stop.')
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_question_about_a_job_he_keeps_at_home_is_said_as_it_is(readable):
+    """#335, 12/24: the home machine asks him in its own words. It is no job at the end of its time, and it is said once."""
+    home = Home(fetch_fails=0 if readable else 9, job=Job(task="Sort the family papers. Keep at home"))
+    home.notices.receive({**note(status="check_in"), "summary": f"{KEPT_ASK}\n\nLast progress: Two of five boxes are done.",
+                          "seconds_used": 86400, "metadata": {"ask": KEPT_ASK}})
+    for _ in range(3):
+        home.notices.tick()
+    assert [said[0] for said in home.world.spoken] == [KEPT_ASK]
+    assert home.desk.store.rows[1].detail == "Last progress: Two of five boxes are done." and home.notices.store.open() == []
+
+
+@pytest.mark.parametrize("ask", ["", None, "   "])
+def test_an_empty_question_is_an_ordinary_check_in(ask):
+    home = Home(job=Job(task="Sort the family papers"))
+    home.notices.receive({**note(status="check_in"), "summary": "Two of five boxes are done.", "seconds_used": 86400,
+                          "metadata": {"ask": ask}})
+    home.notices.tick()
+    assert home.world.spoken[0][0].startswith("That job at home has been going 24 hours: Sort the family papers.")
+    assert home.desk.store.rows[1].detail == "Two of five boxes are done."
+
+
+def test_a_long_question_keeps_what_he_can_answer():
+    from aerys_v2.home_notices import parse
+
+    longest = KEPT_ASK.replace("Sort the family papers", "p" * 300) + " " + "You also wrote something. " * 8
+    said = parse({"run_id": "r", "thread_id": "t", "status": "check_in", "summary": longest, "metadata": {"ask": longest}})
+    assert "or say stop" in said["metadata"]["ask"] and said["metadata"]["summary"] == ""
+
+
 def test_a_check_in_whose_job_is_gone_is_told_and_holds_up_nothing():
     """12/24 review: it broke on its own words every pass, and every later notice waited behind it for good."""
     import httpx

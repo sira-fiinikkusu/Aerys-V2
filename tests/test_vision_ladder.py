@@ -12,15 +12,10 @@ import pytest
 
 from aerys_v2.channels.vision_ladder import (
     DEFAULT_PROMPT,
-    OPENROUTER_CHAT_URL,
-    TOOL_DESCRIPTION,
-    TOOL_NAME,
     VISION_MAX_TOKENS,
     VISION_MODEL,
-    attachment_mime,
     build_auth_headers,
     build_vision_body,
-    build_vision_request,
     detect_media_kind,
     explain_vision_http_error,
     extract_description,
@@ -141,17 +136,8 @@ def test_missing_image_url_rejected(bad_url):
 
 
 # ---------------------------------------------------------------------------
-# Request envelope — node parameters + credential.
+# The credential.
 # ---------------------------------------------------------------------------
-
-
-def test_request_envelope_golden():
-    request = build_vision_request(SIGNED_URL, "hi", api_key="sk-or-test")
-    assert request["method"] == "POST"
-    assert request["url"] == OPENROUTER_CHAT_URL
-    assert request["url"] == "https://openrouter.ai/api/v1/chat/completions"
-    assert request["headers"] == {"Authorization": "Bearer sk-or-test"}
-    assert request["json"] == build_vision_body(SIGNED_URL, "hi")
 
 
 def test_auth_header_is_plain_bearer():
@@ -163,25 +149,6 @@ def test_auth_header_is_plain_bearer():
 def test_missing_api_key_rejected(bad_key):
     with pytest.raises(ValueError):
         build_auth_headers(bad_key)
-
-
-# ---------------------------------------------------------------------------
-# Tool identity — name + description are load-bearing, not cosmetic.
-# ---------------------------------------------------------------------------
-
-
-def test_tool_name_matches_system_prompt_reference():
-    # The tier system prompts say "use the matching tool (image, ...)". CLAUDE.md
-    # quirk: name mismatch -> the LLM hallucinates having called the tool.
-    assert TOOL_NAME == "image"
-
-
-def test_tool_description_keeps_the_concrete_triggers():
-    # CLAUDE.md quirk: specificity beats generality. The CDN trigger string and the
-    # "ZERO visual capability" framing are what make the model call the tool.
-    assert "https://cdn.discordapp.com/attachments/" in TOOL_DESCRIPTION
-    assert "ZERO visual capability" in TOOL_DESCRIPTION
-    assert "CALL THIS TOOL IMMEDIATELY" in TOOL_DESCRIPTION
 
 
 # ---------------------------------------------------------------------------
@@ -243,14 +210,6 @@ def test_mime_hint_rescues_extensionless_documents():
     url = "https://cdn.discordapp.com/attachments/1/2/paste"
     assert detect_media_kind(url, "application/pdf") == "pdf"
     assert detect_media_kind(url, "text/plain; charset=utf-8") == "text_file"
-
-
-def test_attachment_mime_reads_type_not_content_type():
-    # CLAUDE.md quirk: the guild adapter stores MIME under `type`. Reading
-    # `content_type` returns None and mis-routes everything.
-    attachment = {"type": "application/pdf", "content_type": "WRONG-FIELD"}
-    assert attachment_mime(attachment) == "application/pdf"
-    assert attachment_mime({"content_type": "application/pdf"}) is None
 
 
 # ---------------------------------------------------------------------------

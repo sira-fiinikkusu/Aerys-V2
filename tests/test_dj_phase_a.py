@@ -1,5 +1,7 @@
 """DJ contracts against fake HA; all library names are invented placeholders."""
 import json
+import threading
+import time
 
 import httpx
 import pytest
@@ -227,6 +229,80 @@ def test_ambiguous_or_unplayable_library_is_not_selected(library, query):
     ha = HA(); ha.library = library
     ha.tool().invoke({'operation': 'play', 'query': query})
     assert ha.plays()[0]['media_id'] == 'spotify://track/example'
+
+
+class SlowHA(HA):
+    """Music Assistant slow on one kind of list: its download starts, and hangs until it is let go."""
+    def __init__(self, slow):
+        super().__init__()
+        self.slow, self.asked, self.go = slow, threading.Event(), threading.Event()
+
+    def __call__(self, req):
+        answer = super().__call__(req)
+        if self.calls[-1][0] == 'get_library' and self.calls[-1][1]['media_type'] == self.slow:
+            self.asked.set()
+            assert self.go.wait(20)
+        return answer
+
+    def reads(self, kind):
+        return len([1 for op, body in self.calls if op == 'get_library' and body['media_type'] == kind])
+
+
+def beside(fn):
+    """fn in a thread of its own; (the thread, what it answered)."""
+    said = []
+    thread = threading.Thread(target=lambda: said.append(fn()), daemon=True)
+    thread.start()
+    return thread, said
+
+
+def test_a_play_never_waits_for_somebody_elses_list():
+    """12/24: the DJ was reading all his saved songs, and a spoken "play" stood behind it."""
+    from aerys_v2.dj import MemoryDJStore
+    ha, store = SlowHA('track'), MemoryDJStore()
+    tool = ha.tool(dj_store=store)
+    djs, songs = beside(lambda: store.saved_tracks())
+    assert ha.asked.wait(10)
+    play, said = beside(lambda: tool.invoke({'operation': 'play', 'query': 'Example Mix'}))
+    play.join(10)
+    waited = play.is_alive()
+    ha.go.set()
+    djs.join(10); play.join(10)
+    assert not waited and said[0].startswith('Done:') and songs == [[]]
+
+
+def test_the_same_list_is_downloaded_once_for_everyone_who_waits():
+    ha = SlowHA('playlist')
+    tool = ha.tool()
+    first, one = beside(lambda: tool.invoke({'operation': 'my_playlists'}))
+    assert ha.asked.wait(10)
+    second, two = beside(lambda: tool.invoke({'operation': 'my_playlists'}))
+    second.join(0.5)
+    assert second.is_alive()                    # it waits for the one on its way
+    ha.go.set()
+    first.join(10); second.join(10)
+    assert one == two and 'Example Mix' in one[0] and ha.reads('playlist') == 1
+
+
+def test_an_old_list_is_not_played_from_while_a_new_one_comes(monkeypatch):
+    import importlib
+    module, now = importlib.import_module('aerys_v2.tools.music'), [0.0]
+    ha = SlowHA('playlist'); ha.go.set()
+    tool = ha.tool()
+    real = time.monotonic
+    monkeypatch.setattr(module.time, 'monotonic', lambda: real() + now[0])
+    assert 'Fresh Example' not in tool.invoke({'operation': 'my_playlists'})
+    now[0] = 301
+    ha.library.append({'name': 'Fresh Example', 'uri': 'library://playlist/9'})
+    ha.go.clear(); ha.asked.clear()
+    first, one = beside(lambda: tool.invoke({'operation': 'my_playlists'}))
+    assert ha.asked.wait(10)
+    second, two = beside(lambda: tool.invoke({'operation': 'my_playlists'}))
+    second.join(0.5)
+    assert second.is_alive()
+    ha.go.set()
+    first.join(10); second.join(10)
+    assert 'Fresh Example' in one[0] and 'Fresh Example' in two[0] and ha.reads('playlist') == 2
 
 
 def test_empty_library_is_cached():

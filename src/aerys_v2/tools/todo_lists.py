@@ -17,7 +17,6 @@ claim a list changed unless HA said so.
 
 from __future__ import annotations
 
-import json
 import logging
 
 import httpx

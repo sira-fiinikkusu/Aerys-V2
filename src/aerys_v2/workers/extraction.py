@@ -90,6 +90,7 @@ from html import escape
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from functools import partial
 from typing import Any, Callable, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
@@ -817,7 +818,7 @@ def triage_memory(
     content: str,
     context: str | None,
     event_date: str | None,
-    embedding: str,
+    embedding: str | Callable[[], str],
     source_platform: str,
     privacy_level: str,
     created_at: str,
@@ -853,8 +854,10 @@ def triage_memory(
     never does: a code mined from a turn is still refused.
 
     Returns 'insert' | 'update' | 'replace' | 'skipped' | 'held' — the action actually
-    taken, for the caller's per-source stats. embedding must already be a
-    FRESH pgvector string (embedding_to_pgvector(embedder(content))) — live
+    taken, for the caller's per-source stats. embedding is a FRESH pgvector string
+    (embedding_to_pgvector(embedder(content))), or better the call that makes it: the
+    embedding service is outside the house, so it only gets words that passed every
+    refusal below (12/24: a password was sent there first and refused after). Live
     mode never reuses an embedding across writes, unlike a cache would.
 
     Two refusals BEFORE any query runs, both cross-review corruption findings:
@@ -916,6 +919,8 @@ def triage_memory(
     # D97: an event, an interest or her own words adds up for EVERY caller (the remember
     # tool too), so no writer can erase a distinct item filed under the same key.
     append = append or is_append_key(key_label)
+    if callable(embedding):
+        embedding = embedding()
 
     params = {
         "person_id": person_id,
@@ -2354,7 +2359,7 @@ def run_live_extraction(
                     content=content,
                     context=obs.get("context"),
                     event_date=event_date,
-                    embedding=embedding_to_pgvector(embedder(content)),
+                    embedding=partial(lambda words: embedding_to_pgvector(embedder(words)), content),
                     source_platform=group["source_platform"],
                     privacy_level=observation_privacy(obs, group),
                     # original message time, not now() — the h.created_at lesson

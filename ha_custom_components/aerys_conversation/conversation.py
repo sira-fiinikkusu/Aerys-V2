@@ -135,15 +135,26 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
     def _words(text: str | None) -> str:
         return " ".join((text or "").split()).casefold()
 
-    def _turn_speaker(self, text: str | None, device_id: str | None) -> dict | None:
-        """This voice run's own speaker verdict (#298, 12/05), taken once. None = untagged."""
+    def _this_run(self, text: str | None) -> dict | None:
+        """The voice run these words came from, if it is theirs and nobody took it yet."""
         d = self.hass.data.get(SPEAKER_DOMAIN) or {}
         var = d.get(SPEAKER_TURN_VAR_KEY)
         run = var.get() if var is not None else None
         ok = (isinstance(run, dict) and not run.get("used") and run.get("done_at") is not None
               and time.monotonic() - float(run["done_at"]) <= SPEAKER_RUN_WINDOW_S
               and run.get("text") is not None and self._words(run["text"]) == self._words(text))
-        if not ok:
+        return run if ok else None
+
+    def _mic_level(self, text: str | None) -> dict:
+        """T-44, measure only: how loud this run's clip arrived (numbers), for the Brain to log beside its gate's line.
+        Read before _turn_speaker takes the run. {} when it wasn't measured: the request is then as it always was."""
+        level = (self._this_run(text) or {}).get("level")
+        return {"mic_level": level} if level else {}
+
+    def _turn_speaker(self, text: str | None, device_id: str | None) -> dict | None:
+        """This voice run's own speaker verdict (#298, 12/05), taken once. None = untagged."""
+        run = self._this_run(text)
+        if run is None:
             if device_id:
                 self._unmatched(device_id)
             return None
@@ -185,6 +196,7 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
         # input_boolean.aerys_keep_listening is on and her reply asks him something). An
         # empty reply (a bare "never mind" right after she opened the mic) stays silent.
         keep_listening = False
+        ambient = self._ambient(user_input.device_id)
         try:
             resp = await session.post(
                 f"{self._base_url}/ask",
@@ -200,8 +212,9 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                     "display_name": DISPLAY_NAME,
                     # The load-bearing field: which satellite started this turn.
                     "device_id": user_input.device_id,
+                    **self._mic_level(user_input.text),         # before the speaker: that one takes the run
                     "speaker": self._turn_speaker(user_input.text, user_input.device_id),
-                    "ambient": self._ambient(user_input.device_id),
+                    "ambient": ambient,
                 },
                 headers={"Authorization": f"Bearer {self._api_token}"},
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S),
@@ -213,10 +226,16 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
                 intent_response.async_set_speech(reply)
             keep_listening = data.get("keep_listening") is True
         except Exception as err:  # never crash the pipeline — speak the failure
-            intent_response.async_set_error(
-                intent.IntentResponseErrorCode.UNKNOWN,
-                f"Aerys is unreachable: {err}",
-            )
+            if ambient:
+                # #330 (Chris 12/20: "the speaker pass HA disconnect errors when her brain is rebooting"): with no
+                # wake word, a sentence the room said while her Brain is down was never asked of her: silence.
+                _LOGGER.warning("Aerys: an ambient sentence found the Brain unreachable (%s); stayed silent",
+                                type(err).__name__)
+            else:
+                intent_response.async_set_error(
+                    intent.IntentResponseErrorCode.UNKNOWN,
+                    f"Aerys is unreachable: {err}",
+                )
         return ConversationResult(
             response=intent_response,
             conversation_id=user_input.conversation_id,
@@ -252,6 +271,7 @@ class AerysStreamingAgent(AerysConversationAgent):
             "thread_id": THREAD_ID,
             "display_name": DISPLAY_NAME,
             "device_id": user_input.device_id,
+            **self._mic_level(user_input.text),                 # before the speaker: that one takes the run
             # taken once: the same verdict rides the old-way retry below
             "speaker": self._turn_speaker(user_input.text, user_input.device_id),
             "ambient": self._ambient(user_input.device_id),
@@ -262,7 +282,14 @@ class AerysStreamingAgent(AerysConversationAgent):
         resp = None
 
         def failed(why: str) -> ConversationResult:
-            intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, f"Aerys is unreachable: {why}")
+            if body["ambient"]:
+                # #330 (Chris 12/20): nothing was said yet, and no one asked her with a wake word: silence, not an
+                # "unreachable" line, while her Brain restarts.
+                _LOGGER.warning("Aerys (streaming): an ambient sentence found the Brain unreachable (%s); "
+                                "stayed silent", why[:120])
+            else:
+                intent_response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN,
+                                                f"Aerys is unreachable: {why}")
             return ConversationResult(response=intent_response, conversation_id=user_input.conversation_id,
                                       continue_conversation=False)
 

@@ -1,5 +1,6 @@
 import base64
 from contextlib import nullcontext
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import httpx
@@ -42,6 +43,10 @@ def setup(payload=None, failure=None):
             return httpx.Response(200, json={'id': 'draft'})
         if url == gmail.MESSAGES_URL:
             return httpx.Response(200, json={'messages': [{'id': 'abc123'}]})
+        if 'fields' in req.url.params:          # a search: what it shows, and nothing else
+            assert dict(req.url.params) == {'format': 'full', 'fields': 'snippet,payload/headers'}
+            whole = message(payload)
+            return httpx.Response(200, json={'snippet': whole['snippet'], 'payload': {'headers': whole['payload']['headers']}})
         assert dict(req.url.params) == {'format': 'full'}
         return httpx.Response(200, json=message(payload))
     client = gmail.GmailDrafts(client_id='placeholder', client_secret=SecretStr('placeholder'),
@@ -59,6 +64,7 @@ def test_allowed_calls_search_read_draft_and_token_cache(monkeypatch):
     for text in ('id: abc123', 'From: sender@example.com', 'Subject: A subject', 'Date: Today', 'A snippet'):
         assert text in result
     assert dict(requests[1].url.params) == {'q': 'from:sender@example.com', 'maxResults': '10'}
+    assert dict(requests[2].url.params) == {'format': 'full', 'fields': 'snippet,payload/headers'}      # no bodies
     assert 'Mailbox words' in client.read('abc123')
     assert client.create('recipient@example.com', 'Reply', 'Words').startswith('Drafted:')
     assert sum(str(r.url) == gmail.TOKEN_URL for r in requests) == 1
@@ -88,6 +94,48 @@ def test_search_cap(maximum, expected):
     client, requests = setup()
     client.search('test', maximum)
     assert requests[1].url.params['maxResults'] == str(expected)
+
+
+def several(answer, n=8):
+    """A mailbox where a search finds m0..m<n>, each message answered by answer(its number)."""
+    def respond(req):
+        url = str(req.url.copy_with(query=None))
+        if url == gmail.TOKEN_URL:
+            return httpx.Response(200, json={'access_token': 'placeholder', 'expires_in': 3600})
+        if url == gmail.MESSAGES_URL:
+            return httpx.Response(200, json={'messages': [{'id': f'm{i}'} for i in range(n)]})
+        return answer(int(url.rsplit('/m', 1)[1]))
+    return gmail.GmailDrafts(client_id='placeholder', client_secret=SecretStr('placeholder'),
+                             refresh_token=SecretStr('placeholder'), from_address='owner@example.com',
+                             transport=httpx.MockTransport(respond))
+
+
+def listed(i):
+    return httpx.Response(200, json={'snippet': f'snippet {i}', 'payload': {'headers': [
+        {'name': 'From', 'value': f'sam{i}@example.com'}, {'name': 'Subject', 'value': f'about {i}'},
+        {'name': 'Date', 'value': 'Today'}]}})
+
+
+def test_a_search_gets_its_messages_side_by_side_and_lists_them_in_order():
+    """12/24: ten whole messages came one after another."""
+    met, late = Barrier(2, timeout=10), Event()
+    def answer(i):
+        if i < 2:
+            met.wait()                          # neither is answered until both were asked for
+        if i == 0:
+            late.wait(10)                       # and the first one comes last
+        if i == 7:
+            late.set()
+        return listed(i)
+    said = several(answer).search('test', 10)
+    assert said == gmail.DATA_HEADER + '\n\n'.join(
+        f'id: m{i}\nFrom: sam{i}@example.com\nSubject: about {i}\nDate: Today\nSnippet: snippet {i}' for i in range(8)
+    ) + '\n\n[8 matching messages here, and no further page]'
+
+
+def test_a_message_that_fails_fails_the_search_as_before():
+    said = several(lambda i: httpx.Response(500) if i == 3 else listed(i)).search('test', 10)
+    assert said == f'{gmail.MAIL_DOWN} (it refused the request, HTTP 500).'
 
 
 def test_plain_preferred_in_parts_and_attachment_not_fetched():

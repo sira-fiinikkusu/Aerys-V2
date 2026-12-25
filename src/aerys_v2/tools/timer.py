@@ -537,9 +537,3 @@ def build_timer_tool(
         return f"{WRITE_OK_PREFIX} the{named} timer{elsewhere} is {state}" + (f", {left} left." if left else ".")
 
     return timer
-
-
-# Type alias kept parallel with home_control.ConnFactory for readers wiring the
-# factory (the timer needs no DB seam — no outbox: a timer is HA-durable, not a
-# brain write, and HA already owns the countdown state).
-TimerBuilder = Callable[..., object]

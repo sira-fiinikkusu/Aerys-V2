@@ -19,7 +19,7 @@ import logging
 import re
 from typing import Any
 
-from aerys_v2.services.memory import format_memory_context, format_memory_context_marked, source_notes
+from aerys_v2.services.memory import format_memory_context_marked, source_notes
 from aerys_v2.services.context import note_recalled
 
 log = logging.getLogger(__name__)

@@ -38,10 +38,6 @@ HOUSE_UNPLACED_KEY = "house_unplaced"
 HOUSE_UNPLACED_MARKER = "voice_unplaced"
 #: Turn-row markers of a line that was filed under somebody by default only: shown as an unknown voice.
 BY_DEFAULT_ONLY = frozenset({"voice_owner_assumed", HOUSE_UNPLACED_MARKER})
-#: Turn-row marker for a line answered in a SHARED posture. Only these lines are read back into a shared place: a line
-#: said while the place was private (him alone, answered from his private memory) never reaches a room that is shared
-#: now, even though it was said at the same satellite minutes before.
-HOUSE_SHARED_MARKER = "house_shared"
 #: The pseudo person whose per-satellite threads hold the lines that were his by default only (point 1 above).
 UNPLACED_VOICE_ID = "voice-unplaced"
 

@@ -426,7 +426,19 @@ def build_music_tool(
 
     # One entry per kind of thing and per library: "" is his (the house's), else the username it was read as.
     library_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
-    library_lock = Lock()
+    # A lock for each list, held while it is downloaded: whoever wants the same list waits for that one download, and
+    # nobody waits for somebody else's (12/24: one lock for all; a "play" could stand behind the DJ reading 2,200 saved songs).
+    library_locks: dict[tuple[str, str], Lock] = {}
+    library_locks_lock = Lock()
+
+    def _library_lock(key: tuple[str, str]) -> Lock:
+        with library_locks_lock:
+            return library_locks.setdefault(key, Lock())
+
+    def _read_again(key: tuple[str, str]) -> None:
+        """Forget one list, a download of it that is still running included."""
+        with _library_lock(key):
+            library_cache.pop(key, None)
 
     def _own(config: RunnableConfig | None) -> tuple[str, str] | None:
         """(username, instance id) when the one asking has their own Spotify here; None = his library, as always."""
@@ -447,7 +459,7 @@ def build_music_tool(
     def _library(media_type: str, page_size: int, ttl: float = _LIBRARY_TTL,
                  own: tuple[str, str] | None = None) -> list[dict]:
         key = (own[0] if own else "", media_type)
-        with library_lock:
+        with _library_lock(key):
             cached = library_cache.get(key)
             if cached is not None and time.monotonic() < cached[0]:
                 return cached[1]
@@ -528,9 +540,8 @@ def build_music_tool(
             compared[own[0]] = ""
             return ""
         # Looked at again next time: connecting an account, or fixing who sees it, shows within a minute or two.
-        with library_lock:
-            for side in (own[0], ""):
-                library_cache.pop((side, "playlist"), None)
+        for side in (own[0], ""):
+            _read_again((side, "playlist"))
         return compared[own[0]]
 
     def _his_playlists() -> list[dict]:
@@ -1393,7 +1404,7 @@ def build_music_tool(
                 ma.call("playlists_create_playlist", name=name)
             except MusicAssistantError as e:
                 return f"Making the playlist FAILED — Music Assistant said: {e}."
-            library_cache.pop(("", "playlist"), None)    # so add_to_playlist finds it right away
+            _read_again(("", "playlist"))    # so add_to_playlist finds it right away
             return f"{WRITE_OK_PREFIX} made the playlist {name}."
 
         if own and op in ("my_playlists", "my_taste") and (trouble := _own_trouble(own)):

@@ -6,6 +6,11 @@ Type, and the Tool: Image vision call — become plain Python functions with gol
 tests. Every quirk that lived as a warning paragraph in CLAUDE.md is now a test that
 fails if anyone breaks it.*
 
+> **12/24:** most of what this page describes was never called by the transports and has been removed. Left:
+> `split_message()` and the Discord retry numbers (splitter.py), `find_youtube_id()` and `filename_from_url()`
+> (media_detect.py), and the image call's body, headers and answers (vision_ladder.py). The rest of the page is the
+> story as it was in July; the removed code is in git before that date.
+
 ## The one-sentence version
 
 `splitter.py`, `media_detect.py`, and `vision_ladder.py` are the channel-facing Code
@@ -128,16 +133,13 @@ POST `build_vision_request()`'s dict then feed the JSON back through
 cd ~/projects/aerys-v2
 uv run pytest tests/test_splitter.py tests/test_media_detect.py tests/test_vision_ladder.py -q
 
-# Watch a quirk rule catch a regression: strip the query params like the old bug did
+# The signature params are trimmed from the NAME only
 uv run python -c "
-from aerys_v2.channels.media_detect import detect_media
-url = 'https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=a&is=b&hm=c'
-out = detect_media({'query': url})
-print(out['mediaType'], '->', out['mediaUrl'])   # pdf -> full signed URL, untouched
-print('display name:', out['filename'])          # report.pdf — ?ex= trimmed from NAME only
+from aerys_v2.channels.media_detect import filename_from_url
+print(filename_from_url('https://cdn.discordapp.com/attachments/1/2/report.pdf?ex=a&is=b&hm=c', 'document'))
 "
 
-# The period-migration chunker quirk, live
+# The chunker, live
 uv run python -c "
 from aerys_v2.channels.splitter import split_message
 print(split_message('Alpha beta gam. Delta epsilon zeta eta.', 20))

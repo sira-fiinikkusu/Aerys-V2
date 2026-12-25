@@ -27,9 +27,7 @@ from typing import Any
 
 from aerys_v2.services.memory import (
     EMBED_MODEL,
-    HER_WORDS_LABEL,
     Embedder,
-    format_memory_context,
     format_memory_context_marked,
     source_notes,
     retrieve_memories,

@@ -269,7 +269,7 @@ def expire(t):
     """Five minutes later, for a tool's lists."""
     fn = t.func
     while "library_cache" not in (cells := dict(zip(fn.__code__.co_freevars, fn.__closure__))):
-        fn = cells["music"].cell_contents.func
+        fn = cells["_read_again"].cell_contents if "_read_again" in cells else cells["music"].cell_contents.func
     cells["library_cache"].cell_contents.clear()
 
 

@@ -18,7 +18,6 @@ import logging
 
 log = logging.getLogger(__name__)
 
-VAULT_TOOL = "search_vault"
 #: Every tool that reads his vault (owner 12/06 21:45: reading a whole note joins searching), shown and run the same way.
 VAULT_TOOLS = frozenset({"search_vault", "read_vault_note"})
 

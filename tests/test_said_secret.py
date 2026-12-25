@@ -311,6 +311,36 @@ def test_shadow_staging_drops_a_said_code():
     assert summary["sources"]["prod_chat"]["skipped"] == 1
 
 
+@pytest.mark.parametrize("runner", ["live", "shadow"])
+@pytest.mark.parametrize("where", ["key_label", "value_text", "context", "source_text", "event_date", "nowhere"])
+def test_both_extractors_ask_about_every_word_they_would_keep(runner, where):
+    """12/24: the two check at different places (live inside triage_memory, shadow before it stages); neither may let a
+    code through in a field the other looks at."""
+    from test_extraction import CHRIS, FakeConn, FakeLlm, fake_embedder, lease_conn, row
+    from aerys_v2.workers.extraction import run_extraction, run_live_extraction
+    sg.set_said_check(lambda t: 0.99 if "tulip" in t else 0.0)
+    fact = {"key_label": "home.side_door", "value_text": "Has a side door", "context": "about the house",
+            "source_text": "the side door sticks", "event_date": None, "privacy_level": "private"}
+    fact.update({"key_label": {"key_label": "home.tulip"}, "source_text": {"source_text": "its code is tulip"},
+                 "nowhere": {}}.get(where, {where: "tulip"}))
+    prod = FakeConn([("FROM n8n_chat_histories", [row(CHRIS, "the side door sticks and its code is tulip")])])
+    model, write, sent = FakeLlm([json.dumps([fact])]), FakeConn([("FROM memories", [])]), []
+
+    def embedder(words):
+        sent.append(words)
+        return fake_embedder(words)
+    if runner == "live":
+        summary, kept = run_live_extraction(prod, lease_conn(holder="brain"), write, model, embedder), write
+    else:
+        kept = FakeConn([("last_processed_at", [("2026-07-03 11:00:00+00",)])])
+        summary = run_extraction(prod, kept, model, embedder)
+    # and a refused fact never went to the embedding service, which is outside the house
+    assert any(w.startswith(f"{fact['key_label']}: ") for w in sent) == (where == "nowhere"), sent
+    rows = [sql for sql, _ in kept.calls if "INSERT" in sql and "memories" in sql]
+    assert bool(rows) == (where == "nowhere"), summary
+    assert summary["sources"]["prod_chat"]["skipped"] == (where != "nowhere")
+
+
 def test_his_own_tell_is_his_ask_so_an_outage_of_the_code_check_does_not_refuse_it():
     """Deliberate (Codex raised it, Kael kept it): /aerys-tell from the owner IS his explicit ask (code-owned:
     owner_person_id + the command he typed), and his ruling lets his ask keep a code, so the said-code verdict

@@ -212,16 +212,19 @@ def aloud(stack, name):
         TURN_FLAGS.reset(token)
 
 
+@pytest.mark.parametrize("looked", [True, False])
 @pytest.mark.parametrize("order", ["read, then spoken", "spoken, then read"])
-def test_an_opening_he_reads_and_hears_is_made_ready_on_the_speaking_pool(monkeypatch, order):
+def test_an_opening_he_reads_and_hears_is_made_ready_on_the_speaking_pool(monkeypatch, order, looked):
     """The outside review, 12/24: glasses, desk and voice share one opening. The first pool that used it stayed in the
     written list for good, so a glance at the glasses left his spoken answers waiting for a process after every restart."""
     store = Kept()
     s = Stack(monkeypatch, store)
     for how in (["read", "aloud"] if order.startswith("read") else ["aloud", "read"]):
         (aloud if how == "aloud" else Stack.turn)(s, "his voice, talking")
-        s.check()
+        if looked:                                  # or both within the same minute, before the keeper looked
+            s.check()
         s.now += 60
+    s.check()
     assert len(s.keeper._heads) == len({opening(c) for c in s.asked}) == 1, "one opening, two pools"
     for _ in range(2):                              # and it holds through the restart after that
         s = restarted(monkeypatch, store, now=s.now + 60)

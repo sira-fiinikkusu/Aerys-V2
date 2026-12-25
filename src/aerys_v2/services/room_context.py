@@ -30,7 +30,6 @@ from __future__ import annotations
 # feature, so it must NEVER return a row from a DM/voice/cli/http channel even if the
 # channel_id somehow matched — public origin is enforced structurally, not just by the
 # caller passing the right channel.
-_PUBLIC_CHANNELS = ("guild", "telegram_group")
 
 #: The genuinely public surfaces. The SQL whitelists these and the live reader
 #: checks the same set, so no private-origin room can be read either way.

@@ -902,6 +902,10 @@ class Settings(BaseSettings):
     # once"): enrolled voices (names from voice_speaker_persons) that may also use the no-wake-word office, under exactly
     # his rules. Empty = only the owner. Their scored named voice passes; their unsure, carried or guessed clips do not.
     voice_ambient_people: str = ""
+    # #330 (12/24): the occupancy sensor of the room an open microphone stands in, csv of
+    # "<device_id>=<room>:binary_sensor.x". When it has seen nobody for three minutes, she is told so beside the words
+    # themselves (mic_room.py). Only for a room with a door. Empty = never asked, never said. Needs ha_token.
+    voice_ambient_room_sensors: str = ""
     # #330 heard cue (12/20): with no wake word the satellites stay quiet while they listen and think, so the 5-9 s
     # before her answer looked the same as being ignored. csv of "device_id=domain.service" pairs (an ESPHome api
     # action per satellite, e.g. "esphome.office_satellite_heard_cue"): the moment the door lets a no-wake-word

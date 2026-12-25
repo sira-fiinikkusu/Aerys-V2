@@ -74,18 +74,20 @@ class FakeIMAP:
                 return ("OK", [self.uids])
             return ("OK", [self.uids])  # the plain fallback search
         if command == "FETCH":
-            uid_s, spec = args
-            if "HEADER.FIELDS" in spec:
-                raw = _headers(
-                    f"sender{uid_s}@mail.test",
-                    "Thu, 9 Jul 2026 12:00:00 -0400",
-                    f"subject for {uid_s}",
-                )
-            else:
-                raw = self.fetch_raw
-            if raw is None:
-                return ("OK", [None])
-            return ("OK", [(f"{uid_s} (BODY[] {{{len(raw)}}}".encode(), raw), b")"])
+            uids, spec = args
+            data = []
+            for uid_s in sorted(uids.split(","), key=int):      # a server answers in its own order, and names the uid
+                if "HEADER.FIELDS" in spec:
+                    raw = _headers(
+                        f"sender{uid_s}@mail.test",
+                        "Thu, 9 Jul 2026 12:00:00 -0400",
+                        f"subject for {uid_s}",
+                    )
+                else:
+                    raw = self.fetch_raw
+                if raw is not None:
+                    data += [(f"1 (UID {uid_s} BODY[] {{{len(raw)}}}".encode(), raw), b")"]
+            return ("OK", data or [None])
         raise AssertionError(f"unexpected uid command {command}")
 
     def logout(self):
@@ -196,11 +198,12 @@ class Wire:
     """A tiny IMAP server on a socket pair, so the REAL imaplib encodes and writes the commands (a fake mailbox that
     takes any string can't show an accent failing)."""
 
-    def __init__(self, gmail=True):
+    def __init__(self, gmail=True, matches=b"7", fetched=None):
         import socket
         import threading
         self.near, self.far = socket.socketpair()
         self.gmail, self.searches = gmail, []
+        self.matches, self.fetched, self.fetches = matches, fetched, []      # fetched(uids) -> (what it sends, OK / NO)
         threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
@@ -225,7 +228,13 @@ class Wire:
                 if not self.gmail and b"X-GM-RAW" in rest:
                     say(tag + b" BAD unknown key")
                     continue
-                say(b"* SEARCH 7")
+                say(b"* SEARCH " + self.matches)
+            elif word.startswith(b"UID FETCH") and self.fetched:
+                self.fetches.append(rest.split()[2].decode())
+                sent, how = self.fetched(self.fetches[-1].split(","))
+                f.write(sent)
+                say(tag + b" " + how)
+                continue
             elif word.startswith(b"UID FETCH"):
                 head = _headers("jose@example.net", "Thu, 9 Jul 2026 12:00:00 -0400", "hola")
                 f.write(b"* 1 FETCH (UID 7 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {%d}\r\n" % len(head) + head + b")\r\n")
@@ -259,6 +268,54 @@ def test_a_name_with_an_accent_is_searched_for(gmail, query, monkeypatch):
     command, words = wire.searches[-1]
     assert words.decode("utf-8") == query
     assert command.startswith(b"UID SEARCH CHARSET UTF-8 " + (b"X-GM-RAW" if gmail else b"TEXT"))
+
+
+def _over_the_wire(fetched, matches=b"3 5 7 9"):
+    wire = Wire(matches=matches, fetched=fetched)
+    search, *_ = build_email_tools(imap_factory=wire.client, smtp_factory=CountingFactory(FakeSMTP()), self_address=SELF,
+                                   people=known_people)
+    return search.invoke({"query": "q"}), wire.fetches
+
+
+def _answer(uid, uid_last=False, head=None):
+    head = _headers(f"sam{uid}@example.net", "Thu, 9 Jul 2026 12:00:00 -0400", f"about {uid}") if head is None else head
+    what = b"BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {%d}\r\n" % len(head) + head
+    named = b"UID %s" % uid.encode()
+    return b"* 4 FETCH (" + (what + b" " + named if uid_last else named + b" " + what) + b")\r\n"
+
+
+def _line(uid):
+    return f"{uid} | sam{uid}@example.net | Thu, 9 Jul 2026 12:00:00 -0400 | about {uid}"
+
+
+END = "[showing 1 to 4 of 4 matching; no older ones]"
+
+
+@pytest.mark.parametrize("uid_last", [False, True])
+def test_the_list_is_one_trip_and_every_line_has_its_own_headers(uid_last):
+    """12/24: one trip over the internet for each message. The server answers in its own order; one message is gone."""
+    def fetched(uids):
+        return b"".join(_answer(u, uid_last) for u in ("5", "9", "3") if u in uids), b"OK done"
+
+    out, trips = _over_the_wire(fetched)
+    assert out.splitlines() == [_line(9), "7 | (headers unavailable)", _line(5), _line(3), END]
+    assert trips == ["9,7,5,3"]
+
+
+def test_a_message_with_no_headers_at_all_is_not_a_missing_one():
+    out, _ = _over_the_wire(lambda uids: (_answer("7", head=b""), b"OK done"), matches=b"7")
+    assert out.splitlines()[0] == "7 | (unknown sender) | (no date) | (no subject)"
+
+
+def test_one_message_the_server_refuses_does_not_hide_the_others():
+    def fetched(uids):
+        if "5" in uids:
+            return b"", b"NO some messages could not be fetched"
+        return b"".join(_answer(u) for u in uids), b"OK done"
+
+    out, trips = _over_the_wire(fetched)
+    assert out.splitlines() == [_line(9), _line(7), "5 | (headers unavailable)", _line(3), END]
+    assert trips == ["9,7,5,3", "9", "7", "5", "3"]
 
 
 def test_search_no_matches_is_honest_string():

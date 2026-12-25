@@ -53,6 +53,7 @@ import email
 import email.policy
 import imaplib
 import logging
+import re
 import smtplib
 import time
 from email.header import decode_header, make_header
@@ -209,6 +210,37 @@ def _fetch_payload(data: Any) -> bytes | None:
     return None
 
 
+#: Whose headers these are, as the server says it (RFC 3501: the answer to a UID FETCH always names the uid).
+_ANSWERED_UID = re.compile(rb"\bUID (\d+)", re.I)
+
+
+def _headers_by_uid(imap: Any, uids: list[str]) -> dict[str, bytes]:
+    """The listing headers of these messages by uid, in one trip (12/24: one trip over the internet for each).
+
+    The answers come in the server's order, not ours, and a message that is gone is simply not among them, so each is
+    filed under the uid it names; that may stand after the headers. A server that refuses the whole lot over one
+    message is asked one by one, so the others still show.
+    """
+    found: dict[str, bytes] = {}
+
+    def ask(which: str) -> bool:
+        typ, data = imap.uid("FETCH", which, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+        items = list(data or [])
+        for item, after in zip(items, items[1:] + [b""]):
+            raw = _fetch_payload([item])
+            if raw is None:
+                continue
+            named = _ANSWERED_UID.search(item[0]) or (isinstance(after, bytes) and _ANSWERED_UID.search(after))
+            if named:
+                found.setdefault(named.group(1).decode("ascii"), raw)
+        return typ == "OK"
+
+    if not ask(",".join(uids)) and len(uids) > 1:
+        for uid in uids:
+            ask(uid)
+    return found
+
+
 def _close_quietly(client: Any, method_names: tuple[str, ...]) -> None:
     """Best-effort teardown — a hung LOGOUT/QUIT must never cost the turn."""
     for name in method_names:
@@ -354,13 +386,11 @@ def build_email_tools(
             if at >= whole:
                 return f"Only {whole} email{'s match' if whole != 1 else ' matches'} {q!r}; there is nothing at start={at}."
             picked = uids[::-1][at:at + count]
+            wanted = [uid.decode("ascii", "replace") for uid in picked]
+            found = _headers_by_uid(imap, wanted)
             lines: list[str] = []
-            for uid in picked:
-                uid_s = uid.decode("ascii", "replace")
-                typ, data = imap.uid(
-                    "FETCH", uid_s, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"
-                )
-                raw = _fetch_payload(data) if typ == "OK" else None
+            for uid_s in wanted:
+                raw = found.get(uid_s)
                 if raw is None:
                     lines.append(f"{uid_s} | (headers unavailable)")
                     continue
