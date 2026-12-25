@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
+from aerys_v2.channels.own_words import FORWARDED, LATE_START, QUOTE_START, own_words
 from aerys_v2.services.memory import house_day, without_key
 from aerys_v2.services.room_context import PUBLIC_CHANNELS
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, is_desk_surface, is_lens_surface, is_voice_turn
@@ -262,8 +263,16 @@ def reply_withheld(row: dict) -> bool:
 
 
 def _without_position(row: dict) -> dict:
-    """The Python half of the SQL's rule: her reply on such a turn never leaves here, whatever the database gave."""
-    return {**row, "emitted_reply": REPLY_WITHHELD} if reply_withheld(row) else row
+    """The Python half of the SQL's rule: her reply on such a turn never leaves here, whatever the database gave, nor does
+    a message his line quotes ("[replying to Aerys: "You're by ..."]"), which can be the same words."""
+    if not reply_withheld(row):
+        return row
+    return {**row, "input_text": own_words(str(row.get("input_text") or "")), "emitted_reply": REPLY_WITHHELD}
+
+
+#: own_words() for the search itself, so a word of a quoted or forwarded message on such a turn is no hit either.
+_NOT_HIS_LINES = r"(^|\n)(" + "|".join(re.escape(s) for s in (QUOTE_START, LATE_START)) + r")[^\n]*"
+_FORWARDED_ON = r"(^|\n)" + re.escape(FORWARDED) + r"(\n.*)?$"
 
 
 def memory_people(scope: RecallScope, present: Iterable[str] = ()) -> list[str]:
@@ -311,7 +320,10 @@ _HISTORY_CTE = """\
 WITH t AS (
   SELECT
     v.id, v.channel, v.channel_id::text AS channel_id, v.person_id::text AS person_id,
-    v.display_name, v.input_text,
+    v.display_name,
+    CASE WHEN COALESCE(v.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb
+         THEN regexp_replace(regexp_replace(v.input_text, %(forwarded_on)s, ''), %(not_his_lines)s, '', 'g')
+         ELSE v.input_text END AS input_text,
     CASE WHEN COALESCE(v.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb THEN NULL
          ELSE v.emitted_reply END AS emitted_reply, v.sealed_room, v.guard_verdict,
     v.degraded, v.tool_calls,
@@ -369,7 +381,8 @@ def read_turn(conn: Any, scope: RecallScope, turn: int, *, test_bodies: Sequence
     params = history_params(scope, test_bodies=test_bodies, sealed_ids=sealed_ids, since=None, until=None, limit=1)
     found = conn.execute(HISTORY_TURN_SQL, {**params, "turn": int(turn)}).fetchone()
     row = dict(zip(_HISTORY_COLUMNS, found)) if found else None
-    return _without_position(row) if row and turn_allowed(row, scope, test_bodies=test_bodies, sealed_ids=sealed_ids) else None
+    row = _without_position(row) if row else None
+    return row if row and turn_allowed(row, scope, test_bodies=test_bodies, sealed_ids=sealed_ids) else None
 
 
 def second_lines(conn: Any, rows: list[dict]) -> list[dict]:
@@ -412,6 +425,8 @@ def history_params(scope: RecallScope, *, test_bodies: Sequence[str], sealed_ids
         "since": since or datetime(1970, 1, 1, tzinfo=timezone.utc),
         "until": until or datetime.now(timezone.utc) + timedelta(days=1),
         "limit": int(limit),
+        "forwarded_on": _FORWARDED_ON,
+        "not_his_lines": _NOT_HIS_LINES,
     }
 
 
@@ -438,7 +453,8 @@ def search_history(conn: Any, scope: RecallScope, query: str, *, test_bodies: Se
         words = search_words(query)
         if not rows and len(words) > 1:
             rows = run(HISTORY_LOOSE_SQL, {"q_any": " or ".join(words)})
-    kept = [_without_position(r) for r in rows if turn_allowed(r, scope, test_bodies=test_bodies, sealed_ids=sealed_ids)]
+    kept = [r for r in map(_without_position, rows)
+            if turn_allowed(r, scope, test_bodies=test_bodies, sealed_ids=sealed_ids)]
     return kept[:limit]
 
 
