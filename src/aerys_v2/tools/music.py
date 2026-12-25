@@ -141,6 +141,10 @@ _MATCH_THRESHOLD = 0.80
 _MATCH_MARGIN = 0.10
 
 
+#: Words around a room's name that don't name one: "in the kitchen", "the bedroom speaker".
+_ROOM_FILLER = frozenset("the in on my our speaker speakers satellite room".split())
+
+
 def _name_key(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold()))
 
@@ -398,6 +402,7 @@ def build_music_tool(
     phone_spotify_source: str = "",
     sleep=time.sleep,
     accounts: dict[str, tuple[str, str]] | None = None,
+    room_of=None,
 ):
     """Close over the config and return the LangChain tool object.
 
@@ -417,6 +422,8 @@ def build_music_tool(
     accounts: person_id -> (their Music Assistant username, their Spotify source's instance id). What such a person
     asks for is searched, read and played as that user; everyone else, him included, is untouched. Empty = the tool,
     its description, its arguments and everything it sends are what they were.
+    room_of: device_id -> its room's name in Home Assistant, or None (#353: the kitchen speaker's entity id is
+    "home_assistant_voice_0925b6_...", so she couldn't say which room it was in, nor find "the kitchen").
     """
     accounts = {str(p): a for p, a in (accounts or {}).items() if str(p) != str(owner_person_id or "")}
     base = base_url.rstrip("/")
@@ -797,10 +804,28 @@ def build_music_tool(
         brief = parse(ma.call("queue_get_active_queue", player_id=pid, include_items=items, items_from_current=True))
         return brief if isinstance(brief, dict) else None
 
-    def _friendly(entity: str) -> str:
-        # 'media_player.office_satellite' -> 'office satellite' — good enough for
-        # speech, no extra HTTP round-trip on the hot path.
+    device_of = {entity: device for device, entity in players.items()}
+
+    def _room(entity: str) -> str:
+        """The speaker's room, '' when it isn't known. room_of remembers its answers."""
+        return (room_of(device_of[entity]) or "") if room_of and entity in device_of else ""
+
+    def _slug(entity: str) -> str:
         return entity.split(".", 1)[-1].replace("_", " ")
+
+    def _friendly(entity: str) -> str:
+        """What to call a speaker aloud: 'kitchen speaker'; its entity's own name when the room isn't known or holds
+        two of them ('media_player.office_satellite' -> 'office satellite')."""
+        room = _room(entity)
+        if not room or any(_room(e) == room for e in allowed if e != entity):
+            return _slug(entity)
+        return f"{room} speaker"
+
+    def _off_limits(entity: str) -> bool:
+        """On his list of things she never changes on her own, under any of its names."""
+        from aerys_v2.wakeups import autonomy_blocked
+
+        return any(autonomy_blocked(name) for name in (entity, _slug(entity), _friendly(entity)))
 
     def _speaker(player: str) -> dict | None:
         """One quick look at a speaker: its state, or None when it can't be read or isn't there."""
@@ -885,6 +910,9 @@ def build_music_tool(
                 e for e in allowed
                 if all(w in e.lower().replace("_", " ") for w in words)
             ]
+            if not matches:         # no entity id says it: the room it stands in ("in the kitchen")
+                named = [w for w in words if w not in _ROOM_FILLER]
+                matches = [e for e in allowed if named and set(named) <= set(_room(e).split())]
             if len(matches) == 1:
                 return matches[0]
             options = ", ".join(_friendly(e) for e in allowed) or "(none configured)"
@@ -1036,7 +1064,7 @@ def build_music_tool(
         """The speaker whose whole name IS what he said (or its entity id), else None: 'headphones' or
         'phone booth' never takes a plain 'phone'."""
         said = " ".join(re.findall(r"[a-z0-9]+", target.lower().replace("media_player.", " ")))
-        found = [e for e in allowed if said and _friendly(e).lower() == said]
+        found = [e for e in allowed if said and said in (_slug(e).lower(), _friendly(e).lower())]
         return found[0] if len(found) == 1 else None
 
     def _artist_keys(item: dict) -> set:
@@ -1442,10 +1470,10 @@ def build_music_tool(
             return player  # honest resolution error, relayed as-is
         # D54 (Codex 11/15): a run he isn't in never changes a speaker on his autonomy blocklist, checked on
         # the speaker the target RESOLVED to (named, or picked because it was the one playing).
-        from aerys_v2.wakeups import NOT_ON_ITS_OWN, autonomous, autonomy_blocked, house_write
+        from aerys_v2.wakeups import NOT_ON_ITS_OWN, autonomous, house_write
 
         if (autonomous(identity_from_config(config)) and house_write("music", {"operation": op})
-                and (autonomy_blocked(player) or autonomy_blocked(_friendly(player)))):
+                and _off_limits(player)):
             return NOT_ON_ITS_OWN
 
         if op in ("like", "add_to_library", "add_to_playlist"):
@@ -1526,8 +1554,7 @@ def build_music_tool(
                     return (f"Nothing was playing on {_friendly(player)}. Music is playing on more than one other speaker "
                             f"({', '.join(_friendly(e) for e in playing)}); which one?")
                 player, named = playing[0], True
-                if autonomous(identity_from_config(config)) and (
-                        autonomy_blocked(player) or autonomy_blocked(_friendly(player))):
+                if autonomous(identity_from_config(config)) and _off_limits(player):
                     return NOT_ON_ITS_OWN
 
         if op == "volume":

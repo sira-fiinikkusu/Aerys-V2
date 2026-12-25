@@ -3088,6 +3088,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                     phone_spotify_player=settings.ha_phone_spotify_player,
                     phone_spotify_source=settings.ha_phone_spotify_source,
                     accounts=music_account_map(settings),     # someone else's own Spotify, for what they ask
+                    # Its speakers by the room they stand in (#353), the lookup the timers use.
+                    room_of=_shared_timer_helper(settings, "rooms", lambda: satellite_room_fn_for(settings)),
                 )
             )
 
