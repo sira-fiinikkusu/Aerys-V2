@@ -352,7 +352,10 @@ SELECT
   t.sealed_room AS sealed_room,
   -- D97 (2026-11-25): her reply on the same turn. Her own words, kept as hers (aerys.*), never his.
   -- 12/24: by voice that is often only her short first line ("Let me check"); what she then said is in raw_reply.
-  CASE WHEN t.channel = 'voice' AND COALESCE(t.raw_reply, '') NOT IN ('', COALESCE(t.emitted_reply, ''))
+  -- 12/25 (#324): never her reply on a turn that looked up where he is, refusals and unknown outcomes included: it can
+  -- hold his position. The audit stores tool names, not location payloads. His own line on that turn is read like any other.
+  CASE WHEN COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb THEN NULL
+       WHEN t.channel = 'voice' AND COALESCE(t.raw_reply, '') NOT IN ('', COALESCE(t.emitted_reply, ''))
         AND (t.classifier_intent = 'action' OR COALESCE(t.degraded, '[]'::jsonb) @> '["voice_handoff"]'::jsonb)
         AND COALESCE(t.degraded, '[]'::jsonb)::text NOT LIKE '%%followup_unsaid_%%'
        THEN COALESCE(t.emitted_reply, '') || ' ' || t.raw_reply ELSE t.emitted_reply END AS reply
@@ -360,9 +363,6 @@ FROM v2_turns t
 WHERE t.person_id IS NOT NULL
   AND t.guard_verdict IS DISTINCT FROM 'portable_untrusted'
   AND t.channel IS DISTINCT FROM 'sentinel'
-  -- Fail closed on every nearby call, including refusals/unknown outcomes.
-  -- The audit stores tool names but not location payloads; no schema change needed.
-  AND NOT COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb
   -- D2 (Chris 2026-11-08): a voice turn that stayed the owner's only by default
   -- (untagged, or the recognizer unsure) never becomes his memory.
   AND NOT COALESCE(t.degraded, '[]'::jsonb) @> '["voice_owner_assumed"]'::jsonb

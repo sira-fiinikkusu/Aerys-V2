@@ -54,7 +54,10 @@ SEARCHABLE_CHANNELS = frozenset({
 #: Markers that keep a turn out (mirrors extraction.V2_TURNS_SQL, plus the voice room's
 #: dropped-as-background captures, which were never said to her).
 BLOCKED_MARKERS = frozenset({"voice_owner_assumed", "dropped_unaddressed"})
-BLOCKED_TOOL = "where_is_chris_nearby"
+#: Her reply on a turn that ran this tool can hold his live position, so it is never shown or matched; what they said
+#: on that turn is found like any other line (#324, 12/25).
+WITHHELD_REPLY_TOOL = "where_is_chris_nearby"
+REPLY_WITHHELD = "(your answer isn't shown: that turn looked up a location)"
 #: The glasses' conversation mode's threads (conversation.cue_thread): its own turns, on the wake identity.
 CONVERSATION_THREAD = "conversation:"
 #: #324 item 14, round 2: the scope a run nobody is in carries on its identity (wakeups.wake_identity). OWN_SCOPE only
@@ -236,7 +239,7 @@ def turn_allowed(row: dict, scope: RecallScope, *, test_bodies: Sequence[str] = 
         return False
     if row.get("guard_verdict") == "portable_untrusted":
         return False
-    if _names(row.get("degraded")) & BLOCKED_MARKERS or BLOCKED_TOOL in _names(row.get("tool_calls")):
+    if _names(row.get("degraded")) & BLOCKED_MARKERS:
         return False
     cid = str(row.get("channel_id") or "")
     if any(_like(cid, pattern) for pattern in test_bodies or ()):
@@ -251,6 +254,16 @@ def turn_allowed(row: dict, scope: RecallScope, *, test_bodies: Sequence[str] = 
     if person == scope.person_id:
         return True
     return scope.in_room and cid == scope.room_id and channel == scope.room_channel
+
+
+def reply_withheld(row: dict) -> bool:
+    """Did this turn look up where he is? Read off the text of the calls, so an unparsed column still counts."""
+    return WITHHELD_REPLY_TOOL in str(row.get("tool_calls") or "")
+
+
+def _without_position(row: dict) -> dict:
+    """The Python half of the SQL's rule: her reply on such a turn never leaves here, whatever the database gave."""
+    return {**row, "emitted_reply": REPLY_WITHHELD} if reply_withheld(row) else row
 
 
 def memory_people(scope: RecallScope, present: Iterable[str] = ()) -> list[str]:
@@ -298,7 +311,9 @@ _HISTORY_CTE = """\
 WITH t AS (
   SELECT
     v.id, v.channel, v.channel_id::text AS channel_id, v.person_id::text AS person_id,
-    v.display_name, v.input_text, v.emitted_reply, v.sealed_room, v.guard_verdict,
+    v.display_name, v.input_text,
+    CASE WHEN COALESCE(v.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb THEN NULL
+         ELSE v.emitted_reply END AS emitted_reply, v.sealed_room, v.guard_verdict,
     v.degraded, v.tool_calls,
     CASE WHEN v.channel = 'portable' THEN COALESCE(
         (SELECT substring(marker from 22)::timestamptz
@@ -311,7 +326,6 @@ WITH t AS (
   WHERE v.person_id IS NOT NULL
     AND v.channel = ANY(%(channels)s::text[])
     AND v.guard_verdict IS DISTINCT FROM 'portable_untrusted'
-    AND NOT COALESCE(v.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb
     AND NOT COALESCE(v.degraded, '[]'::jsonb) @> '["voice_owner_assumed"]'::jsonb
     AND NOT COALESCE(v.degraded, '[]'::jsonb) @> '["dropped_unaddressed"]'::jsonb
     AND NOT (COALESCE(v.channel_id::text, '') LIKE ANY(%(test_bodies)s::text[]))
@@ -355,17 +369,19 @@ def read_turn(conn: Any, scope: RecallScope, turn: int, *, test_bodies: Sequence
     params = history_params(scope, test_bodies=test_bodies, sealed_ids=sealed_ids, since=None, until=None, limit=1)
     found = conn.execute(HISTORY_TURN_SQL, {**params, "turn": int(turn)}).fetchone()
     row = dict(zip(_HISTORY_COLUMNS, found)) if found else None
-    return row if row and turn_allowed(row, scope, test_bodies=test_bodies, sealed_ids=sealed_ids) else None
+    return _without_position(row) if row and turn_allowed(row, scope, test_bodies=test_bodies, sealed_ids=sealed_ids) else None
 
 
 def second_lines(conn: Any, rows: list[dict]) -> list[dict]:
     """A voice turn's real answer often comes after a short first line ("Let me check"): put it on the row as "then"."""
     from aerys_v2 import sleep
 
-    ids = [int(r["id"]) for r in rows if r.get("channel") == "voice" and r.get("id") is not None]
+    ids = [int(r["id"]) for r in rows if r.get("channel") == "voice" and r.get("id") is not None and not reply_withheld(r)]
     if ids:
         found = {str(i): (raw, intent) for i, raw, intent in conn.execute(sleep.SECOND_LINES_SQL, {"ids": ids}).fetchall()}
         for r in rows:
+            if reply_withheld(r):
+                continue
             r["raw_reply"], r["classifier_intent"] = found.get(str(r.get("id")), (None, None))
             two = sleep.second_line(r)
             if two is not None:
@@ -422,7 +438,7 @@ def search_history(conn: Any, scope: RecallScope, query: str, *, test_bodies: Se
         words = search_words(query)
         if not rows and len(words) > 1:
             rows = run(HISTORY_LOOSE_SQL, {"q_any": " or ".join(words)})
-    kept = [r for r in rows if turn_allowed(r, scope, test_bodies=test_bodies, sealed_ids=sealed_ids)]
+    kept = [_without_position(r) for r in rows if turn_allowed(r, scope, test_bodies=test_bodies, sealed_ids=sealed_ids)]
     return kept[:limit]
 
 

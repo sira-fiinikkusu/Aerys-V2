@@ -262,7 +262,6 @@ def test_lanes_that_are_not_conversations_never_appear(channel):
     turn(channel="portable", channel_id="portable:stick:4", verdict="portable_untrusted"),
     turn(channel="voice", channel_id="satellite-1", degraded=["voice_owner_assumed"]),
     turn(channel="voice", channel_id="satellite-1", degraded=["dropped_unaddressed"]),
-    turn(tools=["where_is_chris_nearby"]),
     turn(person=None),
     turn(text="   "),
 ])

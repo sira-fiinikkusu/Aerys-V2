@@ -249,7 +249,7 @@ def build_recap_recent_tool(turns_db: ConnFactory, *, test_bodies: Sequence[str]
                         for r in conn.execute(recall_search.HISTORY_DATES_SQL, params).fetchall()]
                 clipped = len(rows) >= RECAP_TURNS
                 # review 12/12: every row through the Python half of the gate too, as search_history does
-                rows = [r for r in rows if r.get("said_at")
+                rows = [r for r in rows if r.get("said_at") and not recall_search.reply_withheld(r)
                         and recall_search.turn_allowed(r, scope, test_bodies=bodies, sealed_ids=sealed)]
                 # her full answer on a two-line voice turn ("On it." first, the real answer after), as her reflection reads it
                 from aerys_v2 import sleep as _sleep
