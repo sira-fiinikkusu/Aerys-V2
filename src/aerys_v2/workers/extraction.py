@@ -736,7 +736,9 @@ def _bare(text: str | None) -> str:
 _TEST_ANNOUNCED = re.compile(
     r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
     r"(?:(?:memory|recall) test|testing (?:your|the) (?:memory|recall)|just (?:reply|say|answer) (?:yes or no|yes|no)"
-    r"|without telling me what it is)\s*(?:$|[^\w\s])", re.I)
+    r"|without telling me what it is)"
+    # ...or runs straight on into what is planted, as speech and quick typing do ("memory test my favorite color is purple")
+    r"\s*(?:$|[^\w\s]|\b(?:my|our|i|im|we|what|who|where|when|how|do|say|tell|repeat|time|numbers?|\d+)\b)", re.I)
 #: How a line that tests her memory begins, whatever else is in it.
 _PROBE_OPENER = re.compile(
     r"^(?:(?:hey|hi|hello|ok|okay|so|alright)[,!]?\s+)?(?:[\w' ]{1,24}?[,!]\s+)?"
@@ -894,12 +896,12 @@ _WHAT_FOR = re.compile(
     r"(?:\s+(?:today|tonight|tomorrow|at\s+[\d:]+(?:\s*[ap]m)?|in\s+\w+\s+\w+|(?:on\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day))*"
     r"\s+(?P<how>to|for|about)\b(?:(?!\s(?:because|since)\b)[^.,;\n])*", re.I)
 #: ...but for somebody's occasion with its day ("for Mom's surgery on Jan 6"), which is news about them.
-#: "my oil change friday" is a task again, so of his own only what is plainly an occasion counts.
+#: Nobody named: only what is plainly an occasion counts ("the dentist appointment on Friday", never "my oil change friday").
 _SOMEBODYS = re.compile(
     r"\b(?:his|her|their|\w+['\u2019]s|with\s+\w+|(?:mom|dad|mother|father|sister|brother|wife|husband|son|daughter)s?)\s+\w"
-    r"|\b(?:my|our)\s+(?:[\w-]+\s+){0,3}?(?:surgery|operation|procedure|appointment|interview|flight|trip|vacation|birthday"
-    r"|anniversary|wedding|party|shower|graduation|exam|test|scan|biopsy|hearing|funeral|concert|game|recital|visit|reunion"
-    r"|dinner|date|checkup|physical|therapy|first\s+day)\b", re.I)
+    r"|\b(?:surgery|operation|procedure|appointment|interview|flight|trip|vacation|birthday|anniversary|wedding|party|shower"
+    r"|graduation|exam|test|scan|mri|ct|biopsy|colonoscopy|chemo\w*|dialysis|replacement|hearing|deposition|court|funeral|concert"
+    r"|game|recital|visit|reunion|dinner|date|checkup|physical|therapy|closing|move|(?:first|last)\s+day|new\s+job)\b", re.I)
 _ON_A_DAY = re.compile(r"\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day|" + _MONTH + r"\.?\s+\d{1,2}|\d{1,2}/\d{1,2})\b", re.I)
 #: Words beside a request that tell something, rather than name one more thing to do or buy ("laundry at 5", "and eggs").
 _TELLS = re.compile(r"\b(?:is|are|was|were|has|have|had|got|\w+[^e\W]ed)\b|\b(?:i|we|he|she|they)(?:['\u2019]\w+)?\s+\w", re.I)

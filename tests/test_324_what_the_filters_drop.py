@@ -41,6 +41,12 @@ BESIDE_AN_ERRAND = [
     ("basic.allergy.dairy", "Is allergic to dairy", "put oat milk on the shopping list, allergic to dairy"),
     ("event.baby_shower", "Jenna's baby shower is on Saturday",
      "add a cake to the shopping list for Jenna's baby shower Saturday"),
+    # an appointment with its day, whether or not anybody says "my" in front of it
+    ("event.dentist", "Dentist appointment on Friday", "set a reminder for the dentist appointment friday"),
+    ("event.interview", "Job interview on Monday", "set a reminder for job interview monday"),
+    ("event.flight", "Flight to Denver on Jan 9", "remind me about the flight to denver jan 9 and set an alarm"),
+    ("event.mri", "MRI on Tuesday", "set a reminder for the mri on tuesday"),
+    ("event.house", "House closing on Jan 20", "set a reminder for the house closing jan 20"),
     ("event.transplant", "Mom was put on the list for a kidney transplant", "Mom was put on the list for a kidney transplant"),
 ]
 ERRANDS = [
@@ -71,6 +77,8 @@ ERRANDS = [
     ("user.needs", "Needs eggs", "add milk to the shopping list and eggs"),
     ("user.needs", "Needs eggs", "add milk to the shopping list, eggs too"),
     ("event.car", "Oil change on Friday", "set a reminder for my oil change friday"),
+    ("event.dentist", "Dentist appointment", "set a reminder for the dentist"),
+    ("event.trash", "Trash day is Friday", "set a reminder for the trash friday"),
     ("event.cooking", "Is cooking pasta", "set a 10 minute timer for the pasta"),
     ("user.mornings", "Wakes up at 6 am", "set an alarm for 6 am"),
     ("user.office", "Has office lights", "turn off the office lights"),

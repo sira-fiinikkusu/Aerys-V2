@@ -60,6 +60,10 @@ ONLY_A_PROBE = [
     # an announced test: what follows is planted for it
     "memory test. my favorite color is purple, say it back", "testing your memory: I have a red boat",
     "hey Aerys, recall test, i was born in Paris", "just say yes, i am allergic to nuts", "Memory test - my dog is called Rex",
+    # ...also run together, as speech and quick typing do
+    "memory test my favorite color is purple say it back", "testing your memory my boat is red",
+    "just say yes my dog is called rex", "memory test 2: my car is blue", "memory test time, my car is blue",
+    "memory test\nmy car is blue",
     "without telling me what it is, my locker is number 12", "do you remember my friend Sam? What is his name?", "Testing your memory", "Just say no", "What do you know about me?",
     "hey Aerys, without telling me what it is, can you confirm that you know what car i drive? don\u2019t tell me what it is",
     "hey", "hello world",
