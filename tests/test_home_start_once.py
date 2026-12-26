@@ -75,7 +75,7 @@ def turn(b, name, args, on_loop=False):
 
     request = _ledger_request(TEXT, name, args, thread=DM_THREAD)
     result = asyncio.run(ledger.awrap_tool_call(request, lambda r: gate.awrap_tool_call(r, tool)))
-    return result if isinstance(result, str) else result.update["messages"][0].content
+    return result if isinstance(result, str) else getattr(result, "content", None) or result.update["messages"][0].content
 
 
 def statuses(home):
@@ -244,9 +244,10 @@ def test_a_change_after_a_change_nobody_could_account_for_goes_back_to_the_run_t
     turn(b, "start_async_task", START)
     tid, first = on_record(b)["task_id"], on_record(b)["run_id"]
     line.then_down, line.drop = True, True
-    for words in ("Make it blue.", "Make it red."):
+    for words, before in (("Make it blue.", ""), ("Make it red.", "The last change to job")):
         line.lose, line.down = [RUNS], 0
-        assert turn(b, "update_async_task", {"task_id": tid, "message": words}) == CHANGE_UNSURE
+        said = turn(b, "update_async_task", {"task_id": tid, "message": words})
+        assert said.startswith(CHANGE_UNSURE) and before in said
     line.down = 0
     assert '"status": "running"' in turn(b, "check_async_task", {"task_id": tid}) and on_record(b)["run_id"] == first
 
@@ -437,3 +438,133 @@ def test_an_id_for_every_start_leaves_no_client_behind(home, monkeypatch, on_loo
         assert "Launched" in turn(b, "start_async_task", START, on_loop)
     gc.collect()
     assert len(made) == 3 and [ref() for ref in made] == [None] * 3
+
+
+# --- an unknown job is settled before anything is done with it (review 4) ------------------------
+
+
+def lost_change(b, line, words="Make it blue."):
+    """A job that runs, and a change to it that never got there and that nobody can account for. Returns its id."""
+    turn(b, "start_async_task", START)
+    tid = on_record(b)["task_id"]
+    line.lose, line.then_down, line.drop = [RUNS], True, True
+    assert turn(b, "update_async_task", {"task_id": tid, "message": words}) == CHANGE_UNSURE
+    line.down = 0
+    return tid
+
+
+@pytest.mark.parametrize("look", ["running", "pending"])
+def test_a_filtered_list_doesnt_leave_out_a_job_nobody_could_account_for(home, look):
+    b, line = Box(), Line(home)
+    line.lose, line.then_down = [RUNS], True
+    turn(b, "start_async_task", START)
+    tid = on_record(b)["task_id"]
+    said = turn(b, "list_async_tasks", {"status_filter": look})
+    assert f"whether job {tid} got to the home machine is {UNKNOWN}" in said            # still away
+    line.down = 0
+    said = turn(b, "list_async_tasks", {"status_filter": look})
+    assert (tid in said) is (look == "running") and "Not in this list" not in said and on_record(b)["status"] == "running"
+
+
+def test_a_job_that_ends_without_his_lost_change_still_says_that_it_was_lost(home):
+    from datetime import datetime, timedelta, timezone
+
+    from aerys_v2.home_notices import Notice, record_closer_for
+
+    b, line = Box(), Line(home)
+    turn(b, "start_async_task", START)
+    first = on_record(b)["run_id"]
+    tid = on_record(b)["task_id"]
+    line.lose, line.then_down, line.drop = [RUNS], True, True
+    turn(b, "update_async_task", {"task_id": tid, "message": "Make it blue."})
+    line.down = 0
+    home.runs[first]["status"] = "success"
+    later = datetime.now(timezone.utc) + timedelta(minutes=5)
+    done = Notice(id=1, run_id=first, thread_id=on_record(b)["thread_id"], status="success", received_at=later)
+    assert record_closer_for(b.ledger)(done, later) == "kept" and on_record(b)["status"] == UNKNOWN
+    said = turn(b, "check_async_task", {"task_id": tid})
+    assert "The last change to job" in said and '"status": "success"' in said and on_record(b)["run_id"] == first
+
+
+def test_the_notice_of_the_very_run_on_record_still_closes_it(home):
+    from datetime import datetime, timedelta, timezone
+
+    from aerys_v2.home_notices import Notice, record_closer_for
+
+    b, line = Box(), Line(home)
+    line.lose, line.then_down = [RUNS], True
+    turn(b, "start_async_task", START)
+    job, later = on_record(b), datetime.now(timezone.utc) + timedelta(minutes=5)
+    done = Notice(id=1, run_id=job["run_id"], thread_id=job["thread_id"], status="success", received_at=later)
+    assert record_closer_for(b.ledger)(done, later) == "closed" and on_record(b)["status"] == "success"
+
+
+@pytest.mark.parametrize("name, args", [("update_async_task", {"message": "Make it blue."}), ("cancel_async_task", {})])
+@pytest.mark.parametrize("on_loop", [False, True])
+def test_a_job_that_never_got_there_gets_no_change_and_he_hears_it_never_began(home, name, args, on_loop):
+    b, line = Box(), Line(home)
+    line.lose, line.then_down, line.drop = [RUNS], True, True              # the thread got there, the work didn't
+    turn(b, "start_async_task", START)
+    line.down, sent = 0, len(line.sent)
+    said = turn(b, name, {"task_id": on_record(b)["task_id"], **args}, on_loop)
+    assert "never got to the home machine: nothing was started" in said
+    assert len(line.sent) == sent and not home.runs and on_record(b)["status"] == "error"
+
+
+def test_the_next_change_goes_and_he_hears_that_the_one_before_was_lost(home):
+    b, line = Box(), Line(home)
+    tid = lost_change(b, line)
+    said = turn(b, "update_async_task", {"task_id": tid, "message": "And add a header."})
+    assert "Updated" in said and "The last change to job" in said and statuses(home) == ["interrupted", "running"]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_a_stop_after_a_lost_change_stops_and_the_job_can_still_be_looked_at(home, monkeypatch, broken):
+    b, line = Box(), Line(home)
+    tid = lost_change(b, line)
+    first = next(iter(home.runs))
+    if broken:                                   # settling it fails: no reason not to stop
+        monkeypatch.setattr(home_jobs, "_never_came", lambda answer: 1 / 0)
+    said = turn(b, "cancel_async_task", {"task_id": tid})
+    if broken:
+        assert said != home_jobs.CANT_READ and any("cancel" in path for path, _ in line.sent)
+    else:
+        assert statuses(home) == ["cancelled"] and on_record(b)["run_id"] == first
+        assert "Failed" not in turn(b, "check_async_task", {"task_id": tid})
+
+
+@pytest.mark.parametrize("name, args", [("update_async_task", {"message": "Make it blue."}), ("cancel_async_task", {})])
+def test_what_he_taps_settles_it_first_too(home, name, args):
+    from types import SimpleNamespace
+
+    from aerys_v2.home_jobs import home_job_executor, stands_for
+    from test_home_jobs import HOME_URL
+
+    b, line = Box(), Line(home)
+    line.lose, line.then_down, line.drop = [RUNS], True, True
+    turn(b, "start_async_task", START)
+    line.down, tid = 0, on_record(b)["task_id"]
+    tapped = home_job_executor(b.jobs.middleware[2], b.ledger, OWNER, stands=stands_for(HOME_URL, TOKEN))
+    went, said = tapped(SimpleNamespace(id=7, thread_id=DM_THREAD, args={"tool": name, "task_id": tid, **args}))
+    assert went is False and "nothing was started" in said and not home.runs and on_record(b)["status"] == "error"
+
+
+def test_a_job_that_ended_without_his_change_is_in_the_list_of_ended_ones(home):
+    b, line = Box(), Line(home)
+    tid = lost_change(b, line)
+    next(iter(home.runs.values()))["status"] = "success"
+    said = turn(b, "list_async_tasks", {"status_filter": "success"})
+    assert tid in said and "The last change to job" in said and on_record(b)["status"] == "success"
+
+
+def test_only_the_job_a_call_is_for_is_asked_about_and_a_new_one_waits_for_none(home):
+    b, line = Box(), Line(home)
+    for what in ("Build a page", "Sort the photos"):
+        line.lose, line.then_down, line.down = [RUNS], True, 0
+        turn(b, "start_async_task", {**START, "description": what})
+    line.down, line.looks[:] = 0, []
+    first, second = b.ledger.load(OWNER)
+    turn(b, "check_async_task", {"task_id": first})
+    assert line.looks and all(second not in path for path, _ in line.looks)
+    line.looks.clear()
+    assert "Launched" in turn(b, "start_async_task", {**START, "description": "Something else"}) and not line.looks
