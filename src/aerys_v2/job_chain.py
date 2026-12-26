@@ -42,7 +42,6 @@ import json
 import logging
 import threading
 import time
-from collections import deque
 from datetime import datetime, timezone
 
 log = logging.getLogger(__name__)
@@ -54,23 +53,26 @@ _LOCK = threading.Lock()
 RESERVED, FLYING = "reserved", "flying"
 #: The runaway brake: this many follow-ups on her own within the window, and the next one asks him.
 RUNAWAY, RUNAWAY_WINDOW_S = 20, 24 * 3600
-_RAN: deque = deque()                      # when each follow-up that went on her own went
-_AIR: list = []                            # when each one that is on the wire now left
+_RAN: list[float] = []                     # when each follow-up that went on her own went
+_AIR: list[float] = []                     # and each one let through that isn't over yet: it may have gone
 _now = time.time                           # a seam for the tests
-COUNT = "follow_ups_on_her_own"            # v2_followup_state: the count, as a list of times
+COUNT = "follow_ups_on_her_own"            # v2_followup_state: both, as one list of times
 _STORE = None                              # get_state(key), set_state(key, value, now); None: this process only (tests)
 _READ = _WRITTEN = True                    # what is written has been read; what is known has been written
 
 
 def keep_in(store) -> None:
-    """Keep the brake's count in STORE from here on, so a restart doesn't clear it."""
+    """Keep the brake's count in STORE from here on, so a restart doesn't clear it. Her stack can be built again in the
+    same process: what was read then stands."""
     global _STORE, _READ, _WRITTEN
     with _LOCK:
-        _STORE, _READ, _WRITTEN = store, store is None, True
+        if store is None or _STORE is None:
+            _READ, _WRITTEN = store is None, True
+        _STORE = store
 
 
 def _write() -> bool:
-    """The count as it is now, those on the wire included: one the brain dies on has probably gone."""
+    """The count as it is now, those not over yet included: one the brain dies on has probably gone."""
     global _WRITTEN
     if _STORE is None:
         return True
@@ -84,39 +86,34 @@ def _write() -> bool:
 
 
 def _known() -> bool:
-    """Is the count known, and written down? Tried again on every question until it is."""
+    """Is the count known? Read once after a start, tried again on every question until it was."""
     global _READ
     if not _READ:
         try:
-            went = [float(t) for t in json.loads(_STORE.get_state(COUNT) or "[]")]
-        except Exception as e:  # noqa: BLE001 -- down, or not a list of times: his tap starts it afresh (resume)
+            text = _STORE.get_state(COUNT)
+            went = [] if text is None else json.loads(text)
+            if not isinstance(went, list) or not all(type(t) in (int, float) for t in went):
+                raise ValueError("not a list of times")
+        except Exception as e:  # noqa: BLE001 -- down, or no list of times: his tap starts it afresh (resume)
             log.warning("follow-up jobs: the count of her own couldn't be read (%s); the next one asks him", type(e).__name__)
             return False
-        known = sorted({*_RAN, *went} - set(_AIR))            # her stack can be built again in the same process
-        _RAN.clear()
-        _RAN.extend(known)
+        _RAN[:] = went
         _READ = True
-    return _WRITTEN or _write()
+    return True
 
 
 def _recent() -> int:
-    """How many follow-ups WENT on her own within the window. A call let through and not yet finished is
-    not counted (it may fail): calls made at the same moment can take the total a little past RUNAWAY,
-    which is fine for a brake and never holds her back before twenty have really gone."""
+    """How many follow-ups went on her own within the window, those let through and not over yet included: at the same
+    moment as many can start as there is room for, never more."""
     edge = _now() - RUNAWAY_WINDOW_S
-    while _RAN and _RAN[0] <= edge:
-        _RAN.popleft()
-    return len(_RAN)
-
-
-def _tripped() -> bool:
-    return not _known() or _recent() >= RUNAWAY
+    _RAN[:] = [t for t in _RAN if t > edge]
+    return len(_RAN) + len(_AIR)
 
 
 def braked() -> bool:
-    """Has the runaway brake tripped, or can't the count be known (so the next follow-up asks him)?"""
+    """Has the runaway brake tripped, or can't the count be kept (so the next follow-up asks him)?"""
     with _LOCK:
-        return _tripped()
+        return not _known() or not _WRITTEN or _recent() >= RUNAWAY
 
 
 def brake_note() -> str:
@@ -124,7 +121,7 @@ def brake_note() -> str:
     with _LOCK:
         if _recent() < RUNAWAY:
             return (f"how many follow-up jobs she has started on her own in the last {RUNAWAY_WINDOW_S // 3600} hours "
-                    "can't be looked up right now; this one needs you")
+                    "can't be looked up or written down right now; this one needs you")
     return (f"she has started {RUNAWAY} follow-up jobs on her own in the last {RUNAWAY_WINDOW_S // 3600} hours; "
             "this one needs you")
 
@@ -165,11 +162,18 @@ def open_chain(thread: str, *, asked_on: str | None = None) -> None:
     """A job-return turn opens: `asked_on` is where he asked for the job that came back (a follow-up job
     is told the same). Only a turn whose report screened clean is opened."""
     with _LOCK:
+        _forget(_OPEN.pop(str(thread), None))
         _OPEN[str(thread)] = {"asked_on": asked_on, "closed": False, "passes": []}
         for old in [t for t, c in _OPEN.items() if c["closed"] and not c["passes"]]:
             _OPEN.pop(old)
         while len(_OPEN) > _KEPT:
-            _OPEN.pop(next(iter(_OPEN)))
+            _forget(_OPEN.pop(next(iter(_OPEN))))
+
+
+def _forget(chain: dict | None) -> None:
+    """A turn nobody will close any more: a call of its that was on the wire counts as gone, so none stays open for good."""
+    for call in (chain or {}).get("passes", ()):
+        _over(call, went=call["state"] == FLYING)
 
 
 def close_chain(thread: str) -> None:
@@ -180,6 +184,9 @@ def close_chain(thread: str) -> None:
         if chain is None:
             return
         chain["closed"] = True
+        for call in chain["passes"]:
+            if call["state"] == RESERVED:
+                _over(call)
         chain["passes"] = [p for p in chain["passes"] if p["state"] == FLYING]
         if not chain["passes"]:
             _OPEN.pop(str(thread), None)
@@ -193,18 +200,31 @@ def is_open(thread: str) -> bool:
 
 
 def grant(thread: str, name: str, args: dict) -> bool:
-    """The first gate lets this call through. False when the turn is not open, or the runaway brake
-    has tripped."""
+    """The first gate lets this call through, and it is written down as gone before it goes. False when the turn is not
+    open, the runaway brake has tripped, or the count can't be kept: the ordinary path then asks him."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
-        if chain is None or chain["closed"] or _tripped():
+        if chain is None or chain["closed"] or not _known() or _recent() >= RUNAWAY:
             return False
-        chain["passes"].append({"key": _key(name, args), "state": RESERVED})
+        left = _now()
+        _AIR.append(left)
+        if not _write():
+            _AIR.remove(left)
+            return False
+        chain["passes"].append({"key": _key(name, args), "state": RESERVED, "left": left})
         return True
 
 
 def _find(chain: dict | None, key: str, state: str) -> dict | None:
     return next((p for p in (chain or {}).get("passes", ()) if p["key"] == key and p["state"] == state), None)
+
+
+def _over(call: dict, *, went: bool = False) -> None:
+    """A call let through is over: it counts when it WENT, and is taken off when it didn't."""
+    _AIR.remove(call["left"])
+    if went:
+        _RAN.append(call["left"])
+    _write()
 
 
 def revoke(thread: str, name: str, args: dict) -> None:
@@ -214,23 +234,17 @@ def revoke(thread: str, name: str, args: dict) -> None:
         found = _find(chain, _key(name, args), RESERVED)
         if found is not None:
             chain["passes"].remove(found)
+            _over(found)
 
 
 def fly(thread: str, name: str, args: dict) -> bool:
-    """The ledger takes the call in hand. True when the first gate had let exactly it through. It is written down as gone
-    before it goes; when that fails its pass is taken back, and the second gate asks him."""
+    """The ledger takes the call in hand. True when the first gate had let exactly it through."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = None if chain is None or chain["closed"] else _find(chain, _key(name, args), RESERVED)
         if found is None:
             return False
-        left = _now()
-        _AIR.append(left)
-        if not _write():
-            _AIR.remove(left)
-            chain["passes"].remove(found)
-            return False
-        found.update(state=FLYING, left=left)
+        found["state"] = FLYING
         return True
 
 
@@ -261,9 +275,6 @@ def land(thread: str, name: str, args: dict, *, went: bool = False) -> None:
         if found is None:
             return
         chain["passes"].remove(found)
-        _AIR.remove(found["left"])
-        if went:
-            _RAN.append(found["left"])
-        _write()
+        _over(found, went=went)
         if chain["closed"] and not chain["passes"]:
             _OPEN.pop(str(thread), None)

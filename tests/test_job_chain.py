@@ -143,6 +143,7 @@ class Store:
 
 def restart(store):
     """The brain starts anew: its memory is gone, what is written is not."""
+    job_chain.keep_in(None)
     job_chain._RAN.clear()
     job_chain._AIR.clear()
     job_chain.keep_in(store)
@@ -220,6 +221,17 @@ def test_the_count_survives_a_restart(turn):
     assert job_chain.braked() is False and t.call(START, {**FOLLOW, "description": "after"}) == ("ran", 0)
 
 
+def test_starts_at_the_very_same_moment_are_all_counted_after_a_restart_and_old_ones_go_in_any_order(monkeypatch):
+    store, now = Store(), 1_000_000.0
+    monkeypatch.setattr(job_chain, "_now", lambda: now)
+    store.rows[job_chain.COUNT] = json.dumps([now] * 20)
+    restart(store)
+    assert job_chain.braked() is True
+    store.rows[job_chain.COUNT] = json.dumps([now] * 10 + [now - job_chain.RUNAWAY_WINDOW_S - 5] * 10)
+    restart(store)
+    assert job_chain.braked() is False and len(job_chain._RAN) == 10
+
+
 def test_a_follow_up_is_written_down_before_it_goes_and_taken_off_when_it_did_not(turn):
     store = Store()
     restart(store)
@@ -240,18 +252,19 @@ def test_a_count_that_cannot_be_read_or_written_is_not_zero_the_next_one_asks_hi
     restart(store)
     store.down = True
     t = turn()
-    assert t.call(START, FOLLOW) == ("waits for his tap", 1) and "can't be looked up right now" in t.card() and t.started == []
+    assert t.call(START, FOLLOW) == ("waits for his tap", 1) and "can't be looked up or written down right now" in t.card() and t.started == []
     store.down = False                                       # and it is looked up again by itself
     assert t.call(START, {**FOLLOW, "description": "now"}) == ("ran", 0)
-    t.before_second = None
     real = store.set_state
     store.set_state = lambda *a: (_ for _ in ()).throw(OSError("read only"))
-    assert t.call(START, {**FOLLOW, "description": "unwritten"})[0] != "ran" and len(t.started) == 1 and t.passes() == []
+    assert t.call(START, {**FOLLOW, "description": "unwritten"}) == ("waits for his tap", 1)      # a card, not a refusal
+    assert "written down right now" in t.card() and len(t.started) == 1 and t.passes() == []
     store.set_state = real
     assert t.call(START, {**FOLLOW, "description": "again"}) == ("ran", 0)
-    store.rows[job_chain.COUNT] = "not a list"
-    restart(store)
-    assert job_chain.braked() is True
+    for odd in ("not a list", "{}", '["a"]', "[true]", "null"):
+        store.rows[job_chain.COUNT] = odd
+        restart(store)
+        assert job_chain.braked() is True, odd
     job_chain.resume()
     assert job_chain.braked() is False
 
@@ -286,12 +299,34 @@ def test_only_his_own_tap_restarts_the_brake_a_members_tap_and_a_stop_do_not(tur
     assert run("cancel_async_task", {"task_id": "root-1"}, started) is True            # a stop is not "carry on"
 
 
-def test_a_call_let_through_but_not_finished_does_not_count_toward_the_brake(turn):
+def test_twenty_is_twenty_however_many_start_at_the_same_moment(turn):
+    """12/26, the outside check's second look: a call on the wire wasn't counted, so 21 at once all went."""
     t = turn()
     job_chain._RAN.extend([job_chain._now()] * (job_chain.RUNAWAY - 1))
-    assert job_chain.grant(THREAD, START, {**FOLLOW, "description": "still out"})        # reserved, not landed
-    assert job_chain.braked() is False and t.call(START, FOLLOW) == ("ran", 0)           # the twentieth still goes
-    assert job_chain.braked() is True
+    out = {**FOLLOW, "description": "still out"}
+    assert job_chain.grant(THREAD, START, out)                                           # the twentieth, not over yet
+    assert t.call(START, FOLLOW) == ("waits for his tap", 1)
+    job_chain.revoke(THREAD, START, out)                                                 # it didn't go after all: its place is free
+    assert t.call(START, {**FOLLOW, "description": "instead"}) == ("ran", 0) and job_chain.braked() is True
+
+
+def test_a_turn_that_ends_or_is_forgotten_leaves_no_call_open_for_good(turn, monkeypatch):
+    t = turn()
+    count = lambda: (len(job_chain._RAN), len(job_chain._AIR))
+    assert job_chain.grant(THREAD, START, FOLLOW) and count() == (0, 1)
+    job_chain.close_chain(THREAD)
+    assert count() == (0, 0)
+    job_chain.open_chain(THREAD)
+    assert job_chain.grant(THREAD, START, FOLLOW) and job_chain.fly(THREAD, START, FOLLOW)
+    job_chain.close_chain(THREAD)
+    assert count() == (0, 1)                                   # still on the wire
+    job_chain.open_chain(THREAD)                               # its turn is replaced: it may have gone, so it counts
+    assert count() == (1, 0)
+    assert job_chain.grant(THREAD, START, FOLLOW)
+    monkeypatch.setattr(job_chain, "_KEPT", 1)
+    job_chain.open_chain("home-return:other")
+    assert count() == (1, 0)
+    job_chain.close_chain("home-return:other")
 
 
 def test_the_brake_forgets_what_is_older_than_a_day_and_never_counts_a_call_that_did_not_go(turn, monkeypatch):
