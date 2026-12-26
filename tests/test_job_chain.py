@@ -229,7 +229,7 @@ def test_starts_at_the_very_same_moment_are_all_counted_after_a_restart_and_old_
     assert job_chain.braked() is True
     store.rows[job_chain.COUNT] = json.dumps([now] * 10 + [now - job_chain.RUNAWAY_WINDOW_S - 5] * 10)
     restart(store)
-    assert job_chain.braked() is False and len(job_chain._RAN) == 10
+    assert job_chain.braked() is False and job_chain._recent() == 10
 
 
 def test_a_follow_up_is_written_down_before_it_goes_and_taken_off_when_it_did_not(turn):
@@ -261,7 +261,7 @@ def test_a_count_that_cannot_be_read_or_written_is_not_zero_the_next_one_asks_hi
     assert "written down right now" in t.card() and len(t.started) == 1 and t.passes() == []
     store.set_state = real
     assert t.call(START, {**FOLLOW, "description": "again"}) == ("ran", 0)
-    for odd in ("not a list", "{}", '["a"]', "[true]", "null"):
+    for odd in ("not a list", "{}", '["a"]', "[true]", "null", "[NaN]", "[1e999]"):
         store.rows[job_chain.COUNT] = odd
         restart(store)
         assert job_chain.braked() is True, odd
@@ -308,6 +308,19 @@ def test_twenty_is_twenty_however_many_start_at_the_same_moment(turn):
     assert t.call(START, FOLLOW) == ("waits for his tap", 1)
     job_chain.revoke(THREAD, START, out)                                                 # it didn't go after all: its place is free
     assert t.call(START, {**FOLLOW, "description": "instead"}) == ("ran", 0) and job_chain.braked() is True
+
+
+def test_his_tap_starts_over_for_what_was_still_on_the_wire_too(turn):
+    turn()
+    store = Store()
+    job_chain.keep_in(store)
+    calls = [{**FOLLOW, "description": f"part {i}"} for i in range(job_chain.RUNAWAY)]
+    assert all(job_chain.grant(THREAD, START, c) and job_chain.fly(THREAD, START, c) for c in calls) and job_chain.braked() is True
+    job_chain.resume()
+    assert job_chain.braked() is False
+    for c in calls:
+        job_chain.land(THREAD, START, c, went=True)
+    assert job_chain._recent() == 0 and json.loads(store.rows[job_chain.COUNT]) == []
 
 
 def test_a_turn_that_ends_or_is_forgotten_leaves_no_call_open_for_good(turn, monkeypatch):

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -92,7 +93,7 @@ def _known() -> bool:
         try:
             text = _STORE.get_state(COUNT)
             went = [] if text is None else json.loads(text)
-            if not isinstance(went, list) or not all(type(t) in (int, float) for t in went):
+            if not isinstance(went, list) or not all(type(t) in (int, float) and math.isfinite(t) for t in went):
                 raise ValueError("not a list of times")
         except Exception as e:  # noqa: BLE001 -- down, or no list of times: his tap starts it afresh (resume)
             log.warning("follow-up jobs: the count of her own couldn't be read (%s); the next one asks him", type(e).__name__)
@@ -106,8 +107,7 @@ def _recent() -> int:
     """How many follow-ups went on her own within the window, those let through and not over yet included: at the same
     moment as many can start as there is room for, never more."""
     edge = _now() - RUNAWAY_WINDOW_S
-    _RAN[:] = [t for t in _RAN if t > edge]
-    return len(_RAN) + len(_AIR)
+    return sum(t > edge for t in _RAN) + len(_AIR)
 
 
 def braked() -> bool:
@@ -127,10 +127,14 @@ def brake_note() -> str:
 
 
 def resume() -> None:
-    """He tapped a home job's card: carry on. The brake's count starts over."""
+    """He tapped a home job's card: carry on. The brake's count starts over; what was still on the wire belongs to the old one."""
     global _READ
     with _LOCK:
         _RAN.clear()
+        _AIR.clear()
+        for chain in _OPEN.values():
+            for call in chain["passes"]:
+                call["left"] = None
         _READ = True
         _write()
 
@@ -221,9 +225,13 @@ def _find(chain: dict | None, key: str, state: str) -> dict | None:
 
 def _over(call: dict, *, went: bool = False) -> None:
     """A call let through is over: it counts when it WENT, and is taken off when it didn't."""
+    if call["left"] is None:                   # he has tapped since
+        return
     _AIR.remove(call["left"])
     if went:
         _RAN.append(call["left"])
+    edge = _now() - RUNAWAY_WINDOW_S
+    _RAN[:] = [t for t in _RAN if t > edge]
     _write()
 
 
