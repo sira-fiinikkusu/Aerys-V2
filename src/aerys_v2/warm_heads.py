@@ -88,11 +88,11 @@ def _recipe(partial: bool) -> dict | None:
         return None
 
 
-def _room() -> bool:
-    """Is there memory to spare? True on a machine that doesn't say."""
+def _room(mb: int | None = None) -> bool:
+    """Is there memory to spare (MB, else ROOM_MB)? True on a machine that doesn't say."""
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
-            return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) >= ROOM_MB * 1024
+            return next(int(line.split()[1]) for line in f if line.startswith("MemAvailable:")) >= (mb or ROOM_MB) * 1024
     except (OSError, StopIteration, ValueError):
         return True
 

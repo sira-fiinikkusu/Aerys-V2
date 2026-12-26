@@ -83,6 +83,13 @@ class PlanRefused(OAuthBackendError):
 MCP_SERVER = "lc"
 MCP_PREFIX = f"mcp__{MCP_SERVER}__"
 REFRESH_LIMIT_S = 20.0          # a warm-up (warm_heads.py) that takes longer than this is stopped
+#: Every pool keeps a process ready, 120-140 MB each, and a tool set asked once kept its own for good (12/26: eight, 1.1 GB,
+#: one unused for 18 hours, on a host that froze from low memory on 12/23). While memory is short, one that nobody used for
+#: this long is let go; its next turn starts a new one. The pools used last always keep theirs.
+REST_AFTER_S = 6 * 3600.0
+REST_KEEP = 4
+REST_BELOW_MB = 2000
+REST_LOOK_S = 600.0
 _FORCE_TOOL_LINE = "[System instructions] You MUST call one of the provided tools before answering."
 _RESULTS_FINAL_LINE = ("[System instructions] The tool results above are final: those exact calls already ran, "
                        "do not repeat an identical call. If the request needs a further, different tool call "
@@ -454,6 +461,7 @@ class _WarmClient:
         self._spare_task = None       # the background connect in flight, if any
         self._lock = threading.Lock()  # one turn at a time per pool — household-sized
         self.spawns = 0               # audit: processes started
+        self._used = time.monotonic()  # when a turn last took a process here (_look)
         self._refreshing = None       # a warm-up on its way: a person's turn stops it (_first)
         atexit.register(self.close)   # the pre-connected spare must not outlive the process
 
@@ -584,14 +592,33 @@ class _WarmClient:
                 return
             if self._spare is None:
                 self._spare = entry
+                self._loop.call_later(REST_LOOK_S, self._look, entry)
             else:  # a spare already exists (race) — do not hold two processes
                 await self._discard(entry)
 
         if self._spare_task is None or self._spare_task.done():
             self._spare_task = asyncio.ensure_future(go(), loop=self._loop)
 
+    def _look(self, entry) -> None:
+        """Let the spare ENTRY go when it has long been of no use and memory is short (REST_AFTER_S), else look again later.
+        On the pool's loop, like _take, so a turn either has it already or finds none."""
+        from aerys_v2.warm_heads import _room
+
+        if self._spare is not entry:
+            return                  # a turn took it; the one after it has a look of its own
+        with _CLIENTS_LOCK:
+            last = sorted(_CLIENTS.values(), key=lambda pool: pool._used, reverse=True)[:REST_KEEP]
+        idle = time.monotonic() - self._used
+        if idle < REST_AFTER_S or self in last or _room(REST_BELOW_MB):
+            self._loop.call_later(REST_LOOK_S, self._look, entry)
+            return
+        self._spare = None
+        log.info("oauth: a spare process unused for %.0f h is let go, memory is short", idle / 3600)
+        asyncio.ensure_future(self._discard(entry), loop=self._loop)
+
     async def _take(self):
         """A fresh connected client for THIS turn: the spare if ready, else connect now."""
+        self._used = time.monotonic()
         if self._spare is None:
             # Connect as a spare, not inside this turn: when the turn is stopped meanwhile (a warm-up somebody speaks
             # into), the process that is half up is there for whoever comes next, and he doesn't start from nothing.
