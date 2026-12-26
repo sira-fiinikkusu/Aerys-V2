@@ -36,11 +36,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import os
 import re
 import threading
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping
 from contextvars import ContextVar
@@ -85,6 +87,13 @@ LOCAL_HEADER = {"X-Home-Local": "1"}
 #: member's (only he continues a job, D41). Her home server then doesn't give the job its money again for it (#324).
 NOT_HIS_HEADER = {"X-Home-Own": "1"}
 _NOT_HIS: ContextVar[bool] = ContextVar("home_job_not_his_word", default=False)
+#: One id for each start or change, on every request it makes: sent again after a lost answer, her home server gives back
+#: the thread and run it already made (home/server.py START_HEADER). It names the call; the token stays the only key.
+START_HEADER = "X-Home-Start"
+_START_ID: ContextVar[str | None] = ContextVar("home_job_start_id", default=None)
+#: What broke this start or change. The official tools give back only its words, which don't tell a lost answer from a
+#: refusal; the exception itself passes only through their log line (_NoSdkText).
+_BROKE: ContextVar[BaseException | None] = ContextVar("home_job_broke", default=None)
 
 
 class _JobHeaders(Mapping):
@@ -94,7 +103,8 @@ class _JobHeaders(Mapping):
         self._always = always
 
     def _now(self) -> dict:
-        return {**self._always, **(NOT_HIS_HEADER if _NOT_HIS.get() else {})}
+        start_id = _START_ID.get()
+        return {**self._always, **(NOT_HIS_HEADER if _NOT_HIS.get() else {}), **({START_HEADER: start_id} if start_id else {})}
 
     def __getitem__(self, key):
         return self._now()[key]
@@ -239,6 +249,7 @@ class _NoSdkText(logging.Filter):
         except Exception:
             return True
         if said.startswith(("Failed to launch async subagent", "Failed to update async subagent")):
+            _BROKE.set(next((a for a in record.args or () if isinstance(a, BaseException)), None))
             record.msg, record.args = "home jobs: %s", (_plain_failure(said),)
         elif said.startswith("Failed to cancel earlier run"):
             record.exc_info, record.exc_text = None, None
@@ -443,6 +454,62 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
 # --- the middleware ----------------------------------------------------------------------------
 
 
+def _answer_lost() -> bool:
+    """Whether this start or change broke after it was sent: not when her home server answered, nor when it was never reached."""
+    import httpx
+
+    broke = _BROKE.get()
+    return broke is not None and not isinstance(broke, (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout))
+
+
+def _got_home(url: str, token: str, start_id: str) -> bool:
+    """Whether her home server knows START_ID. One from before the ids doesn't, so nothing is ever sent to it twice. The SDK's
+    client tries to connect for some 7 seconds, so one that is just restarting is waited for."""
+    from langgraph_sdk import get_sync_client
+
+    try:
+        with get_sync_client(url=url, headers={"Authorization": f"Bearer {token}"}, timeout=(2.0, 10.0, 10.0, 5.0)) as client:
+            client.http.get(f"/starts/{start_id}")
+        return True
+    except Exception as e:
+        log.warning("home jobs: an answer was lost, and her home server doesn't say it got that (%s)", type(e).__name__)
+        return False
+
+
+def _once_more(tool, agents, url: str, token: str):
+    """The official start or change tool, which tries once more when only the answer was lost. Her home server is asked first
+    whether it got it; then the same id gives back what that made."""
+    from deepagents.middleware.async_subagents import AsyncSubAgentMiddleware
+
+    @contextlib.contextmanager
+    def one_call():
+        ids, broke = _START_ID.set(uuid.uuid4().hex), _BROKE.set(None)
+        try:
+            # Tools of its own: the official ones keep a client for good for every set of headers they have seen.
+            yield next(t for t in AsyncSubAgentMiddleware(async_subagents=agents).tools if t.name == tool.name), _START_ID.get()
+        finally:
+            _START_ID.reset(ids)
+            _BROKE.reset(broke)
+
+    @functools.wraps(tool.func)
+    def func(*args, **kwargs):
+        with one_call() as (official, start_id):
+            result = official.func(*args, **kwargs)
+            if _answer_lost() and _got_home(url, token, start_id):
+                result = official.func(*args, **kwargs)
+            return result
+
+    @functools.wraps(tool.coroutine)
+    async def coroutine(*args, **kwargs):
+        with one_call() as (official, start_id):
+            result = await official.coroutine(*args, **kwargs)
+            if _answer_lost() and await asyncio.to_thread(_got_home, url, token, start_id):
+                result = await official.coroutine(*args, **kwargs)
+            return result
+
+    return tool.model_copy(update={"func": func, "coroutine": coroutine})
+
+
 def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool = False):
     """The official AsyncSubAgentMiddleware with her home subagent, minus its hook nodes. Each
     household member's project (D19) is a subagent of its own, on the same home machine: its name
@@ -453,7 +520,12 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
     class HomeSubAgents(AsyncSubAgentMiddleware):
         # On the sync path these hooks do nothing (statuses are pulled only on the async path),
         # and as nodes they'd spend her recursion rail; reset to the base class, create_agent adds
-        # no node for them. The tools and the task state are the official ones, untouched.
+        # no node for them. The tools and the task state are the official ones; a start and a change try once more when
+        # their answer was lost.
+        def __init__(self, agents):
+            super().__init__(async_subagents=agents)
+            self.tools = [_once_more(t, agents, url, token) if t.name in (START, UPDATE) else t for t in self.tools]
+
         before_agent = AgentMiddleware.before_agent
         abefore_agent = AgentMiddleware.abefore_agent
         before_model = AgentMiddleware.before_model
@@ -477,12 +549,12 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
                for p in sorted({str(p).strip() for p in projects if str(p).strip()} - {HOME_AGENT, HOME_GRAPH_ID,
                                                                               HOME_LOCAL_AGENT, HOME_LOCAL_GRAPH_ID})]
     on_local = {**home, "name": HOME_LOCAL_AGENT, "description": HOME_LOCAL_DESCRIPTION, "graph_id": HOME_LOCAL_GRAPH_ID}
-    known = HomeSubAgents(async_subagents=[home, on_local, *members])
+    known = HomeSubAgents([home, on_local, *members])
     if local:
         return known
     # Off, she isn't offered it and can't start one; a local job already going can still be checked, changed, stopped
     # and listed (review 12/22: switching it off left those jobs "running" for good, out of her reach).
-    offered = HomeSubAgents(async_subagents=[home, *members])
+    offered = HomeSubAgents([home, *members])
     offered.tools = [t if t.name == START else next(k for k in known.tools if k.name == t.name) for t in offered.tools]
     return offered
 

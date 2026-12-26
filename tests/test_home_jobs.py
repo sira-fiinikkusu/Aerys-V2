@@ -158,6 +158,7 @@ def home(monkeypatch):
 
     monkeypatch.setattr(official, "get_sync_client", client_for)
     monkeypatch.setattr(official, "get_client", async_client_for)
+    monkeypatch.setattr("langgraph_sdk.get_sync_client", client_for)       # the one that asks after a lost answer
     return server
 
 
