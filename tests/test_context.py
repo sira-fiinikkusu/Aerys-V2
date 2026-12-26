@@ -22,6 +22,7 @@ from langchain_core.messages import AIMessage
 from aerys_v2.factory import build_graph
 from aerys_v2.service import ask
 from aerys_v2.services.context import build_context
+from aerys_v2.services.memory import house_day
 from aerys_v2.transports.http_api import build_app
 
 NOW = datetime.now(timezone.utc)
@@ -32,7 +33,7 @@ FAKE_EMBED = lambda text: [0.5, 0.5]  # noqa: E731 — "text in, vector out", of
 def stamp(days_ago: int) -> str:
     """The '(YYYY-MM-DD, Nd ago)' suffix format_memory_context appends per line."""
     created = NOW - timedelta(days=days_ago)
-    return f"({created.date().isoformat()}, {days_ago}d ago)"
+    return f"({house_day(created)}, {days_ago}d ago)"        # the house's day: from 7 PM on UTC is a day ahead
 
 
 # --- fakes (same duck-typed psycopg trick as test_services.py) ----------------
