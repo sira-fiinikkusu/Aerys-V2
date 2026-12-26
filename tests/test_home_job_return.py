@@ -212,7 +212,7 @@ def test_a_clean_report_comes_back_to_her_and_she_tells_him_herself():
     h = Back()
     h.notices.receive(note())
     assert h.notices.tick()["handed"] == 1
-    assert h.told() == [("I found you a flight to Denver for $212.", "Built it. Three flights today.")]
+    assert h.told() == [("I found you a flight to Denver for $212.", "")]
     assert h.composed == []                                  # the side call never ran
     assert h.screened == ["Built it. Three flights today."]
     assert h.turns == [("run-1", "Build me a plane tracker for the house", "Built it. Three flights today.")]
@@ -229,7 +229,7 @@ def test_a_long_report_is_screened_whole_and_she_is_given_all_of_it():
     h = Back(job=Job(task="t", result=report))
     h.notices.receive(note())
     h.notices.tick()
-    assert h.turns[0][2] == h.told()[0][1] == report.replace(" \n", "\n")
+    assert h.turns[0][2] == report.replace(" \n", "\n") and h.told()[0][1] == ""      # all of it to her, none of it to him (12/26)
     assert len(h.screened) == 5 and all(len(p) <= 6000 for p in h.screened)
     whole = h.screened[0]
     for piece in h.screened[1:]:
@@ -303,7 +303,7 @@ def test_the_rewrite_comes_back_clean_and_she_takes_her_turn_on_it():
     h.notices.receive(note(run="run-2"))
     assert h.notices.tick()["handed"] == 1
     assert h.turns == [("run-2", "Build me a plane tracker for the house", "A plain account.")]   # his job, as he gave it
-    assert h.told() == [("I found you a flight to Denver for $212.", "A plain account.")]
+    assert h.told() == [("I found you a flight to Denver for $212.", "")]
 
 
 def test_a_rewrite_that_still_reads_like_orders_is_withheld_never_passed_on_never_sent_back_again():

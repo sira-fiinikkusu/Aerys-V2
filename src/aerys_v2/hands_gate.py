@@ -48,6 +48,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from aerys_v2.own_words import AsItIs
 from aerys_v2.approvals import DEFAULT_FOR, approvals_for, person_id_for
 from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
@@ -807,6 +808,7 @@ def _as_hers(what: str) -> str:
     """WHAT as she says it to him: it is written to her ("your first message to Jo", "the job you asked for on Kael's line"). The
     address in brackets stays as it is."""
     words, bracket, rest = str(what).partition(" (")
+    words = words.replace("you asked for by voice", "asked for by voice")       # a voice nobody was sure of, not her
     return re.sub(r"\byour\b", "my", re.sub(r"\byou\b", "I", words)) + bracket + rest
 
 
@@ -846,10 +848,14 @@ class HandsWatcher:
             return
         what = _as_hers(row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message"))
         try:
-            told = self.owner_notice(f"approved-failed:{row.id}",
-                                     f"You approved {what}. {outcome}." if partly_or_maybe(outcome) else
-                                     f"You approved {what}, but it didn't go through ({outcome or 'no clear result'}). "
-                                     "It may not have happened.")
+            whose = str(row.args.get("_job_owner") or "")          # a household member's own card, tapped by them
+            who = "Someone in the house" if whose and whose != str(self.gate.owner) else "You"
+            line = (f"{who} approved {what}. {outcome}." if partly_or_maybe(outcome) else
+                    f"{who} approved {what}, but it didn't go through ({outcome or 'no clear result'}). It may not have happened.")
+            # Only what surely didn't happen, and only a home job, is put in her own words: said of a message that may have
+            # gone, "shall I send it again?" would send it twice. And what only his "keep going" does keeps those words.
+            sure = (row.action == HOME_JOB and outcome and not re.search(r"may have|may run|keep going", outcome, re.I))
+            told = self.owner_notice(f"approved-failed:{row.id}", line if sure else AsItIs(line))
             if told is not False:              # False: not on the desk yet (her words are being found); the next pass asks again
                 self._owner_told.add(row.id)
         except Exception:

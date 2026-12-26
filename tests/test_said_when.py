@@ -114,3 +114,26 @@ def test_her_time_line_says_a_line_of_hers_with_a_source_stands():
     from aerys_v2.factory import _where_when_line
 
     assert "no reason to doubt the line or take it back" in _where_when_line("person:x", {})
+
+
+def test_a_delivery_notice_is_never_called_hers():
+    note = hers("[A delivery notice the house sent him in your place.]\nA job is done.", "home-job", delivery_notice=True)
+    assert with_said_dates([note, human("now")], WEDNESDAY)[0] is note
+
+
+def test_a_label_she_copies_is_never_said_or_shown_again():
+    from aerys_v2.services.said_when import without_her_label
+    from aerys_v2.service import _reply_text
+
+    copied = "[you told them this on your own, Sat Dec 26, 12:27 PM; you wrote it from the weather]\nRain at five."
+    assert _reply_text(AIMessage(content=copied)) == "Rain at five." == without_her_label(copied)
+    assert with_said_dates([AIMessage(content=copied), human("now")], WEDNESDAY)[0].content == "Rain at five."
+    assert without_her_label("He wrote [you told them this] once.") == "He wrote [you told them this] once."
+
+
+def test_her_chat_prompt_keeps_the_label_on_the_line_it_belongs_to():
+    # The chat path cleans her history after labelling it: the label must survive that.
+    from aerys_v2.factory import _untag_own_replies
+
+    shown = _untag_own_replies(with_said_dates([hers("Rain at five", "storm_watch"), human("now")], WEDNESDAY))
+    assert shown[0].content.startswith("[you told them this on your own")

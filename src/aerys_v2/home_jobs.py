@@ -890,6 +890,8 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
     return HomeTaskLedger()
 
 
+#: How her home machine refuses a change on a job that is paused for his word (home/server.py create_run).
+_PAUSED = "paused for check-in"
 #: How her home machine says that a job is paused because its money is used (home/server.py money_reason).
 _MONEY_PAUSE = "his word to go on gives it the same again"
 
@@ -966,12 +968,16 @@ def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda 
             not_his = _NOT_HIS.set(job_owner != str(owner_person_id))
             try:
                 result = tools[name].func(**call, runtime=runtime)
-                if name == UPDATE and job_owner == str(owner_person_id) and str(result).startswith("Failed to update"):
+                if (name == UPDATE and job_owner == str(owner_person_id) and str(result).startswith("Failed to update")
+                        and _PAUSED in str(result)):
                     said = go_on((state["async_tasks"].get(call["task_id"].strip()) or {}).get("thread_id"))
                     if said:
                         return False, said
                     if said == "":
                         result = tools[name].func(**call, runtime=runtime)
+                        if str(result).startswith("Failed to update"):
+                            return False, ("the job has its go-ahead again, but its next part didn't start with the change: "
+                                           f"{_plain_failure(result)}. Nothing runs until the change is asked for once more")
             finally:
                 _NOT_HIS.reset(not_his)
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None

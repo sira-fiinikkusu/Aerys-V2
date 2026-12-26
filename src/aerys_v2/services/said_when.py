@@ -82,6 +82,15 @@ def said_label(when: datetime) -> str:
     return f"[said {et:%a %b} {et.day}, {hour12}:{et:%M} {et:%p}]"
 
 
+#: The label with_said_dates puts on a line of hers. She copies what she sees in her own lines, so a reply that opens with one
+#: loses it wherever it is read, spoken or shown again.
+_HER_LABEL = re.compile(r"\A\s*\[you told them this on your own[^\]]*\]\s*")
+
+
+def without_her_label(text: str) -> str:
+    return _HER_LABEL.sub("", text) if text and "[you told them this" in text else text
+
+
 def with_said_dates(messages: list, now: datetime | None = None) -> list:
     """Copies of earlier days' human lines with when they were said in front; everything else as is."""
     today = (now or datetime.now(timezone.utc)).astimezone(EASTERN).date()
@@ -94,6 +103,9 @@ def with_said_dates(messages: list, now: datetime | None = None) -> list:
         if getattr(m, "type", "") == "ai" and isinstance(content, str) and she_started_it(m):
             # A brief or a check-in is no reply, so "tomorrow" in it had no day at all (12/24). Only these lines: her
             # replies stay bare (she copies what she sees in her own lines).
+            if (m.additional_kwargs or {}).get("delivery_notice"):
+                shown.append(m)            # not her words: it carries a label of its own (kael_line.DELIVERY_LABEL)
+                continue
             when, built = said_at_of(m), REACH_BASIS.get(str((m.additional_kwargs or {}).get("reach_source") or ""))
             told = [f", {said_label(when)[6:-1]}"] if when is not None and (
                 built or when.astimezone(EASTERN).date() != today) else []
@@ -102,6 +114,9 @@ def with_said_dates(messages: list, now: datetime | None = None) -> list:
             if told:
                 m = m.model_copy(update={"content": f"[you told them this on your own{''.join(told)}]\n{content}"})
             shown.append(m)
+            continue
+        if getattr(m, "type", "") == "ai" and isinstance(content, str) and (bare := without_her_label(content)) != content:
+            shown.append(m.model_copy(update={"content": bare}))       # a reply that copied a label is no example to copy again
             continue
         if getattr(m, "type", "") != "human" or i == last_human or not isinstance(content, str):
             shown.append(m)

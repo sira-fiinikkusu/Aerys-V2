@@ -46,8 +46,6 @@ STATUSES = ("success", "error", "cancelled", "interrupted", "timeout", "check_in
 #: Surfaces a notice can be texted back to (the desk's text_to).
 TEXT_SURFACES = ("discord", "telegram")
 SOURCE, TOPIC = "home-job", "jobs"
-#: What a stopped job left, when it is no longer than this, is only its error or its state: not shown under her own words.
-SAID_ALREADY = 160
 TICK_S = 30
 DETAIL_TRIES = 3            # passes that try to read the job's details before he hears they can't be read yet
 #: 12/24: after that the notice stays open and its details are asked for again, first after RETRY_FIRST, then
@@ -152,7 +150,9 @@ HOME_RETURN_NOTE = (
     "his tap: if you ask for one, tell him why. {follow_ups} Say only what the report "
     "or your own checks show; your home body did the work and it is yours to tell, but add nothing you "
     "can't stand behind. Your last message is what he is told, as it is, so make it ONLY what you want him "
-    "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
+    "to hear. He doesn't get the report: your message is all he reads. So what he asked for is in it, and what is still "
+    "open; how you did it, the file names and the test counts stay out. If there is more he might want, say in a few words "
+    "that he can ask: you can read the report again then (check_async_task).\n"
 )
 #: What she is told about follow-up jobs on this turn (job_chain.py; his 11/29 "chained jobs, yes build that").
 FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start or change a home job yourself, with "
@@ -170,8 +170,8 @@ def return_note(open_: bool | None) -> str:
 #: aloud, the detail in text). By day the desk says her reply on a speaker where he is.
 RETURN_SPOKEN = ("How this reaches him: your reply may be said aloud in the room he is in and shown on a small "
                  "screen. Keep it to two or three plain sentences: no lists, no markdown, no emoji.\n")
-RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Keep "
-               "it short; plain sentences.\n")
+RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Three or four "
+               "plain sentences, the way you'd text him: no headings, no lists, no bold.\n")
 #: Chris 12/02 23:45 "if she completes a browser task I'd like to see it"; 12/03 09:03 "err on the side of more ...
 #: the 'i wanna show you' kinda energy". The report's end picture can go on his screen (show_card's "file" piece).
 RETURN_SHOW = ("If the report names an end picture (picture_file, a path like .tmp/browse/...-end.jpg) and he'd "
@@ -769,7 +769,9 @@ class HomeNotices:
                 # The side call, or the plain line: never silence. Not her own words, and marked so.
                 text = self._notice(self._headline(notice, job))
             log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
-            detail = clip_report(job.result)
+            # Chris 12/26 13:01: "the coded report for home jobs are really just noise for me. i get exhausted reading what
+            # she says and then the report". It goes only when the words aren't hers, and there would be nothing else.
+            detail = "" if how.startswith("her own turn") else clip_report(job.result)
             if did:
                 detail = (detail + "\n\n" if detail else "") + "In the house: " + " ".join(str(d) for d in did)
             plan = (text, detail, how)
@@ -796,7 +798,7 @@ class HomeNotices:
                 ("Why", notice.metadata.get("reason") if waits else ""),
                 ("What the job itself left", clip_report(notice.metadata.get("summary") if waits else job.error, 1500))) if text)]
             self._said[notice.id] = self.say("\n".join(facts), must=(
-                *(("keep going", "stop") if waits else ()), *((f"${money:g}",) if waits and money > 0 else ())))
+                *(("keep going", "stop") if waits else ()), *((f"${money:g}", "again") if waits and money > 0 else ())))
         return self._said[notice.id]
 
     def _lost_rewrites(self) -> None:
@@ -944,8 +946,8 @@ class HomeNotices:
                 detail = plan[1]
             text_to = self._text_to(notice)
             headline = plan[0] if plan is not None else self._told_old_way(notice, job)
-            if self._said.get(notice.id) and len(detail) <= SAID_ALREADY:
-                detail = ""                             # an error's name and "waiting for his word": she has just said it
+            if self._said.get(notice.id):
+                detail = ""                             # she had it in front of her when she said it; he can ask her for it
             try:
                 outcome = self.desk.reach_out(ReachEvent(
                     source=SOURCE, topic=TOPIC, headline=headline,
