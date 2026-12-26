@@ -64,9 +64,11 @@ def setup_job(home, monkeypatch):
         return httpx.Response(status["code"], json={"job_status": "ready"})
     client = httpx.Client(transport=httpx.MockTransport(extend))
     monkeypatch.setattr(httpx, "post", client.post)
-    # GET /threads/{id}: what the tool reads after a 409 (not recorded in home.calls).
-    reader = httpx.Client(transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json={"values": {"job_status": status.get("job_status", "check_in")}})))
+    def read(request):       # the job's newest run: what the tool reads after a 409 (not recorded in home.calls)
+        answer = home.handler(request)
+        home.calls.pop()
+        return answer
+    reader = httpx.Client(transport=httpx.MockTransport(read))
     monkeypatch.setattr(httpx, "get", reader.get)
     return b, tid, status
 
