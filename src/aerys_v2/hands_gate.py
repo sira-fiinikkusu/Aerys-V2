@@ -509,7 +509,13 @@ class HandsGate:
         withdrawn) and this request is the one execution; a twin the watcher already took is in
         hand, and this one is refused. Unreadable: refused, never run blind."""
         try:
-            twins = self.store.same_request(HOME_JOB, {"tool": name, **dict(args or {})})
+            wanted = {"tool": name, **dict(args or {})}
+            twins = self.store.same_request(HOME_JOB, wanted)
+            # The same job, waiting for the other engine (#335: at home on his plan, or on the local model): his words now
+            # say where, so that card goes too. One already running there is left alone: he may want it here instead.
+            other = {"home": HOME_LOCAL, HOME_LOCAL: "home"}.get(wanted.get("subagent_type")) if name == START else None
+            if other:
+                twins += [r for r in self.store.same_request(HOME_JOB, {**wanted, "subagent_type": other}) if r.status == "waiting"]
         except Exception:
             log.warning("hands gate: couldn't check what's queued for %s; refused", name, exc_info=True)
             return Verdict(False, GATE_DOWN, infra=True)

@@ -912,6 +912,29 @@ def test_his_typed_twin_of_a_job_still_waiting_for_his_tap_takes_its_place():
     assert not b.done
 
 
+@pytest.mark.parametrize("asked, typed", [("home_local", "home"), ("home", "home_local")])
+def test_a_card_for_the_same_job_on_the_other_engine_goes_when_he_types_where(asked, typed):
+    """#335: a voice asked for it on the local model, he then typed it for his plan (or the other way round): tapping the old
+    card ran it a second time."""
+    b = Box()
+    b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": asked})
+    assert b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": typed}).go
+    assert b.approval_store.rows[max(b.approval_store.rows)].status == "withdrawn"
+    b.tap()
+    b.watcher.tick()
+    assert not b.done
+
+
+def test_a_job_running_on_one_engine_does_not_stop_him_asking_for_the_other():
+    b = Box()
+    b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": "home_local"})
+    b.tap()
+    row = next(iter(b.store.rows.values()))
+    assert b.store.claim(row.id)
+    assert b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": "home"}).go
+    assert next(iter(b.store.rows.values())).status == "running"
+
+
 def test_an_approved_unsure_voice_cancel_and_his_strong_voice_cancel_stop_it_once():
     b = Box()
     cancel = {"task_id": "t-1"}
