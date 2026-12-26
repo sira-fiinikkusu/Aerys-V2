@@ -1209,6 +1209,7 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
     record). One load, one change, one save, under the job owner's lock, as her own job tools do; no
     network or model call is made while it is held. Her record keeps the official fields only."""
     from aerys_v2.desk_signals import JobRow, NoticeRow, _stamp, ended_by
+    from aerys_v2.home_jobs import UNKNOWN
 
     def close(notice: Notice, now: datetime) -> str:
         if notice.status not in ENDED:
@@ -1222,6 +1223,8 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
             if found is None:
                 return "unknown"
             tid, task = found
+            if task.get("status") == UNKNOWN and task.get("run_id") != notice.run_id:
+                return "kept"               # another run of this job: whether her last change got there is still to be said
             since = _stamp(task.get("last_updated_at")) or _stamp(task.get("created_at"))
             received = notice.received_at
             if since is None or received is None:

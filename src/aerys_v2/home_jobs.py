@@ -507,6 +507,57 @@ def _never_came(answer) -> bool:
     return answer is not None and answer.status_code == 404 and START_HEADER in answer.headers
 
 
+#: What stands_for answers for a run that never got there.
+NEVER_CAME = "never came"
+
+
+def stands_for(url: str, token: str) -> Callable[[dict], str | None]:
+    """How the run on a job's record stands on her home machine: its status, NEVER_CAME, or None when it can't say."""
+    def stands(task: dict) -> str | None:
+        answer = _look(url, {"Authorization": f"Bearer {token}"}, task["thread_id"], task["run_id"], 3.0)
+        if _never_came(answer):
+            return NEVER_CAME
+        return None if answer is None or answer.is_error else str(answer.json().get("status") or "") or None
+
+    return stands
+
+
+def settle(session, tasks: dict, person: str, call: dict, stands) -> tuple[str, bool]:
+    """Before anything is done with a job nobody could account for (UNKNOWN), her home machine is asked once more, and her record
+    says what is true: it stands there; a change that never came is taken back; a start that never came is over. Every tool but a
+    start does this first, or a filtered list would leave it out, a change would go to a job that has no work in it, and a stop
+    would leave a run on record that never was. Returns (what there is to say of it, the job this call is for never came).
+    A failure here is no reason not to stop a job: it changes nothing."""
+    args = call.get("args") or {}
+    named, said, gone = str(args.get("task_id") or "").strip(), [], False
+    if call.get("name") == START:
+        return "", False
+    for tid, task in list(tasks.items()):
+        if task.get("status") != UNKNOWN or named not in ("", tid):
+            continue
+        try:
+            status = stands(task)
+            if status is None:
+                if args.get("status_filter") not in (None, "all"):
+                    said.append(f"Not in this list: whether job {tid} got to the home machine is {UNKNOWN}.")
+                continue
+            if status != NEVER_CAME:
+                new = {**task, "status": status, "before": None}
+            elif task.get("before"):
+                back = {**task, "run_id": task["before"], "before": None}
+                now = stands(back)
+                new = {**back, "status": now if now and now != NEVER_CAME else "running"}
+                said.append(f"The last change to job {tid} never got there: the job goes by what it was told before.")
+            else:
+                new, gone = {**task, "status": "error"}, bool(named)
+                said.append(f"Job {tid} never got to the home machine: nothing was started, so it can be asked for again.")
+            session.save(person, {tid: new})
+            tasks[tid] = new
+        except Exception:
+            log.warning("home jobs: couldn't settle job %s; it stays %s", tid, UNKNOWN, exc_info=True)
+    return " ".join(said), gone
+
+
 def _once(tool, specs: dict):
     """The official start or change tool, for which a lost answer is not a failed job: she looks for the run, and sends it once
     more if it never came. When her home machine can't say, the job is on record all the same, as not known yet, and any later
@@ -706,7 +757,7 @@ def with_note(result, note: str):
     return dataclasses.replace(result, update={**result.update, "messages": [with_note(m, note) for m in result.update["messages"]]})
 
 
-def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_fetch=None, never_came=lambda task: False):
+def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_fetch=None, stands=lambda task: None):
     """Hands his jobs to the official home tools (through their runtime state) and writes back
     every update they return, all under his lock: one load, call, save at a time, so nothing older
     is ever written over something newer. What's on record wins over what the turn last saw. If
@@ -804,22 +855,6 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
             if flying:
                 job_chain.land(thread, *passed, went=went)
 
-    def settled(session, tasks: dict, person: str, named: str) -> str:
-        """The jobs nobody could account for (UNKNOWN), when her home machine says that one never came: a start is over, a change
-        is taken back. One that did come settles by the official look itself. What there is to say of it."""
-        said = []
-        for tid, task in tasks.items():
-            if task.get("status") != UNKNOWN or named not in ("", tid) or not never_came(task):
-                continue
-            if task.get("before"):
-                tasks[tid] = {**task, "run_id": task["before"], "before": None}
-                said.append(f"The last change to job {tid} never got there: the job goes by what it was told before.")
-            else:
-                tasks[tid] = {**task, "status": "error"}
-                said.append(f"Job {tid} never got to the home machine: nothing was started, so it can be asked for again.")
-            session.save(person, {tid: tasks[tid]})
-        return " ".join(said)
-
     def _guarded(request, handler, person: str):
         name = (request.tool_call or {}).get("name")
         with contextlib.ExitStack() as stack:
@@ -827,10 +862,12 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
                 session = stack.enter_context(ledger.locked(person))
                 named = str(((request.tool_call or {}).get("args") or {}).get("task_id") or "").strip()
                 tasks = session.load(person, named)
-                note = settled(session, tasks, person, named) if name in READS else ""
+                note, gone = settle(session, tasks, person, request.tool_call or {}, stands)
             except Exception:
                 log.warning("home jobs: couldn't read the jobs; nothing runs", exc_info=True)
                 return refused(request)
+            if gone and name not in READS:
+                return ToolMessage(content=note, tool_call_id=(request.tool_call or {}).get("id") or "", name=name)
             result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person, request)
         if name == "check_async_task":
             result = with_live(result, live_fetch)        # outside his lock: a slow home can't hold it
@@ -853,7 +890,7 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
     return HomeTaskLedger()
 
 
-def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
+def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda task: None) -> Callable:
     """What carries out a home job he approved (HandsWatcher): the same official tool she'd have
     called, under his lock, with his jobs loaded and her thread as the parent, then the update
     written down. Its outcome is plain words, never the SDK's text."""
@@ -884,6 +921,10 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 log.warning("home jobs: couldn't read his jobs; the approved %s didn't run", name, exc_info=True)
                 return False, ("I couldn't read his home jobs, so nothing was stopped" if name == CANCEL
                                else "I couldn't read his home jobs, so nothing was started")
+            note, gone = settle(session, state["async_tasks"], job_owner, {"name": name, "args": call}, stands)
+            if gone:
+                return False, note.rstrip(".")
+            note = f" {note}" if note else ""
             runtime = ToolRuntime(state=state, context=None, config={"configurable": {"thread_id": row.thread_id}},
                                   stream_writer=lambda *_: None, tool_call_id=f"approved-{row.id}", store=None)
             if name in (START, UPDATE) and job_owner == str(owner_person_id):
@@ -914,8 +955,8 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
         if name == START:
             return True, f"It's running on your home machine (task {task['task_id']}).{recorded}"
         if name == CANCEL:
-            return True, f"The job was stopped (task {task['task_id']}).{recorded}"
-        return True, f"The change went to the running job (task {task['task_id']}); it adjusts in flight.{recorded}"
+            return True, f"The job was stopped (task {task['task_id']}).{recorded}{note}"
+        return True, f"The change went to the running job (task {task['task_id']}); it adjusts in flight.{recorded}{note}"
 
     return run
 
@@ -1049,7 +1090,8 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
     """files: send_file_middleware (tools/send_file.py), mounted last when there's a bot to send with.
     projects: household members' own projects (D19), each its own home subagent."""
     subagents = home_subagent_middleware(url, token, projects, local=local)
-    gate = gate_factory({HOME_JOB: home_job_executor(subagents, ledger, owner_person_id)})
+    stands = stands_for(url, token)
+    gate = gate_factory({HOME_JOB: home_job_executor(subagents, ledger, owner_person_id, stands=stands)})
     if gate is None:
         return None
     writes = {HOME_AGENT, HOME_LOCAL_AGENT}
@@ -1065,8 +1107,7 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
         url=url, token=token, ledger=ledger, owner_person_id=owner_person_id,
         subagents=subagents, members=gate.members)]
     middleware = [home_ledger_middleware(ledger, owner_person_id, gate.members, live_fetch=home_live_fetch(url, token),
-                                         never_came=lambda task: _never_came(_look(
-                                             url, {"Authorization": f"Bearer {token}"}, task["thread_id"], task["run_id"], 3.0))),
+                                         stands=stands),
                   home_job_middleware(gate), subagents]
     if files is not None:
         middleware.append(files)
