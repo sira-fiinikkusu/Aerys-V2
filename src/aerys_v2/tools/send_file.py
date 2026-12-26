@@ -415,7 +415,7 @@ def build_files_sent_tool(*, ledger: FileSends, owner_person_id: str,
         sends aren't jobs, so the job list won't show them. Answer
         from it; don't send a file again because he asked about it. A file missing from the
         record is NOT proof it didn't go: never tell him it wasn't sent, and never send it again,
-        because of a missing line.
+        because of a missing line. One marked "(may not have arrived)" is unsure: say so, and ask him to look.
 
         hours: how far back to look (default 48, at most a week).
         """

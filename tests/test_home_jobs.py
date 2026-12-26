@@ -350,13 +350,18 @@ def test_a_start_that_breaks_outright_says_the_card_is_gone_and_stays_an_error_o
     def broken(request):
         raise TypeError("bad spec")
 
-    async def abroken(request):
-        raise TypeError("bad spec")
+    def words(request):
+        return ToolMessage("Failed to launch", tool_call_id="c1")
 
-    def start():
+    def start(tool=broken):
+        async def atool(request):
+            return tool(request)
+
         req = _ledger_request(TEXT, "start_async_task", START, thread=DM_THREAD)
-        return asyncio.run(gate.awrap_tool_call(req, abroken)) if on_loop else gate.wrap_tool_call(req, broken)
+        return asyncio.run(gate.awrap_tool_call(req, atool)) if on_loop else gate.wrap_tool_call(req, tool)
 
+    b.jobs.gate.home_job(UNSURE, VOICE_THREAD, "start_async_task", START)
+    assert start(words).content == "Failed to launch" + CARD_GONE
     b.jobs.gate.home_job(UNSURE, VOICE_THREAD, "start_async_task", START)
     said = start()
     assert said.status == "error" and said.content.startswith("Not done") and said.content.endswith(CARD_GONE)
@@ -1007,7 +1012,7 @@ def test_only_his_word_gives_a_job_its_money_again(home, on_loop):
     b = Box(members={MEMBER: "home-member"}, discord_id={OWNER: 1, MEMBER: 2}.get)
     ledger, gate, subagents = b.jobs.middleware[:3]
     tools = {t.name: t for t in subagents.tools}
-    hers = {**MEMBER_TEXT, "voice": True, "speaker": {"id": "robin", "demoted": False}}
+    hers = {**MEMBER_TEXT, "voice": True, "speaker": {"id": "member-voice", "demoted": False}}
 
     def go(identity, name, args, thread=None):
         home.own = "nothing was sent"
