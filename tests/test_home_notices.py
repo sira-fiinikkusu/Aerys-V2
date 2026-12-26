@@ -317,6 +317,18 @@ def test_a_long_question_keeps_what_he_can_answer():
     assert "or say stop" in said["metadata"]["ask"] and said["metadata"]["summary"] == ""
 
 
+def test_a_job_that_used_its_money_says_how_much_and_that_going_on_spends_again():
+    """#324: "keep going" to a job that ran out of money starts the same amount again, so he hears both."""
+    home = Home(fetch_fails=9)
+    home.notices.receive({**note(status="check_in"), "summary": "Half the shops are compared.", "seconds_used": 600, "money": 2.0})
+    for _ in range(3):
+        home.notices.tick()
+    said = home.world.spoken[0][0]
+    assert "used the $2 it may spend" in said and "the same again" in said and "hours" not in said
+    assert home.desk.store.rows[1].detail == "Half the shops are compared."
+    assert parse({"run_id": "r", "thread_id": "t", "status": "check_in", "money": "2"})["metadata"].get("money") is None
+
+
 def test_a_check_in_whose_job_is_gone_is_told_and_holds_up_nothing():
     """12/24 review: it broke on its own words every pass, and every later notice waited behind it for good."""
     import httpx
