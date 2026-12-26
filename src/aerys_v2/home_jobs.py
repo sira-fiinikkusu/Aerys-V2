@@ -60,6 +60,7 @@ from aerys_v2.hands_gate import (
     OWNER_TEXT,
     OWNER_VOICE,
     OWNER_ASK,
+    READS,
     START,
     TEXT_PLATFORMS,
     UPDATE,
@@ -75,7 +76,6 @@ from aerys_v2.state import identity_from_config, is_voice_turn
 log = logging.getLogger(__name__)
 
 HOME_AGENT = "home"
-LIST = "list_async_tasks"
 #: The assistant id her home server runs (home/server.py takes any; 'hands' is its default).
 HOME_GRAPH_ID = "hands"
 #: #335 (Chris 12/19: "we already have Aerys, would just need to get her coding side more available on the home side"):
@@ -89,15 +89,14 @@ LOCAL_HEADER = {"X-Home-Local": "1"}
 #: member's (only he continues a job, D41). Her home server then doesn't give the job its money again for it (#324).
 NOT_HIS_HEADER = {"X-Home-Own": "1"}
 _NOT_HIS: ContextVar[bool] = ContextVar("home_job_not_his_word", default=False)
-#: One id for each start or change, on every request it makes: sent again after a lost answer, her home server gives back
-#: the thread and run it already made (home/server.py START_HEADER). It names the call; the token stays the only key.
+#: The id of a start or a change, made up before it is sent and sent with every request of it: her home server makes the new
+#: thread and the run under it (home/server.py START_HEADER). So she knows what to look for when the answer is lost, and the
+#: same request again is the same job. It names the job; the token stays the only key.
 START_HEADER = "X-Home-Start"
 _START_ID: ContextVar[str | None] = ContextVar("home_job_start_id", default=None)
 #: What broke this start or change. The official tools give back only its words, which don't tell a lost answer from a
 #: refusal; the exception itself passes only through their log line (_NoSdkText).
 _BROKE: ContextVar[BaseException | None] = ContextVar("home_job_broke", default=None)
-#: Whose job this call is about, and where he asked for it: what a start nobody can account for yet is kept under (_with_lost).
-_FOR: ContextVar[tuple[str | None, str | None]] = ContextVar("home_job_for", default=(None, None))
 #: How long she goes on asking her home server after a lost answer: a restart of a few seconds is waited for, and his other
 #: calls on his jobs give up waiting for this one after LOCK_WAIT_S.
 ASK_S = 9.0
@@ -105,8 +104,9 @@ ASK_S = 9.0
 MAY_HAVE_GONE = "MAY HAVE GONE: the connection to the home machine broke before it answered, so "
 START_UNSURE = MAY_HAVE_GONE + "this job may have started. Look at the list of home jobs before it is asked for again."
 CHANGE_UNSURE = MAY_HAVE_GONE + "this change may have reached the job. Look at how that job stands before it is asked for again."
-EXTEND_UNSURE = MAY_HAVE_GONE + ("the job may have its time and still be waiting to go on. His keep going can be said again: "
-                                 "it never counts twice.")
+EXTEND_UNSURE = MAY_HAVE_GONE + "the job may have its time and still be waiting to go on. His keep going can be said again."
+#: What the record of such a job says until a look at it settles it.
+UNKNOWN = "not known yet"
 
 
 class _JobHeaders(Mapping):
@@ -136,7 +136,7 @@ SDK_KEY_ENV = ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
 KEEP_FINISHED = timedelta(days=3)
 MAX_TASKS = 25
 #: "check_in" is a job paused for his word: a look at it writes that into her record, and it is as unfinished as the rest.
-_UNFINISHED = ("pending", "running", "waiting", "check_in")
+_UNFINISHED = ("pending", "running", "waiting", "check_in", UNKNOWN)
 #: How long a home tool waits for another call on his jobs to finish (they're quick HTTP calls).
 LOCK_WAIT_S = 30
 #: Where he last asked about a job (discord | telegram | voice), kept on its record: its done-notice goes
@@ -470,41 +470,57 @@ def keep_asked_on(tasks: dict, before: dict, asked: str | None = None, *, chain:
 
 
 def _answer_lost(broke) -> bool:
-    """Whether BROKE came after the request was sent: not when her home server answered, nor when it was never reached."""
+    """Whether BROKE leaves open what became of the request: not when her home server refused it, nor when it was never reached."""
     import httpx
 
-    return broke is not None and not isinstance(broke, (httpx.HTTPStatusError, httpx.ConnectError, httpx.ConnectTimeout))
+    if isinstance(broke, httpx.HTTPStatusError):
+        return broke.response.status_code >= 500            # hers, or something in between that says only that it got no answer
+    return broke is not None and not isinstance(broke, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
-def _insist(send):
-    """The answer to SEND(timeout), which is safe to send twice, asked again for ASK_S in all while her home machine is away or
-    just starting; None when none came."""
+def _insist(send, within: float | None = None):
+    """The answer to SEND(timeout), which is safe to send twice, asked again for ASK_S (WITHIN) in all while her home machine is
+    away or just starting; None when none came."""
     import httpx
 
-    until = time.monotonic() + ASK_S
+    until = time.monotonic() + (within or ASK_S)
     while True:
-        try:
+        with contextlib.suppress(httpx.TransportError):
             # Connecting and answering each get the timeout, so the last try ends in time too.
             answer = send(min(2.0, max(0.1, (until - time.monotonic()) / 2)))
             if answer.status_code < 500:
                 return answer
-        except httpx.TransportError:
-            pass
         if time.monotonic() + 1 >= until:
             return None
         time.sleep(1)
 
 
-def _once(tool, specs: dict, lost: dict):
-    """The official start or change tool, for which a lost answer is not a failed job. Her home server is asked what became of
-    it. It has the run: that is the job, as if the answer had come. Only the thread got there: its run is sent again, with the
-    same id. It can't say: the words say so, and a start is kept in LOST for the next look at the list (_with_lost)."""
+def _look(url: str, headers, thread_id: str, run_id: str, within: float | None = None):
+    """Her home server's answer to "do you have this run?", or None when it gives none."""
+    import httpx
+
+    return _insist(lambda timeout: httpx.get(f"{url}/threads/{thread_id}/runs/{run_id}", headers=dict(headers), timeout=timeout), within)
+
+
+def _never_came(answer) -> bool:
+    """Her home server says it never got the run. (One from before the ids can't say that: it gave the run an id of its own.)"""
+    return answer is not None and answer.status_code == 404 and START_HEADER in answer.headers
+
+
+def _once(tool, specs: dict):
+    """The official start or change tool, for which a lost answer is not a failed job: she looks for the run, and sends it once
+    more if it never came. When her home machine can't say, the job is on record all the same, as not known yet, and any later
+    look settles it (home_ledger_middleware)."""
     import httpx
     from deepagents.middleware.async_subagents import AsyncSubAgentMiddleware
+    from langchain_core.messages import ToolMessage
+    from langgraph.types import Command
+
+    starting = tool.name == START
 
     @contextlib.contextmanager
     def one_call():
-        ids, broke = _START_ID.set(uuid.uuid4().hex), _BROKE.set(None)
+        ids, broke = _START_ID.set(str(uuid.uuid4())), _BROKE.set(None)
         try:
             # Tools of its own: the official ones keep a client for good for every set of headers they have seen.
             yield next(t for t in AsyncSubAgentMiddleware(async_subagents=list(specs.values())).tools if t.name == tool.name)
@@ -512,34 +528,29 @@ def _once(tool, specs: dict, lost: dict):
             _START_ID.reset(ids)
             _BROKE.reset(broke)
 
-    def settled(failed, call: dict):
-        start_id, runtime, starting = _START_ID.get(), call["runtime"], tool.name == START
-        task = {} if starting else runtime.state["async_tasks"][call["task_id"].strip()]
-        agent = call["subagent_type"] if starting else task["agent_name"]
-        spec = specs[agent]
-        there = _became(spec, start_id)
-        if starting and there and there["thread_id"] and not there["run_id"]:
-            answer = _insist(lambda timeout: httpx.post(
-                f"{spec['url']}/threads/{there['thread_id']}/runs", headers=dict(spec["headers"]), timeout=timeout,
-                json={"assistant_id": spec["graph_id"], "input": {"messages": [{"role": "user", "content": call["description"]}]}}))
+    def settled(failed: str, call: dict):
+        run_id, now = _START_ID.get(), _now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        task = ({"task_id": run_id, "thread_id": run_id, "agent_name": call["subagent_type"], "created_at": now} if starting
+                else call["runtime"].state["async_tasks"][call["task_id"].strip()])
+        spec = specs[task["agent_name"]]
+        unsure = START_UNSURE if starting else CHANGE_UNSURE
+        answer = _look(spec["url"], spec["headers"], task["thread_id"], run_id)
+        if _never_came(answer):
+            url = f"{spec['url']}/threads/{task['thread_id']}/runs"
+            answer = _insist(lambda timeout: httpx.post(url, headers=dict(spec["headers"]), timeout=timeout, json={
+                "assistant_id": spec["graph_id"], "multitask_strategy": "interrupt",
+                "input": {"messages": [{"role": "user", "content": call["description" if starting else "message"]}]}}))
             if answer is not None and answer.is_error:
-                return f"Failed to launch async subagent '{agent}': HTTP {answer.status_code} {answer.text}"
-            there = None if answer is None else answer.json()
-        if there is None:
-            log.warning("home jobs: an answer was lost, and her home machine can't say what became of it")
-            if starting:
-                whose, asked = _FOR.get()
-                lost[start_id] = whose, {"agent_name": agent, **({ASKED_ON: asked} if asked else {})}
-            return START_UNSURE if starting else CHANGE_UNSURE
-        if not there["run_id"]:
-            return failed                    # nothing got there
-        from langchain_core.messages import ToolMessage
-        from langgraph.types import Command
-
-        task = _found({**task, "agent_name": agent}, there)
-        said = f"{'Launched' if starting else 'Updated'} async subagent. task_id: {task['task_id']}"
-        return Command(update={"messages": [ToolMessage(said, tool_call_id=runtime.tool_call_id)],
-                               "async_tasks": {task["task_id"]: task}})
+                return f"{failed.split(': ')[0]}: HTTP {answer.status_code} {answer.text}"
+        elif answer is not None and answer.is_error:
+            return unsure                                   # a home server from before the ids: nothing to put on record
+        status = UNKNOWN if answer is None else answer.json()["status"]
+        if status == UNKNOWN and not starting:              # what to go back to when the change turns out never to have come
+            task = {**task, "before": task["status"] == UNKNOWN and task.get("before") or task["run_id"]}
+        said = unsure if status == UNKNOWN else f"{'Launched' if starting else 'Updated'} async subagent. task_id: {task['task_id']}"
+        return Command(update={
+            "messages": [ToolMessage(said, tool_call_id=call["runtime"].tool_call_id)],
+            "async_tasks": {task["task_id"]: {**task, "run_id": run_id, "status": status, "last_checked_at": now, "last_updated_at": now}}})
 
     @functools.wraps(tool.func)
     def func(**call):
@@ -556,69 +567,6 @@ def _once(tool, specs: dict, lost: dict):
     return tool.model_copy(update={"func": func, "coroutine": coroutine})
 
 
-def _became(spec: dict, start_id: str) -> dict | None:
-    """What her home server made of START_ID ({thread_id, run_id, status}, null where nothing got there), or None when it
-    can't say: it is away, or from before the ids."""
-    import httpx
-
-    answer = _insist(lambda timeout: httpx.get(f"{spec['url']}/starts/{start_id}", headers=dict(spec["headers"]), timeout=timeout))
-    return answer.json() if answer is not None and answer.status_code == 200 else None
-
-
-def _found(task: dict, there: dict) -> dict:
-    """TASK's record, as the official tools write one, for the run her home server has."""
-    now = _now().strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"task_id": there["thread_id"], "thread_id": there["thread_id"], "created_at": now, "last_checked_at": now, **task,
-            "run_id": there["run_id"], "status": there["status"], "last_updated_at": now}
-
-
-def _with_lost(tool, specs: dict, lost: dict):
-    """The official list, with the starts of theirs that did get there after all (LOST), and a line for each that still isn't
-    known."""
-    from langchain_core.messages import ToolMessage
-
-    def look(runtime):
-        found, unknown = {}, 0
-        for start_id, (whose, task) in list(lost.items()):
-            if whose != _FOR.get()[0]:
-                continue
-            there = None if unknown else _became(specs[task["agent_name"]], start_id)      # away for one is away for all
-            if there is None:
-                unknown += 1
-            elif there["run_id"]:
-                found[start_id] = _found(task, there)
-            else:
-                lost.pop(start_id, None)
-        tasks = {**(runtime.state.get("async_tasks") or {}), **{t["task_id"]: t for t in found.values()}}
-        return dataclasses.replace(runtime, state={**runtime.state, "async_tasks": tasks}), found, unknown
-
-    def told(result, found: dict, unknown: int):
-        listed = {} if isinstance(result, str) else result.update["async_tasks"]
-        for start_id, task in found.items():
-            if task["task_id"] in listed:          # on his record from here (a filtered list may leave it out)
-                lost.pop(start_id, None)
-        if not unknown:
-            return result
-        more = f"\n{unknown} more may have started: the connection broke, and the home machine can't say yet."
-        if isinstance(result, str):
-            return result + more
-        messages = [m.model_copy(update={"content": m.content + more}) if isinstance(m, ToolMessage) else m
-                    for m in result.update["messages"]]
-        return dataclasses.replace(result, update={**result.update, "messages": messages})
-
-    @functools.wraps(tool.func)
-    def func(runtime, **call):
-        runtime, *rest = look(runtime)
-        return told(tool.func(runtime=runtime, **call), *rest)
-
-    @functools.wraps(tool.coroutine)
-    async def coroutine(runtime, **call):
-        runtime, *rest = await asyncio.to_thread(look, runtime)
-        return told(await tool.coroutine(runtime=runtime, **call), *rest)
-
-    return tool.model_copy(update={"func": func, "coroutine": coroutine})
-
-
 def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool = False):
     """The official AsyncSubAgentMiddleware with her home subagent, minus its hook nodes. Each
     household member's project (D19) is a subagent of its own, on the same home machine: its name
@@ -626,18 +574,15 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
     from deepagents.middleware.async_subagents import AsyncSubAgentMiddleware
     from langchain.agents.middleware import AgentMiddleware
 
-    lost: dict = {}      # start id -> (whose, record so far): starts nobody could account for, for as long as the brain runs
-
     class HomeSubAgents(AsyncSubAgentMiddleware):
         # On the sync path these hooks do nothing (statuses are pulled only on the async path),
         # and as nodes they'd spend her recursion rail; reset to the base class, create_agent adds
-        # no node for them. The tools and the task state are the official ones; around a start, a change and
-        # the list, what happens when an answer is lost.
+        # no node for them. The tools and the task state are the official ones; around a start and a change,
+        # what happens when the answer is lost.
         def __init__(self, agents):
             super().__init__(async_subagents=agents)
             specs = {a["name"]: a for a in agents}
-            self.tools = [_once(t, specs, lost) if t.name in (START, UPDATE) else
-                          _with_lost(t, specs, lost) if t.name == LIST else t for t in self.tools]
+            self.tools = [_once(t, specs) if t.name in (START, UPDATE) else t for t in self.tools]
 
         before_agent = AgentMiddleware.before_agent
         abefore_agent = AgentMiddleware.abefore_agent
@@ -751,7 +696,17 @@ def with_live(result, live_fetch):
     return dataclasses.replace(result, update={**update, "messages": messages})
 
 
-def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_fetch=None):
+def with_note(result, note: str):
+    """What a tool said, with a line of ours after it."""
+    if not note:
+        return result
+    if not isinstance(getattr(result, "update", None), dict):
+        old = result.content
+        return result.model_copy(update={"content": [*old, {"type": "text", "text": note}] if isinstance(old, list) else f"{old}\n{note}"})
+    return dataclasses.replace(result, update={**result.update, "messages": [with_note(m, note) for m in result.update["messages"]]})
+
+
+def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_fetch=None, never_came=lambda task: False):
     """Hands his jobs to the official home tools (through their runtime state) and writes back
     every update they return, all under his lock: one load, call, save at a time, so nothing older
     is ever written over something newer. What's on record wins over what the turn last saw. If
@@ -838,7 +793,7 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         # below (the jobs can't be read, the second gate refuses, the home server fails), its pass is spent.
         flying = (call.get("name") in (START, UPDATE) and bool((identity_from_config(config) or {}).get("home_job_return"))
                   and job_chain.fly(thread, *passed))
-        went, not_his, whose = False, _NOT_HIS.set(flying or person != owner_person_id), _FOR.set((person, asked(request)))
+        went, not_his = False, _NOT_HIS.set(flying or person != owner_person_id)
         try:
             result = _guarded(request, handler, person)
             # The official tool started or changed a job: its Command carries the job's record.
@@ -846,23 +801,40 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
             return result
         finally:
             _NOT_HIS.reset(not_his)
-            _FOR.reset(whose)
             if flying:
                 job_chain.land(thread, *passed, went=went)
 
+    def settled(session, tasks: dict, person: str, named: str) -> str:
+        """The jobs nobody could account for (UNKNOWN), when her home machine says that one never came: a start is over, a change
+        is taken back. One that did come settles by the official look itself. What there is to say of it."""
+        said = []
+        for tid, task in tasks.items():
+            if task.get("status") != UNKNOWN or named not in ("", tid) or not never_came(task):
+                continue
+            if task.get("before"):
+                tasks[tid] = {**task, "run_id": task["before"], "before": None}
+                said.append(f"The last change to job {tid} never got there: the job goes by what it was told before.")
+            else:
+                tasks[tid] = {**task, "status": "error"}
+                said.append(f"Job {tid} never got to the home machine: nothing was started, so it can be asked for again.")
+            session.save(person, {tid: tasks[tid]})
+        return " ".join(said)
+
     def _guarded(request, handler, person: str):
+        name = (request.tool_call or {}).get("name")
         with contextlib.ExitStack() as stack:
             try:
                 session = stack.enter_context(ledger.locked(person))
                 named = str(((request.tool_call or {}).get("args") or {}).get("task_id") or "").strip()
                 tasks = session.load(person, named)
+                note = settled(session, tasks, person, named) if name in READS else ""
             except Exception:
                 log.warning("home jobs: couldn't read the jobs; nothing runs", exc_info=True)
                 return refused(request)
             result = kept(session, handler(with_jobs(request, tasks, person)), tasks, asked(request), person, request)
-        if (request.tool_call or {}).get("name") == "check_async_task":
-            return with_live(result, live_fetch)        # outside his lock: a slow home can't hold it
-        return result
+        if name == "check_async_task":
+            result = with_live(result, live_fetch)        # outside his lock: a slow home can't hold it
+        return with_note(result, note)
 
     class HomeTaskLedger(AgentMiddleware):
         def wrap_tool_call(self, request, handler):
@@ -921,12 +893,11 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 from aerys_v2.job_chain import resume
 
                 resume()
-            not_his, whose = _NOT_HIS.set(job_owner != str(owner_person_id)), _FOR.set((job_owner, asked))
+            not_his = _NOT_HIS.set(job_owner != str(owner_person_id))
             try:
                 result = tools[name].func(**call, runtime=runtime)
             finally:
                 _NOT_HIS.reset(not_his)
-                _FOR.reset(whose)
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
             tasks = (update or {}).get("async_tasks")
             if not tasks:
@@ -938,6 +909,8 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 log.warning("home jobs: an approved job went, but recording it failed", exc_info=True)
                 recorded = NOT_RECORDED
         (task,) = tasks.values()
+        if task["status"] == UNKNOWN:
+            return False, _plain_failure(START_UNSURE if name == START else CHANGE_UNSURE)
         if name == START:
             return True, f"It's running on your home machine (task {task['task_id']}).{recorded}"
         if name == CANCEL:
@@ -999,10 +972,12 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                 except httpx.TransportError as e:
                     if not _answer_lost(e):
                         raise
+                    response = None
+                if response is None or response.status_code >= 500:
                     # Sent again, it adds nothing twice: a job that has its time is no longer paused, and answers 409.
                     response = _insist(extend)
-                    if response is None:
-                        return EXTEND_UNSURE
+                if response is None:
+                    return EXTEND_UNSURE
                 if response.status_code == 404:
                     return "NOT DONE: no such job."
                 if response.status_code == 409:
@@ -1012,7 +987,10 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                     newest = _insist(lambda timeout: httpx.get(f"{base}/runs", headers=auth, params={"limit": 1}, timeout=timeout))
                     if newest is None:
                         return EXTEND_UNSURE
-                    if [run["status"] for run in newest.raise_for_status().json()] != ["check_in"]:
+                    (newest,) = newest.raise_for_status().json()
+                    if newest["status"] != "check_in":
+                        # Her record may still name the run before it (that answer was lost): a look and a stop go by it.
+                        session.save(whose, {task_id: {**tracked, "run_id": newest["run_id"], "status": newest["status"]}})
                         return "NOT DONE: that job isn't waiting at a check-in."
                 else:
                     response.raise_for_status()
@@ -1023,8 +1001,8 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                     task_id=task_id,
                     message=KEEP_GOING,
                     runtime=dataclasses.replace(runtime, state=state))
-                if result == CHANGE_UNSURE:
-                    return EXTEND_UNSURE
+                if str(result).startswith(MAY_HAVE_GONE):
+                    return result
                 if not isinstance(result, Command) or not isinstance(result.update, dict):
                     return failure
                 changed = result.update.get("async_tasks")
@@ -1086,7 +1064,9 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
     subagents.tools = [*subagents.tools, continue_home_job_tool(
         url=url, token=token, ledger=ledger, owner_person_id=owner_person_id,
         subagents=subagents, members=gate.members)]
-    middleware = [home_ledger_middleware(ledger, owner_person_id, gate.members, live_fetch=home_live_fetch(url, token)),
+    middleware = [home_ledger_middleware(ledger, owner_person_id, gate.members, live_fetch=home_live_fetch(url, token),
+                                         never_came=lambda task: _never_came(_look(
+                                             url, {"Authorization": f"Bearer {token}"}, task["thread_id"], task["run_id"], 3.0))),
                   home_job_middleware(gate), subagents]
     if files is not None:
         middleware.append(files)

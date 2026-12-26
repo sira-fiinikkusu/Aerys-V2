@@ -110,7 +110,7 @@ def test_continue_refuses_without_http(home, monkeypatch, identity, thread):
     (409, "NOT DONE: that job isn't waiting at a check-in."),
     (404, "NOT DONE: no such job."),
     (401, "NOT DONE: couldn't reach the home machine; nothing changed."),
-    (500, "NOT DONE: couldn't reach the home machine; nothing changed."),
+    (403, "NOT DONE: couldn't reach the home machine; nothing changed."),
 ])
 def test_continue_http_failures(home, monkeypatch, code, message):
     b, tid, status = setup_job(home, monkeypatch)
@@ -138,7 +138,7 @@ def test_continue_connection_failures_return_plain_refusal(home, monkeypatch, st
         original = home.handler
         def failed_run(request):
             if request.url.path.endswith("/runs"):
-                return httpx.Response(503, json={"detail": "offline"})
+                return httpx.Response(429, json={"detail": "offline"})
             return original(request)
         home.handler = failed_run
     out, _ = b.turn([call("continue_home_job", {"task_id": tid}), AIMessage(content="Refused")], IDENTITY)

@@ -42,7 +42,7 @@ import hashlib
 import json
 import logging
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -1026,8 +1026,13 @@ def home_job_middleware(gate: HandsGate):
                            tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
 
     def told(result):
-        # The official tools answer with a Command when it went, and with words when it didn't.
-        return result.model_copy(update={"content": f"{str(result.content).rstrip(' .')}.{CARD_GONE}"}) if isinstance(result, ToolMessage) else result
+        # The official tools answer with a Command when it went, or may have, and with words when it didn't.
+        if not isinstance(result, ToolMessage):
+            messages = (getattr(result, "update", None) or {}).get("messages")
+            if not messages or not partly_or_maybe(messages[0].content):
+                return result
+            return replace(result, update={**result.update, "messages": [told(messages[0]), *messages[1:]]})
+        return result.model_copy(update={"content": f"{str(result.content).rstrip(' .')}.{CARD_GONE}"})
 
     class HomeJobGate(AgentMiddleware):
         def wrap_tool_call(self, request, handler):
