@@ -46,6 +46,8 @@ STATUSES = ("success", "error", "cancelled", "interrupted", "timeout", "check_in
 #: Surfaces a notice can be texted back to (the desk's text_to).
 TEXT_SURFACES = ("discord", "telegram")
 SOURCE, TOPIC = "home-job", "jobs"
+#: What a stopped job left, when it is no longer than this, is only its error or its state: not shown under her own words.
+SAID_ALREADY = 160
 TICK_S = 30
 DETAIL_TRIES = 3            # passes that try to read the job's details before he hears they can't be read yet
 #: 12/24: after that the notice stays open and its details are asked for again, first after RETRY_FIRST, then
@@ -489,7 +491,9 @@ class HomeNotices:
                  quiet: Callable[[datetime], bool] | None = None,
                  close_record: Callable[[Notice, datetime], str] | None = None,
                  returns: Returns | None = None, progress=None,
-                 progress_owner: Callable[[str], str | None] | None = None):
+                 progress_owner: Callable[[str], str | None] | None = None,
+                 say: Callable[..., str] | None = None):
+        self.say, self._said = say, {}          # own_words.py: a job that stopped or waits, told by her
         self.desk, self.store, self.fetch, self.compose = desk, store, fetch, compose
         self.asked_on = asked_on
         # D19 rule 4: whose job a notice is about. Unset (no household members): every notice is his,
@@ -778,7 +782,22 @@ class HomeNotices:
         notice. A job that did not finish, or a check-in, keeps its fixed words as before; and with the
         switch off nothing here changes."""
         line = self._headline(notice, job)
-        return self._notice(line) if self.returns is not None and notice.status == "success" else line
+        if notice.status == "success":
+            return self._notice(line) if self.returns is not None else line
+        return self._own_words(notice, job, line) or line
+
+    def _own_words(self, notice: Notice, job: Job, line: str) -> str:
+        """12/26: LINE said by her, or "" (then LINE goes). Never for a question of its own (#335): that is asked as it is."""
+        if self.say is None or notice.metadata.get("ask"):
+            return ""
+        if notice.id not in self._said:
+            waits, money = notice.status == "check_in", notice.metadata.get("money") or 0
+            facts = [line, *(f"{name}: {text}" for name, text in (
+                ("Why", notice.metadata.get("reason") if waits else ""),
+                ("What the job itself left", clip_report(notice.metadata.get("summary") if waits else job.error, 1500))) if text)]
+            self._said[notice.id] = self.say("\n".join(facts), must=(
+                *(("keep going", "stop") if waits else ()), *((f"${money:g}",) if waits and money > 0 else ())))
+        return self._said[notice.id]
 
     def _lost_rewrites(self) -> None:
         """A report sent back for a rewrite that never came: he is still told the job finished. And a
@@ -924,9 +943,12 @@ class HomeNotices:
             if plan is not None:
                 detail = plan[1]
             text_to = self._text_to(notice)
+            headline = plan[0] if plan is not None else self._told_old_way(notice, job)
+            if self._said.get(notice.id) and len(detail) <= SAID_ALREADY:
+                detail = ""                             # an error's name and "waiting for his word": she has just said it
             try:
                 outcome = self.desk.reach_out(ReachEvent(
-                    source=SOURCE, topic=TOPIC, headline=plan[0] if plan is not None else self._told_old_way(notice, job),
+                    source=SOURCE, topic=TOPIC, headline=headline,
                     detail=detail, owed=True,
                     dedupe_key=key, text_only=text_to is not None, text_to=text_to))
             except Exception:
@@ -936,6 +958,7 @@ class HomeNotices:
             # How the words were made is kept with the outcome (#276): "her own turn" or the old line.
             self.store.handled(notice.id, now, f"desk: {outcome}" + (f" ({plan[2]})" if plan is not None else ""))
             log.info("home notice %s (run %s %s): %s", notice.id, notice.run_id, notice.status, outcome)
+            self._said.pop(notice.id, None)
             out["handed"] += 1
 
     def _house_line(self, line: str) -> str:
@@ -1485,6 +1508,7 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
 
         close = record_closer_for(PostgresHomeTaskLedger(settings.database_url))
     returns = returns_for(settings, graph=graph, action_graph=action_graph)
+    from aerys_v2.own_words import own_words_for
     from aerys_v2.home_jobs import PostgresHomeTaskLedger as _Ledger
     from aerys_v2.home_progress import PostgresProgressStore
     progress, owner_of = PostgresProgressStore(settings.database_url), _Ledger(settings.database_url).owner_of
@@ -1494,4 +1518,4 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
                        compose=composer_for(settings), asked_on=asked_on_for(settings),
                        whose=whose_for(settings), owner=str(getattr(settings, "owner_person_id", None) or ""),
                        tell_member=tell_member_for(settings, graph=graph), close_record=close, returns=returns,
-                       progress=progress, progress_owner=owner_of)
+                       progress=progress, progress_owner=owner_of, say=own_words_for(settings))

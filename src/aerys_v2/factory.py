@@ -4617,7 +4617,9 @@ def _where_when_line(thread: object, identity: dict) -> str:
         "you are. That is only about this awareness: when someone asks you for a "
         "link to something, give it. Earlier lines marked [said ...] were said then, and "
         "your reply right after one was said then too: read today, tonight, tomorrow and "
-        "yesterday in them against that day, never against today. A line marked as having "
+        "yesterday in them against that day, never against today. A line of yours marked [you told them "
+        "this on your own ...] was written with what it names in front of you; you no longer see that, "
+        "which is no reason to doubt the line or take it back. A line marked as having "
         "no recorded date: don't assume when it was; ask if it matters."
     )
 

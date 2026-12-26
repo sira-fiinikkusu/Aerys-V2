@@ -78,3 +78,39 @@ def test_her_time_line_explains_the_labels():
 
     line = _where_when_line("person:x", {})
     assert "[said ...]" in line and "against that day" in line and "no recorded date" in line
+
+
+def hers(text, source, said=THIS_MORNING, **kw):
+    return AIMessage(content=text, additional_kwargs={CONTENT_PRIVACY_KEY: "private", "unprompted": True, SAID_AT_KEY: said,
+                                                      "reach_source": source, **kw})
+
+
+def test_a_line_she_started_says_what_it_was_built_from():
+    # 12/26 12:28: "Did you make a garden centre run over in Fairview?" was built from where his phone had stopped. He said yes, and she
+    # took Fairview back: nothing in front of her showed where it came from any more.
+    history = [hers("Did you make a garden centre run over in Fairview?", "welcome"), human("yep, the garden centre")]
+    shown = with_said_dates(history, WEDNESDAY)
+    assert shown[0].content.startswith("[you told them this on your own, Wed Nov 11, 9:05 AM; you wrote it from where his phone stopped")
+    assert shown[0].content.endswith("]\nDid you make a garden centre run over in Fairview?")
+    assert history[0].content.startswith("Did you"), "the record itself is untouched"
+
+
+def test_a_line_with_no_known_source_claims_none():
+    relay = hers("Someone says hi", "relay")
+    assert with_said_dates([relay, human("now")], WEDNESDAY)[0] is relay
+    earlier = with_said_dates([hers("Someone says hi", "relay", MONDAY), human("now")], WEDNESDAY)[0].content
+    assert earlier == "[you told them this on your own, Mon Nov 9, 2:39 PM]\nSomeone says hi"
+    unstamped = AIMessage(content="Rain at five", additional_kwargs={"reach_source": "storm_watch"})
+    assert with_said_dates([unstamped, human("now")], WEDNESDAY)[0].content.startswith("[you told them this on your own; you wrote it from the weather")
+
+
+def test_a_room_with_others_never_sees_where_he_was():
+    seen = gate_for_room([hers("garden centre in Fairview?", "welcome"), human("hi", **{CONTENT_PRIVACY_KEY: "public"})],
+                         {"privacy_context": "public"})
+    assert "phone" not in " ".join(str(m.content) for m in seen)
+
+
+def test_her_time_line_says_a_line_of_hers_with_a_source_stands():
+    from aerys_v2.factory import _where_when_line
+
+    assert "no reason to doubt the line or take it back" in _where_when_line("person:x", {})

@@ -41,6 +41,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -802,6 +803,13 @@ STUCK_AFTER = timedelta(minutes=30)
 INTERRUPTED = "interrupted; may have run (never redone)"
 
 
+def _as_hers(what: str) -> str:
+    """WHAT as she says it to him: it is written to her ("your first message to Jo", "the job you asked for on Kael's line"). The
+    address in brackets stays as it is."""
+    words, bracket, rest = str(what).partition(" (")
+    return re.sub(r"\byour\b", "my", re.sub(r"\byou\b", "I", words)) + bracket + rest
+
+
 class HandsWatcher:
     """tick(): every waiting action whose button was answered is done (approved, once) or dropped
     (declined, expired, withdrawn); she's told either way. Pending or unreadable: it waits.
@@ -836,13 +844,14 @@ class HandsWatcher:
         here would wait on the desk's lock and stall every approval behind it)."""
         if self.owner_notice is None or row.id in self._owner_told:
             return
-        what = row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message")
+        what = _as_hers(row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message"))
         try:
-            self.owner_notice(f"approved-failed:{row.id}",
-                              f"You approved {what}. {outcome}." if partly_or_maybe(outcome) else
-                              f"You approved {what}, but it didn't go through ({outcome or 'no clear result'}). "
-                              "It may not have happened.")
-            self._owner_told.add(row.id)
+            told = self.owner_notice(f"approved-failed:{row.id}",
+                                     f"You approved {what}. {outcome}." if partly_or_maybe(outcome) else
+                                     f"You approved {what}, but it didn't go through ({outcome or 'no clear result'}). "
+                                     "It may not have happened.")
+            if told is not False:              # False: not on the desk yet (her words are being found); the next pass asks again
+                self._owner_told.add(row.id)
         except Exception:
             log.warning("hands watcher: couldn't hand the owner's failure notice for action %s to the desk; "
                         "retried next pass", row.id, exc_info=True)

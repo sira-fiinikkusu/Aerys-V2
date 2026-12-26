@@ -245,11 +245,11 @@ def _plain_failure(text) -> str:
     code = re.search(r"\b([45]\d\d)\b", text)
     status = f" (HTTP {code.group(1)})" if code else ""
     if text.startswith("Failed to update"):
-        return f"her home machine didn't take the change{status}"
+        return f"the home machine didn't take the change{status}"
     if text.startswith("Failed to cancel"):
-        return f"her home machine didn't take the cancel{status}"
+        return f"the home machine didn't take the cancel{status}"
     if text.startswith("Failed to"):
-        return f"her home machine didn't take the job{status}"
+        return f"the home machine didn't take the job{status}"
     return " ".join(text.split())[:160]
 
 
@@ -890,7 +890,36 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
     return HomeTaskLedger()
 
 
-def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda task: None) -> Callable:
+#: How her home machine says that a job is paused because its money is used (home/server.py money_reason).
+_MONEY_PAUSE = "his word to go on gives it the same again"
+
+
+def go_on_for(url: str, token: str) -> Callable:
+    """go_on(thread_id) -> "" when the job was paused for his word and now goes on; else why not, or None when it wasn't paused.
+    A change he approved on a paused job was refused at home and nothing went on (12/26 11:50): his tap is his word. Only
+    not when it is paused over its money: the card he tapped said nothing of more money."""
+    import httpx
+    from urllib.parse import quote
+
+    def go_on(thread_id: str) -> str | None:
+        base, auth = f"{url.rstrip('/')}/threads/{quote(str(thread_id), safe='')}", {"Authorization": f"Bearer {token}"}
+        newest = _insist(lambda timeout: httpx.get(f"{base}/runs", headers=auth, params={"limit": 1}, timeout=timeout))
+        if newest is None or newest.is_error or not newest.json():
+            return None
+        (run,) = newest.json()
+        if run.get("status") != "check_in":
+            return None
+        if _MONEY_PAUSE in str(run.get("error") or ""):
+            return "the job is paused because its money is used, and only his 'keep going' gives it more; the change wasn't made"
+        # Sent twice it adds nothing twice: a job that goes on is no longer paused, and answers 409.
+        answer = _insist(lambda timeout: httpx.post(f"{base}/extend", headers=auth, json={}, timeout=timeout))
+        return "" if answer is not None and (answer.is_success or answer.status_code == 409) else None
+
+    return go_on
+
+
+def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda task: None,
+                      go_on=lambda thread_id: None) -> Callable:
     """What carries out a home job he approved (HandsWatcher): the same official tool she'd have
     called, under his lock, with his jobs loaded and her thread as the parent, then the update
     written down. Its outcome is plain words, never the SDK's text."""
@@ -937,6 +966,12 @@ def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda 
             not_his = _NOT_HIS.set(job_owner != str(owner_person_id))
             try:
                 result = tools[name].func(**call, runtime=runtime)
+                if name == UPDATE and job_owner == str(owner_person_id) and str(result).startswith("Failed to update"):
+                    said = go_on((state["async_tasks"].get(call["task_id"].strip()) or {}).get("thread_id"))
+                    if said:
+                        return False, said
+                    if said == "":
+                        result = tools[name].func(**call, runtime=runtime)
             finally:
                 _NOT_HIS.reset(not_his)
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
@@ -1091,7 +1126,8 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
     projects: household members' own projects (D19), each its own home subagent."""
     subagents = home_subagent_middleware(url, token, projects, local=local)
     stands = stands_for(url, token)
-    gate = gate_factory({HOME_JOB: home_job_executor(subagents, ledger, owner_person_id, stands=stands)})
+    gate = gate_factory({HOME_JOB: home_job_executor(subagents, ledger, owner_person_id, stands=stands,
+                                                       go_on=go_on_for(url, token))})
     if gate is None:
         return None
     writes = {HOME_AGENT, HOME_LOCAL_AGENT}
