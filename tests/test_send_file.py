@@ -12,6 +12,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 pytest.importorskip("langchain.agents")
@@ -84,7 +85,7 @@ def test_asked_on_telegram_it_goes_to_his_telegram():
     assert rig.sent[0][0] == "telegram"
 
 
-@pytest.mark.parametrize("status, words", [(404, "no file"), (413, "too big for a message"), (401, "refused"), (500, "HTTP 500")])
+@pytest.mark.parametrize("status, words", [(404, "no file"), (413, "only hands me files up to 8 MB for now"), (401, "refused"), (500, "HTTP 500")])
 def test_a_file_her_home_machine_wont_give_is_never_called_sent(status, words):
     rig = Rig(Resp(status))
     said = rig.call(DISCORD)
@@ -99,7 +100,7 @@ def test_an_unreachable_home_machine_is_not_sent_too():
 
 def test_a_file_over_the_cap_is_refused_even_if_the_server_sent_it():
     rig = Rig(Resp(200, b"x" * (20 * 1024 * 1024 + 1), {"X-File-Name": "big.bin"}))
-    assert "Discord takes 21 MB" in rig.call(DISCORD) and rig.sent == []
+    assert "it is 21.0 MB, and Discord takes 20.9 MB from me" in rig.call(DISCORD) and rig.sent == []
 
 
 def test_the_video_she_made_goes_as_far_as_each_place_takes_it():
@@ -114,7 +115,7 @@ def test_the_video_she_made_goes_as_far_as_each_place_takes_it():
 def test_too_big_says_how_big_where_it_lies_and_what_can_be_done():
     rig = Rig(Resp(413, headers={"X-File-Size": "143000000"}))
     said = rig.call(DISCORD, path="/home/hands/work/clips/vacation.mp4")
-    assert said.startswith("NOT SENT") and "143 MB" in said and "clips/vacation.mp4" in said and "smaller" in said
+    assert said.startswith("NOT SENT") and "it is 143 MB, and Discord takes 21 MB" in said and "clips/vacation.mp4" in said and "smaller" in said
     assert rig.sent == []
 
 
@@ -122,6 +123,65 @@ def test_when_discord_wont_take_it_she_says_so():
     rig = Rig(deliver_fails=RuntimeError("discord 403"))
     said = rig.call(DISCORD)
     assert said.startswith("NOT SENT") and "Discord" in said
+
+
+class Upload:
+    """Discord and Telegram behind the real deliver_for: the DM opens, and the upload itself answers or breaks."""
+
+    def __init__(self, *uploads, opening=None):
+        self.uploads, self.opening, self.tried = list(uploads), opening, 0
+
+    def __call__(self, url, **kw):
+        opens = url.endswith("/users/@me/channels")
+        self.tried += not opens
+        got = self.opening if opens else self.uploads.pop(0) if self.uploads else None
+        if isinstance(got, Exception):
+            raise got
+        return Resp(got or 200, b'{"id": "dm-channel-1"}')
+
+
+def _through(post, content=HOWTO):
+    ledger, clock = FileSends(), Clock()
+    tool = build_send_file_tool(home_url=HOME_URL, home_token="home-api-token", owner_person_id=OWNER, ledger=ledger, now=clock,
+                                deliver=deliver_for(_settings(), post=post, owner_id=lambda platform: f"{platform}-user-1"),
+                                get=lambda url, headers: Resp(200, content, {"X-File-Name": "vacation.mp4"}))
+
+    def call(identity=DISCORD, again=False):
+        return tool.invoke({"path": "clips/vacation.mp4", "again": again},
+                           config={"configurable": {"identity": identity, "thread_id": f"person:{OWNER}"}})
+    return call, ledger, clock
+
+
+@pytest.mark.parametrize("identity, where", [(DISCORD, "his Discord DM"), (TELEGRAM, "his Telegram chat")])
+@pytest.mark.parametrize("broke", [httpx.ReadTimeout("slow"), httpx.RemoteProtocolError("gone"), 502])
+def test_a_file_that_may_have_gone_says_so_and_isnt_sent_twice(broke, identity, where):
+    """12/26 review: a slow answer after the whole upload was told as NOT SENT, and the next call sent it again."""
+    post = Upload(broke)
+    call, ledger, clock = _through(post)
+    said = call(identity)
+    assert said.startswith("MAY HAVE GONE: the connection to") and "vacation.mp4" in said and where in said and "NOT SENT" not in said
+    assert call(identity).startswith("MAY HAVE GONE: the connection to") and post.tried == 1
+    sent = build_files_sent_tool(ledger=ledger, owner_person_id=OWNER, now=clock)
+    assert "vacation.mp4 (may not have arrived)" in sent.invoke({}, config={"configurable": {"identity": DISCORD}})
+    clock.at += timedelta(seconds=30)
+    assert call(identity, again=True).startswith("SENT: vacation.mp4 (")
+    assert call(identity).startswith("ALREADY SENT: vacation.mp4 (") and post.tried == 2
+
+
+@pytest.mark.parametrize("post", [Upload(httpx.ConnectError("no route")), Upload(403), Upload(opening=httpx.ReadTimeout("slow")),
+                                  Upload(opening=503)])
+def test_when_nothing_left_it_is_not_sent_and_asking_again_sends_it(post):
+    call, ledger, _ = _through(post)
+    assert call().startswith("NOT SENT: I got the file") and ledger.rows == []
+    post.opening = None
+    assert call().startswith("SENT")
+
+
+def test_when_discord_itself_says_too_big_he_hears_how_big_it_is():
+    call, ledger, _ = _through(Upload(413), b"x" * 12_340_000)
+    said = call()
+    assert said.startswith("NOT SENT: Discord refused it as too big, and it is 12.3 MB. It is safe at clips/vacation.mp4")
+    assert "make it smaller" in said and ledger.rows == []
 
 
 def test_a_file_name_from_her_home_machine_is_only_ever_a_name():
@@ -298,7 +358,7 @@ def test_a_send_is_recorded_once_he_has_it():
 
 
 def test_a_send_that_didnt_happen_is_never_recorded():
-    rig = RecordedRig(deliver_fails=RuntimeError("Discord answered HTTP 500"))
+    rig = RecordedRig(deliver_fails=RuntimeError("no Discord bot"))
     assert rig.call(DISCORD).startswith("NOT SENT") and rig.ledger.rows == []
 
 

@@ -320,7 +320,7 @@ def test_a_long_question_keeps_what_he_can_answer():
 @pytest.mark.parametrize("spent, said", [
     (None, "has used the $2 it may spend on web searches"),
     (0.34, "has used $0.34 of the $2 it may spend on web searches"),
-    (2.4, "has used $2.40, a bit more than the $2 it may spend, on web searches")])
+    (2.4, "has used $2.40, more than the $2 it may spend, on web searches")])
 def test_he_hears_what_a_job_really_used(spent, said):
     """#324 review: a stop at $0.34 (what came next could have cost more than the rest) was told as "used the $2"."""
     home = Home(fetch_fails=9)

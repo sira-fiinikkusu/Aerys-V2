@@ -97,9 +97,15 @@ class Verdict:
     # G5: on a go, the branch that let it (message(): to_owner, to_owner_carve_out_D58, confirmed_contact),
     # for the turn's record. Telemetry only.
     basis: str = ""
+    # On a go: a card that waited for this same thing was withdrawn for it (_direct).
+    retired: bool = False
 
 
 GO = Verdict(True)
+#: Said when the direct call that took a waiting card's place then failed. The card isn't put back: its buttons are gone
+#: from the DM within seconds, and one he had already tapped would run by itself after he heard that it failed.
+CARD_GONE = (" The card that waited for a tap on this same thing was withdrawn when it was asked for directly, so that "
+             "one is gone too. Say so, and that it has to be asked for again.")
 
 
 @dataclass
@@ -506,8 +512,9 @@ class HandsGate:
         """He asked directly for something that may already be queued for his tap (Codex, 11/09: an
         approved voice start and the same job typed before the watcher ticked both ran). One of
         them runs, never both: a queued twin still waiting is retired atomically (its button
-        withdrawn) and this request is the one execution; a twin the watcher already took is in
-        hand, and this one is refused. Unreadable: refused, never run blind."""
+        withdrawn) and this request is the one execution (retired BEFORE it starts, or a tap in between
+        would run both; if it then doesn't start, home_job_middleware says the card is gone); a twin the
+        watcher already took is in hand, and this one is refused. Unreadable: refused, never run blind."""
         try:
             wanted = {"tool": name, **dict(args or {})}
             twins = self.store.same_request(HOME_JOB, wanted)
@@ -519,7 +526,7 @@ class HandsGate:
         except Exception:
             log.warning("hands gate: couldn't check what's queued for %s; refused", name, exc_info=True)
             return Verdict(False, GATE_DOWN, infra=True)
-        now = self.clock()
+        now, gone = self.clock(), False
         for row in twins:
             if row.status == "running" or (row.status == "done" and row.finished_at is not None
                                            and now - row.finished_at < RECENT_TWIN):
@@ -531,13 +538,16 @@ class HandsGate:
                 retired = self.store.drop(row.id, "asked for directly; done that way", now)
             except Exception:
                 log.warning("hands gate: couldn't retire queued action %s; refused", row.id, exc_info=True)
-                return Verdict(False, GATE_DOWN, infra=True)
+                return Verdict(False, GATE_DOWN + (CARD_GONE if gone else ""), infra=True)
+            if not retired and other and row.args.get("subagent_type") == other:
+                continue                                   # running there by now, or declined: he asked for this one
             if not retired:                                # the watcher took it between the read and now
                 return Verdict(False, f"That's already being done ({row.args.get('what') or 'the job he approved'}); "
                                       "it isn't done twice.")
+            gone = True
             self.approvals.withdraw(row.approval_id)        # pending: a later tap does nothing
             log.info("hands gate: %s asked for directly; queued action %s retired", name, row.id)
-        return GO
+        return Verdict(True, retired=True) if gone else GO
 
     @staticmethod
     def _agent(name, args, state) -> str:
@@ -988,12 +998,14 @@ def home_job_middleware(gate: HandsGate):
     Anything the gate can't decide is refused, never run."""
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
+    from langgraph.errors import GraphBubbleUp
 
-    def refusal(request):
+    def decide(request):
+        """(the answer she gets instead, or None to go on; whether a waiting card was withdrawn for this call)."""
         call = request.tool_call or {}
         name = call.get("name")
         if name not in HOME_TOOLS:
-            return None
+            return None, False
         try:
             config = getattr(request.runtime, "config", None) or {}
             thread_id = (config.get("configurable") or {}).get("thread_id")
@@ -1003,17 +1015,45 @@ def home_job_middleware(gate: HandsGate):
             log.warning("hands gate: deciding %s failed; refused", name, exc_info=True)
             verdict = Verdict(False, GATE_DOWN, infra=True)
         if verdict.go:
-            return None
-        return ToolMessage(content=verdict.text, tool_call_id=call.get("id") or "", name=name)
+            return None, verdict.retired
+        return ToolMessage(content=verdict.text, tool_call_id=call.get("id") or "", name=name), False
+
+    def broke(request, error):
+        call = request.tool_call or {}
+        log.warning("hands gate: %s broke after a waiting card was withdrawn for it (%s)", call.get("name"), type(error).__name__)
+        return ToolMessage(content=f"Not done: that broke on the way to my home machine ({type(error).__name__}).{CARD_GONE}",
+                           tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
+
+    def told(result):
+        # The official tools answer with a Command when it went, and with words when it didn't.
+        return result.model_copy(update={"content": f"{result.content}{CARD_GONE}"}) if isinstance(result, ToolMessage) else result
 
     class HomeJobGate(AgentMiddleware):
         def wrap_tool_call(self, request, handler):
-            refused = refusal(request)
-            return handler(request) if refused is None else refused
+            refused, retired = decide(request)
+            if refused is not None:
+                return refused
+            if not retired:
+                return handler(request)
+            try:
+                return told(handler(request))
+            except GraphBubbleUp:
+                raise
+            except Exception as e:
+                return broke(request, e)
 
         async def awrap_tool_call(self, request, handler):
-            refused = await asyncio.to_thread(refusal, request)
-            return await handler(request) if refused is None else refused
+            refused, retired = await asyncio.to_thread(decide, request)
+            if refused is not None:
+                return refused
+            if not retired:
+                return await handler(request)
+            try:
+                return told(await handler(request))
+            except GraphBubbleUp:
+                raise
+            except Exception as e:
+                return broke(request, e)
 
     return HomeJobGate()
 

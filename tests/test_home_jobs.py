@@ -314,6 +314,56 @@ def test_the_same_job_typed_while_its_card_waits_still_retires_the_card(home):
     assert b.actions.waiting() == [] and len(home.created("run")) == 1
 
 
+@pytest.mark.parametrize("waiting, typed, why", [
+    ("home", "home_local", "Unknown async subagent type"),            # the local model is switched off
+    ("home_local", "home", "Failed to launch"),                       # her home machine is down
+    ("home", "home", "Failed to launch")])
+def test_when_the_job_that_took_a_cards_place_doesnt_start_she_hears_the_card_is_gone_too(home, waiting, typed, why):
+    from aerys_v2.hands_gate import CARD_GONE
+
+    b, up = Box(), home.handler
+    b.turn([call("start_async_task", {**START, "subagent_type": waiting}), AIMessage(content="Asked him.")], UNSURE,
+           thread=VOICE_THREAD)
+    if typed == "home":
+        home.handler = lambda request: httpx.Response(503, json={"detail": "down"})
+    again = [call("start_async_task", {**START, "subagent_type": typed}), AIMessage(content="It didn't start.")]
+    (said,) = tool_texts(b.turn(again, TEXT)[0])
+    assert said.startswith(why) and said.endswith(CARD_GONE) and b.actions.waiting() == []
+    (said,) = tool_texts(b.turn(again, TEXT)[0])
+    assert said.startswith(why) and CARD_GONE not in said              # no card was waiting this time
+    home.handler = up
+    b.turn([call("start_async_task", {**START, "subagent_type": waiting}), AIMessage(content="Asked him.")], UNSURE,
+           thread=VOICE_THREAD)
+    (said,) = tool_texts(b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)[0])
+    assert "Launched" in said and CARD_GONE not in said and b.actions.waiting() == []
+
+
+@pytest.mark.parametrize("on_loop", [False, True])
+def test_a_start_that_breaks_outright_says_the_card_is_gone_and_stays_an_error_otherwise(on_loop):
+    import asyncio
+
+    from aerys_v2.hands_gate import CARD_GONE, home_job_middleware
+
+    b = Box()
+    gate = home_job_middleware(b.jobs.gate)
+
+    def broken(request):
+        raise TypeError("bad spec")
+
+    async def abroken(request):
+        raise TypeError("bad spec")
+
+    def start():
+        req = _ledger_request(TEXT, "start_async_task", START, thread=DM_THREAD)
+        return asyncio.run(gate.awrap_tool_call(req, abroken)) if on_loop else gate.wrap_tool_call(req, broken)
+
+    b.jobs.gate.home_job(UNSURE, VOICE_THREAD, "start_async_task", START)
+    said = start()
+    assert said.status == "error" and said.content.startswith("Not done") and said.content.endswith(CARD_GONE)
+    with pytest.raises(TypeError):
+        start()
+
+
 def test_a_change_mid_job_interrupts_the_running_job_on_the_same_thread(home):
     b = Box()
     b.turn([call("start_async_task", START), AIMessage(content="Started.")], TEXT)
@@ -946,6 +996,50 @@ def test_her_typed_job_runs_as_her_project_and_is_hers_alone(home):
                     thread=f"person:{MEMBER}", text="what's running?")
     (listed,) = tool_texts(out)
     assert her_task in listed and "1 tracked task" in listed
+
+
+@pytest.mark.parametrize("on_loop", [False, True])
+def test_only_his_word_gives_a_job_its_money_again(home, on_loop):
+    """12/26 review: a member's typed change, and one she tapped, reached her home server as his word, and each gave the
+    job its money again. Only he continues a job (D41)."""
+    import asyncio
+
+    b = Box(members={MEMBER: "home-member"}, discord_id={OWNER: 1, MEMBER: 2}.get)
+    ledger, gate, subagents = b.jobs.middleware[:3]
+    tools = {t.name: t for t in subagents.tools}
+    hers = {**MEMBER_TEXT, "voice": True, "speaker": {"id": "robin", "demoted": False}}
+
+    def go(identity, name, args, thread=None):
+        home.own = "nothing was sent"
+        req = _ledger_request(identity, name, args, thread=thread or f"person:{identity['user_id']}")
+        if not on_loop:
+            ledger.wrap_tool_call(req, lambda r: gate.wrap_tool_call(r, lambda r2: tools[name].func(**args, runtime=r2.runtime)))
+        else:
+            async def tool(r2):
+                return await tools[name].coroutine(**args, runtime=r2.runtime)
+            asyncio.run(ledger.awrap_tool_call(req, lambda r: gate.awrap_tool_call(r, tool)))
+        return home.own
+
+    def tapped():
+        (row,) = b.actions.waiting()
+        b.tap(row.approval_id)
+        assert b.jobs.watcher.tick()["done"] == 1
+        return home.own
+
+    assert go(MEMBER_TEXT, "start_async_task", {"description": "Make a calendar", "subagent_type": "home-member"}) == "1"
+    (her_job,) = b.ledger.load(MEMBER)
+    change = {"task_id": her_job, "message": "and the holidays"}
+    assert go(MEMBER_TEXT, "update_async_task", change) == "1"
+    assert go(hers, "update_async_task", change, VOICE_THREAD) == "nothing was sent"        # waits for her own tap
+    assert tapped() == "1"
+
+    assert go(TEXT, "start_async_task", START) is None
+    (his_job,) = b.ledger.load(OWNER)
+    change = {"task_id": his_job, "message": "make it blue"}
+    assert go(TEXT, "update_async_task", change) is None
+    assert go(STRONG, "update_async_task", change, VOICE_THREAD) is None
+    assert go(UNSURE, "update_async_task", change, VOICE_THREAD) == "nothing was sent"
+    assert tapped() is None
 
 
 def test_his_jobs_never_go_into_her_project(home):

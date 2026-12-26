@@ -6,15 +6,17 @@ the file from her home server (GET {home_url}/files/{path}, the home server's ow
 it to him alone: a Discord attachment in his DM, or a Telegram document when he asked on Telegram.
 
 It only ever goes to him, so it isn't messaging other people (the owner's 11/08 line), and it needs
-no tap. Honest by construction: SENT only after Discord or Telegram took the file; anything else is
-a plain NOT SENT that says why. Only he is offered the tool (send_file_middleware), and a call from
-anyone else is refused anyway. The file's contents are never logged.
+no tap. Honest by construction: SENT only after Discord or Telegram took the file; MAY HAVE GONE when
+the connection broke with the file on its way; anything else is a plain NOT SENT that says why. Only
+he is offered the tool (send_file_middleware), and a call from anyone else is refused anyway. The
+file's contents are never logged.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import posixpath
 import threading
 from contextlib import contextmanager
@@ -57,10 +59,17 @@ Deliver = Callable[[str, str, bytes, str], None]
 def _too_big(rel: str, size, surface: str, room: int) -> str:
     """The plain facts: how big it is, what the place takes, and what can still be done."""
     size = int(size) if str(size or "").isdigit() else 0
-    # No size: her home server is from before it could say one, and it stopped at its own 8 MB.
-    said = (f"it is {size / 1e6:.0f} MB, and {surface.title()} takes {room / 1e6:.0f} MB from me"
-            if size else "it is too big for a message")
-    return (f"NOT SENT: {said}. It is safe at {rel} in my home workspace. A job there can make it smaller (a video, "
+    if not size:           # her home server is from before it could say one, and it stopped at its own 8 MB
+        return _stays(rel, "my home machine only hands me files up to 8 MB for now, and this one is bigger")
+    if size - room < 1_000_000:       # just over: one decimal, away from each other, or both could read the same
+        its, takes = f"{math.ceil(size / 1e5) / 10:.1f}", f"{math.floor(room / 1e5) / 10:.1f}"
+    else:
+        its, takes = f"{size / 1e6:.0f}", f"{room / 1e6:.0f}"
+    return _stays(rel, f"it is {its} MB, and {surface.title()} takes {takes} MB from me")
+
+
+def _stays(rel: str, why: str) -> str:
+    return (f"NOT SENT: {why}. It is safe at {rel} in my home workspace. A job there can make it smaller (a video, "
             "pictures) or split it; tell him so.")
 
 
@@ -82,6 +91,11 @@ def _name(header, rel: str) -> str:
     return (name or "file")[:NAME_CHARS]
 
 
+#: On the recorded name of a send that may not have arrived: the record has no column for it, and this way the repeat guard
+#: and files_sent_to_chris both know, in every container.
+UNSURE = " (may not have arrived)"
+
+
 @dataclass(frozen=True)
 class FileSend:
     sent_at: datetime
@@ -89,6 +103,10 @@ class FileSend:
     name: str
     bytes: int
     surface: str
+
+    @property
+    def unsure(self) -> bool:
+        return self.name.endswith(UNSURE)
 
 
 class FileSends:
@@ -262,6 +280,11 @@ def _where(surface: str) -> str:
     return "his Telegram chat" if surface == "telegram" else "his Discord DM"
 
 
+def _maybe(name: str, surface: str, when: str) -> str:
+    return (f"MAY HAVE GONE: the connection to {surface.title()} broke {when}, so {name} may or may not be in {_where(surface)}. "
+            "Tell him that and ask him to look; send it again (again=true) only if he says it isn't there.")
+
+
 def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str, deliver: Deliver,
                          get: Callable | None = None, ledger: FileSends | None = None,
                          now: Callable[[], datetime] | None = None, discord_bytes: int = 20 * 1024 * 1024):
@@ -291,8 +314,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         note: a short line to send with it (optional).
         again: true to send another copy of a file that went out in the last few minutes.
 
-        Returns SENT once he has it, ALREADY SENT when this same send just went, or NOT SENT and
-        why; never say he has it otherwise.
+        Returns SENT once he has it, ALREADY SENT when this same send just went, NOT SENT and why,
+        or MAY HAVE GONE when the connection broke; never say he has it otherwise.
         """
         identity = identity_from_config(config)
         if str(identity.get("user_id") or "") != str(owner_person_id):
@@ -322,6 +345,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
             except Exception as e:       # a record we can't read never blocks a send he asked for
                 log.warning("send_file: couldn't read the record of sends (%s)", type(e).__name__)
                 prev = None
+            if prev is not None and prev.unsure:
+                return _maybe(prev.name.removesuffix(UNSURE), prev.surface, f"at {_when(prev.sent_at, clock())}")
             if prev is not None:
                 return (f"ALREADY SENT: {prev.name} ({prev.bytes} bytes) went to {_where(prev.surface)} at "
                         f"{_when(prev.sent_at, clock())}. It's there: that was this same send. To send another copy, call with again=true.")
@@ -344,19 +369,33 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         if len(data) > room:
             return _too_big(rel, len(data), surface, room)
         name = _name((r.headers or {}).get("X-File-Name"), rel)
+
+        def record(as_name: str) -> None:
+            if ledger is None:
+                return
+            try:
+                thread = str(((config or {}).get("configurable") or {}).get("thread_id") or "")
+                ledger.record(owner_person_id, FileSend(clock(), rel, as_name, len(data), surface), thread)
+            except Exception as e:       # what happened stands either way; only the record is missing
+                log.warning("send_file: the record of a send failed (%s)", type(e).__name__)
+
         try:
             deliver(surface, name, data, " ".join(str(note or "").split())[:NOTE_CHARS])
         except Exception as e:
-            log.warning("send_file: %s didn't take the file (%s)", surface, type(e).__name__)
+            from aerys_v2.tools.home_control import may_have_gone
+
+            status = getattr(e, "status", None)
+            log.warning("send_file: %s didn't take the file (%s, HTTP %s)", surface, type(e).__name__, status)
+            if not getattr(e, "nothing_left", False):
+                if status == 413:            # its own limit is lower than the one we have
+                    return _stays(rel, f"{surface.title()} refused it as too big, and it is {len(data) / 1e6:.1f} MB")
+                if status >= 500 if status else isinstance(e, httpx.TransportError) and may_have_gone(e):
+                    record(name + UNSURE)
+                    return _maybe(name, surface, "while sending")
             return (f"NOT SENT: I got the file from my home machine, but {surface.title()} wouldn't take it "
-                    f"({type(e).__name__}).")
+                    f"({f'HTTP {status}' if status else type(e).__name__}).")
         log.info("send_file: a file went to him on %s (%d bytes)", surface, len(data))
-        if ledger is not None:
-            try:
-                thread = str(((config or {}).get("configurable") or {}).get("thread_id") or "")
-                ledger.record(owner_person_id, FileSend(clock(), rel, name, len(data), surface), thread)
-            except Exception as e:       # he has the file either way; only the record is missing
-                log.warning("send_file: sent, but the record of it failed (%s)", type(e).__name__)
+        record(name)
         return f"SENT: {name} ({len(data)} bytes) is in {_where(surface)}."
 
     return send_file_to_chris
@@ -411,7 +450,7 @@ def deliver_for(settings, *, post: Callable | None = None,
                 owner_id: Callable[[str], str | None] | None = None) -> Deliver | None:
     """deliver(surface, name, data, note) over her own bots: Discord (a DM attachment) and Telegram
     (a document). None when neither bot is configured. Raises when the surface can't be reached
-    (no bot, no id for him there, a refused upload); the tool turns that into NOT SENT.
+    (no bot, no id for him there, a refused upload); the tool turns that into NOT SENT, or MAY HAVE GONE.
     post(url, **httpx_kwargs) and owner_id(platform) are the test seams."""
     discord = getattr(settings, "discord_bot_token", None)
     telegram = getattr(settings, "telegram_bot_token", None)
@@ -428,7 +467,7 @@ def deliver_for(settings, *, post: Callable | None = None,
     def ok(r, what: str):
         if not 200 <= r.status_code < 300:
             refused = RuntimeError(f"{what} answered HTTP {r.status_code}")
-            refused.status = r.status_code       # send_video_clip tells "too big" and "may have gone" apart by it
+            refused.status = r.status_code       # tells "too big" and "may have gone" apart (send_video_clip too)
             raise refused
         return r
 

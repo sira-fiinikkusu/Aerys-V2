@@ -81,10 +81,10 @@ HOME_LOCAL_GRAPH_ID = "hands-local"
 #: Sent with every message about a job while home_job_local is on: her home server can't see this switch, and a job the
 #: Claude plan stopped may only go on with the local model while it is (home/server.py LOCAL_HEADER, #335).
 LOCAL_HEADER = {"X-Home-Local": "1"}
-#: Sent with a job she starts or changes on her own when one reports back (job_chain.py): it isn't his word, so her home
-#: server doesn't give the job its money again for it (#324).
-OWN_HEADER = {"X-Home-Own": "1"}
-_HER_OWN: ContextVar[bool] = ContextVar("home_job_her_own", default=False)
+#: Sent with a start or a change that isn't his word: her own when a job reports back (job_chain.py), and a household
+#: member's (only he continues a job, D41). Her home server then doesn't give the job its money again for it (#324).
+NOT_HIS_HEADER = {"X-Home-Own": "1"}
+_NOT_HIS: ContextVar[bool] = ContextVar("home_job_not_his_word", default=False)
 
 
 class _JobHeaders(Mapping):
@@ -94,7 +94,7 @@ class _JobHeaders(Mapping):
         self._always = always
 
     def _now(self) -> dict:
-        return {**self._always, **(OWN_HEADER if _HER_OWN.get() else {})}
+        return {**self._always, **(NOT_HIS_HEADER if _NOT_HIS.get() else {})}
 
     def __getitem__(self, key):
         return self._now()[key]
@@ -653,14 +653,14 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         # below (the jobs can't be read, the second gate refuses, the home server fails), its pass is spent.
         flying = (call.get("name") in (START, UPDATE) and bool((identity_from_config(config) or {}).get("home_job_return"))
                   and job_chain.fly(thread, *passed))
-        went, own = False, _HER_OWN.set(flying)
+        went, not_his = False, _NOT_HIS.set(flying or person != owner_person_id)
         try:
             result = _guarded(request, handler, person)
             # The official tool started or changed a job: its Command carries the job's record.
             went = isinstance(result, Command) and isinstance(result.update, dict) and bool(result.update.get("async_tasks"))
             return result
         finally:
-            _HER_OWN.reset(own)
+            _NOT_HIS.reset(not_his)
             if flying:
                 job_chain.land(thread, *passed, went=went)
 
@@ -735,7 +735,11 @@ def home_job_executor(subagents, ledger, owner_person_id: str) -> Callable:
                 from aerys_v2.job_chain import resume
 
                 resume()
-            result = tools[name].func(**call, runtime=runtime)
+            not_his = _NOT_HIS.set(job_owner != str(owner_person_id))
+            try:
+                result = tools[name].func(**call, runtime=runtime)
+            finally:
+                _NOT_HIS.reset(not_his)
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
             tasks = (update or {}).get("async_tasks")
             if not tasks:

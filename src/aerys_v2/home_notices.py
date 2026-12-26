@@ -108,7 +108,7 @@ def out_of_money(money: float, spent: float | None, about: str) -> str:
     elif spent < money:
         used, why = f"${spent:.2f} of the ${money:g} it may spend", " What comes next could cost more than the rest."
     else:
-        used, why = f"${spent:.2f}, a bit more than the ${money:g} it may spend,", ""
+        used, why = f"${spent:.2f}, more than the ${money:g} it may spend,", ""
     return OUT_OF_MONEY.format(used=used, why=why, money=money, about=about)
 
 
