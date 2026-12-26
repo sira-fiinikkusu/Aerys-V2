@@ -97,8 +97,20 @@ MEMBER_DONE = "Your job at home is done{about}."
 MEMBER_TRIES = 6
 
 #: #324 (12/25): its check-in when the money is what ran out. "Keep going" spends again, so he is told how much.
-OUT_OF_MONEY = ("That job at home has used the ${money:g} it may spend on web searches and paid helpers{about}. It's paused "
-                "until you say: keep going, and it may spend the same again, or stop.")
+OUT_OF_MONEY = ("That job at home has used {used} on web searches and paid helpers{about}.{why} It's paused until you say: "
+                "keep going, and it may spend up to ${money:g} again, or stop.")
+
+
+def out_of_money(money: float, spent: float | None, about: str) -> str:
+    """SPENT: what it really used, when her home server says that differs from the MONEY it may spend."""
+    if spent is None:
+        used, why = f"the ${money:g} it may spend", ""
+    elif spent < money:
+        used, why = f"${spent:.2f} of the ${money:g} it may spend", " What comes next could cost more than the rest."
+    else:
+        used, why = f"${spent:.2f}, a bit more than the ${money:g} it may spend,", ""
+    return OUT_OF_MONEY.format(used=used, why=why, money=money, about=about)
+
 
 #: What a job that didn't succeed says: fixed sentences, never her words, never "done".
 PLAIN = {
@@ -339,7 +351,7 @@ def parse(payload) -> dict:
         if metadata.pop("ask", None) and (ask := clip_report((payload.get("metadata") or {}).get("ask"), ASK_CHARS)):
             # The question comes first in its summary too (for a brain that didn't know `ask`): it is said once.
             metadata["ask"], metadata["summary"] = ask, metadata["summary"].removeprefix(ask).strip()
-        for key in ("seconds_used", "steps_used", "money"):
+        for key in ("seconds_used", "steps_used", "money", "spent"):
             value = payload.get(key, metadata.get(key))
             metadata.pop(key, None)
             if type(value) in (int, float) and math.isfinite(value):
@@ -568,7 +580,7 @@ class HomeNotices:
         job = replace(job, task=plain_task(job.task))       # never the brain's own rewrite request (#276)
         task = about(job.task)
         if notice.status == "check_in" and (notice.metadata.get("money") or 0) > 0:
-            return OUT_OF_MONEY.format(money=notice.metadata["money"], about=f": {task}" if task else "")
+            return out_of_money(notice.metadata["money"], notice.metadata.get("spent"), f": {task}" if task else "")
         if notice.status != "success":
             return PLAIN[notice.status].format(about=f": {task}" if task else "",
                                                hours=(max(1, round((notice.metadata.get("seconds_used") or 0) / 3600))
@@ -965,7 +977,7 @@ class HomeNotices:
         elif notice.status == "check_in":
             # Only Chris continues a job (D41), so the member hears who decides.
             hours = max(1, round((notice.metadata.get("seconds_used") or 0) / 3600))
-            text = (f"Your job at home has {'used the money it may spend' if (notice.metadata.get('money') or 0) > 0 else f'been going {hours} hours'}"
+            text = (f"Your job at home has {'come to the end of the money it may spend' if (notice.metadata.get('money') or 0) > 0 else f'been going {hours} hours'}"
                     f"{named}. It's paused until Chris says keep going, or stop.")
             more = clip_report(notice.metadata.get("summary"), 2000)
         else:

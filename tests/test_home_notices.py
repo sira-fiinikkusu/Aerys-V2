@@ -317,6 +317,22 @@ def test_a_long_question_keeps_what_he_can_answer():
     assert "or say stop" in said["metadata"]["ask"] and said["metadata"]["summary"] == ""
 
 
+@pytest.mark.parametrize("spent, said", [
+    (None, "has used the $2 it may spend on web searches"),
+    (0.34, "has used $0.34 of the $2 it may spend on web searches"),
+    (2.4, "has used $2.40, a bit more than the $2 it may spend, on web searches")])
+def test_he_hears_what_a_job_really_used(spent, said):
+    """#324 review: a stop at $0.34 (what came next could have cost more than the rest) was told as "used the $2"."""
+    home = Home(fetch_fails=9)
+    home.notices.receive({**note(status="check_in"), "summary": "Half done.", "seconds_used": 600, "money": 2.0,
+                          **({} if spent is None else {"spent": spent})})
+    for _ in range(3):
+        home.notices.tick()
+    words = home.world.spoken[0][0]
+    assert said in words and "keep going, and it may spend up to $2 again" in words
+    assert ("more than the rest" in words) == (spent == 0.34)
+
+
 def test_a_job_that_used_its_money_says_how_much_and_that_going_on_spends_again():
     """#324: "keep going" to a job that ran out of money starts the same amount again, so he hears both."""
     home = Home(fetch_fails=9)
@@ -324,7 +340,7 @@ def test_a_job_that_used_its_money_says_how_much_and_that_going_on_spends_again(
     for _ in range(3):
         home.notices.tick()
     said = home.world.spoken[0][0]
-    assert "used the $2 it may spend" in said and "the same again" in said and "hours" not in said
+    assert "used the $2 it may spend" in said and "up to $2 again" in said and "hours" not in said
     assert home.desk.store.rows[1].detail == "Half the shops are compared."
     assert parse({"run_id": "r", "thread_id": "t", "status": "check_in", "money": "2"})["metadata"].get("money") is None
 
