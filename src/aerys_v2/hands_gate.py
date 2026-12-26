@@ -804,6 +804,10 @@ STUCK_AFTER = timedelta(minutes=30)
 INTERRUPTED = "interrupted; may have run (never redone)"
 
 
+#: The outcomes that say for certain that nothing happened (home_jobs._plain_failure).
+SURELY_NOT = re.compile(r"the home machine didn't take the (?:change|job|cancel)\b(?!.*\bmay\b)", re.I | re.S)
+
+
 def _as_hers(what: str) -> str:
     """WHAT as she says it to him: it is written to her ("your first message to Jo", "the job you asked for on Kael's line"). The
     address in brackets stays as it is."""
@@ -848,13 +852,13 @@ class HandsWatcher:
             return
         what = _as_hers(row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message"))
         try:
-            whose = str(row.args.get("_job_owner") or "")          # a household member's own card, tapped by them
-            who = "Someone in the house" if whose and whose != str(self.gate.owner) else "You"
-            line = (f"{who} approved {what}. {outcome}." if partly_or_maybe(outcome) else
-                    f"{who} approved {what}, but it didn't go through ({outcome or 'no clear result'}). It may not have happened.")
-            # Only what surely didn't happen, and only a home job, is put in her own words: said of a message that may have
-            # gone, "shall I send it again?" would send it twice. And what only his "keep going" does keeps those words.
-            sure = (row.action == HOME_JOB and outcome and not re.search(r"may have|may run|keep going", outcome, re.I))
+            whose = str(row.args.get("_job_owner") or "")          # a household member's job: their tap, or his
+            said = f"{what[:1].upper()}{what[1:]} was approved" if whose and whose != str(self.gate.owner) else f"You approved {what}"
+            line = (f"{said}. {outcome}." if partly_or_maybe(outcome) else
+                    f"{said}, but it didn't go through ({outcome or 'no clear result'}). It may not have happened.")
+            # In her own words only what surely didn't happen: her home machine's own no. "It didn't go out, shall I try again?" said of
+            # anything else (a message, an error's bare name, what only his "keep going" does) could make it happen twice.
+            sure = row.action == HOME_JOB and SURELY_NOT.match(outcome or "")
             told = self.owner_notice(f"approved-failed:{row.id}", line if sure else AsItIs(line))
             if told is not False:              # False: not on the desk yet (her words are being found); the next pass asks again
                 self._owner_told.add(row.id)

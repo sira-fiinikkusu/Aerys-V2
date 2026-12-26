@@ -771,7 +771,8 @@ class HomeNotices:
             log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
             # Chris 12/26 13:01: "the coded report for home jobs are really just noise for me. i get exhausted reading what
             # she says and then the report". It goes only when the words aren't hers, and there would be nothing else.
-            detail = "" if how.startswith("her own turn") else clip_report(job.result)
+            # Or when the honesty check still doubts a claim of hers: then he can see what it rests on.
+            detail = "" if how.startswith("her own turn") and RETURN_SURVIVED not in how else clip_report(job.result)
             if did:
                 detail = (detail + "\n\n" if detail else "") + "In the house: " + " ".join(str(d) for d in did)
             plan = (text, detail, how)

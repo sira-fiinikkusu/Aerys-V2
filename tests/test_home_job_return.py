@@ -222,6 +222,16 @@ def long_report():
     return "\n".join(f"{i}. what I found about item {i}: " + "a plain fact " * 8 for i in range(180)) + "\nThe end."
 
 
+@pytest.mark.parametrize("marks, seen", [(["honesty_survived"], True), (["honesty_corrected"], False), ([], False)])
+def test_the_report_goes_with_her_words_only_when_a_claim_in_them_is_still_in_doubt(marks, seen):
+    """12/26: he hears her, not her report. But a claim the honesty check doubts to the end must not stand there alone."""
+    h = Back()
+    h.notices.returns = Returns(screen=h.screen, turn=lambda *a, **k: ("It's all built.", [], marks), send_back=h.send_back_leg)
+    h.notices.receive(note())
+    h.notices.tick()
+    assert h.told() == [("It's all built.", "Built it. Three flights today." if seen else "")]
+
+
 def test_a_long_report_is_screened_whole_and_she_is_given_all_of_it():
     """12/24: both stopped at 6,000 characters, while she was told he gets "the whole report"."""
     report = long_report()

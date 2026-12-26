@@ -2541,6 +2541,8 @@ def _mark_earlier_belief(m):
     text = _reply_text(m)
     if not text or not _EARLIER_CANT.search(text):
         return m
+    if isinstance(m.content, str) and m.content.endswith(text):
+        text = m.content                 # with the label that says where a line she started came from (said_when.py)
     return AIMessage(content=f"{text}\n{EARLIER_BELIEF_NOTE}", id=getattr(m, "id", None),
                      additional_kwargs=dict(getattr(m, "additional_kwargs", {}) or {}))
 

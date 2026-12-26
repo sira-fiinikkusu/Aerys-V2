@@ -128,6 +128,7 @@ def test_a_label_she_copies_is_never_said_or_shown_again():
     copied = "[you told them this on your own, Sat Dec 26, 12:27 PM; you wrote it from the weather]\nRain at five."
     assert _reply_text(AIMessage(content=copied)) == "Rain at five." == without_her_label(copied)
     assert with_said_dates([AIMessage(content=copied), human("now")], WEDNESDAY)[0].content == "Rain at five."
+    assert without_her_label("[warmly] " + copied) == "[warmly] Rain at five." and without_her_label(copied.split("Rain")[0] * 2 + "Hi") == "Hi"
     assert without_her_label("He wrote [you told them this] once.") == "He wrote [you told them this] once."
 
 

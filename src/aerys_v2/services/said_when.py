@@ -84,11 +84,12 @@ def said_label(when: datetime) -> str:
 
 #: The label with_said_dates puts on a line of hers. She copies what she sees in her own lines, so a reply that opens with one
 #: loses it wherever it is read, spoken or shown again.
-_HER_LABEL = re.compile(r"\A\s*\[you told them this on your own[^\]]*\]\s*")
+_HER_LABEL = re.compile(r"\A((?:\s*\[[a-z][a-z ]{1,24}\])*)\s*(?:\[you told them this on your own[^\]]*\]\s*)+")
 
 
 def without_her_label(text: str) -> str:
-    return _HER_LABEL.sub("", text) if text and "[you told them this" in text else text
+    """TEXT without the label it opens with (a voice tag in front of it stays)."""
+    return _HER_LABEL.sub(lambda m: f"{m[1].strip()} " if m[1].strip() else "", text) if text and "[you told them this" in text else text
 
 
 def with_said_dates(messages: list, now: datetime | None = None) -> list:

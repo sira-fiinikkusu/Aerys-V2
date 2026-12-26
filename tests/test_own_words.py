@@ -194,6 +194,8 @@ def test_what_he_can_answer_said_in_full_is_used(tmp_path):
     ("home_job", "MAY HAVE GONE: the connection broke, so this change may have reached the job", False),
     ("home_job", "interrupted; may have run (never redone)", False),
     ("home_job", "the job is paused because its money is used, and only his 'keep going' gives it more", False),
+    ("home_job", "OperationalError", False), ("home_job", "the home machine didn't take the job (HTTP 503)", True),
+    ("home_job", "the home machine didn't take the change. The last change to the job may have reached it", False),
     ("message", "Discord refused it (HTTP 403), so nothing went", False), ("home_job", "", False)])
 def test_only_what_surely_didnt_happen_is_put_in_other_words(action, outcome, hers):
     from aerys_v2.hands_gate import HandsWatcher
@@ -205,13 +207,13 @@ def test_only_what_surely_didnt_happen_is_put_in_other_words(action, outcome, he
     assert isinstance(got[0], AsItIs) is not hers and got[0].startswith("You approved the change")
 
 
-def test_a_household_members_own_tap_is_not_called_his():
+def test_a_household_members_job_says_nothing_of_who_tapped():
     from aerys_v2.hands_gate import HandsWatcher
 
     got = []
     watcher = HandsWatcher(SimpleNamespace(owner=OWNER), owner_notice=lambda key, line: got.append(line))
     watcher._tell_owner(SimpleNamespace(id=1, action="home_job", args={"what": "the home job", "_job_owner": "someone-else"}), "it was full")
-    assert got[0].startswith("Someone in the house approved the home job")
+    assert got[0].startswith("The home job was approved, but it didn't go through (it was full)")
 
 
 def test_a_line_that_goes_as_it_is_asks_no_model():
@@ -244,3 +246,15 @@ def test_a_job_that_goes_on_but_didnt_get_the_change_is_said_as_that(home):   # 
                                   and request.url.path.endswith("/runs") else serve(request))
     went, said = tap()
     assert went is False and line.extended == 1 and "go-ahead again" in said and "Nothing runs" in said
+
+
+def test_the_line_he_answers_is_still_in_front_of_her_on_the_action_side():
+    from langchain_core.messages import HumanMessage
+
+    from aerys_v2.service import _mark_earlier_belief
+    from aerys_v2.services.said_when import with_said_dates
+
+    line = AIMessage(content="I couldn't reach the shop's page.", additional_kwargs={
+        "unprompted": True, "reach_source": "check-in", "said_at": "2026-12-26T17:00:00+00:00"})
+    shown = _mark_earlier_belief(with_said_dates([line, HumanMessage("ok")])[0])
+    assert shown.content.startswith("[you told them this on your own") and "I couldn't reach" in shown.content
