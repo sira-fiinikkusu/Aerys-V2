@@ -461,6 +461,15 @@ def test_a_job_he_changed_after_the_report_is_never_interrupted_by_a_rewrite():
     assert send(a_notice(ago_h=0.5), Job(), NOW) == "superseded" and calls == []
 
 
+def test_nor_a_job_whose_last_change_nobody_can_account_for():
+    """Whenever the report came: a change of his may be under way right now (review 12/26)."""
+    from aerys_v2.home_jobs import UNKNOWN
+
+    calls, ledger = [], ledger_with(status=UNKNOWN, ago_h=2)
+    send = rewrite_sender_for(None, SimpleNamespace(middleware=[SimpleNamespace(tools=[update_tool(calls)])]), ledger)
+    assert send(a_notice(ago_h=0.5), Job(), NOW) == "superseded" and calls == []
+
+
 def test_a_home_body_that_does_not_take_the_request_is_an_error_and_her_record_is_untouched():
     calls, ledger = [], ledger_with()
     before = dict(ledger.rows["task-1"][1])
