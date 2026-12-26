@@ -1305,10 +1305,10 @@ def test_d54_the_runs_owner_closes_its_record_not_the_turn():
 
 
 def test_d54_the_house_line_always_fits_the_headline():
-    from aerys_v2.wakeups import HEADLINE_CHARS, _house_line
+    from aerys_v2.wakeups import SPOKEN_WHOLE, _house_line
     line = _house_line(["light.office_lamp_number_%d turned off after a very long description of it all" % i
                         + "x" * 60 for i in range(12)])
-    assert len(line) < HEADLINE_CHARS - 100 and line.endswith(" more.")
+    assert len(line) < SPOKEN_WHOLE - 100 and line.endswith(" more.")
     life = Life()
     life.turn = lambda w, seed: TurnResult("QUIET", ["home_control"], ["light.n%d turned off. " % i + "y" * 90
                                                                         for i in range(12)])
@@ -1316,7 +1316,7 @@ def test_d54_the_house_line_always_fits_the_headline():
     assert life.add(note="Lights.", cron="*/30 * * * *").startswith("Set:")
     life.tick_at(NOW + timedelta(minutes=30))
     headline = life.desk.store.rows[1].headline
-    assert len(headline) <= HEADLINE_CHARS and headline.endswith(" more.")
+    assert len(headline) <= SPOKEN_WHOLE and headline.endswith(" more.")
 
 
 def test_d54_a_turn_that_starts_after_its_run_closed_cannot_write():
@@ -1442,6 +1442,23 @@ def test_a_long_tell_is_kept_whole_as_text_and_spoken_as_its_start_and_a_pointer
     assert short.add(note="x.", cron="*/30 * * * *").startswith("Set:")
     short.tick_at(NOW + timedelta(minutes=30))
     assert short.desk.store.rows[1].detail == "" and len(short.desk.store.rows[1].headline) > 400
+
+
+@pytest.mark.parametrize("house", [False, True])
+def test_a_very_long_tell_reaches_him_to_its_last_word(house):
+    """12/26, an outside check: past 2,000 characters the text he gets was cut too, while he had been told it comes whole."""
+    long = "Here is what I found.\n" + "\n".join(f"- point {n}: something worth knowing about it." for n in range(150)) + "\nThe last word is heron."
+    assert len(long) > 6000
+    life = Life(replies=["TELL: " + long])
+    if house:
+        life.runner.run_turn = lambda w, seed: TurnResult("TELL: " + long, ["home_control"], ["light.porch turned off."])
+    assert life.add(note="Look into it.", cron="*/30 * * * *").startswith("Set:")
+    life.tick_at(NOW + timedelta(minutes=30))
+    row = life.desk.store.rows[1]
+    assert row.detail.startswith(long) and "\n- point 149:" in row.detail                # every line, on its own line
+    assert row.detail.endswith("light.porch turned off." if house else "heron.")
+    assert len(row.headline) <= 600 and row.headline.endswith("; the details are on Discord.")
+    assert "…" not in row.detail
 
 
 def test_a_wake_up_next_year_says_its_year_and_one_this_year_does_not():
