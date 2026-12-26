@@ -11,6 +11,7 @@ These tests run the REAL middlewares in their real order (the outside guard with
 ledger, then the second hands gate) around a stand-in for the official tool."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -118,7 +119,33 @@ class Turn:
 def fresh_brake():
     job_chain._RAN.clear()
     yield
+    job_chain.keep_in(None)
     job_chain._RAN.clear()
+    assert job_chain._AIR == []
+
+
+class Store:
+    """v2_followup_state, as the brain uses it."""
+
+    def __init__(self):
+        self.rows, self.down = {}, False
+
+    def get_state(self, key):
+        if self.down:
+            raise OSError("the database is away")
+        return self.rows.get(key)
+
+    def set_state(self, key, value, now):
+        if self.down:
+            raise OSError("the database is away")
+        self.rows[key] = value
+
+
+def restart(store):
+    """The brain starts anew: its memory is gone, what is written is not."""
+    job_chain._RAN.clear()
+    job_chain._AIR.clear()
+    job_chain.keep_in(store)
 
 
 @pytest.fixture
@@ -171,6 +198,62 @@ def test_the_runaway_brake_at_twenty_in_a_day_the_next_one_asks_him_and_the_card
     assert t.call(START, {**FOLLOW, "description": "one more"}) == ("waits for his tap", 1)
     assert "20 follow-up jobs on her own in the last 24 hours" in t.card() and len(t.started) == job_chain.RUNAWAY
     assert job_chain.RUNAWAY == 20 and job_chain.RUNAWAY_WINDOW_S == 24 * 3600
+
+
+def test_the_count_survives_a_restart(turn):
+    """12/26, an outside check: it lived in the process, so every restart gave a loop twenty more."""
+    store = Store()
+    restart(store)
+    t = turn()
+    for i in range(12):
+        assert t.call(START, {**FOLLOW, "description": f"part {i}"}) == ("ran", 0), i
+    restart(store)
+    for i in range(8):
+        assert t.call(START, {**FOLLOW, "description": f"more {i}"}) == ("ran", 0), i
+    restart(store)
+    assert t.call(START, {**FOLLOW, "description": "one more"}) == ("waits for his tap", 1)
+    assert "20 follow-up jobs on her own in the last 24 hours" in t.card() and len(t.started) == 20
+    job_chain.keep_in(store)                                  # her stack built again in the same process: nothing twice
+    assert job_chain.braked() is True and len(job_chain._RAN) == 20
+    job_chain.resume()                                        # his tap, and it outlives a restart too
+    restart(store)
+    assert job_chain.braked() is False and t.call(START, {**FOLLOW, "description": "after"}) == ("ran", 0)
+
+
+def test_a_follow_up_is_written_down_before_it_goes_and_taken_off_when_it_did_not(turn):
+    store = Store()
+    restart(store)
+    t = turn()
+    written = lambda: len(json.loads(store.rows.get(job_chain.COUNT) or "[]"))
+    seen = []
+    t.during = lambda: seen.append(written())
+    t.fail = "raise"
+    with pytest.raises(RuntimeError):
+        t.call(START, FOLLOW)
+    assert seen == [1] and written() == 0
+    t.fail = None
+    assert t.call(START, FOLLOW) == ("ran", 0) and seen == [1, 1] and written() == 1
+
+
+def test_a_count_that_cannot_be_read_or_written_is_not_zero_the_next_one_asks_him(turn):
+    store = Store()
+    restart(store)
+    store.down = True
+    t = turn()
+    assert t.call(START, FOLLOW) == ("waits for his tap", 1) and "can't be looked up right now" in t.card() and t.started == []
+    store.down = False                                       # and it is looked up again by itself
+    assert t.call(START, {**FOLLOW, "description": "now"}) == ("ran", 0)
+    t.before_second = None
+    real = store.set_state
+    store.set_state = lambda *a: (_ for _ in ()).throw(OSError("read only"))
+    assert t.call(START, {**FOLLOW, "description": "unwritten"})[0] != "ran" and len(t.started) == 1 and t.passes() == []
+    store.set_state = real
+    assert t.call(START, {**FOLLOW, "description": "again"}) == ("ran", 0)
+    store.rows[job_chain.COUNT] = "not a list"
+    restart(store)
+    assert job_chain.braked() is True
+    job_chain.resume()
+    assert job_chain.braked() is False
 
 
 def test_his_tap_means_carry_on_the_brake_starts_over(turn):

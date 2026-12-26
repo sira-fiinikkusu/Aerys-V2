@@ -1197,6 +1197,10 @@ def home_jobs_for(settings, *, environ=None) -> HomeJobs | None:
     if jobs is None:
         log.warning("home jobs: not armed: the D10 gate isn't (HANDS_GATES and the approval button are needed)")
         return None
+    from aerys_v2 import job_chain
+    from aerys_v2.followups import PostgresFollowupStore
+
+    job_chain.keep_in(PostgresFollowupStore(settings.database_url))     # the runaway brake's count outlives a restart
     log.info("home jobs armed | %s, D10 gate on%s", HOME_AGENT, ", files to him" if files is not None else "")
     if projects:
         log.info("home jobs: %d household project(s) armed", len(projects))

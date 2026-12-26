@@ -63,9 +63,8 @@ FAR_SLOT = timedelta(hours=1)
 LOG_KEEP = 10
 NOTE_CHARS = 1000
 SUMMARY_CHARS = 600      # her own run log, re-read on every fire (ten entries): left as it was
-#: Was 600 (Kael's); #324 answer 3: well clear of what she writes. Past SPOKEN_WHOLE the room hears the start and
-#: a pointer, and the whole of it goes as text (a 2000-character announcement outlasts the speaker's timeout).
-HEADLINE_CHARS = 2000
+#: #324 answer 3: past SPOKEN_WHOLE the room hears the start and a pointer, and the whole of it goes as text, however long
+#: (a 2000-character announcement outlasts the speaker's timeout).
 SPOKEN_WHOLE = 600
 SPOKEN_LEAD = 280
 INTERVAL_FIRES = 12                  # the minimum interval is checked over this many upcoming fires
@@ -1416,7 +1415,7 @@ def house_receipt(name: str, args, out) -> str:
 
 def _house_line(did: list[str], lead: str = "From the wake-up, in the house: ", budget: int = 420) -> str:
     """D54: the one line that tells him what a run did in the house (items carry their own periods). It
-    fits inside a headline (HEADLINE_CHARS) with room to spare; what doesn't fit is counted, never
+    fits inside what is spoken (SPOKEN_WHOLE) with room to spare; what doesn't fit is counted, never
     silently dropped."""
     shown: list[str] = []
     for d in did[:HOUSE_LINE_ITEMS]:
@@ -1714,9 +1713,8 @@ class WakeUps:
             line = _house_line(did)
             if answer.kind == "quiet":
                 answer = Answer("tell", line)
-            elif answer.kind in ("tell", "end"):   # her words give way first: the house line always fits
-                room = max(0, HEADLINE_CHARS - len(line) - 1)
-                answer = replace(answer, text=f"{_clip(answer.text, room) if room else ''} {line}".strip())
+            elif answer.kind in ("tell", "end"):
+                answer = replace(answer, text=f"{answer.text} {line}".strip())
         outcome = {"tell": "told", "quiet": "quiet", "end": "ended"}.get(answer.kind) or error or "failed (no answer line)"
         # #328 (12/15). On 12/15 00:00-02:31 her storm check sent him the same weather line six times: the shared plan
         # had run out, the local fallback model answered, it read nothing (no tool ran), and it passed on the last
@@ -1746,7 +1744,8 @@ class WakeUps:
                             type(e).__name__)
         if answer.kind in ("tell", "end") and answer.text:
             try:
-                said = _clip(answer.text, HEADLINE_CHARS)
+                # Until 12/26 this was cut at 2,000 characters, the text he gets included: its end was simply gone.
+                said = " ".join(answer.text.split())
                 if len(said) > SPOKEN_WHOLE:
                     from aerys_v2.kael_line import _text_surface_name
                     from aerys_v2.reach import pointer_line
@@ -1759,7 +1758,7 @@ class WakeUps:
                     if house:
                         lead = (f"{lead}. {house}" if lead else house).rstrip(" .")
                     self._owed(w, pointer_line(lead, "the details are", _text_surface_name(self.desk)),
-                               f"wake:{w.id}:{run}", detail=said, urgency=answer.urgency)
+                               f"wake:{w.id}:{run}", detail=answer.text, urgency=answer.urgency)
                 else:
                     self._owed(w, said, f"wake:{w.id}:{run}", urgency=answer.urgency)
             except Exception as e:

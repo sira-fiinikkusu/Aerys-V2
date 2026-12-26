@@ -17,14 +17,16 @@ The rule (his ruling of 11/29 19:28, "parity please": the same rule Kael works u
   so a chain that loops would run until someone noticed. When RUNAWAY follow-ups have gone on her own
   within RUNAWAY_WINDOW_S, the next one raises his ordinary card, which says why; the job does not start
   until he taps, so a loop stops there. His tap means "carry on": the count starts over (resume). It is a
-  runaway stop, not a permission: in ordinary use she never meets it. The count lives in this process (a
-  restart clears it), which is enough for a brake.
+  runaway stop, not a permission: in ordinary use she never meets it. The count is written down (keep_in)
+  and survives a restart. Until 12/26 it lived in this process alone: every restart set it back to zero, while
+  Chris had been told what the brake would hold her spending to (an outside check found it). A follow-up is written
+  BEFORE it goes, and when the count can't be read or written, the next one asks him: not knowing is not zero.
 - What stays his, by his earlier rulings and the rest of her stack, not by this module: anything that
   reaches other people, a stop, "keep going" on a job that has used up its time, and a household member's
   own project (never started from here).
 
-This module is the turn's working state only: which turns are open, and which calls the first gate let
-through, so the second gate and the ledger can tell a passed call from any other. It imports nothing of
+Beside that count this module is the turn's working state only: which turns are open, and which calls the first
+gate let through, so the second gate and the ledger can tell a passed call from any other. It imports nothing of
 hers, so the gates and the ledger can all use it.
 
 A pass has three states:
@@ -37,9 +39,13 @@ on the wire when the turn's time ran out is written down as hers.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from collections import deque
+from datetime import datetime, timezone
+
+log = logging.getLogger(__name__)
 
 #: Job-return turns that are open, by their own thread ("home-return:<run>"). Bounded: the newest few.
 _OPEN: dict[str, dict] = {}
@@ -49,7 +55,48 @@ RESERVED, FLYING = "reserved", "flying"
 #: The runaway brake: this many follow-ups on her own within the window, and the next one asks him.
 RUNAWAY, RUNAWAY_WINDOW_S = 20, 24 * 3600
 _RAN: deque = deque()                      # when each follow-up that went on her own went
+_AIR: list = []                            # when each one that is on the wire now left
 _now = time.time                           # a seam for the tests
+COUNT = "follow_ups_on_her_own"            # v2_followup_state: the count, as a list of times
+_STORE = None                              # get_state(key), set_state(key, value, now); None: this process only (tests)
+_READ = _WRITTEN = True                    # what is written has been read; what is known has been written
+
+
+def keep_in(store) -> None:
+    """Keep the brake's count in STORE from here on, so a restart doesn't clear it."""
+    global _STORE, _READ, _WRITTEN
+    with _LOCK:
+        _STORE, _READ, _WRITTEN = store, store is None, True
+
+
+def _write() -> bool:
+    """The count as it is now, those on the wire included: one the brain dies on has probably gone."""
+    global _WRITTEN
+    if _STORE is None:
+        return True
+    try:
+        _STORE.set_state(COUNT, json.dumps(sorted([*_RAN, *_AIR])), datetime.now(timezone.utc))
+        _WRITTEN = True
+    except Exception as e:  # noqa: BLE001
+        _WRITTEN = False
+        log.warning("follow-up jobs: the count of her own couldn't be written (%s); the next one asks him", type(e).__name__)
+    return _WRITTEN
+
+
+def _known() -> bool:
+    """Is the count known, and written down? Tried again on every question until it is."""
+    global _READ
+    if not _READ:
+        try:
+            went = [float(t) for t in json.loads(_STORE.get_state(COUNT) or "[]")]
+        except Exception as e:  # noqa: BLE001 -- down, or not a list of times: his tap starts it afresh (resume)
+            log.warning("follow-up jobs: the count of her own couldn't be read (%s); the next one asks him", type(e).__name__)
+            return False
+        known = sorted({*_RAN, *went} - set(_AIR))            # her stack can be built again in the same process
+        _RAN.clear()
+        _RAN.extend(known)
+        _READ = True
+    return _WRITTEN or _write()
 
 
 def _recent() -> int:
@@ -62,22 +109,33 @@ def _recent() -> int:
     return len(_RAN)
 
 
+def _tripped() -> bool:
+    return not _known() or _recent() >= RUNAWAY
+
+
 def braked() -> bool:
-    """Has the runaway brake tripped (so the next follow-up asks him)?"""
+    """Has the runaway brake tripped, or can't the count be known (so the next follow-up asks him)?"""
     with _LOCK:
-        return _recent() >= RUNAWAY
+        return _tripped()
 
 
 def brake_note() -> str:
     """Why his card is raised when the brake has tripped: a code-owned line for the card."""
+    with _LOCK:
+        if _recent() < RUNAWAY:
+            return (f"how many follow-up jobs she has started on her own in the last {RUNAWAY_WINDOW_S // 3600} hours "
+                    "can't be looked up right now; this one needs you")
     return (f"she has started {RUNAWAY} follow-up jobs on her own in the last {RUNAWAY_WINDOW_S // 3600} hours; "
             "this one needs you")
 
 
 def resume() -> None:
     """He tapped a home job's card: carry on. The brake's count starts over."""
+    global _READ
     with _LOCK:
         _RAN.clear()
+        _READ = True
+        _write()
 
 
 #: Runs whose report the screen passed as clean, set by the notices worker just before her turn: a turn is
@@ -139,7 +197,7 @@ def grant(thread: str, name: str, args: dict) -> bool:
     has tripped."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
-        if chain is None or chain["closed"] or _recent() >= RUNAWAY:
+        if chain is None or chain["closed"] or _tripped():
             return False
         chain["passes"].append({"key": _key(name, args), "state": RESERVED})
         return True
@@ -159,13 +217,20 @@ def revoke(thread: str, name: str, args: dict) -> None:
 
 
 def fly(thread: str, name: str, args: dict) -> bool:
-    """The ledger takes the call in hand. True when the first gate had let exactly it through."""
+    """The ledger takes the call in hand. True when the first gate had let exactly it through. It is written down as gone
+    before it goes; when that fails its pass is taken back, and the second gate asks him."""
     with _LOCK:
         chain = _OPEN.get(str(thread))
         found = None if chain is None or chain["closed"] else _find(chain, _key(name, args), RESERVED)
         if found is None:
             return False
-        found["state"] = FLYING
+        left = _now()
+        _AIR.append(left)
+        if not _write():
+            _AIR.remove(left)
+            chain["passes"].remove(found)
+            return False
+        found.update(state=FLYING, left=left)
         return True
 
 
@@ -196,7 +261,9 @@ def land(thread: str, name: str, args: dict, *, went: bool = False) -> None:
         if found is None:
             return
         chain["passes"].remove(found)
+        _AIR.remove(found["left"])
         if went:
-            _RAN.append(_now())
+            _RAN.append(found["left"])
+        _write()
         if chain["closed"] and not chain["passes"]:
             _OPEN.pop(str(thread), None)
