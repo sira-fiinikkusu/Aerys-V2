@@ -942,7 +942,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda 
             update = result.update if isinstance(result, Command) and isinstance(result.update, dict) else None
             tasks = (update or {}).get("async_tasks")
             if not tasks:
-                return False, _plain_failure(result)
+                return False, f"{_plain_failure(result)}{'.' + note.rstrip('.') if note else ''}"
             recorded = ""
             try:
                 session.save(job_owner, keep_asked_on(tasks, state["async_tasks"], asked))

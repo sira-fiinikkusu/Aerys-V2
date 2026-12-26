@@ -1406,7 +1406,7 @@ def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Jo
     """Sends a report back to her home body for a plain rewrite (#276), with the official update tool
     under the job owner's lock, as an approved change is carried out. "superseded" when he has changed
     the job since this report (his change is never interrupted). None without home jobs."""
-    from aerys_v2.home_jobs import UPDATE, keep_asked_on
+    from aerys_v2.home_jobs import UNKNOWN, UPDATE, keep_asked_on
 
     tool = next((t for m in (getattr(home_jobs, "middleware", None) or [])
                  for t in (getattr(m, "tools", None) or []) if getattr(t, "name", "") == UPDATE), None)
@@ -1433,8 +1433,9 @@ def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Jo
                 raise LookupError("no such job on record")
             tid, task = found
             since = _stamp(task.get("last_updated_at"))
-            if (str(task.get("status") or "") in WORKING and since is not None and notice.received_at is not None
-                    and since > notice.received_at):
+            status = str(task.get("status") or "")
+            if status == UNKNOWN or (status in WORKING and since is not None and notice.received_at is not None
+                                     and since > notice.received_at):      # UNKNOWN: a change of his may be under way
                 return "superseded"
             runtime = ToolRuntime(state={"messages": [], "async_tasks": tasks}, context=None,
                                   config={"configurable": {"thread_id": f"person:{owner}"}},

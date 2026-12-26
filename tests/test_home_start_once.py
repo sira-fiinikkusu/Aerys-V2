@@ -568,3 +568,15 @@ def test_only_the_job_a_call_is_for_is_asked_about_and_a_new_one_waits_for_none(
     assert line.looks and all(second not in path for path, _ in line.looks)
     line.looks.clear()
     assert "Launched" in turn(b, "start_async_task", {**START, "description": "Something else"}) and not line.looks
+
+
+def test_a_tapped_change_that_is_refused_still_says_that_the_one_before_was_lost(home):
+    from aerys_v2.home_jobs import home_job_executor, stands_for
+    from test_home_jobs import HOME_URL
+
+    b, line = Box(), Line(home)
+    tid = lost_change(b, line)
+    home.handler = lambda request: (httpx.Response(429, json={"detail": "full"}) if request.url.path.endswith("/runs") else line(request))
+    tapped = home_job_executor(b.jobs.middleware[2], b.ledger, OWNER, stands=stands_for(HOME_URL, TOKEN))
+    went, said = tapped(SimpleNamespace(id=7, thread_id=DM_THREAD, args={"tool": "update_async_task", "task_id": tid, "message": "Red."}))
+    assert went is False and "didn't take the change. The last change to job" in said
