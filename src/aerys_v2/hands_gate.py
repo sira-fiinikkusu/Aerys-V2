@@ -105,7 +105,8 @@ GO = Verdict(True)
 #: Said when the direct call that took a waiting card's place then failed. The card isn't put back: its buttons are gone
 #: from the DM within seconds, and one he had already tapped would run by itself after he heard that it failed.
 CARD_GONE = (" The card that waited for a tap on this same thing was withdrawn when it was asked for directly, so that "
-             "one is gone too. Say so, and that it has to be asked for again.")
+             "one is gone too. If the connection broke, it may have gone through all the same with only the answer lost: "
+             "tell him both before anyone asks for it again.")
 
 
 @dataclass
@@ -1021,12 +1022,12 @@ def home_job_middleware(gate: HandsGate):
     def broke(request, error):
         call = request.tool_call or {}
         log.warning("hands gate: %s broke after a waiting card was withdrawn for it (%s)", call.get("name"), type(error).__name__)
-        return ToolMessage(content=f"Not done: that broke on the way to my home machine ({type(error).__name__}).{CARD_GONE}",
+        return ToolMessage(content=f"No word that it went: that broke on the way to my home machine ({type(error).__name__}).{CARD_GONE}",
                            tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
 
     def told(result):
         # The official tools answer with a Command when it went, and with words when it didn't.
-        return result.model_copy(update={"content": f"{result.content}{CARD_GONE}"}) if isinstance(result, ToolMessage) else result
+        return result.model_copy(update={"content": f"{str(result.content).rstrip(' .')}.{CARD_GONE}"}) if isinstance(result, ToolMessage) else result
 
     class HomeJobGate(AgentMiddleware):
         def wrap_tool_call(self, request, handler):

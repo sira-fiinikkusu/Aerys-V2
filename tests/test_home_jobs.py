@@ -361,10 +361,10 @@ def test_a_start_that_breaks_outright_says_the_card_is_gone_and_stays_an_error_o
         return asyncio.run(gate.awrap_tool_call(req, atool)) if on_loop else gate.wrap_tool_call(req, tool)
 
     b.jobs.gate.home_job(UNSURE, VOICE_THREAD, "start_async_task", START)
-    assert start(words).content == "Failed to launch" + CARD_GONE
+    assert start(words).content == "Failed to launch." + CARD_GONE and "only the answer lost" in CARD_GONE
     b.jobs.gate.home_job(UNSURE, VOICE_THREAD, "start_async_task", START)
     said = start()
-    assert said.status == "error" and said.content.startswith("Not done") and said.content.endswith(CARD_GONE)
+    assert said.status == "error" and said.content.startswith("No word that it went") and said.content.endswith(CARD_GONE)
     with pytest.raises(TypeError):
         start()
 
