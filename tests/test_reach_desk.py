@@ -340,6 +340,26 @@ def test_a_ticket_answer_goes_to_the_desk_as_owed_and_is_composed_once():
     assert ticket_relay_for(None, owner_settings(), model=Model(), desk=RecordingDesk("dropped"))(t) is False
 
 
+def test_the_short_spoken_note_of_an_answer_knows_who_is_speaking():
+    """12/25: Kael's answer to her said "it's you, in 3D"; the long line was right, and the short one before "the full
+    answer is on Discord", written by a step that was never told who she is, gave Chris "a 3D model of you"."""
+    from aerys_v2.kael_line import TICKET_NOTE_PROMPT
+    prompts = []
+
+    class Model:
+        def invoke(self, messages):
+            prompts.append(messages[0].content)
+            return AIMessage(content="Kael made a model of me. " * 40 if len(prompts) == 1 else "It's me, in 3D.")
+
+    desk = RecordingDesk("queued")
+    t = Ticket(id=45, thread_id="person:x", ask="what is the gift?", for_owner=True, status="completed",
+               answer="It's you, in 3D.", asked_on="desk", answered_at=datetime(2026, 11, 9, 19, 0, tzinfo=timezone.utc))
+    assert ticket_relay_for(None, owner_settings(), model=Model(), desk=desk)(t) is True
+    assert len(prompts) == 2 and prompts[1].endswith(TICKET_NOTE_PROMPT)
+    assert "You are Aerys" in TICKET_NOTE_PROMPT and 'say "I", "me" and "my"' in TICKET_NOTE_PROMPT
+    assert len(prompts[1]) > len(TICKET_NOTE_PROMPT)            # her own self stands before it
+
+
 def test_the_still_open_notice_goes_to_the_desk_as_owed():
     desk = RecordingDesk("sent")
     notice = owner_notice_for(None, owner_settings(), desk=desk)
