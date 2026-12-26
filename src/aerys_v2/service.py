@@ -683,7 +683,11 @@ def _reply_text(message: object) -> str:
     text_attr = getattr(message, "text", None)
     text = text_attr if isinstance(text_attr, str) else str(message.content)
     # Hers only: a tool call she typed out as text is not her words (12/21, one reached his Discord). His stay as sent.
-    return strip_written_calls(text) if isinstance(message, AIMessage) else text
+    if not isinstance(message, AIMessage):
+        return text
+    from aerys_v2.services.said_when import without_her_label
+
+    return without_her_label(strip_written_calls(text))
 
 
 # ── #2 RETURN LOOP: chat→action escalation (owner design, 2026-07-18) ───────────
@@ -2484,7 +2488,7 @@ def _action_history_seed(
         candidate = before_current[-1]
         if candidate.additional_kwargs.get("reach_topic"):
             visible = gate_for_room([candidate, HumanMessage(content=text)], identity)
-            if candidate in visible[:-1]:
+            if visible[:-1]:                     # kept by the room gate (it hands back a labelled copy, never the line itself)
                 reach_reply = [candidate]
     humans = [m for m in prior if getattr(m, "type", "") == "human"]
     if current_checkpointed:
@@ -2537,6 +2541,8 @@ def _mark_earlier_belief(m):
     text = _reply_text(m)
     if not text or not _EARLIER_CANT.search(text):
         return m
+    if isinstance(m.content, str) and m.content.endswith(text):
+        text = m.content                 # with the label that says where a line she started came from (said_when.py)
     return AIMessage(content=f"{text}\n{EARLIER_BELIEF_NOTE}", id=getattr(m, "id", None),
                      additional_kwargs=dict(getattr(m, "additional_kwargs", {}) or {}))
 

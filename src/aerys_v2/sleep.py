@@ -50,6 +50,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
 from aerys_v2.reach import EASTERN
+from aerys_v2.services.reach_basis import REACH_BASIS
 
 log = logging.getLogger(__name__)
 
@@ -680,28 +681,6 @@ REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome
                "room_climate": "note about a room at home", "storm_watch": "storm heads-up",
                "overnight": "note of what came in while he slept", "kael_note": "word to him after a note from Kael",
                "ticket_notice": "note about a ticket with Kael", "finding": "word to him about something you found"}
-#: What each kind of unasked message is handed before she writes it (12/06: 27 of 34 details her reflection called
-#: unbacked were backed, most by these facts, which the reflection never saw). Kinds only, never the facts themselves:
-#: where his phone stopped stays out of the reflection's text and the database.
-REACH_BASIS = {
-    "brief": "his calendar for the day, the forecast, and what else the morning brief gathers",
-    "evening": "his calendar for tomorrow and the forecast",
-    "welcome": "where his phone stopped while he was out (with the named places near each stop), his calendar and the "
-               "weather",
-    "email_watch": "the mail that arrived",
-    "ticket": "Kael's answer on the ticket",
-    "home-job": "your home job's own report",
-    "check-in": "what the check-in was about",
-    "wakeup": "what you'd set yourself to look at then, and what you found",
-    "follow-up": "what he'd asked you to check back on",
-    "room_climate": "the sensors in that room, and its own last week",
-    "storm_watch": "the weather service's alerts and outlook",
-    "overnight": "the notes held for him overnight",
-    "kael_note": "Kael's note on your line",
-    "ticket_notice": "the ticket itself",
-    "finding": "the line you wrote for him in your own time",
-}
-
 #: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).
 KAEL_NOTES_SQL = """\
 SELECT created_at, note FROM v2_kael_notes

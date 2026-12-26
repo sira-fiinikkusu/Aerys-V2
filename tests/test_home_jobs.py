@@ -78,6 +78,7 @@ class HomeServer:
         self.runs: dict[str, dict] = {}
         self.calls: list[tuple[str, str, Any]] = []
         self.finish_as = "success"
+        self.uses_ids = False       # True: as home/server.py is now, a start or a change is made under the id it brings
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.headers.get("authorization") != f"Bearer {TOKEN}":
@@ -89,8 +90,11 @@ class HomeServer:
         self.calls.append((request.method, request.url.path, body))
         self.switch = request.headers.get("x-home-local")          # what this message says of the local model (#335)
         self.own = request.headers.get("x-home-own")              # her own follow-up, not his word (#324)
+        given = request.headers.get("x-home-start") if self.uses_ids else None
+        if given and request.method == "POST" and (path == ["threads"] and given in self.threads or path[-1] == "runs" and given in self.runs):
+            return httpx.Response(200, json=(self.threads if path == ["threads"] else self.runs)[given])
         if request.method == "POST" and path == ["threads"]:
-            tid = f"t-{len(self.threads) + 1}"
+            tid = given or f"t-{len(self.threads) + 1}"
             self.threads[tid] = {"thread_id": tid, "metadata": body.get("metadata") or {}, "status": "idle",
                                  "values": {"messages": [{"type": "ai", "content": "Planner page built."}]},
                                  "created_at": "2026-11-09T15:00:00Z"}
@@ -108,13 +112,14 @@ class HomeServer:
                 return httpx.Response(409, json={"detail": "a run is already active on this thread"})
             for r in active:
                 r["status"] = "interrupted"
-            rid = f"r-{len(self.runs) + 1}"
+            rid = given or f"r-{len(self.runs) + 1}"
             self.runs[rid] = {"run_id": rid, "thread_id": tid, "assistant_id": body.get("assistant_id") or "hands",
                               "status": "running", "created_at": "2026-11-09T15:00:00Z", "error": None}
             return httpx.Response(200, json=self.runs[rid])
         if request.method == "GET" and len(path) == 4 and path[2] == "runs":
             run = self.runs.get(path[3])
-            return httpx.Response(200, json=run) if run else httpx.Response(404, json={"detail": "Run not found"})
+            return httpx.Response(200, json=run) if run else httpx.Response(404, json={"detail": "Run not found"},
+                                                                           headers={"X-Home-Start": "none"} if self.uses_ids else {})
         if request.method == "GET" and len(path) == 3 and path[2] == "runs":
             mine = [r for r in self.runs.values() if r["thread_id"] == path[1]]
             return httpx.Response(200, json=list(reversed(mine))[:1])
@@ -123,6 +128,11 @@ class HomeServer:
             return httpx.Response(200, json=thread) if thread else httpx.Response(404, json={"detail": "nope"})
         if request.method == "POST" and len(path) == 5 and path[4] == "cancel":
             run = self.runs.get(path[3])
+            if self.uses_ids:               # "stop" is for the job, whichever run is named
+                mine = [r for r in self.runs.values() if r["thread_id"] == path[1]]
+                for r in mine:
+                    r["status"] = "cancelled" if r["status"] in ("pending", "running", "check_in") else r["status"]
+                return httpx.Response(200 if mine else 404, json={})
             if run:
                 run["status"] = "interrupted"
             return httpx.Response(200, json={})
@@ -158,6 +168,9 @@ def home(monkeypatch):
 
     monkeypatch.setattr(official, "get_sync_client", client_for)
     monkeypatch.setattr(official, "get_client", async_client_for)
+    plain = httpx.Client(transport=httpx.MockTransport(lambda request: server.handler(request)))      # what asks after a lost answer
+    monkeypatch.setattr(httpx, "get", plain.get)
+    monkeypatch.setattr(httpx, "post", plain.post)
     return server
 
 
@@ -193,12 +206,12 @@ def echo(text: str) -> str:
 class Box:
     """Her home jobs wired as production wires them, over in-memory stores."""
 
-    def __init__(self, members=None, local=False, discord_id=None, read_only=()):
+    def __init__(self, members=None, local=False, discord_id=None, read_only=(), ledger=None):
         self.approval_store = MemoryApprovalStore()
         self.pinged = []
         self.approvals = Approvals(self.approval_store, notify=lambda t, m: self.pinged.append((t, m)),
                                    clock=lambda: NOW, sleep=lambda s: None)
-        self.ledger = MemoryHomeTaskLedger()
+        self.ledger = ledger or MemoryHomeTaskLedger()
         self.actions = MemoryGatedActionStore()
 
         def gate_factory(executors):
@@ -325,7 +338,7 @@ def test_when_the_job_that_took_a_cards_place_doesnt_start_she_hears_the_card_is
     b.turn([call("start_async_task", {**START, "subagent_type": waiting}), AIMessage(content="Asked him.")], UNSURE,
            thread=VOICE_THREAD)
     if typed == "home":
-        home.handler = lambda request: httpx.Response(503, json={"detail": "down"})
+        home.handler = lambda request: httpx.Response(429, json={"detail": "down"})
     again = [call("start_async_task", {**START, "subagent_type": typed}), AIMessage(content="It didn't start.")]
     (said,) = tool_texts(b.turn(again, TEXT)[0])
     assert said.startswith(why) and said.endswith(CARD_GONE) and b.actions.waiting() == []
@@ -482,7 +495,7 @@ def test_a_failed_launch_after_his_ok_is_told_honestly(home, monkeypatch):
     b.turn([call("start_async_task", START), AIMessage(content="Asked him.")], UNSURE, thread=VOICE_THREAD)
     (row,) = b.actions.waiting()
     b.tap(row.approval_id)
-    home.handler = lambda request: httpx.Response(503, json={"detail": "down"})
+    home.handler = lambda request: httpx.Response(429, json={"detail": "down"})
     assert b.jobs.watcher.tick()["failed"] == 1
     assert b.ledger.load(OWNER) == {}
     assert "didn't go through" in b.notes[-1][1]

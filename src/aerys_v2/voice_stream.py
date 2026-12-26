@@ -24,6 +24,7 @@ from typing import Callable
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
+from aerys_v2.services.said_when import without_her_label
 from aerys_v2.written_calls import OPENING_RE, strip_written_calls
 
 log = logging.getLogger(__name__)
@@ -159,6 +160,8 @@ class SpokenStream:
     def _sentence(self, sentence: str) -> None:
         if self.closed or self._quiet(self._notes):
             return
+        if not self._pass:
+            sentence = without_her_label(sentence)
         self._pass += sentence
         if not self._holding and not self._tools_ran and self._claims(self._pass):
             self._holding = True

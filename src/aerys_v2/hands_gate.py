@@ -41,12 +41,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+from aerys_v2.own_words import AsItIs
 from aerys_v2.approvals import DEFAULT_FOR, approvals_for, person_id_for
 from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
@@ -802,6 +804,18 @@ STUCK_AFTER = timedelta(minutes=30)
 INTERRUPTED = "interrupted; may have run (never redone)"
 
 
+#: The outcomes that say for certain that nothing happened (home_jobs._plain_failure).
+SURELY_NOT = re.compile(r"the home machine didn't take the (?:change|job|cancel)\b(?!.*\bmay\b)", re.I | re.S)
+
+
+def _as_hers(what: str) -> str:
+    """WHAT as she says it to him: it is written to her ("your first message to Jo", "the job you asked for on Kael's line"). The
+    address in brackets stays as it is."""
+    words, bracket, rest = str(what).partition(" (")
+    words = words.replace("you asked for by voice", "asked for by voice")       # a voice nobody was sure of, not her
+    return re.sub(r"\byour\b", "my", re.sub(r"\byou\b", "I", words)) + bracket + rest
+
+
 class HandsWatcher:
     """tick(): every waiting action whose button was answered is done (approved, once) or dropped
     (declined, expired, withdrawn); she's told either way. Pending or unreadable: it waits.
@@ -836,13 +850,18 @@ class HandsWatcher:
         here would wait on the desk's lock and stall every approval behind it)."""
         if self.owner_notice is None or row.id in self._owner_told:
             return
-        what = row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message")
+        what = _as_hers(row.args.get("what") or ("the home job" if row.action == HOME_JOB else "the message"))
         try:
-            self.owner_notice(f"approved-failed:{row.id}",
-                              f"You approved {what}. {outcome}." if partly_or_maybe(outcome) else
-                              f"You approved {what}, but it didn't go through ({outcome or 'no clear result'}). "
-                              "It may not have happened.")
-            self._owner_told.add(row.id)
+            whose = str(row.args.get("_job_owner") or "")          # a household member's job: their tap, or his
+            said = f"{what[:1].upper()}{what[1:]} was approved" if whose and whose != str(self.gate.owner) else f"You approved {what}"
+            line = (f"{said}. {outcome}." if partly_or_maybe(outcome) else
+                    f"{said}, but it didn't go through ({outcome or 'no clear result'}). It may not have happened.")
+            # In her own words only what surely didn't happen: her home machine's own no. "It didn't go out, shall I try again?" said of
+            # anything else (a message, an error's bare name, what only his "keep going" does) could make it happen twice.
+            sure = row.action == HOME_JOB and SURELY_NOT.match(outcome or "")
+            told = self.owner_notice(f"approved-failed:{row.id}", line if sure else AsItIs(line))
+            if told is not False:              # False: not on the desk yet (her words are being found); the next pass asks again
+                self._owner_told.add(row.id)
         except Exception:
             log.warning("hands watcher: couldn't hand the owner's failure notice for action %s to the desk; "
                         "retried next pass", row.id, exc_info=True)
@@ -1026,8 +1045,13 @@ def home_job_middleware(gate: HandsGate):
                            tool_call_id=call.get("id") or "", name=call.get("name"), status="error")
 
     def told(result):
-        # The official tools answer with a Command when it went, and with words when it didn't.
-        return result.model_copy(update={"content": f"{str(result.content).rstrip(' .')}.{CARD_GONE}"}) if isinstance(result, ToolMessage) else result
+        # The official tools answer with a Command when it went, or may have, and with words when it didn't.
+        if not isinstance(result, ToolMessage):
+            messages = (getattr(result, "update", None) or {}).get("messages")
+            if not messages or not partly_or_maybe(messages[0].content):
+                return result
+            return replace(result, update={**result.update, "messages": [told(messages[0]), *messages[1:]]})
+        return result.model_copy(update={"content": f"{str(result.content).rstrip(' .')}.{CARD_GONE}"})
 
     class HomeJobGate(AgentMiddleware):
         def wrap_tool_call(self, request, handler):

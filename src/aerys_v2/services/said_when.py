@@ -13,6 +13,9 @@ stamping existed that uses a relative day word ("tomorrow", "tonight") says its 
 so she asks instead of guessing. Her own replies are never labelled: she copies patterns she sees in
 her own lines (see factory._untag_own_replies); the prompt says a reply right after a dated line was said
 then too. The checkpoint keeps the literal record; this is only what she is shown.
+
+A line she started herself (a welcome, a brief, a heads-up) also says what it was built from, on the day itself too: she wrote it
+with those facts in front of her, and only the line stays (12/26: she took back a true one because she saw nothing behind it).
 """
 from __future__ import annotations
 
@@ -20,6 +23,8 @@ import contextvars
 import re
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+from aerys_v2.services.reach_basis import REACH_BASIS
 
 SAID_AT_KEY = "said_at"
 EASTERN = ZoneInfo("America/New_York")
@@ -77,6 +82,16 @@ def said_label(when: datetime) -> str:
     return f"[said {et:%a %b} {et.day}, {hour12}:{et:%M} {et:%p}]"
 
 
+#: The label with_said_dates puts on a line of hers. She copies what she sees in her own lines, so a reply that opens with one
+#: loses it wherever it is read, spoken or shown again.
+_HER_LABEL = re.compile(r"\A((?:\s*\[[a-z][a-z ]{1,24}\])*)\s*(?:\[you told them this on your own[^\]]*\]\s*)+")
+
+
+def without_her_label(text: str) -> str:
+    """TEXT without the label it opens with (a voice tag in front of it stays)."""
+    return _HER_LABEL.sub(lambda m: f"{m[1].strip()} " if m[1].strip() else "", text) if text and "[you told them this" in text else text
+
+
 def with_said_dates(messages: list, now: datetime | None = None) -> list:
     """Copies of earlier days' human lines with when they were said in front; everything else as is."""
     today = (now or datetime.now(timezone.utc)).astimezone(EASTERN).date()
@@ -87,12 +102,22 @@ def with_said_dates(messages: list, now: datetime | None = None) -> list:
     for i, m in enumerate(messages):
         content = getattr(m, "content", None)
         if getattr(m, "type", "") == "ai" and isinstance(content, str) and she_started_it(m):
-            # A brief or a check-in is no reply, so "tomorrow" in it had no day at all (12/24). Only earlier days', and
-            # only these lines: her replies stay bare (she copies what she sees in her own lines).
-            when = said_at_of(m)
-            if when is not None and when.astimezone(EASTERN).date() != today:
-                m = m.model_copy(update={"content": f"[you told them this on your own, {said_label(when)[6:]}\n{content}"})
+            # A brief or a check-in is no reply, so "tomorrow" in it had no day at all (12/24). Only these lines: her
+            # replies stay bare (she copies what she sees in her own lines).
+            if (m.additional_kwargs or {}).get("delivery_notice"):
+                shown.append(m)            # not her words: it carries a label of its own (kael_line.DELIVERY_LABEL)
+                continue
+            when, built = said_at_of(m), REACH_BASIS.get(str((m.additional_kwargs or {}).get("reach_source") or ""))
+            told = [f", {said_label(when)[6:-1]}"] if when is not None and (
+                built or when.astimezone(EASTERN).date() != today) else []
+            if built:
+                told.append(f"; you wrote it from {built}")
+            if told:
+                m = m.model_copy(update={"content": f"[you told them this on your own{''.join(told)}]\n{content}"})
             shown.append(m)
+            continue
+        if getattr(m, "type", "") == "ai" and isinstance(content, str) and (bare := without_her_label(content)) != content:
+            shown.append(m.model_copy(update={"content": bare}))       # a reply that copied a label is no example to copy again
             continue
         if getattr(m, "type", "") != "human" or i == last_human or not isinstance(content, str):
             shown.append(m)

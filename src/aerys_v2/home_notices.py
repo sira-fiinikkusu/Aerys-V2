@@ -150,7 +150,9 @@ HOME_RETURN_NOTE = (
     "his tap: if you ask for one, tell him why. {follow_ups} Say only what the report "
     "or your own checks show; your home body did the work and it is yours to tell, but add nothing you "
     "can't stand behind. Your last message is what he is told, as it is, so make it ONLY what you want him "
-    "to hear. The whole report goes to him as text beside it, so don't recite it.\n"
+    "to hear. He doesn't get the report: your message is all he reads. So what he asked for is in it, and what is still "
+    "open; how you did it, the file names and the test counts stay out. If there is more he might want, say in a few words "
+    "that he can ask: you can read the report again then (check_async_task).\n"
 )
 #: What she is told about follow-up jobs on this turn (job_chain.py; his 11/29 "chained jobs, yes build that").
 FOLLOW_UPS_OPEN = ("If the result calls for more work at home, you can start or change a home job yourself, with "
@@ -168,8 +170,8 @@ def return_note(open_: bool | None) -> str:
 #: aloud, the detail in text). By day the desk says her reply on a speaker where he is.
 RETURN_SPOKEN = ("How this reaches him: your reply may be said aloud in the room he is in and shown on a small "
                  "screen. Keep it to two or three plain sentences: no lists, no markdown, no emoji.\n")
-RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Keep "
-               "it short; plain sentences.\n")
+RETURN_TEXT = ("How this reaches him: your reply goes to him as a text message where he asked for the job. Three or four "
+               "plain sentences, the way you'd text him: no headings, no lists, no bold.\n")
 #: Chris 12/02 23:45 "if she completes a browser task I'd like to see it"; 12/03 09:03 "err on the side of more ...
 #: the 'i wanna show you' kinda energy". The report's end picture can go on his screen (show_card's "file" piece).
 RETURN_SHOW = ("If the report names an end picture (picture_file, a path like .tmp/browse/...-end.jpg) and he'd "
@@ -489,7 +491,9 @@ class HomeNotices:
                  quiet: Callable[[datetime], bool] | None = None,
                  close_record: Callable[[Notice, datetime], str] | None = None,
                  returns: Returns | None = None, progress=None,
-                 progress_owner: Callable[[str], str | None] | None = None):
+                 progress_owner: Callable[[str], str | None] | None = None,
+                 say: Callable[..., str] | None = None):
+        self.say, self._said = say, {}          # own_words.py: a job that stopped or waits, told by her
         self.desk, self.store, self.fetch, self.compose = desk, store, fetch, compose
         self.asked_on = asked_on
         # D19 rule 4: whose job a notice is about. Unset (no household members): every notice is his,
@@ -765,7 +769,10 @@ class HomeNotices:
                 # The side call, or the plain line: never silence. Not her own words, and marked so.
                 text = self._notice(self._headline(notice, job))
             log.info("home notice %s (run %s): told by %s", notice.id, notice.run_id, how)
-            detail = clip_report(job.result)
+            # Chris 12/26 13:01: "the coded report for home jobs are really just noise for me. i get exhausted reading what
+            # she says and then the report". It goes only when the words aren't hers, and there would be nothing else.
+            # Or when the honesty check still doubts a claim of hers: then he can see what it rests on.
+            detail = "" if how.startswith("her own turn") and RETURN_SURVIVED not in how else clip_report(job.result)
             if did:
                 detail = (detail + "\n\n" if detail else "") + "In the house: " + " ".join(str(d) for d in did)
             plan = (text, detail, how)
@@ -778,7 +785,22 @@ class HomeNotices:
         notice. A job that did not finish, or a check-in, keeps its fixed words as before; and with the
         switch off nothing here changes."""
         line = self._headline(notice, job)
-        return self._notice(line) if self.returns is not None and notice.status == "success" else line
+        if notice.status == "success":
+            return self._notice(line) if self.returns is not None else line
+        return self._own_words(notice, job, line) or line
+
+    def _own_words(self, notice: Notice, job: Job, line: str) -> str:
+        """12/26: LINE said by her, or "" (then LINE goes). Never for a question of its own (#335): that is asked as it is."""
+        if self.say is None or notice.metadata.get("ask"):
+            return ""
+        if notice.id not in self._said:
+            waits, money = notice.status == "check_in", notice.metadata.get("money") or 0
+            facts = [line, *(f"{name}: {text}" for name, text in (
+                ("Why", notice.metadata.get("reason") if waits else ""),
+                ("What the job itself left", clip_report(notice.metadata.get("summary") if waits else job.error, 1500))) if text)]
+            self._said[notice.id] = self.say("\n".join(facts), must=(
+                *(("keep going", "stop") if waits else ()), *((f"${money:g}", "again") if waits and money > 0 else ())))
+        return self._said[notice.id]
 
     def _lost_rewrites(self) -> None:
         """A report sent back for a rewrite that never came: he is still told the job finished. And a
@@ -924,9 +946,12 @@ class HomeNotices:
             if plan is not None:
                 detail = plan[1]
             text_to = self._text_to(notice)
+            headline = plan[0] if plan is not None else self._told_old_way(notice, job)
+            if self._said.get(notice.id):
+                detail = ""                             # she had it in front of her when she said it; he can ask her for it
             try:
                 outcome = self.desk.reach_out(ReachEvent(
-                    source=SOURCE, topic=TOPIC, headline=plan[0] if plan is not None else self._told_old_way(notice, job),
+                    source=SOURCE, topic=TOPIC, headline=headline,
                     detail=detail, owed=True,
                     dedupe_key=key, text_only=text_to is not None, text_to=text_to))
             except Exception:
@@ -936,6 +961,7 @@ class HomeNotices:
             # How the words were made is kept with the outcome (#276): "her own turn" or the old line.
             self.store.handled(notice.id, now, f"desk: {outcome}" + (f" ({plan[2]})" if plan is not None else ""))
             log.info("home notice %s (run %s %s): %s", notice.id, notice.run_id, notice.status, outcome)
+            self._said.pop(notice.id, None)
             out["handed"] += 1
 
     def _house_line(self, line: str) -> str:
@@ -1209,6 +1235,7 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
     record). One load, one change, one save, under the job owner's lock, as her own job tools do; no
     network or model call is made while it is held. Her record keeps the official fields only."""
     from aerys_v2.desk_signals import JobRow, NoticeRow, _stamp, ended_by
+    from aerys_v2.home_jobs import UNKNOWN
 
     def close(notice: Notice, now: datetime) -> str:
         if notice.status not in ENDED:
@@ -1222,6 +1249,8 @@ def record_closer_for(ledger) -> Callable[[Notice, datetime], str]:
             if found is None:
                 return "unknown"
             tid, task = found
+            if task.get("status") == UNKNOWN and task.get("run_id") != notice.run_id:
+                return "kept"               # another run of this job: whether her last change got there is still to be said
             since = _stamp(task.get("last_updated_at")) or _stamp(task.get("created_at"))
             received = notice.received_at
             if since is None or received is None:
@@ -1403,7 +1432,7 @@ def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Jo
     """Sends a report back to her home body for a plain rewrite (#276), with the official update tool
     under the job owner's lock, as an approved change is carried out. "superseded" when he has changed
     the job since this report (his change is never interrupted). None without home jobs."""
-    from aerys_v2.home_jobs import UPDATE, keep_asked_on
+    from aerys_v2.home_jobs import UNKNOWN, UPDATE, keep_asked_on
 
     tool = next((t for m in (getattr(home_jobs, "middleware", None) or [])
                  for t in (getattr(m, "tools", None) or []) if getattr(t, "name", "") == UPDATE), None)
@@ -1430,8 +1459,9 @@ def rewrite_sender_for(settings, home_jobs, ledger=None) -> Callable[[Notice, Jo
                 raise LookupError("no such job on record")
             tid, task = found
             since = _stamp(task.get("last_updated_at"))
-            if (str(task.get("status") or "") in WORKING and since is not None and notice.received_at is not None
-                    and since > notice.received_at):
+            status = str(task.get("status") or "")
+            if status == UNKNOWN or (status in WORKING and since is not None and notice.received_at is not None
+                                     and since > notice.received_at):      # UNKNOWN: a change of his may be under way
                 return "superseded"
             runtime = ToolRuntime(state={"messages": [], "async_tasks": tasks}, context=None,
                                   config={"configurable": {"thread_id": f"person:{owner}"}},
@@ -1481,6 +1511,7 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
 
         close = record_closer_for(PostgresHomeTaskLedger(settings.database_url))
     returns = returns_for(settings, graph=graph, action_graph=action_graph)
+    from aerys_v2.own_words import own_words_for
     from aerys_v2.home_jobs import PostgresHomeTaskLedger as _Ledger
     from aerys_v2.home_progress import PostgresProgressStore
     progress, owner_of = PostgresProgressStore(settings.database_url), _Ledger(settings.database_url).owner_of
@@ -1490,4 +1521,4 @@ def home_notices_for(settings, desk, *, graph=None, action_graph=None) -> HomeNo
                        compose=composer_for(settings), asked_on=asked_on_for(settings),
                        whose=whose_for(settings), owner=str(getattr(settings, "owner_person_id", None) or ""),
                        tell_member=tell_member_for(settings, graph=graph), close_record=close, returns=returns,
-                       progress=progress, progress_owner=owner_of)
+                       progress=progress, progress_owner=owner_of, say=own_words_for(settings))

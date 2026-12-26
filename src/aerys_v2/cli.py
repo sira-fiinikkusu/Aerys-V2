@@ -536,16 +536,19 @@ def main() -> None:
                     # is a no-op.
                     from datetime import datetime as _dt, timezone as _tz
 
+                    from aerys_v2.own_words import own_words_for, tell_in_own_words
                     from aerys_v2.reach import ReachEvent
 
-                    def _owner_notice(key, text, _desk=reach_desk):
+                    def _queue(key, text, _desk=reach_desk):
                         now = _dt.now(_tz.utc)
                         _desk.store.add_new(ReachEvent(source="approvals", topic="approvals", headline=text,
                                                        urgency="timely", owed=True, text_only=True, dedupe_key=key),
                                             now, status="queued", reason="a failure after his Approve",
                                             not_before=now)
 
-                    hands_watcher.owner_notice = _owner_notice
+                    hands_watcher.owner_notice = tell_in_own_words(
+                        own_words_for(settings), _queue,
+                        told=lambda key, _desk=reach_desk: _desk.store.decided(key, _dt.fromtimestamp(0, _tz.utc)))
                 hands_watcher.start()
             uvicorn.run(app, host="0.0.0.0", port=settings.api_port, log_level="info")
         sys.exit(0)

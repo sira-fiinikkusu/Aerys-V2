@@ -212,7 +212,7 @@ def test_a_clean_report_comes_back_to_her_and_she_tells_him_herself():
     h = Back()
     h.notices.receive(note())
     assert h.notices.tick()["handed"] == 1
-    assert h.told() == [("I found you a flight to Denver for $212.", "Built it. Three flights today.")]
+    assert h.told() == [("I found you a flight to Denver for $212.", "")]
     assert h.composed == []                                  # the side call never ran
     assert h.screened == ["Built it. Three flights today."]
     assert h.turns == [("run-1", "Build me a plane tracker for the house", "Built it. Three flights today.")]
@@ -222,6 +222,16 @@ def long_report():
     return "\n".join(f"{i}. what I found about item {i}: " + "a plain fact " * 8 for i in range(180)) + "\nThe end."
 
 
+@pytest.mark.parametrize("marks, seen", [(["honesty_survived"], True), (["honesty_corrected"], False), ([], False)])
+def test_the_report_goes_with_her_words_only_when_a_claim_in_them_is_still_in_doubt(marks, seen):
+    """12/26: he hears her, not her report. But a claim the honesty check doubts to the end must not stand there alone."""
+    h = Back()
+    h.notices.returns = Returns(screen=h.screen, turn=lambda *a, **k: ("It's all built.", [], marks), send_back=h.send_back_leg)
+    h.notices.receive(note())
+    h.notices.tick()
+    assert h.told() == [("It's all built.", "Built it. Three flights today." if seen else "")]
+
+
 def test_a_long_report_is_screened_whole_and_she_is_given_all_of_it():
     """12/24: both stopped at 6,000 characters, while she was told he gets "the whole report"."""
     report = long_report()
@@ -229,7 +239,7 @@ def test_a_long_report_is_screened_whole_and_she_is_given_all_of_it():
     h = Back(job=Job(task="t", result=report))
     h.notices.receive(note())
     h.notices.tick()
-    assert h.turns[0][2] == h.told()[0][1] == report.replace(" \n", "\n")
+    assert h.turns[0][2] == report.replace(" \n", "\n") and h.told()[0][1] == ""      # all of it to her, none of it to him (12/26)
     assert len(h.screened) == 5 and all(len(p) <= 6000 for p in h.screened)
     whole = h.screened[0]
     for piece in h.screened[1:]:
@@ -303,7 +313,7 @@ def test_the_rewrite_comes_back_clean_and_she_takes_her_turn_on_it():
     h.notices.receive(note(run="run-2"))
     assert h.notices.tick()["handed"] == 1
     assert h.turns == [("run-2", "Build me a plane tracker for the house", "A plain account.")]   # his job, as he gave it
-    assert h.told() == [("I found you a flight to Denver for $212.", "A plain account.")]
+    assert h.told() == [("I found you a flight to Denver for $212.", "")]
 
 
 def test_a_rewrite_that_still_reads_like_orders_is_withheld_never_passed_on_never_sent_back_again():
@@ -457,6 +467,15 @@ def test_the_report_goes_back_with_the_official_update_tool_and_her_record_is_wr
 
 def test_a_job_he_changed_after_the_report_is_never_interrupted_by_a_rewrite():
     calls, ledger = [], ledger_with(status="running", ago_h=0.1)
+    send = rewrite_sender_for(None, SimpleNamespace(middleware=[SimpleNamespace(tools=[update_tool(calls)])]), ledger)
+    assert send(a_notice(ago_h=0.5), Job(), NOW) == "superseded" and calls == []
+
+
+def test_nor_a_job_whose_last_change_nobody_can_account_for():
+    """Whenever the report came: a change of his may be under way right now (review 12/26)."""
+    from aerys_v2.home_jobs import UNKNOWN
+
+    calls, ledger = [], ledger_with(status=UNKNOWN, ago_h=2)
     send = rewrite_sender_for(None, SimpleNamespace(middleware=[SimpleNamespace(tools=[update_tool(calls)])]), ledger)
     assert send(a_notice(ago_h=0.5), Job(), NOW) == "superseded" and calls == []
 

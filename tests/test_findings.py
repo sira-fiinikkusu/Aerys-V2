@@ -143,7 +143,8 @@ def test_it_stands_in_his_thread_as_hers_and_private():
     [line] = life.thread
     assert line.content == WORDS and she_started_it(line)
     assert gate_for_room([line], {"privacy_context": "public"}) == []
-    assert gate_for_room([line], {"privacy_context": "private"}) == [line], "he can answer it, and she knows what he means"
+    [seen] = gate_for_room([line], {"privacy_context": "private"})
+    assert seen.content.endswith("]\n" + WORDS), "he can answer it, and she knows what he means"
 
 
 # --- the desk's own holds ------------------------------------------------------------------------
