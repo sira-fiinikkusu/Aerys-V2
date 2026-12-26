@@ -19,11 +19,13 @@ from langgraph.types import Command
 
 from aerys_v2 import job_chain
 from aerys_v2.hands_gate import HOME_JOB, START, UPDATE, home_job_middleware
-from aerys_v2.home_jobs import ASKED_ON, MemoryHomeTaskLedger, home_job_executor, home_ledger_middleware, keep_asked_on
+from aerys_v2.home_jobs import (ASKED_ON, MemoryHomeTaskLedger, home_job_executor, home_ledger_middleware,
+                                home_subagent_middleware, keep_asked_on)
 from aerys_v2.home_notices import (FOLLOW_UPS_OPEN, FOLLOW_UPS_SHUT, Notice, open_follow_ups, return_note)
 from aerys_v2.outside_guard import HOME_JOB_RETURN, outside_middleware
 from aerys_v2.wakeups import ReturnGate, return_identity
 from test_home_job_return import NOW
+from test_home_jobs import HOME_URL, TOKEN, home  # noqa: F401 -- the fixture
 from test_wakeups import OWNER, gate_box
 
 RUN, THREAD, JOB_THREAD = "run-7", "home-return:run-7", "job-thread-1"
@@ -452,6 +454,49 @@ def test_the_async_path_lands_its_pass_too(turn):
 
     out = asyncio.run(go())
     assert out.update["messages"][0].content == "Started." and t.passes() == [] and t.rows()["new-1"][ASKED_ON] == "discord"
+
+
+@pytest.mark.parametrize("on_loop", [False, True])
+def test_her_home_server_hears_that_a_follow_up_is_hers_and_a_tapped_one_is_his(turn, home, on_loop):  # noqa: F811
+    """#324: his word gives a job its money again; hers doesn't. Through the official tools and the real SDK client."""
+    import asyncio
+
+    from langchain.tools import ToolRuntime
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    official = home_subagent_middleware(HOME_URL, TOKEN)
+    tools = {x.name: x for x in official.tools}
+    t = turn()
+
+    def go(name, args):
+        config = {"configurable": {"thread_id": THREAD, "identity": return_identity(OWNER), "outside_text": {"origin": [HOME_JOB_RETURN]}}}
+        state = {"messages": [HumanMessage(content="[A report from your home body]")]}
+        rt = ToolRuntime(state=state, context=None, stream_writer=lambda *_: None, store=None, tool_call_id="c1", config=config)
+        req = ToolCallRequest(tool_call={"id": "c1", "name": name, "args": dict(args)}, tool=None, state=state, runtime=rt)
+        home.own = "nothing was sent"
+        if not on_loop:
+            return t.outer.wrap_tool_call(req, lambda r: t.book.wrap_tool_call(r, lambda r2: t.second.wrap_tool_call(
+                r2, lambda r3: tools[name].func(**args, runtime=r3.runtime))))
+
+        async def tool(r3):
+            return await tools[name].coroutine(**args, runtime=r3.runtime)
+
+        async def run():
+            return await t.outer.awrap_tool_call(req, lambda r: t.book.awrap_tool_call(r, lambda r2: t.second.awrap_tool_call(r2, tool)))
+        return asyncio.run(run())
+
+    assert isinstance(go(START, FOLLOW), Command) and home.own == "1"
+    job = next(iter(home.threads))
+    change = {"task_id": job, "message": "and the attic"}
+    assert isinstance(go(UPDATE, change), Command) and home.own == "1"
+
+    t.box.gate.executors[HOME_JOB] = home_job_executor(official, t.ledger, OWNER)
+    t.read = ["search_web"]                                # she read a page as well: this one waits for his tap
+    assert t.call(UPDATE, change) == ("waits for his tap", 1)
+    home.own = "nothing was sent"
+    t.box.tap()
+    t.box.watcher.tick()
+    assert home.own is None
 
 
 # --- what she is told -------------------------------------------------------------------------------------------

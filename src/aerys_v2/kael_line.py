@@ -935,7 +935,10 @@ NOTE_MAX = 180
 TICKET_NOTE_PROMPT = (
     "Kael answered something Chris asked. In one or two short sentences, under 170 characters, say what "
     "the answer is, for saying aloud: plain words, no markdown, no lists, never mention Discord or "
-    "Telegram, never add anything Kael didn't say. Reply with ONLY those sentences."
+    "Telegram, never add anything Kael didn't say. "
+    # 12/25: this step didn't know who was speaking, so her own present came to him as "a 3D model of you".
+    "You are Aerys, and you say it to Chris. Kael's answer is written to you: where it says \"you\" or \"your\", that is "
+    "you, Aerys, so say \"I\", \"me\" and \"my\" for those; Chris is \"you\". Reply with ONLY those sentences."
 )
 
 
@@ -1038,11 +1041,11 @@ def ticket_relay_for(graph, settings, *, model=None, reach=None, desk=None) -> C
                     and len(plain_for_voice(text)) > SPOKEN_MAX):
                 # Too long to say: a sentence or two of what it is goes before the pointer (T-16).
                 try:
-                    from aerys_v2.factory import build_model
+                    from aerys_v2.factory import build_model, load_soul
                     from aerys_v2.service import _reply_text
 
                     note = _reply_text((model or build_model(settings)).invoke([
-                        SystemMessage(content=TICKET_NOTE_PROMPT),
+                        SystemMessage(content=load_soul(settings.soul_file_path) + "\n\n" + TICKET_NOTE_PROMPT),
                         HumanMessage(content=f"What Chris asked: {ticket.ask}\n\nKael's answer: {ticket.answer}"),
                     ])).strip()
                 except Exception:

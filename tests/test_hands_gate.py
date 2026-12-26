@@ -912,6 +912,67 @@ def test_his_typed_twin_of_a_job_still_waiting_for_his_tap_takes_its_place():
     assert not b.done
 
 
+@pytest.mark.parametrize("asked, typed", [("home_local", "home"), ("home", "home_local")])
+def test_a_card_for_the_same_job_on_the_other_engine_goes_when_he_types_where(asked, typed):
+    """#335: a voice asked for it on the local model, he then typed it for his plan (or the other way round): tapping the old
+    card ran it a second time."""
+    b = Box()
+    b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": asked})
+    assert b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": typed}).go
+    assert b.approval_store.rows[max(b.approval_store.rows)].status == "withdrawn"
+    b.tap()
+    b.watcher.tick()
+    assert not b.done
+
+
+def test_a_job_running_on_one_engine_does_not_stop_him_asking_for_the_other():
+    b = Box()
+    b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": "home_local"})
+    b.tap()
+    row = next(iter(b.store.rows.values()))
+    assert b.store.claim(row.id)
+    assert b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": "home"}).go
+    assert next(iter(b.store.rows.values())).status == "running"
+
+
+@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize("asked, goes", [("home_local", True), ("home", False)])
+def test_a_card_answered_in_the_moment_he_types_stops_only_the_same_engine(asked, goes, approve):
+    """12/26 review: he tapped the other engine's card between the gate's read and its drop, and the job he typed was
+    refused as "already being done" (after a no, nothing ran at all)."""
+    b = Box()
+    b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": asked})
+    drop = b.store.drop
+
+    def racing(*a):
+        b.store.drop = drop
+        b.tap(approve)
+        b.watcher.tick()
+        return drop(*a)
+
+    b.store.drop = racing
+    v = b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", START_WRITE)
+    assert v.go is goes and not v.retired and len(b.done) == (1 if approve else 0)
+    assert goes or "already being done" in v.text
+
+
+def test_a_card_withdrawn_before_the_check_broke_is_named():
+    """Two cards wait, one per engine; the second can't be withdrawn, so nothing starts, and the first is gone."""
+    b = Box()
+    for engine in ("home", "home_local"):
+        b.gate.home_job(UNSURE, OWNER_THREAD, "start_async_task", {**START_WRITE, "subagent_type": engine})
+    drop = b.store.drop
+
+    def once(*a):
+        b.store.drop = lambda *a: (_ for _ in ()).throw(ConnectionError("database away"))
+        return drop(*a)
+
+    b.store.drop = once
+    v = b.gate.home_job(TEXT, OWNER_THREAD, "start_async_task", START_WRITE)
+    assert not v.go and v.text == hands_gate.GATE_DOWN + hands_gate.CARD_GONE
+    assert [r.status for r in b.approval_store.rows.values()] == ["withdrawn", "pending"]
+
+
 def test_an_approved_unsure_voice_cancel_and_his_strong_voice_cancel_stop_it_once():
     b = Box()
     cancel = {"task_id": "t-1"}
