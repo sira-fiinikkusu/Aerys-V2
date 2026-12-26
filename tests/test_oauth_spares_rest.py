@@ -83,7 +83,7 @@ def test_a_turn_after_that_starts_a_process_and_counts_as_use(pools):
     assert entry[1] == "/nowhere" and time.monotonic() - first._used < 5
     first._loop.call_soon_threadsafe(first._prewarm)
     assert _until(lambda: "m1" in gone)       # now the one after it is the longest unused
-    assert first._spare is not None and gone.count("m0") == 1
+    assert _until(lambda: first._spare is not None) and gone.count("m0") == 1       # its own may be ready a moment after
 
 
 def test_a_spare_a_turn_has_taken_is_never_let_go_under_it(pools, monkeypatch):
