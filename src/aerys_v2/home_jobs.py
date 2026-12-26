@@ -42,6 +42,8 @@ import os
 import re
 import threading
 from collections import defaultdict
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
@@ -79,6 +81,31 @@ HOME_LOCAL_GRAPH_ID = "hands-local"
 #: Sent with every message about a job while home_job_local is on: her home server can't see this switch, and a job the
 #: Claude plan stopped may only go on with the local model while it is (home/server.py LOCAL_HEADER, #335).
 LOCAL_HEADER = {"X-Home-Local": "1"}
+#: Sent with a job she starts or changes on her own when one reports back (job_chain.py): it isn't his word, so her home
+#: server doesn't give the job its money again for it (#324).
+OWN_HEADER = {"X-Home-Own": "1"}
+_HER_OWN: ContextVar[bool] = ContextVar("home_job_her_own", default=False)
+
+
+class _JobHeaders(Mapping):
+    """The headers for her home server as they are for THIS call: the official tools read them anew each time."""
+
+    def __init__(self, always: dict):
+        self._always = always
+
+    def _now(self) -> dict:
+        return {**self._always, **(OWN_HEADER if _HER_OWN.get() else {})}
+
+    def __getitem__(self, key):
+        return self._now()[key]
+
+    def __iter__(self):
+        return iter(self._now())
+
+    def __len__(self):
+        return len(self._now())
+
+
 #: Environment keys the LangGraph SDK would send to her home machine as x-api-key.
 SDK_KEY_ENV = ("LANGGRAPH_API_KEY", "LANGSMITH_API_KEY", "LANGCHAIN_API_KEY")
 #: What a turn loads: EVERY unfinished job (so none can become unreachable), up to MAX_TASKS
@@ -442,7 +469,7 @@ def home_subagent_middleware(url: str, token: str, projects=(), *, local: bool =
         "description": HOME_DESCRIPTION,
         "graph_id": HOME_GRAPH_ID,
         "url": url,
-        "headers": {"Authorization": f"Bearer {token}", **(LOCAL_HEADER if local else {})},
+        "headers": _JobHeaders({"Authorization": f"Bearer {token}", **(LOCAL_HEADER if local else {})}),
         "notify_parent": False,              # "I'm done" is the done-notice's job (Stage 3)
         "update_strategy": "interrupt",      # D11: a change adjusts the running job in flight
     }
@@ -626,13 +653,14 @@ def home_ledger_middleware(ledger, owner_person_id: str, members=None, *, live_f
         # below (the jobs can't be read, the second gate refuses, the home server fails), its pass is spent.
         flying = (call.get("name") in (START, UPDATE) and bool((identity_from_config(config) or {}).get("home_job_return"))
                   and job_chain.fly(thread, *passed))
-        went = False
+        went, own = False, _HER_OWN.set(flying)
         try:
             result = _guarded(request, handler, person)
             # The official tool started or changed a job: its Command carries the job's record.
             went = isinstance(result, Command) and isinstance(result.update, dict) and bool(result.update.get("async_tasks"))
             return result
         finally:
+            _HER_OWN.reset(own)
             if flying:
                 job_chain.land(thread, *passed, went=went)
 

@@ -88,6 +88,7 @@ class HomeServer:
         path = request.url.path.strip("/").split("/")
         self.calls.append((request.method, request.url.path, body))
         self.switch = request.headers.get("x-home-local")          # what this message says of the local model (#335)
+        self.own = request.headers.get("x-home-own")              # her own follow-up, not his word (#324)
         if request.method == "POST" and path == ["threads"]:
             tid = f"t-{len(self.threads) + 1}"
             self.threads[tid] = {"thread_id": tid, "metadata": body.get("metadata") or {}, "status": "idle",
