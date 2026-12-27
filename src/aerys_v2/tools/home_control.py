@@ -1413,13 +1413,12 @@ def build_home_control_tool(
             # Capability check on the lights that will be written: a bulb that
             # reports its modes and has no color mode is refused honestly; a bulb
             # that reports nothing is tried (HA decides).
-            no_color = []
-            for e in targets:
-                if not e.startswith("light."):
-                    continue
-                st = _read_state(e)
-                if isinstance(st, dict) and st.get("color_capable") is False:
-                    no_color.append(e)
+            # Side by side and one short try each (Stitch Loop 12/26: with the house hanging, four lights held the command up
+            # for over a minute). A light that doesn't answer in time is tried, as one that reports nothing is.
+            lights = [e for e in targets if e.startswith("light.")]
+            with ThreadPoolExecutor(max_workers=16) as side_by_side:
+                states = list(side_by_side.map(lambda e: _read_state(e, look=True), lights))
+            no_color = [e for e, st in zip(lights, states) if isinstance(st, dict) and st.get("color_capable") is False]
             if no_color:
                 return (
                     f"Refused: {', '.join(no_color)} "

@@ -489,6 +489,10 @@ def main() -> None:
             from aerys_v2.findings import findings_for, start_findings
 
             start_findings(findings_for(settings, reach_desk))
+            # A glance at the house when the picture has changed (#356). Off unless LOOKS_AROUND is set.
+            from aerys_v2.looks_around import looks_around_for, start_looks_around
+
+            start_looks_around(looks_around_for(settings, reach_desk))
             # Her own wake-ups (D40/D41): what she set herself to check later runs here, one
             # unattended action turn each on the wake graph, results through the desk. Off unless
             # WAKEUPS is set.

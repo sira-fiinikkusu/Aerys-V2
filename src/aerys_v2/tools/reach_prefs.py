@@ -39,15 +39,21 @@ ROOMS_HINT = ('(unmute email); "stop telling me about the rooms" or "I don\'t ne
 FINDS = "finds"
 FINDS_AFTER = "when I get home\")."
 FINDS_HINT = ('when I get home"), or finds (what you bring him from your own time: "stop sending me the things you find").')
+#: What she says after looking around by herself (looks_around.py), the same way.
+AROUND = "around"
+AROUND_AFTER = "his_words: what he said, briefly, for the record."
+AROUND_HINT = ('Also a topic: around (what you say after looking around the house by yourself: "stop commenting on the house", '
+               '"don\'t text me where my phone is").\n        ' + AROUND_AFTER)
 
 
-def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=False, finds=False):
+def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=False, finds=False, around=False):
     """rooms: False/() = the room notes are off (the tool reads exactly as before); True or the room names = the
     'rooms' topic, plus 'rooms:<room>' for each named room (#296 follow-up, Chris 12/04 16:04 "individual rooms")."""
     from langchain_core.tools import tool
 
     room_names = tuple(rooms) if isinstance(rooms, (list, tuple, set, frozenset)) else ()
-    topics = TOPICS + (((ROOMS,) + tuple(f"{ROOMS}:{r}" for r in room_names)) if rooms else ()) + ((FINDS,) if finds else ())
+    topics = TOPICS + (((ROOMS,) + tuple(f"{ROOMS}:{r}" for r in room_names)) if rooms else ()) + ((FINDS,) if finds else ()) + (
+        (AROUND,) if around else ())
 
     now = clock or (lambda: datetime.now(timezone.utc))
 
@@ -182,4 +188,6 @@ def build_reach_prefs_tool(store, *, default_budget: int = 5, clock=None, rooms=
         reach_prefs.description = reach_prefs.description.replace("(unmute email).", ROOMS_HINT, 1)
     if finds:
         reach_prefs.description = reach_prefs.description.replace(FINDS_AFTER, FINDS_HINT, 1)
+    if around:
+        reach_prefs.description = reach_prefs.description.replace(AROUND_AFTER, AROUND_HINT, 1)
     return reach_prefs

@@ -833,3 +833,23 @@ def test_the_one_shot_note_waits_for_its_row(monkeypatch, tmp_path, capsys):
     finally:
         service._audit_inflight.release()
     assert service.wait_for_records(0.05) is True
+
+
+def test_an_album_loads_side_by_side_and_keeps_its_order():
+    """Stitch Loop 12/26: one photo that hung held up every one after it."""
+    import asyncio
+
+    from aerys_v2.transports import telegram_gateway as tg
+
+    client, going, most = tg.AerysTelegramClient(ask_fn=None, resolve_fn=None), [0], [0]
+
+    async def photo(m, bot):
+        going[0] += 1
+        most[0] = max(most[0], going[0])
+        await asyncio.sleep(.05 if m == "a" else .01)           # the first one is the slowest
+        going[0] -= 1
+        return [] if m == "broken" else [("image/jpeg", m.encode())]
+    client._photo = photo
+    assert asyncio.run(client._photos(["a", "b", "broken", "c"], None)) == [("image/jpeg", x) for x in (b"a", b"b", b"c")]
+    assert most[0] == 4
+

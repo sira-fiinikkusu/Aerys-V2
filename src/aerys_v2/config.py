@@ -631,6 +631,8 @@ class Settings(BaseSettings):
     # her containers (.env): only --serve brings them, but "stop sending me these" is heard on Discord and Telegram too.
     # The first run starts at the newest sitting. Off = the line is only saved, as before.
     worldweave_tells: bool = False
+    # She looks around by herself (#356; looks_around.py): "" off, "shadow" (her glances are only written down), "live".
+    looks_around: str = ""
     brief_room: str = "office"
     brief_start_hour: int = 5
     brief_solo_hour: int = 8

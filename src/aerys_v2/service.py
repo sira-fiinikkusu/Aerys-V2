@@ -1738,6 +1738,8 @@ def _ask_turn(
     # idle face while she dozed, dimmed, in the empty office).
     if derive_channel(thread_id) == "sentinel":
         face_push = None
+    elif is_voice_turn(identity or {}, thread_id) and hasattr(face_push, "hearing"):
+        face_push = face_push.hearing(identity or {}, text)          # what she heard him say, above her answer on his desktop
 
     # Content-privacy tagging (short-term gate, write half): compute THIS turn's ingest
     # tag once, and mint a stable id so the async judge can retag this exact human

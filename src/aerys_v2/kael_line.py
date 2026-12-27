@@ -163,11 +163,13 @@ PART_TRIES = 3
 REST_DIDNT_SEND = "(The rest of this didn't come through. Ask me and I'll send it again.)"
 
 
-def _send_parts(parts, post, *, sleep=None) -> None:
+def _send_parts(parts, post, *, sleep=None, whole: str | None = None) -> None:
     """Send each part once, in order (Codex 11/18: a retry of the whole report re-sent the parts
     that had already gone). A rate-limited part waits (Retry-After, capped) and is tried again. If
     the FIRST part never goes, raise: nothing was delivered, so the caller may retry it all. If a
-    later part never goes, say so in one line and return: the caller's retry would repeat the start."""
+    later part never goes, say so in one line and return: the caller's retry would repeat the start.
+    whole, the text the parts were cut from (the desk, #355): PartlySent carries what of it didn't go instead, line breaks and
+    all, and the desk sends it later."""
     import time
     import urllib.error
 
@@ -192,6 +194,13 @@ def _send_parts(parts, post, *, sleep=None) -> None:
                 raise failure
             log.warning("long message: part %d of %d didn't send (%s); the rest is held back",
                         index + 1, len(parts), type(failure).__name__)
+            if whole is not None:
+                from aerys_v2.reach import PartlySent
+
+                at = 0
+                for gone in parts[:index]:
+                    at = whole.index(gone, at) + len(gone)
+                raise PartlySent(whole[at:].strip()) from failure
             with contextlib.suppress(Exception):
                 post(REST_DIDNT_SEND)
             return
@@ -236,7 +245,7 @@ def _once(channel_id: str, part: str, send, history) -> None:
     _NO_ANSWER.pop(key, None)
 
 
-def _discord_dm_send(token: str, user_id: str, text: str, *, silent: bool = False) -> None:
+def _discord_dm_send(token: str, user_id: str, text: str, *, silent: bool = False, tell_rest: bool = True) -> None:
     """A DM from HER OWN Discord account (the soak bot). The explicit
     DiscordBot User-Agent is load-bearing — default urllib UA gets 403.
     silent: Discord's SUPPRESS_NOTIFICATIONS flag (1 << 12) — it arrives, but
@@ -276,10 +285,10 @@ def _discord_dm_send(token: str, user_id: str, text: str, *, silent: bool = Fals
             return json.load(r)
 
     _send_parts(split_message(text, 1990) or [text[:1990]],
-                lambda part: _once(channel_id, part, lambda: post(part), history))
+                lambda part: _once(channel_id, part, lambda: post(part), history), whole=None if tell_rest else text)
 
 
-def _telegram_send(token: str, chat_id: str, text: str, *, silent: bool = False) -> None:
+def _telegram_send(token: str, chat_id: str, text: str, *, silent: bool = False, tell_rest: bool = True) -> None:
     """Her own voice on her own surface — the same bot the gateway runs.
     silent: delivered without a notification sound (quiet hours)."""
     import json
@@ -310,7 +319,7 @@ def _telegram_send(token: str, chat_id: str, text: str, *, silent: bool = False)
             log.warning("telegram: a send got no answer (%s); it may have arrived, not sent again", type(e).__name__)
 
     # T-25: Telegram refuses a message over 4096; a long report goes as several (as on Discord).
-    _send_parts(split_message(text, 4000) or [text[:4000]], once)
+    _send_parts(split_message(text, 4000) or [text[:4000]], once, whole=None if tell_rest else text)
 
 
 #: Acts these tool-less turns can't do, in her own voice: doing it now ("Withdrawing the request now",
@@ -1306,9 +1315,9 @@ def reach_desk_for(settings, graph, *, face_push=None):
         if not chat_id:
             raise RuntimeError(f"no owner {surface} identity")
         if surface == "telegram":
-            _telegram_send(tg_token.get_secret_value(), chat_id, body, silent=silent)
+            _telegram_send(tg_token.get_secret_value(), chat_id, body, silent=silent, tell_rest=False)
         else:
-            _discord_dm_send(dc_token.get_secret_value(), chat_id, body, silent=silent)
+            _discord_dm_send(dc_token.get_secret_value(), chat_id, body, silent=silent, tell_rest=False)
 
     notify_service = (str(getattr(settings, "reach_notify_service", "") or "").strip()
                       or str(getattr(settings, "storm_notify_service", "") or "").strip())

@@ -272,3 +272,47 @@ def test_both_vault_tools_are_built_together_or_not_at_all():
 def test_glasses_conversation_mode_can_read_a_note_too():
     from aerys_v2.conversation import CONVERSATION_TOOLS
     assert "read_vault_note" in CONVERSATION_TOOLS
+
+
+def test_the_checks_run_side_by_side_and_each_answer_stays_with_its_own_passage():
+    """Stitch Loop 12/26: a page with one bad passage took 24 to 56 questions, one after the other, while he waited."""
+    import threading
+    import time
+
+    from aerys_v2.tools import vault_search as vs
+
+    going, most, lock = [0], [0], threading.Lock()
+
+    def screen(text):
+        with lock:
+            going[0] += 1
+            most[0] = max(most[0], going[0])
+        time.sleep(.03 if "a0" in text else .005)
+        with lock:
+            going[0] -= 1
+        if "broken" in text:
+            raise RuntimeError("down")
+        return ("instructions" if "bad" in text else "clean"), [0.0]
+    texts = [f"a{i} {'bad' if i == 3 else 'broken' if i == 5 else 'fine'}" for i in range(12)]
+    assert vs._verdicts(screen, texts) == ["instructions" if i == 3 else "unknown" if i == 5 else "clean" for i in range(12)]
+    assert 2 <= most[0] <= vs.AT_ONCE
+
+
+def test_two_results_with_the_same_words_keep_their_own_answers():
+    """Outside review 12/27: told apart by their words, an "instructions" for one was wiped by an "unknown" for its twin."""
+    import json
+
+    import httpx
+
+    from aerys_v2.tools import vault_search as vs
+
+    answers = iter(["instructions", "unknown", "clean"])
+    real, vs._verdicts = vs._verdicts, lambda screen, texts, who="": [next(answers) for _ in texts]
+    try:
+        body = {"results": [{"title": f"N{i}", "path": f"{i}.md", "excerpt": "the same words"} for i in range(3)]}
+        tool = build_vault_search_tool("http://vault.test:8395", "k" * 64, screen=lambda t: ("clean", [0.0]),
+                                       transport=httpx.MockTransport(lambda request: httpx.Response(200, content=json.dumps(body))))
+        out = tool.invoke({"query": "x", "limit": 3})
+    finally:
+        vs._verdicts = real
+    assert out.count("the same words") == 2 and out.count(vs.SCREENED_OUT) == 1 and out.index(vs.SCREENED_OUT) < out.index("the same words")

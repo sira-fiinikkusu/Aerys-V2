@@ -15,7 +15,7 @@ def make_relay(names):
     queue = ReachQueue(store, clock=lambda: DAY)
     relay = Relay('owner', {'contact'}, queue, names.get)
     sent = []
-    deliverer = SimpleNamespace(deliver=lambda row, decision: (sent.append(row) or SimpleNamespace(
+    deliverer = SimpleNamespace(take_rest=lambda: None, deliver=lambda row, decision: (sent.append(row) or SimpleNamespace(
         status='sent', surface='discord', spoken=False, texted=True)))
     desk = ReachDesk(store, deliverer, clock=lambda: DAY)
     return relay, store, desk, sent

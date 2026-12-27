@@ -206,7 +206,7 @@ def stamped(row) -> str:
 
 #: What she says about a moment ("the sunroom is at 88", "a Tornado Warning is out for here"): when it could only go hours
 #: later, it says when it was so (review 12/24; nothing is given up any more, so it can come after a long outage).
-OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch", "finding"})
+OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch", "finding", "glance"})
 OLD_AFTER = timedelta(hours=2)
 
 
@@ -456,7 +456,7 @@ class ReachStore(Protocol):
     def due(self, now: datetime) -> list[Reach]: ...
     def awaiting_reply(self, before: datetime, after: datetime, detail_after: datetime | None = None) -> list[Reach]: ...
     def mark(self, reach_id: int, now: datetime, **fields) -> None: ...
-    def settle(self, reach_id: int, now: datetime, *, folds: tuple = (), **fields) -> None: ...
+    def settle(self, reach_id: int, now: datetime, *, folds: tuple = (), rest: tuple | None = None, **fields) -> None: ...
     def prefs(self, default_budget: int) -> Prefs: ...
     def set_prefs(self, prefs: Prefs, now: datetime, change: str, words: str) -> None: ...
 
@@ -579,7 +579,9 @@ class MemoryReachStore:
         for k, v in fields.items():
             setattr(self.rows[reach_id], k, v)
 
-    def settle(self, reach_id, now, *, folds=(), **fields):
+    def settle(self, reach_id, now, *, folds=(), rest=None, **fields):
+        if rest is not None and not any(r.dedupe_key == rest[0].dedupe_key for r in self.rows.values()):
+            self.add(rest[0], now, status="queued", reason=rest[1], not_before=rest[2])
         self.mark(reach_id, now, **fields)
         for fid in folds:                    # only what's still waiting: never re-mark what went
             r = self.rows.get(fid)
@@ -623,13 +625,16 @@ class PostgresReachStore:
 
     def add(self, event, now, *, status, reason, not_before):
         with self._connect() as conn:
-            row = conn.execute(
-                "INSERT INTO v2_reachouts (created_at, updated_at, source, topic, urgency, owed, headline, detail, "
-                "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to, basis) VALUES "
-                f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
-                (now, now, event.source, event.topic, event.urgency, event.owed, event.headline, event.detail,
-                 event.dedupe_key, status, not_before, event.expires_at, reason, event.room, event.brief,
-                 list(event.folds), event.text_only, event.text_to, getattr(event, "basis", "") or None)).fetchone()
+            return self._insert(conn, event, now, status=status, reason=reason, not_before=not_before)
+
+    def _insert(self, conn, event, now, *, status, reason, not_before):
+        row = conn.execute(
+            "INSERT INTO v2_reachouts (created_at, updated_at, source, topic, urgency, owed, headline, detail, "
+            "dedupe_key, status, not_before, expires_at, reason, room, brief, folds, text_only, text_to, basis) VALUES "
+            f"(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING {self.COLUMNS}",
+            (now, now, event.source, event.topic, event.urgency, event.owed, event.headline, event.detail,
+             event.dedupe_key, status, not_before, event.expires_at, reason, event.room, event.brief,
+             list(event.folds), event.text_only, event.text_to, getattr(event, "basis", "") or None)).fetchone()
         return self._row(row)
 
     def enqueue_relay(self, event, now):
@@ -780,14 +785,19 @@ class PostgresReachStore:
             conn.execute(f"UPDATE v2_reachouts SET {cols}, updated_at = %s WHERE id = %s",
                          (*fields.values(), now, reach_id))
 
-    def settle(self, reach_id, now, *, folds=(), **fields):
+    def settle(self, reach_id, now, *, folds=(), rest=None, **fields):
         """The record and the items it carried, in ONE transaction: a brief can't be recorded
-        as sent while what it carried still waits to go out again on its own."""
+        as sent while what it carried still waits to go out again on its own. REST (event, reason, not_before): what
+        didn't go of a long text, a row of its own in the same transaction (#355: written apart, a crash in between
+        left both queued, and he got the beginning twice). Once per message, so a retry adds nothing."""
         bad = set(fields) - MARKABLE
         if bad:
             raise ValueError(f"not markable: {bad}")
         cols = ", ".join(f"{k} = %s" for k in fields)
         with self._connect() as conn:
+            if rest is not None and conn.execute("SELECT 1 FROM v2_reachouts WHERE dedupe_key = %s LIMIT 1",
+                                                 (rest[0].dedupe_key,)).fetchone() is None:
+                self._insert(conn, rest[0], now, status="queued", reason=rest[1], not_before=rest[2])
             if fields:
                 conn.execute(f"UPDATE v2_reachouts SET {cols}, updated_at = %s WHERE id = %s",
                              (*fields.values(), now, reach_id))
@@ -823,9 +833,21 @@ class PostgresReachStore:
 # --- delivery ----------------------------------------------------------------------------
 
 
+REST = "rest"
+REST_LEAD = "(The rest of my message from {at}. It didn't go through then.)"
+
+
 class AmbiguousDelivery(Exception):
     """A leg sent it but couldn't hear back (a timeout after the request went): it may have landed,
     so nothing is sent a second time."""
+
+
+class PartlySent(Exception):
+    """A long text went out in part (#355): .rest is what didn't. The start is with him, so it is never sent again."""
+
+    def __init__(self, rest: str):
+        super().__init__("a later part of a long text didn't go")
+        self.rest = rest
 
 
 @dataclass
@@ -850,7 +872,9 @@ class Deliverer:
     def __init__(self, *, locate: Callable[[], Where], speak: Callable[[str, str], None],
                  text: Callable[[str, str, bool], None], busy: Callable[[str], bool] | None = None,
                  text_surface: str = "discord", notify: Callable[[str, str], None] | None = None):
-        self.locate, self.speak, self.text = locate, speak, text
+        self.locate, self.speak = locate, speak
+        self._text = text
+        self._rest: tuple[str, str] | None = None        # (surface, what of a long text didn't go), for the desk to queue
         self.notify = notify          # (headline, body) -> an HA notification: phone, watch, glasses
         self.busy = busy or (lambda device_id: False)
         self.text_surface = text_surface
@@ -881,6 +905,17 @@ class Deliverer:
         # speaker, nor the second be skipped because the speaker is "busy" saying the first.
         self._house_speak_lock = _threading.Lock()
         self._house_threads: deque = deque(maxlen=20)    # the newest house-wide threads (tests wait on them)
+
+    def text(self, surface: str, body: str, silent: bool) -> None:
+        """A text to him. One that went in part went: what is left waits in take_rest."""
+        try:
+            self._text(surface, body, silent)
+        except PartlySent as e:
+            self._rest = (surface, e.rest)
+
+    def take_rest(self) -> tuple[str, str] | None:
+        rest, self._rest = self._rest, None
+        return rest
 
     def _house_wide(self, row: Reach, his_device: str | None) -> None:
         """Once per message, off his path: the muted-speaker buzz for his own room, then every other speaker."""
@@ -1436,8 +1471,23 @@ class ReachDesk:
                 return "queued"
             return self._attempt(row, d, now)
 
+    def _take_rest(self, row: Reach, now: datetime) -> dict:
+        """What didn't go of a long text is a message of its own, tried until it lands (#355); it is written down together
+        with the record that the start went (_settle), so neither stands without the other. It goes to where the start
+        went, never aloud, and he asked for nothing new: outside his number a day and his mutes. {} when all of it went. Taken once: a second call finds nothing."""
+        rest = self.deliverer.take_rest()
+        if rest is None:
+            return {}
+        surface, text = rest
+        if row.source != REST:
+            text = REST_LEAD.format(at=now.astimezone(EASTERN).strftime("%I:%M %p").lstrip("0")) + "\n\n" + text
+        log.warning("reach %s (%s): only its start went; the rest is queued", row.id, row.source)
+        return {"rest": (ReachEvent(source=REST, topic=row.topic, headline=text, urgency=row.urgency, owed=True, text_only=True,
+                                    text_to=surface, dedupe_key=f"rest:{row.id}"), "the rest of a long text", now + FAIL_BACKOFF[0])}
+
     def _attempt(self, row: Reach, d: Decision, now: datetime, *, rechecked: bool = False) -> str:
         result = self.deliverer.deliver(row, d)
+        rest = self._take_rest(row, now)           # only ever beside a text that went: "sent" below
         if result.status == "expired":
             # Its window closed while the desk worked on it (the first send and every retry come here):
             # never sent; an overnight note frees what it carried, which goes at its own time.
@@ -1465,10 +1515,11 @@ class ReachDesk:
         if result.status == "sent":
             record = dict(status="sent", delivered_at=now, surface=result.surface, silent=d.silent,
                           spoken_at=now if result.spoken else None, dm_at=now if result.texted else None,
-                          attempts=row.attempts + 1)
+                          attempts=row.attempts + 1, **rest)
             self._settle(row.id, now, record, tuple(row.folds))   # the items it carried went with it
             try:
-                self.said(row, row.headline + (f"\n\n{row.detail}" if row.detail else ""))
+                if row.source != REST:       # her thread took the whole message with its start
+                    self.said(row, row.headline + (f"\n\n{row.detail}" if row.detail else ""))
             except Exception:
                 log.warning("reach %s: delivered, but her thread didn't take the note", row.id, exc_info=True)
             log.info("reach %s (%s): sent via %s%s", row.id, row.source, result.surface, " (quiet)" if d.silent else "")
@@ -1569,6 +1620,7 @@ class ReachDesk:
                     except Exception:
                         log.warning("reach %s: the text copy failed; retried next pass", row.id)
                         continue
+                    rest = self._take_rest(row, now)
                     # He doesn't get Discord notifications (11/08): a copy of something he missed also
                     # pings his phone, watch and glasses, unless it's meant to be quiet.
                     if not heard and not quiet_copy and self.deliverer.notify is not None:
@@ -1577,7 +1629,7 @@ class ReachDesk:
                         except Exception:
                             log.warning("reach %s: the copy's notification didn't confirm (the text went)", row.id)
                     # first noted: a failed record must not mean a second copy
-                    self._settle(row.id, now, {"dm_at": now, **({"acked_at": now} if heard else {})})
+                    self._settle(row.id, now, {"dm_at": now, **({"acked_at": now} if heard else {}), **rest})
                     out["copied"] += 1
         return out
 

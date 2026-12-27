@@ -63,6 +63,21 @@ def test_his_lines_come_oldest_first_on_one_line_clipped_and_capped():
     assert told_rows(None) == []
 
 
+def test_her_own_answer_stands_under_his_words():
+    """Her nightly note, 12/26 (#358): he asked her to say hello to somebody, she said she hadn't sent anything; when he came home
+    she saw only his half and asked about a hello she had never sent."""
+    rows = [(T0, "say hello to Robin for me", "I don't have a Robin on record, so I haven't\nsent anything yet."),
+            (T0 + timedelta(minutes=5), "heading out now", None), (T0 + timedelta(minutes=6), "bye", "  ")]
+    told = told_rows(rows)
+    assert told[0][2] == "I don't have a Robin on record, so I haven't sent anything yet." and [len(t) for t in told] == [3, 2, 2]
+    text = welcome_facts_text(WelcomeFacts(away=timedelta(hours=4), told=told))
+    his, hers = text.index("say hello to Robin for me"), text.index("  you answered: I don't have a Robin on record")
+    assert his < hers < text.index("heading out now") and text.count("  you answered: ") == 1
+    assert "never ask about a thing you told him you hadn't done" in text
+    assert len(told_rows([(T0, "x", "word " * 200)])[0][2]) == TOLD_CHARS
+    assert unattended_text_in(WelcomeFacts(away=timedelta(hours=1), told=told))
+
+
 class FakeConn:
     def __init__(self, rows):
         self.rows, self.seen = rows, []
@@ -90,7 +105,7 @@ def test_it_reads_only_his_own_private_thread_in_the_hours_around_the_trip():
     assert TOLD_WINDOW == timedelta(hours=10)
     # the whole statement, word for word: a loosened WHERE (an OR, a dropped line) fails this
     assert " ".join(sql.split()) == (
-        "SELECT created_at, input_text FROM v2_turns "
+        "SELECT created_at, input_text, emitted_reply FROM v2_turns "
         "WHERE person_id = %(owner)s AND thread_id = %(thread)s AND channel = ANY(%(channels)s) "
         "AND sealed_room IS NULL AND created_at >= %(start)s AND created_at <= %(end)s "
         "AND guard_verdict IS DISTINCT FROM 'portable_untrusted' "

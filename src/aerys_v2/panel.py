@@ -188,6 +188,10 @@ def parse_face_map(csv: str) -> dict[str, str]:
     return out
 
 
+#: As much of what he said as his desktop shows above her answer.
+HEARD_CHARS = 300
+
+
 class FacePusher:
     """Callable seam: ``push(phase, text)`` with phase in working|speaking|idle.
 
@@ -201,7 +205,7 @@ class FacePusher:
     def __init__(self, url: str, *, client=None, async_send: bool = True,
                  face_map: dict[str, str] | None = None,
                  mirror_url: str | None = None,
-                 voice_link: Callable[[], str | None] | None = None) -> None:
+                 voice_link: Callable[[], str | None] | None = None, owner_id: str | None = None) -> None:
         import httpx
 
         self._url = url
@@ -219,6 +223,7 @@ class FacePusher:
         # Where her real voice is playing from, asked only for the mirror and only when
         # she is speaking (see tts_link). None = the mirror gets no audio address.
         self._voice_link = voice_link
+        self._owner_id = str(owner_id or "")
         self._last_voice_link: str | None = None
         self._mirror_seq = 0
         self._mirror_sent = 0
@@ -230,12 +235,25 @@ class FacePusher:
         self._lock = threading.Lock()
         self._last_state: str | None = None
         self._last_caption = ""
+        self._last_heard = ""
         self._gen = 0
         self._timer: threading.Timer | None = None
         self._timer_fires_at = 0.0
         self._hold_is_ack = False
 
-    def __call__(self, phase: str, text: str = "") -> None:
+    def hearing(self, identity: dict, words: str) -> Callable[[str, str], None]:
+        """This pusher for ONE spoken turn of his: her answer reaches his desktop with the words she heard above it, so he
+        sees what she took him to say (the owner, 12/26 23:33). Only the desktop gets them, never the wall panel, and only
+        when the voice was surely his: not somebody else's, and not a turn that is his by default, however likely (somebody
+        who speaks right after him is taken for him: outside review 12/27)."""
+        from .state import VOICE_OWNER_ASSUMED_KEY
+
+        his = (bool(self._owner_id) and str(identity.get("user_id") or "") == self._owner_id
+               and not identity.get(VOICE_OWNER_ASSUMED_KEY))
+        heard = " ".join(str(words or "").split())[:HEARD_CHARS] if his else ""
+        return lambda phase, text="": self(phase, text, heard) if heard else self(phase, text)
+
+    def __call__(self, phase: str, text: str = "", heard: str = "") -> None:
         try:
             mood = mood_of(text)
             if phase == "working":
@@ -264,9 +282,11 @@ class FacePusher:
                 self._cancel_timer()
                 # A same-state push with NEW words must still go out — the
                 # caption is part of what the panel shows.
-                dup = state == self._last_state and caption == self._last_caption
+                heard = heard if caption else ""
+                dup = state == self._last_state and caption == self._last_caption and heard in ("", self._last_heard)
                 self._last_state = state
                 self._last_caption = caption
+                self._last_heard = heard
                 if phase == "speaking":
                     # Settle back to this mood's idle face when the words run out.
                     delay = max(speaking_estimate_s(text), _minimum_hold_s(state))
@@ -278,7 +298,7 @@ class FacePusher:
                         delay, _IDLE.get(mood, "neutral_idle")
                     )
             if not dup:
-                self._send(state, caption)
+                self._send(state, caption, heard)
         except Exception:  # the panel must never cost a turn anything
             log.debug("face push failed (harmless)", exc_info=True)
 
@@ -317,16 +337,16 @@ class FacePusher:
         except Exception:
             log.debug("face deferred push failed (harmless)", exc_info=True)
 
-    def _send(self, state: str, caption: str = "") -> None:
+    def _send(self, state: str, caption: str = "", heard: str = "") -> None:
         with self._mirror_lock:
             self._mirror_seq += 1
             seq = self._mirror_seq
         if self._async:
             threading.Thread(
-                target=self._post, args=(state, caption, seq), daemon=True
+                target=self._post, args=(state, caption, seq, heard), daemon=True
             ).start()
         else:
-            self._post(state, caption, seq)
+            self._post(state, caption, seq, heard)
 
     def _missed(self, body: dict, seq: int) -> None:
         """A face the panel didn't take (it answers one request at a time, and a long face upload holds the line):
@@ -348,7 +368,7 @@ class FacePusher:
         retry.daemon = True
         retry.start()
 
-    def _post(self, state: str, caption: str = "", seq: int = 0) -> None:
+    def _post(self, state: str, caption: str = "", seq: int = 0, heard: str = "") -> None:
         try:
             body: dict = {"state": self._face_map.get(state, state)}
             if caption:
@@ -365,6 +385,8 @@ class FacePusher:
                 mirrored: dict = {"state": state}
                 if caption:
                     mirrored["text"] = caption
+                    if heard:
+                        mirrored["heard"] = heard
                 with self._mirror_lock:
                     if seq < self._mirror_sent:
                         return  # a newer push already reached the mirror
@@ -394,7 +416,7 @@ class FacePusher:
 def build_face_pusher(
     url: str | None, *, client=None, async_send: bool = True,
     face_map: dict[str, str] | None = None, mirror_url: str | None = None,
-    voice_link: Callable[[], str | None] | None = None,
+    voice_link: Callable[[], str | None] | None = None, owner_id: str | None = None,
 ) -> Callable[[str, str], None] | None:
     """None unless a panel URL is configured — the standard optional-seam arming
     pattern. The URL lives in the environment (PANEL_STATE_URL), never in code:
@@ -402,7 +424,7 @@ def build_face_pusher(
     if not url:
         return None
     return FacePusher(url, client=client, async_send=async_send, face_map=face_map,
-                      mirror_url=mirror_url, voice_link=voice_link)
+                      mirror_url=mirror_url, voice_link=voice_link, owner_id=owner_id)
 
 
 class TimerStrip:

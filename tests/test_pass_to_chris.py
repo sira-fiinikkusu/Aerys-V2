@@ -15,7 +15,7 @@ SURE_VOICE = {'user_id': 'contact', 'display_name': 'Sam', 'privacy_context': 'p
 def setup():
     sent = []
     store = MemoryReachStore()
-    deliverer = SimpleNamespace(deliver=lambda row, d: (sent.append(row) or SimpleNamespace(
+    deliverer = SimpleNamespace(take_rest=lambda: None, deliver=lambda row, d: (sent.append(row) or SimpleNamespace(
         status='sent', surface='discord', spoken=False, texted=True)))
     desk = ReachDesk(store, deliverer, clock=lambda: DAY, budget_default=8)
     return Relay('owner', {'contact', 'second'}, ReachQueue(store, clock=lambda: desk.clock()),

@@ -271,7 +271,7 @@ class AerysTelegramClient:
         loop = asyncio.get_running_loop()
         try:
             async with ChatActionSender.typing(bot=bot, chat_id=message.chat.id):      # "typing…", as on Discord
-                images = [p for m in batch for p in await self._photo(m, bot)]
+                images = await self._photos(batch, bot)
                 if len(batch) > 1:
                     turn_text = self._together(batch, len(images))
                 reply = await loop.run_in_executor(
@@ -317,6 +317,11 @@ class AerysTelegramClient:
                 log.warning("telegram: a send was refused", exc_info=True)
                 return False
         return False
+
+    async def _photos(self, batch: list[Message], bot: Bot) -> list[tuple[str, bytes]]:
+        """The photos of a turn, side by side and in their order: one that hangs costs its own 20 seconds, not everybody's
+        after it (Stitch Loop, 12/26)."""
+        return [p for got in await asyncio.gather(*(self._photo(m, bot) for m in batch)) for p in got]
 
     async def _photo(self, message: Message, bot: Bot) -> list[tuple[str, bytes]]:  # pragma: no cover - live only
         """The message's photo as [(media_type, bytes)], or [] (no photo, or it would not

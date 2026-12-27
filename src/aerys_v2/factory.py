@@ -436,7 +436,7 @@ def face_pusher_for(settings: Settings) -> Callable[[str, str], None] | None:
                              settings.ha_token.get_secret_value())
     return build_face_pusher(
         settings.panel_state_url, face_map=parse_face_map(settings.panel_face_map),
-        mirror_url=mirror_url, voice_link=voice_link,
+        mirror_url=mirror_url, voice_link=voice_link, owner_id=getattr(settings, "owner_person_id", None),
     )
 
 
@@ -3332,7 +3332,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
         tools.append(build_reach_prefs_tool(PostgresReachStore(settings.database_url),
                                             default_budget=settings.reach_daily_budget,
                                             rooms=_climate_room_names(settings),   # #296: the topics exist only when on
-                                            finds=getattr(settings, "worldweave_tells", False) is True))
+                                            finds=getattr(settings, "worldweave_tells", False) is True,
+                                            around=str(getattr(settings, "looks_around", "") or "").strip().lower() == "live"))
         if settings.followups:
             # CHECK BACK (board #176, Stage 2; the owner's C, 11/08): when he says yes to her
             # offer, or asks her to check on him, she writes it down here and the follow-ups

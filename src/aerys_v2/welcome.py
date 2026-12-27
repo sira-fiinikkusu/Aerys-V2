@@ -186,7 +186,7 @@ class WelcomeFacts:
     stops: list = field(default_factory=list)    # Stop: where his phone stayed a while (D85)
     brief: Facts | None = None                   # the morning brief's facts, when it comes along
     home_for: timedelta | None = None            # D91: set when it goes as a Discord message: how long he's been home
-    told: list = field(default_factory=list)     # (when, his words): what he told her himself (kept out of the log)
+    told: list = field(default_factory=list)     # (when, his words[, her answer]): what he told her himself (kept out of the log)
 
 
 def _utc(dt: datetime) -> datetime:
@@ -345,8 +345,11 @@ def welcome_facts_text(facts: WelcomeFacts) -> str:
     if facts.told:
         lines.append("What he told you himself in the hours before he left and while he was out (his own "
                      "words to you, oldest first, each with its day and time; text he pasted or quoted is "
-                     "not him telling you his plans):")
-        lines += [f"- {_day_clock(when)}: {words}" for when, words in facts.told]
+                     "not him telling you his plans; under it what you answered: that is how it ended, so never ask "
+                     "about a thing you told him you hadn't done or couldn't do as if you had):")
+        for when, words, *answer in facts.told:
+            lines.append(f"- {_day_clock(when)}: {words}")
+            lines += [f"  you answered: {a}" for a in answer if a]
     if facts.stops:
         lines.append("Where his phone stayed a while (addresses from his phone; an address isn't a place "
                      "name until it's looked up):")
@@ -1019,7 +1022,7 @@ TOLD_BUDGET_S = 6.0
 TOLD_CHANNELS = ("discord_dm", "voice", "person", "telegram_dm", "telegram", "desk")      # the desk: typed to him, read by him
 
 TOLD_SQL = """
-SELECT created_at, input_text FROM v2_turns
+SELECT created_at, input_text, emitted_reply FROM v2_turns
  WHERE person_id = %(owner)s AND thread_id = %(thread)s AND channel = ANY(%(channels)s)
    AND sealed_room IS NULL AND created_at >= %(start)s AND created_at <= %(end)s
    AND guard_verdict IS DISTINCT FROM 'portable_untrusted'
@@ -1031,13 +1034,20 @@ SELECT created_at, input_text FROM v2_turns
 
 
 def told_rows(rows, *, lines: int = TOLD_LINES, chars: int = TOLD_CHARS) -> list:
-    """(when, his words) oldest first, each on one line and clipped; the newest `lines` are kept."""
-    out = []
-    for when, text in rows or []:
+    """(when, his words, what she answered when she did) oldest first, each on one line and clipped; the newest `lines` are kept.
+    Her answer belongs to it (her own note, 12/26: she saw that he wanted a hello sent, not that she had said she sent
+    none, and asked him how it had landed)."""
+    def one_line(text) -> str:
         words = " ".join(str(text or "").split())
+        return words if len(words) <= chars else words[:chars - 1].rstrip() + "…"
+
+    out = []
+    for when, text, *reply in rows or []:
+        words = one_line(text)
         if not words or not isinstance(when, datetime):
             continue
-        out.append((when, words if len(words) <= chars else words[:chars - 1].rstrip() + "…"))
+        answer = one_line(reply[0]) if reply else ""
+        out.append((when, words, answer) if answer else (when, words))
     out.sort(key=lambda r: r[0])
     return out[-lines:]
 

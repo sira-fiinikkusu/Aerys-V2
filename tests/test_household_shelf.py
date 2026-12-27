@@ -867,8 +867,8 @@ def test_the_migration_is_additive_and_idempotent():
     for word in ("CONCURRENTLY", "DROP", "DELETE", "UPDATE", "TRUNCATE", "ADD CONSTRAINT", "RENAME"):
         assert not re.search(rf"\b{word}\b", body, re.I), word
     assert "PROD `aerys` DATABASE" in sql                               # the header names its database
-    latest = sorted(p.name for p in (ROOT / "db" / "migrations").glob("*.sql"))[-1]
-    assert latest == "043_memory_scope.sql"
+    numbers = [p.name[:3] for p in (ROOT / "db" / "migrations").glob("*.sql")]
+    assert numbers.count("043") == 1                                   # no other migration took its number
 
 
 def test_household_helpers():

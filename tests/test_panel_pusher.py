@@ -732,3 +732,58 @@ def test_the_same_sound_is_never_handed_over_for_two_replies(monkeypatch):
     assert audio == ["http://ha/api/tts_proxy/ack.flac", "http://ha/api/tts_proxy/next.flac"]
     assert [b["text"] for u, b in client.posts if u == DESK and "text" in b] == ["On it", "Done, the lamp is off", "Anything else"]
 
+
+
+# --- what she heard him say, above her answer on his desktop (the owner, 12/26 23:33) ------------------------------------
+
+HIM = "owner-1"
+
+
+def _desk(identity, *phases, words="is the  garage door\nopen"):
+    client = SplitClient()
+    p = FacePusher(PANEL, client=client, async_send=False, mirror_url=DESK, owner_id=HIM)
+    turn = p.hearing(identity, words)
+    for phase, text in phases:
+        turn(phase, text)
+    p._cancel_timer()
+    return client.posts
+
+
+def test_his_spoken_words_ride_with_her_answer_to_the_desktop_only(monkeypatch):
+    monkeypatch.setattr(panel, "speaking_estimate_s", lambda _t: 60.0)
+    posts = _desk({"user_id": HIM, "voice": True}, ("working", ""), ("speaking", "[warmly] It is closed."))
+    assert [b for u, b in posts if u == DESK][-1] == {"state": "happy_speaking", "text": "It is closed.", "heard": "is the garage door open"}
+    assert all("heard" not in b for u, b in posts if u == PANEL) and "heard" not in posts[1][1]
+
+
+def test_nobody_elses_words_are_shown_and_none_that_are_his_by_default_alone(monkeypatch):
+    from aerys_v2.state import SPEAKER_LEANS_OWNER, VOICE_OWNER_ASSUMED_KEY
+
+    monkeypatch.setattr(panel, "speaking_estimate_s", lambda _t: 60.0)
+
+    def shown(identity):
+        return any("heard" in b for _, b in _desk(identity, ("speaking", "Sure.")))
+    assert not shown({"user_id": "someone-else"}) and not shown({}) and not shown({"user_id": HIM, VOICE_OWNER_ASSUMED_KEY: True})
+    # Somebody who speaks right after him is taken for him, and an unsure voice can lean his way: not shown either.
+    assert not shown({"user_id": HIM, VOICE_OWNER_ASSUMED_KEY: True, "speaker": {SPEAKER_LEANS_OWNER: True}})
+    assert not shown({"user_id": HIM, VOICE_OWNER_ASSUMED_KEY: True, "speaker": {"carried": True}})
+    assert shown({"user_id": HIM, "speaker": {"id": "him", "confidence": .8, "demoted": False}})
+
+
+def test_the_same_answer_to_other_words_is_sent_again(monkeypatch):
+    monkeypatch.setattr(panel, "speaking_estimate_s", lambda _t: 60.0)
+    client = SplitClient()
+    p = FacePusher(PANEL, client=client, async_send=False, mirror_url=DESK, owner_id=HIM)
+    for words in ("lamp on", "fan on", "fan on"):
+        p.hearing({"user_id": HIM}, words)("speaking", "Done.")
+    p._cancel_timer()
+    assert [b.get("heard") for u, b in client.posts if u == DESK] == ["lamp on", "fan on"]
+
+
+def test_without_an_owner_or_a_long_sentence():
+    client = SplitClient()
+    p = FacePusher(PANEL, client=client, async_send=False, mirror_url=DESK)
+    p.hearing({"user_id": ""}, "hello")("speaking", "Hi.")
+    p._cancel_timer()
+    assert "heard" not in client.posts[-1][1]
+    assert len(_desk({"user_id": HIM}, ("speaking", "Ok."), words="word " * 200)[-1][1]["heard"]) == panel.HEARD_CHARS

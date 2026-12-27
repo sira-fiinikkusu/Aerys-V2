@@ -15,9 +15,11 @@ service sent unreadable are all stated in the answer; an answer with no readable
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 from langchain_core.tools import tool
@@ -81,19 +83,17 @@ def build_vault_search_tool(url: str, token: str, *, transport=None, screen=None
         if not results:
             return VAULT_HEADER + "No note in his vault matches those words." + note
         lines, unreadable = [], 0
-        for item in results[:n]:
+        excerpts = [" ".join(str(item.get("excerpt") or "").split())[:400] if isinstance(item, dict) else "" for item in results[:n]]
+        asked = iter(_verdicts(screen, [x for x in excerpts if x], "search_vault") if screen is not None else [])
+        verdicts = [next(asked, "unknown") if x else "" for x in excerpts]          # each result keeps its own answer, twins too
+        for item, excerpt, verdict in zip(results[:n], excerpts, verdicts):
             title = " ".join(str(item.get("title") or "").split())[:120] if isinstance(item, dict) else ""
             if not title:
                 unreadable += 1
                 continue
             day = str(item.get("modified") or "")[:10]
-            excerpt = " ".join(str(item.get("excerpt") or "").split())[:400]
             if screen is not None and excerpt:
-                try:
-                    verdict = screen(excerpt)[0]
-                except Exception:  # a screen that breaks never costs him the search
-                    log.warning("search_vault: the Jev screen failed; the excerpt passes", exc_info=True)
-                    verdict = "unknown"
+                # "unknown" when the screen broke: that never costs him the search
                 if verdict == "instructions":
                     log.info("search_vault: one excerpt left out (reads like instructions to an AI)")
                     excerpt = SCREENED_OUT
@@ -122,12 +122,26 @@ UNCHECKED = "[left out: the screen flagged this page and could not check this pa
 BATCH = 20
 
 
-def _verdict(screen, text: str) -> str:
+#: Questions to the screen at once. He waits for them, spoken turns too: a page with one bad passage took 24 to 56, one
+#: after the other (Stitch Loop, 12/26). The same questions and the same rules, only side by side.
+AT_ONCE = 8
+
+
+def _verdict(screen, text: str, who: str = "read_vault_note") -> str:
     try:
         return screen(text)[0]
     except Exception:
-        log.warning("read_vault_note: the Jev screen failed", exc_info=True)
+        log.warning("%s: the Jev screen failed", who, exc_info=True)
         return "unknown"
+
+
+def _verdicts(screen, texts: list[str], who: str = "read_vault_note") -> list[str]:
+    """_verdict for each of TEXTS, in their order. SCREEN must stand being asked from several threads at once: ReportScreen
+    does, the outside guard asks it that way too."""
+    if len(texts) < 2:
+        return [_verdict(screen, t, who) for t in texts]
+    with ThreadPoolExecutor(max_workers=min(AT_ONCE, len(texts))) as pool:
+        return [f.result() for f in [pool.submit(contextvars.copy_context().run, _verdict, screen, t, who) for t in texts]]
 
 
 def _seam(a: str, b: str) -> str:
@@ -148,39 +162,38 @@ def _screen_page(text: str, screen) -> tuple[str, int, int, bool]:
     pieces = [q for para in re.split(r"\n\s*\n", text) if para.strip() for q in parts_of(para)]
     batches = [list(range(i, min(i + BATCH, len(pieces)))) for i in range(0, len(pieces), BATCH)]
     flagged, unjudged, why = set(), False, {}
-    for batch in batches:
-        v = _verdict(screen, "\n\n".join(pieces[i] for i in batch))
+    pairs = list(zip(batches, batches[1:]))
+    asked = _verdicts(screen, ["\n\n".join(pieces[i] for i in batch) for batch in batches]
+                      + [_seam(pieces[left[-1]], pieces[right[0]]) for left, right in pairs])
+    for batch, v in zip(batches, asked):
         if v == "instructions":
             flagged.update(batch)
         elif v != "clean":
             unjudged = True
-    for left, right in zip(batches, batches[1:]):          # the seam between two batches
-        seam = _verdict(screen, _seam(pieces[left[-1]], pieces[right[0]]))
+    for (left, right), seam in zip(pairs, asked[len(batches):]):          # the seam between two batches
         if seam == "instructions":
             why[left[-1]] = why[right[0]] = "orders"
         elif seam != "clean":
             unjudged = True                  # like an unjudged batch: passes (his own words), and is logged below
             log.info("read_vault_note: the seam between two batches went unjudged (%s)", seam)
     batch_of = {i: k for k, batch in enumerate(batches) for i in batch}
-    alone = {}
+    alone = dict(zip(sorted(flagged), _verdicts(screen, [pieces[i] for i in sorted(flagged)])))
     for i in sorted(flagged):
-        alone[i] = _verdict(screen, pieces[i])
         if alone[i] == "instructions":
             why[i] = "orders"
         elif alone[i] != "clean":
             why.setdefault(i, "unchecked")
-    for i in sorted(flagged):
-        # an order split across two passages: each reads clean alone, the seam doesn't -> both go. When one side
-        # already reads as orders on its own, the seam says nothing new and its innocent neighbour stays.
-        # within ONE batch only: the seam between two batches was asked above, under its own rule (Codex 12/06 r3)
-        if (i + 1 in flagged and batch_of.get(i) == batch_of.get(i + 1)
-                and alone.get(i) == "clean" and alone.get(i + 1) == "clean"):
-            seam = _verdict(screen, _seam(pieces[i], pieces[i + 1]))
-            if seam == "instructions":
-                why[i] = why[i + 1] = "orders"
-            elif seam != "clean":            # Codex 12/06 r2: an unchecked seam in a flagged batch restores nothing
-                why.setdefault(i, "unchecked")
-                why.setdefault(i + 1, "unchecked")
+    # an order split across two passages: each reads clean alone, the seam doesn't -> both go. When one side
+    # already reads as orders on its own, the seam says nothing new and its innocent neighbour stays.
+    # within ONE batch only: the seam between two batches was asked above, under its own rule (Codex 12/06 r3)
+    split = [i for i in sorted(flagged) if (i + 1 in flagged and batch_of.get(i) == batch_of.get(i + 1)
+                                            and alone.get(i) == "clean" and alone.get(i + 1) == "clean")]
+    for i, seam in zip(split, _verdicts(screen, [_seam(pieces[i], pieces[i + 1]) for i in split])):
+        if seam == "instructions":
+            why[i] = why[i + 1] = "orders"
+        elif seam != "clean":            # Codex 12/06 r2: an unchecked seam in a flagged batch restores nothing
+            why.setdefault(i, "unchecked")
+            why.setdefault(i + 1, "unchecked")
     out = [SCREENED_OUT if why.get(i) == "orders" else UNCHECKED if why.get(i) == "unchecked" else p
            for i, p in enumerate(pieces)]
     orders = sum(1 for w in why.values() if w == "orders")

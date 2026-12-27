@@ -15,6 +15,7 @@ from aerys_v2.reach import (
     Decision,
     Deliverer,
     MemoryReachStore,
+    PartlySent,
     Prefs,
     ReachDesk,
     ReachEvent,
@@ -946,3 +947,199 @@ def test_325_review2_the_muted_buzz_goes_beside_his_speech_not_after_it_and_a_ho
         t.join(5)
     assert 3 not in d._house_said                  # the bedroom never heard it: a retry may try the house again
 
+
+
+# --- #355 (12/26, an outside check): the second half of a long text came only when he asked for it ----------------------
+
+
+class Parts:
+    """Discord as kael_line sees it: a long text goes in parts, and some don't go."""
+
+    def __init__(self, world, fail=()):
+        self.world, self.fail, self.got = world, list(fail), []
+
+    def __call__(self, surface, body, silent):
+        from aerys_v2.channels.splitter import split_message
+        from aerys_v2.kael_line import _send_parts
+
+        def post(part):
+            if self.fail and self.fail.pop(0):
+                raise ConnectionError("discord down")
+            self.got.append((surface, part))
+        _send_parts(split_message(body, 1990), post, sleep=lambda s: None, whole=body)
+
+
+def long_text(n=5000):
+    lines = [f"- word{i} is the word of line {i}." for i in range(n // 32)]
+    return "It begins.\n\n" + "\n".join(lines[:70]) + "\n\n" + "\n".join(lines[70:]) + "\nThe last word is heron."
+
+
+def test_the_rest_of_a_long_text_comes_by_itself_and_the_start_never_twice():
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    said = []
+    desk.said = lambda row, text: said.append(text)
+    parts = Parts(world, fail=[False, True])                     # the first part goes, the second doesn't
+    desk.deliverer._text = parts
+    body = long_text()
+    assert desk.reach_out(ev(headline=body, owed=True, text_only=True, text_to="telegram")) == "sent"
+    assert len(parts.got) == 1 and "heron" not in parts.got[0][1]
+    (rest,) = [r for r in desk.store.rows.values() if r.source == "rest"]
+    assert rest.status == "queued" and rest.owed and rest.text_only and rest.text_to == "telegram" and rest.dedupe_key == "rest:1"
+    assert desk.tick()["sent"] == 0                              # not in the same second
+    clock["now"] = DAY + timedelta(minutes=2)
+    assert desk.tick()["sent"] == 1
+    whole = "\n".join(p for _, p in parts.got)
+    assert whole.count("It begins.") == 1 and whole.rstrip().endswith("The last word is heron.")
+    assert all(whole.split().count(f"word{i}") == 1 for i in range(156))
+    assert [x for x in whole.splitlines() if x.startswith("- ")] == [x for x in body.splitlines() if x.startswith("- ")]
+    assert "(The rest of my message from " in parts.got[1][1] and {s for s, _ in parts.got} == {"telegram"}
+    assert said == [body]                                        # her thread took it whole, once
+
+
+def test_the_rest_survives_a_restart_of_hers():
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    first = Parts(world, fail=[False, True])
+    desk.deliverer._text = first
+    desk.reach_out(ev(headline=long_text(), owed=True, text_only=True))
+    again, later = desk_for(world, now=DAY + timedelta(minutes=10), store=desk.store)     # a new desk, the same record
+    second = Parts(world)
+    again.deliverer._text = second
+    assert again.tick()["sent"] == 1
+    whole = "\n".join(p for _, p in first.got + second.got)
+    assert "It begins." not in "".join(p for _, p in second.got) and all(whole.split().count(f"word{i}") == 1 for i in range(156))
+
+
+def test_the_rest_is_tried_until_it_lands_even_in_pieces():
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    parts = Parts(world, fail=[False, True, True, False, True, False, False])
+    desk.deliverer._text = parts
+    desk.reach_out(ev(headline=long_text(7000), owed=True, text_only=True))
+    for _ in range(40):
+        clock["now"] += timedelta(minutes=30)
+        desk.tick()
+    whole = "\n".join(p for _, p in parts.got)
+    assert all(whole.split().count(f"word{i}") == 1 for i in range(218)) and "heron." in whole
+    assert all(r.status == "sent" for r in desk.store.rows.values())
+
+
+def test_the_rest_goes_even_when_her_number_for_the_day_is_used_and_he_muted_the_topic():
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    parts = Parts(world, fail=[False, True])
+    desk.deliverer._text = parts
+    desk.reach_out(ev(headline=long_text(), topic="weather", text_only=True))
+    desk.store.set_prefs(Prefs(budget=0, muted=["weather"]), DAY, "less", "less")
+    clock["now"] = DAY + timedelta(minutes=2)
+    desk.tick()
+    assert "heron." in parts.got[-1][1]                          # he has the start of it: the end is no new message
+
+
+def test_with_the_database_away_the_rest_waits_with_the_record_and_still_comes():
+    """Codex 12/26: the rest and "the start went" were two writes; a crash between them sent the beginning twice."""
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    parts = Parts(world, fail=[False, True])
+    desk.deliverer._text = parts
+    settle, away = desk.store.settle, [True]
+
+    def flaky(rid, now, **kw):
+        if away[0]:
+            raise OSError("the database is away")
+        return settle(rid, now, **kw)
+    desk.store.settle = flaky
+    assert desk.reach_out(ev(headline=long_text(), owed=True, text_only=True)) == "sent"
+    assert [r.status for r in desk.store.rows.values()] == ["queued"]                                  # neither is written yet
+    clock["now"] = DAY + timedelta(minutes=5)
+    desk.tick()
+    assert len(parts.got) == 1                                   # the start isn't said again meanwhile
+    away[0] = False
+    for _ in range(2):
+        clock["now"] += timedelta(minutes=5)
+        desk.tick()
+    whole = "\n".join(p for _, p in parts.got)
+    assert whole.count("It begins.") == 1 and all(whole.split().count(f"word{i}") == 1 for i in range(156)) and "heron." in whole
+    assert {r.status for r in desk.store.rows.values()} == {"sent"} and len(desk.store.rows) == 2
+
+
+def test_a_record_written_twice_queues_the_rest_once():
+    world = World()
+    desk, _ = desk_for(world, now=DAY)
+    parts = Parts(world, fail=[False, True])
+    desk.deliverer._text = parts
+    settle = desk.store.settle
+
+    def answer_lost(rid, now, **kw):
+        settle(rid, now, **kw)
+        raise OSError("committed, but the answer never came")
+    desk.store.settle = answer_lost
+    desk.reach_out(ev(headline=long_text(), owed=True, text_only=True))
+    desk.store.settle = settle
+    desk.tick()
+    assert [r.source for r in desk.store.rows.values()].count("rest") == 1
+
+
+def test_postgres_writes_the_rest_and_the_record_in_one_transaction(monkeypatch):
+    from contextlib import contextmanager
+
+    from aerys_v2.reach import PostgresReachStore, ReachEvent
+    for there in (False, True):
+        ran, opened = [], []
+
+        class Conn:
+            def execute(self, sql, params=()):
+                ran.append(" ".join(sql.split())[:40])
+                row = ((1,) if there else None) if sql.startswith("SELECT 1") else tuple([7] + [None] * 24)
+                return type("C", (), {"fetchone": lambda _: row})()
+
+        @contextmanager
+        def connect(self):
+            opened.append(1)
+            yield Conn()
+        monkeypatch.setattr(PostgresReachStore, "_connect", connect)
+        PostgresReachStore("unused").settle(7, DAY, status="sent", rest=(ReachEvent(
+            source="rest", topic="t", headline="B", dedupe_key="rest:7"), "the rest", DAY))
+        assert len(opened) == 1, "one connection, one transaction"
+        assert [r.split()[0] for r in ran] == (["SELECT", "UPDATE"] if there else ["SELECT", "INSERT", "UPDATE"])
+
+
+def test_nobody_but_the_desk_gets_the_rest_handed_back():
+    from aerys_v2.kael_line import REST_DIDNT_SEND, _send_parts
+
+    sent = []
+
+    def post(part):
+        if part == "B":
+            raise ConnectionError("down")
+        sent.append(part)
+    _send_parts(["A", "B", "C"], post, sleep=lambda s: None)
+    assert sent == ["A", REST_DIDNT_SEND]
+    with pytest.raises(PartlySent) as e:
+        _send_parts(["A", "B", "C"], post, sleep=lambda s: None, whole="A\n\nB\n\nC")
+    assert e.value.rest == "B\n\nC"
+
+
+def test_a_long_glance_of_hers_that_breaks_off_comes_whole_counts_once_and_makes_no_noise_at_night():
+    """#355 and #356 meet here (the lifeboat's question, 12/26 16:28)."""
+    from aerys_v2.looks_around import SOURCE, TOPIC
+
+    world = World()
+    desk, clock = desk_for(world, now=DAY)
+    parts = Parts(world, fail=[False, True])
+    silent, send = [], parts
+
+    def text(surface, body, quiet):
+        silent.append(quiet)
+        send(surface, body, quiet)
+    desk.deliverer._text = text
+    before = desk.store.sent_since(DAY - timedelta(hours=1))
+    assert desk.reach_out(ev(source=SOURCE, topic=TOPIC, headline=long_text(), text_only=True, dedupe_key="glance:1")) == "sent"
+    desk.quiet = lambda t: True                                  # night has come before the rest goes
+    clock["now"] = DAY + timedelta(hours=8)
+    assert desk.tick()["sent"] == 1
+    whole = "\n".join(p for _, p in parts.got)
+    assert whole.count("It begins.") == 1 and all(whole.split().count(f"word{i}") == 1 for i in range(156)) and "heron." in whole
+    assert silent == [False, True] and world.spoken == []
+    assert desk.store.sent_since(DAY - timedelta(hours=1)) == before + 1       # her number for the day: one message

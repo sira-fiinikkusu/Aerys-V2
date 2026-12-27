@@ -7,6 +7,7 @@ answer "public" to the check and "home" to the fetch.
 """
 from __future__ import annotations
 
+import io
 import ipaddress
 import socket
 from collections.abc import Callable
@@ -83,12 +84,12 @@ def _body(response: httpx.Response, max_bytes: int) -> bytes:
     said = response.headers.get("content-length", "")
     if said.isascii() and said.isdigit() and int(said) > max_bytes:
         raise TooBig
-    data = bytearray()
+    data = io.BytesIO()                 # its getvalue() hands the bytes over without a second copy (100 MB each, Stitch 12/26)
     for chunk in response.iter_bytes(65536):
-        data += chunk
-        if len(data) > max_bytes:
+        data.write(chunk)
+        if data.tell() > max_bytes:
             raise TooBig
-    return bytes(data)
+    return data.getvalue()
 
 
 def get_public(http: httpx.Client, url: str, *, max_bytes: int,

@@ -154,7 +154,7 @@ def test_text_she_sends_on_her_own_is_not_shown_on_the_panel(monkeypatch):
 
     shown, sent = [], []
     monkeypatch.setattr(kl, "_owner_platform_id", lambda settings, surface: "123")
-    monkeypatch.setattr(kl, "_discord_dm_send", lambda token, chat, body, silent=False: sent.append(body))
+    monkeypatch.setattr(kl, "_discord_dm_send", lambda token, chat, body, silent=False, tell_rest=True: sent.append(body))
     desk = _desk(monkeypatch, FakeRouter(), face_push=lambda phase, text: shown.append(text))
     desk.deliverer.text("discord", "The full report, as text.", False)
     assert sent == ["The full report, as text."] and shown == []

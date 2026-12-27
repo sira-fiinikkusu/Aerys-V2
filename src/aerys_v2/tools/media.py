@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 from typing import Annotated
 
 from pydantic import BeforeValidator
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.channels.media_detect import IMAGE_EXT_RE, filename_from_url, find_youtube_id
@@ -321,8 +322,12 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 
     http = client or httpx.Client(timeout=30.0, trust_env=False)
 
+    from aerys_v2.tools.kept_text import KeptTexts, whose
+
+    kept = KeptTexts()
+
     @tool
-    def read_document(url: str, start: int = 0) -> str:
+    def read_document(url: str, config: RunnableConfig, start: int = 0) -> str:
         """Read the text out of a file: a PDF, a Word file (.docx, its tables too), or any
         text file (.txt, .md, .csv, .json, .log, code...).
 
@@ -361,6 +366,26 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
             return picture
         if video:
             return f"{filename_from_url(target, 'That URL')} is a video, not a document: this tool can't read it."
+
+        def part_of(filename: str, text: str) -> str:
+            # 12/14 (#324 answer 1): she can read on past the first part.
+            at = max(0, start)          # the tool's schema has already made it a whole number
+            whole = len(text)
+            if at >= whole:
+                return f"{filename} is {whole} characters long; there is nothing at start={at}."
+            part = text[at:at + DOC_MAX_CHARS]
+            left = whole - (at + DOC_MAX_CHARS)
+            if left > 0:
+                part += (f"\n\n[the document continues: {left} more characters. To read on, call again with "
+                         f"start={at + DOC_MAX_CHARS}]")
+            head = f"Contents of {filename}" + (f" (from character {at} of {whole})" if at else "")
+            return f"{head}:\n\n{part}"
+
+        key = (*whose(config), target)
+        opened = kept.get(key) if start > 0 else None          # reading on in what this person opened here minutes ago
+        if opened is not None:
+            return part_of(*opened)
+        kept.drop(key)
 
         # The fetch uses the FULL URL, signature params intact (contract 3).
         try:
@@ -414,18 +439,9 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
                 f"Fetched {filename} fine, but it contained no extractable text "
                 "(it may be a scanned/image-only file)."
             )
-        # 12/14 (#324 answer 1): she can read on past the first part.
-        at = max(0, start)          # the tool's schema has already made it a whole number
-        whole = len(text)
-        if at >= whole:
-            return f"{filename} is {whole} characters long; there is nothing at start={at}."
-        part = text[at:at + DOC_MAX_CHARS]
-        left = whole - (at + DOC_MAX_CHARS)
-        if left > 0:
-            part += (f"\n\n[the document continues: {left} more characters. To read on, call again with "
-                     f"start={at + DOC_MAX_CHARS}]")
-        head = f"Contents of {filename}" + (f" (from character {at} of {whole})" if at else "")
-        return f"{head}:\n\n{part}"
+        if len(text) > DOC_MAX_CHARS:
+            kept.put(key, filename, text)
+        return part_of(filename, text)
 
     return read_document
 

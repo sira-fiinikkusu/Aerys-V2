@@ -522,6 +522,12 @@ def stands_for(url: str, token: str) -> Callable[[dict], str | None]:
     return stands
 
 
+def _runs_before(task: dict) -> list[str]:
+    """The runs a job goes back to when its last change never came, newest first. "between" holds those whose own answer was
+    lost too; "before" the one from before all that, as every version of her writes it, so an older one can still read it."""
+    return [*(task.get("between") or []), task["before"]] if task.get("before") else []
+
+
 def settle(session, tasks: dict, person: str, call: dict, stands) -> tuple[str, bool]:
     """Before anything is done with a job nobody could account for (UNKNOWN), her home machine is asked once more, and her record
     says what is true: it stands there; a change that never came is taken back; a start that never came is over. Every tool but a
@@ -536,21 +542,29 @@ def settle(session, tasks: dict, person: str, call: dict, stands) -> tuple[str, 
         if task.get("status") != UNKNOWN or named not in ("", tid):
             continue
         try:
-            status = stands(task)
-            if status is None:
+            before = _runs_before(task)
+            for lost, run_id in enumerate([task["run_id"], *before]):
+                status = stands({**task, "run_id": run_id})
+                if status != NEVER_CAME:
+                    break
+            changes = "change" if lost == 1 else f"{lost} changes"
+            if status is None:                               # this one may have got there: the next look settles it
                 if args.get("status_filter") not in (None, "all"):
                     said.append(f"Not in this list: whether job {tid} got to the home machine is {UNKNOWN}.")
+                elif call.get("name") in (UPDATE, "continue_home_job") and before:
+                    # Said now: once this one gets through, the job goes by it, and nobody would ask for the other again.
+                    if lost:
+                        said.append(f"The last {changes} to job {tid} never got there.")
+                    if run_id != before[-1]:                 # that one is no change in doubt, only out of sight just now
+                        said.append(f"Whether the change before {'that' if lost else 'this one'} got to job {tid} is {UNKNOWN}.")
                 continue
-            if status != NEVER_CAME:
-                new = {**task, "status": status, "before": None}
-            elif task.get("before"):
-                back = {**task, "run_id": task["before"], "before": None}
-                now = stands(back)
-                new = {**back, "status": now if now and now != NEVER_CAME else "running"}
-                said.append(f"The last change to job {tid} never got there: the job goes by what it was told before.")
-            else:
+            if status == NEVER_CAME:                         # none of them: her home machine forgets no run
                 new, gone = {**task, "status": "error"}, bool(named)
                 said.append(f"Job {tid} never got to the home machine: nothing was started, so it can be asked for again.")
+            else:
+                new = {**task, "run_id": run_id, "status": status, "before": None, "between": None}
+                if lost:
+                    said.append(f"The last {changes} to job {tid} never got there: the job goes by what it was told before.")
             session.save(person, {tid: new})
             tasks[tid] = new
         except Exception:
@@ -597,7 +611,8 @@ def _once(tool, specs: dict):
             return unsure                                   # a home server from before the ids: nothing to put on record
         status = UNKNOWN if answer is None else answer.json()["status"]
         if status == UNKNOWN and not starting:              # what to go back to when the change turns out never to have come
-            task = {**task, "before": task["status"] == UNKNOWN and task.get("before") or task["run_id"]}
+            back = _runs_before(task) if task["status"] == UNKNOWN else []
+            task = {**task, "before": back[-1] if back else task["run_id"], "between": [task["run_id"], *back[:-1]] if back else None}
         said = unsure if status == UNKNOWN else f"{'Launched' if starting else 'Updated'} async subagent. task_id: {task['task_id']}"
         return Command(update={
             "messages": [ToolMessage(said, tool_call_id=call["runtime"].tool_call_id)],
@@ -751,6 +766,8 @@ def with_note(result, note: str):
     """What a tool said, with a line of ours after it."""
     if not note:
         return result
+    if isinstance(result, str):
+        return f"{result}\n{note}"
     if not isinstance(getattr(result, "update", None), dict):
         old = result.content
         return result.model_copy(update={"content": [*old, {"type": "text", "text": note}] if isinstance(old, list) else f"{old}\n{note}"})
@@ -1002,7 +1019,7 @@ def home_job_executor(subagents, ledger, owner_person_id: str, *, stands=lambda 
     return run
 
 
-def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, members=None):
+def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, members=None, stands=lambda task: None):
     """An attended owner's check-in decision, serialized with other job changes."""
     import httpx
     from urllib.parse import quote
@@ -1013,6 +1030,10 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
     update_tool = next(t for t in subagents.tools if t.name == UPDATE)
 
     def continue_home_job(task_id: str, runtime: ToolRuntime):
+        settled: list[str] = []          # said whatever comes of the rest: her record has it as settled from then on
+        return with_note(keep_going(task_id, runtime, settled), " ".join(settled))
+
+    def keep_going(task_id: str, runtime, settled: list[str]):
         failure = "NOT DONE: couldn't reach the home machine; nothing changed."
         config = runtime.config or {}
         identity = identity_from_config(config) or {}
@@ -1060,6 +1081,13 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                     response = _insist(extend)
                 if response is None:
                     return EXTEND_UNSURE
+                # Settled now that her home machine has just answered. Asking for time first does no harm: only a paused job
+                # gets any, and one that never got there isn't paused.
+                note, gone = settle(session, tasks, whose, {"name": "continue_home_job", "args": {"task_id": task_id}}, stands)
+                if gone:
+                    return f"NOT DONE: {note}"
+                settled.append(note)
+                tracked = tasks[task_id]
                 if response.status_code == 404:
                     return "NOT DONE: no such job."
                 if response.status_code == 409:
@@ -1072,7 +1100,9 @@ def continue_home_job_tool(*, url, token, ledger, owner_person_id, subagents, me
                     (newest,) = newest.raise_for_status().json()
                     if newest["status"] != "check_in":
                         # Her record may still name the run before it (that answer was lost): a look and a stop go by it.
-                        session.save(whose, {task_id: {**tracked, "run_id": newest["run_id"], "status": newest["status"]}})
+                        # One that is still not known stays so, or nobody would ever say what became of the change.
+                        if tracked.get("status") != UNKNOWN:
+                            session.save(whose, {task_id: {**tracked, "run_id": newest["run_id"], "status": newest["status"]}})
                         return "NOT DONE: that job isn't waiting at a check-in."
                 else:
                     response.raise_for_status()
@@ -1147,7 +1177,7 @@ def build_home_jobs(*, url: str, token: str, ledger, owner_person_id: str,
     # then the gate decides; then the official tools run.
     subagents.tools = [*subagents.tools, continue_home_job_tool(
         url=url, token=token, ledger=ledger, owner_person_id=owner_person_id,
-        subagents=subagents, members=gate.members)]
+        subagents=subagents, members=gate.members, stands=stands)]
     middleware = [home_ledger_middleware(ledger, owner_person_id, gate.members, live_fetch=home_live_fetch(url, token),
                                          stands=stands),
                   home_job_middleware(gate), subagents]

@@ -4,7 +4,7 @@ Her gap #101 (self-reported, 2026-09-20): "add arrival/departure presence events
 room-level presence so Aerys can respond in the context of the room Chris is actually
 in". Chris approved the PASSIVE half only (2026-09-21): she may KNOW which rooms are
 occupied when he asks her something. The active half — speaking because someone
-arrived — is a new metered turn per event and a behaviour change, and is NOT built.
+arrived — was left for later: his arrival is welcome.py, and what she notices by herself is looks_around.py (#356).
 
 Two things the sensors cannot do, which the wording here is careful about:
 

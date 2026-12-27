@@ -1,6 +1,7 @@
 """Use generic house names before any application import."""
 import json
 import os
+import sys
 
 GENERIC_HOUSE_NAMES = {"wife": "Robin", "friends": "Alex, Jordan, Casey, Riley", "friend": "Alex",
                        "colleague": "Riley", "aside": "Morgan"}
@@ -19,6 +20,8 @@ def _g3_store_reset():
     yield
     email_drafts.install(None, required=False)
     email_sent.install(None)
+    if (chain := sys.modules.get("aerys_v2.job_chain")) is not None:
+        chain.keep_in(None)             # the runaway brake's: a test that builds her stack left it on a database that isn't there
 
 
 @pytest.hookimpl(tryfirst=True)

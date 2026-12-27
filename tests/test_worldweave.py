@@ -346,7 +346,9 @@ def test_her_turns_reach_a_sitting_through_one_door_only():
     reads her "For Chris" line too, but on no turn: a watcher only the serve process starts, and it only reads.)"""
     src = Path(W.__file__).parent
     hits = subprocess.run(["grep", "-rlE", "--include=*.py", "worldweave|v2_world", str(src)], capture_output=True, text=True).stdout.split()
-    assert {Path(h).name for h in hits} == {"worldweave.py", "config.py", "__main__.py", "mood.py", "findings.py", "factory.py", "sleep.py"}, hits
+    assert {Path(h).name for h in hits} == {"worldweave.py", "config.py", "__main__.py", "mood.py", "findings.py", "factory.py", "sleep.py", "looks_around.py"}, hits
+    glance = (src / "looks_around.py").read_text()                      # #356 borrows two readers (the house list, their talks), never her sittings
+    assert "v2_world" not in glance and glance.count("aerys_v2.worldweave") == 2 and "import _carried, own_for" in glance and "import parse_pairs" in glance
     sleep = (src / "sleep.py").read_text()                              # her night reads them, at 03:30 and on no turn (Chris 12/13)
     assert sleep.count("v2_world") == 1 and sleep.count("FROM v2_world") == 1 and "worldweave" not in sleep
     factory = (src / "factory.py").read_text()                          # only the switch, for the topic he can mute

@@ -175,6 +175,9 @@ class World:
         class Deliverer:
             text_surface, notify = "discord", None
 
+            def take_rest(self):
+                return None
+
             def deliver(self, r, decision):
                 if world.busy:
                     return Delivery("busy", "device:kitchen")
