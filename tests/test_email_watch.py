@@ -13,6 +13,8 @@ BODY.PEEK), and any IMAP/DB error returns cleanly instead of raising.
 
 from email.message import EmailMessage
 
+import re
+
 import pytest
 
 from aerys_v2.workers.email_watch import (
@@ -89,7 +91,10 @@ class FakeImap:
         if command == "FETCH":
             u = int(args[0])
             raw = self.messages[u]
-            header = f"{u} (UID {u} BODY[] {{{len(raw)}}}".encode()
+            part = re.search(r"<(\d+)\.(\d+)>", args[-1])          # a real server sends only that piece
+            if part:
+                raw = raw[int(part[1]):int(part[1]) + int(part[2])]
+            header = f"{u} (UID {u} BODY[]<0> {{{len(raw)}}}".encode()
             return ("OK", [(header, raw), b")"])
         raise AssertionError(f"unexpected uid command {command!r}")
 
@@ -500,3 +505,35 @@ def test_the_quiet_list_is_a_setting_with_githubs_notice_address_by_default():
 
     assert quiet_senders(Settings.model_fields["email_watch_quiet_senders"].default) == QUIET
     assert quiet_senders(" A@b.com, ,c@D.com ") == frozenset({"a@b.com", "c@d.com"}) and quiet_senders("") == frozenset()
+
+
+@pytest.mark.parametrize("html_only", [False, True])
+def test_a_huge_attachment_is_never_loaded_and_the_ping_is_the_same(html_only):
+    """Only the start of a mail is read; what the ping says stays the same."""
+    from aerys_v2.workers.email_watch import CUT_SHORT, HEAD_BYTES
+
+    def mail(size):
+        msg = EmailMessage()
+        msg["From"], msg["Subject"], msg["Date"] = "Robin <robin@example.com>", "The plans", "Fri, 10 Jul 2026 12:00:00 -0400"
+        msg.set_content("<p>See the file, please.</p>", subtype="html") if html_only else msg.set_content("See the file, please.")
+        msg.add_attachment(b"x" * size, maintype="application", subtype="pdf", filename="plans.pdf")
+        return msg.as_bytes()
+    imap = FakeImap(messages={3: mail(10), 4: mail(2_000_000)})
+    (small, big), _ = check_inbox(imap, {"uidvalidity": UV, "last_uid": 2})
+    assert (big.sender, big.subject, big.date) == (small.sender, small.subject, small.date)
+    assert big.snippet == (CUT_SHORT if html_only else small.snippet)
+    assert ("See the file" in big.snippet) is not html_only          # an HTML-only mail never had a preview line
+    assert all(f"<0.{HEAD_BYTES}>" in c[-1] for c in imap.calls if c[:2] == ("uid", "FETCH"))
+
+
+def test_a_big_mail_whose_text_comes_last_says_so():
+    from aerys_v2.workers.email_watch import CUT_SHORT
+
+    msg = EmailMessage()
+    msg["From"], msg["Subject"] = "Robin <robin@example.com>", "Pictures first"
+    msg.add_attachment(b"x" * 600_000, maintype="image", subtype="png", filename="a.png")
+    late = EmailMessage()
+    late.set_content("The text comes last.")
+    msg.attach(late)
+    (seen,), _ = check_inbox(FakeImap(messages={3: msg.as_bytes()}), {"uidvalidity": UV, "last_uid": 2})
+    assert (seen.sender, seen.subject, seen.snippet) == ("Robin <robin@example.com>", "Pictures first", CUT_SHORT)

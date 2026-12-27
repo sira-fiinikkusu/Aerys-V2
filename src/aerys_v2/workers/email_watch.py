@@ -195,7 +195,7 @@ def parse_message(uid: int, raw: bytes, *, snippet_chars: int = SNIPPET_CHARS) -
             sender = addr or name or "(unknown sender)"
         subject = _one_line(str(msg.get("Subject", "")), limit=SUBJECT_CHARS) or "(no subject)"
         date = _one_line(str(msg.get("Date", "")), limit=64)
-        snippet = _plain_snippet(msg, limit=snippet_chars)
+        snippet = _plain_snippet(msg, limit=snippet_chars) or (CUT_SHORT if len(raw) >= HEAD_BYTES else "")
         return EmailSummary(
             uid=uid,
             sender=_one_line(sender, limit=SENDER_CHARS),
@@ -305,11 +305,17 @@ def _max_uid(client: Any) -> int:
     return uids[-1] if uids else 0
 
 
+#: The ping needs the headers and the first lines, so only the start of a mail is read. Sender and subject are always in it, the
+#: text nearly always. Where an attachment stands before the text, the ping says that there is no preview (CUT_SHORT).
+HEAD_BYTES = 256 * 1024
+CUT_SHORT = "(a big mail: no preview)"
+
+
 def _fetch_raw(client: Any, uid: int) -> bytes:
-    """UID FETCH BODY.PEEK[] -> the raw RFC822 bytes. PEEK is load-bearing:
+    """UID FETCH BODY.PEEK[]<0.N> -> the first HEAD_BYTES of the raw RFC822 bytes. PEEK is load-bearing:
     watching must never mark her mail \\Seen. imaplib returns a mixed list of
     (header, literal) tuples and bare closers — the literal is the payload."""
-    typ, data = client.uid("FETCH", str(uid), "(BODY.PEEK[])")
+    typ, data = client.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{HEAD_BYTES}>)")
     if typ != "OK":
         raise EmailWatchError(f"UID FETCH {uid} failed: {typ}")
     for item in data or []:
