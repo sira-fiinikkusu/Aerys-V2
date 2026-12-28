@@ -52,7 +52,11 @@ class _Conn:
         return _Cur(self.db)
 
 
-def _matches(e, likes):
+def _matches(e, likes, sql):
+    if "source <> %s" in sql:                       # recall(without=...): that source is left out, its count too
+        without, *likes = likes
+        if e["source"] == without:
+            return False
     hay = (e["timeline"] + " " + e["summary"] + " " + e["link"]).lower()
     terms = [x[1:-1].replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\") for x in likes]
     return all(t in hay for t in terms)
@@ -89,10 +93,10 @@ class _Cur:
                 self.rows = []
         elif s.startswith("SELECT count(*) FROM v2_video_library"):
             who, *likes = params
-            self.rows = [(sum(1 for (w, _), e in db.entries.items() if w == who and _matches(e, likes)),)]
+            self.rows = [(sum(1 for (w, _), e in db.entries.items() if w == who and _matches(e, likes, s)),)]
         elif s.startswith("SELECT clip_id, source"):
             who, *likes, limit, offset = params
-            hits = sorted(((c, e) for (w, c), e in db.entries.items() if w == who and _matches(e, likes)),
+            hits = sorted(((c, e) for (w, c), e in db.entries.items() if w == who and _matches(e, likes, s)),
                           key=lambda h: (-h[1]["last_seen"], h[0]))
             self.rows = [(c, e["source"], e["duration"], e["timeline"], e["summary"], e["first_seen"], e["last_seen"])
                          for c, e in hits[offset:offset + limit]]
@@ -447,3 +451,13 @@ def test_the_tools_schema_refuses_a_non_integer_page_and_never_reaches_the_libra
         recall.invoke({"words": "x", field: bad})
     assert calls == []
     assert recall.args_schema.model_json_schema()["properties"][field]["type"] == "integer"
+
+
+def test_a_source_left_out_is_left_out_of_the_count_too():
+    from aerys_v2.video_library import recall, record_watch
+    db = FakeDB()
+    for cid, source in (("a" * 16, "discord"), ("b" * 16, "desktop")):
+        record_watch(db.connect, clip_id=cid, person_id="p", source=source, link=source, duration=1.0, timeline="lights")
+    assert recall(db.connect, person_id="p", words="lights")["total"] == 2
+    left = recall(db.connect, person_id="p", words="lights", without="desktop")
+    assert left["total"] == 1 and [e["source"] for e in left["entries"]] == ["discord"]

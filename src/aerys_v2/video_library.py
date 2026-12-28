@@ -63,9 +63,10 @@ def _like(term: str) -> str:
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: int = 1) -> dict:
+def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: int = 1, without: str = "") -> dict:
     """This person's entries whose timeline, summary or link hold ALL of WORDS (every word she gave), newest first,
     one page at a time. Each entry comes with one page of its stills ({at_s, caption, jpeg}) and how many it has.
+    WITHOUT: a source left out whole, its count included (videos of his desktop, when it isn't surely him who asks).
     Returns {"total": entries matching, "page", "pages", "entries": [...]}; nothing is left unreachable."""
     for name, value in (("page", page), ("stills_page", stills_page)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -73,6 +74,8 @@ def recall(connect, *, person_id: str, words: str, page: int = 1, stills_page: i
     terms = [w for w in str(words or "").lower().split() if w]
     where = " AND ".join(["lower(timeline || ' ' || summary || ' ' || link) LIKE %s ESCAPE '\\'"] * len(terms)) or "TRUE"
     likes = [_like(t) for t in terms]
+    if without:
+        where, likes = f"source <> %s AND {where}", [without, *likes]
     with connect() as conn, conn.cursor() as cur:
         cur.execute(f"SELECT count(*) FROM v2_video_library WHERE person_id = %s AND {where}", (person_id, *likes))
         total = int(cur.fetchone()[0])

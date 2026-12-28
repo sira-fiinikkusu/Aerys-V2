@@ -10,6 +10,8 @@ the whole request) and a picture's long edge at most 2,000 px (the forge refuses
 """
 from __future__ import annotations
 
+import contextvars
+import functools
 import json
 import logging
 import math
@@ -205,13 +207,99 @@ def keep_whole_look(library, look: dict, *, cid: str, link: str, only_new: bool 
 
 
 def _whose(look: dict) -> str:
-    """Where a YouTube video comes from, in one line. Whoever put it up chose the title and the channel's name: they are
+    """Where a video from YouTube or his desktop comes from, in one line. Whoever put it up chose the title and the channel's name: they are
     quoted so nothing in them can end the quote."""
+    if look.get("source") == "desktop":
+        return "From his desktop: " + json.dumps(_one(look.get("title") or "a video"), ensure_ascii=False) + "."
     if look.get("source") != "youtube":
         return ""
     title, by = _one(look.get("title") or ""), _one(look.get("by") or "")
     said = " by ".join(json.dumps(x, ensure_ascii=False) for x in (title, by) if x)
     return "From YouTube" + (f": {said} (its uploader's words)" if said else "") + "."
+
+
+#: "desktop:NAME" is a video in his folder for her (~/Videos/Aerys there) or one of his screen recordings; "desktop:"
+#: alone is the list (#305, owner 12/06 23:01). The forge fetches it; it knows no other place on that machine.
+DESKTOP = "desktop:"
+DESKTOP_HIS = "The videos on his desktop are his own: I only open them when he asks me himself."
+
+
+def _desktop_refused(target: str) -> str | None:
+    """Why this turn may not open a video on his desktop, or None (any other link: None). His, when it is surely him: his
+    own turn wherever he types it, or one of his own private lines, a check he set there included."""
+    if not target.lower().startswith(DESKTOP):
+        return None
+    from aerys_v2 import factory
+    from aerys_v2.services.recall_search import unsure_who
+    from aerys_v2.tools.remember import is_his_own_turn
+
+    ident, thread, owner = _identity(), _thread(), str(factory._OWNER_ID or "")
+    if owner and str(ident.get("user_id") or "") == owner and (
+            is_his_own_turn(ident, owner, thread=thread)
+            or (ident.get("privacy_context") == "private" and not unsure_who(ident, thread))):
+        return None
+    return DESKTOP_HIS
+
+
+#: Set while a tool runs: when his desktop didn't answer, the forge gives the copy it kept, and every tool says so.
+_COPY_FROM: contextvars.ContextVar[list | None] = contextvars.ContextVar("aerys_desktop_copy", default=None)
+
+
+def _note_copy(prepared: dict) -> None:
+    kept = _COPY_FROM.get()
+    if kept is not None and prepared.get("copy_from"):
+        kept.append(prepared["copy_from"])
+
+
+def says_its_copy(tool_):
+    """TOOL_, whose answer begins with it when it worked from an older copy of a video on his desktop."""
+    run = tool_.func
+
+    @functools.wraps(run)
+    def told(*args, **kwargs):
+        token = _COPY_FROM.set([])
+        try:
+            out, kept = run(*args, **kwargs), _COPY_FROM.get()
+        finally:
+            _COPY_FROM.reset(token)
+        failed = isinstance(out, str) and out.startswith("Couldn't")
+        if not kept or failed:
+            return out
+        from datetime import datetime
+
+        from aerys_v2.services.recall_search import EASTERN
+        when = " and ".join(dict.fromkeys(f"{datetime.fromtimestamp(t, EASTERN):%b %-d, %-I:%M %p}" for t in kept))
+        note = f"(His desktop didn't answer, so this is the copy the forge fetched on {when}; the file there may have changed since.)"
+        if isinstance(out, str):
+            return f"{note}\n{out}"
+        first = next((b for b in out if b.get("type") == "text"), None)
+        return [{**b, "text": f"{note}\n{b['text']}"} if b is first else b for b in out]
+    tool_.func = told
+    return tool_
+
+
+def _desktop_list(http, root: str, headers: dict) -> str:
+    """What is there, newest first, for her to pick from."""
+    from datetime import datetime
+
+    from aerys_v2.services.recall_search import EASTERN
+
+    try:
+        r = http.post(f"{root}/desktop", headers=headers, json={})
+        if r.status_code != 200:
+            return f"Couldn't list his desktop's videos: {_err(r)}."
+        found = r.json()["videos"]
+        if not found:
+            return "There's no video in his desktop's folder for you (Videos/Aerys) and no screen recording."
+        lines = [f"- {json.dumps(_one(v['name']), ensure_ascii=False)} ({v['kind']}, {v['bytes'] / 1e6:.1f} MB, "
+                 f"{datetime.fromtimestamp(v['modified'], EASTERN):%a %b %-d %Y, %-I:%M %p}"
+                 + (", still being written" if v.get("growing") else "") + ")" for v in found]
+    except httpx.HTTPError as err:
+        return f"Couldn't reach the forge, where videos are watched: {err}."
+    except (ValueError, KeyError, TypeError) as err:
+        return f"Couldn't read the forge's answer: {err}."
+    return (f"{len(found)} video(s) on his desktop, newest first (the names are the files' own). To watch one: "
+            f"url=\"{DESKTOP}NAME\".\n" + "\n".join(lines))
 
 
 def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None, library=None):
@@ -229,7 +317,10 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         CALL THIS for a video link in the conversation: a Discord attachment ending .mp4, .mov, .webm, .mkv, .m4v
         or .avi, or a YouTube video (watch, shorts, youtu.be) when how it looks or what happens in it matters, or someone wants
         to know what you think of it (for only what is said, youtube_summary is quicker). A YouTube video takes about half a
-        minute to fetch the first time. Your other video tools take the same link. The first call looks over the whole clip; then zoom into any moment by calling again with start
+        minute to fetch the first time. Your other video tools take the same link.
+        Videos on his desktop too: "desktop:NAME" is one in his folder for you (Videos/Aerys) or a screen recording of his, and
+        "desktop:" alone lists what is there ("look at the recording I just made", "watch what I put in your folder").
+        The first call looks over the whole clip; then zoom into any moment by calling again with start
         and end (like "1:05" and "1:20", or seconds). frames = how many pictures you want in this look (0 = a
         sensible default for its length; up to 100), size = their long edge in pixels (0 = default; up to 2000).
         Short windows read best for motion; bigger pictures for small text.
@@ -237,11 +328,15 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         A look that covers the whole video also keeps it in your video library for this person (its timeline, who
         sent it, when): that is how grab_still and recall_video find it later. The answer says whether it was kept.
 
-        url: the video link EXACTLY as it appeared (keep every query parameter; Discord links are signed).
+        url: the video link EXACTLY as it appeared (keep every query parameter; Discord links are signed), or desktop:NAME.
         """
         target = url.strip() if isinstance(url, str) else ""
         if not target:
             return "Couldn't watch: no link was given."
+        if refused := _desktop_refused(target):
+            return refused
+        if target.lower() == DESKTOP:
+            return _desktop_list(http, root, headers)
         try:
             s, e = parse_time(start), parse_time(end)
         except ValueError as err:
@@ -251,6 +346,7 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
             if r.status_code != 200:
                 return f"Couldn't prepare the video: {_err(r)}."
             cid = r.json()["id"]
+            _note_copy(r.json())
             body = {k: v for k, v in (("start", s), ("end", e), ("frames", frames or None), ("size", size or None))
                     if v is not None}
             r = http.post(f"{root}/clips/{cid}/look", headers=headers, json=body)
@@ -271,7 +367,7 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f["jpeg"]}})
         log.info("watch_video: %s %s-%s, %d frames", cid, look["window"][0], look["window"][1], len(look.get("frames", [])))
         return blocks
-    return watch_video
+    return says_its_copy(watch_video)
 
 
 def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.Client | None = None):
@@ -289,6 +385,8 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
         target = url.strip() if isinstance(url, str) else ""
         if not target:
             return "Couldn't keep a still: no link was given."
+        if refused := _desktop_refused(target):
+            return refused
         try:
             t = parse_time(at)
         except ValueError as err:
@@ -303,6 +401,7 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
             if r.status_code != 200:
                 return f"Couldn't prepare the video: {_err(r)}."
             cid = r.json()["id"]
+            _note_copy(r.json())
             r = http.post(f"{root}/clips/{cid}/still", headers=headers, json={"at": t})
             if r.status_code != 200:
                 return f"Couldn't take the still: {_err(r)}."
@@ -328,7 +427,7 @@ def build_grab_still_tool(*, base_url: str, token: str, library, client: httpx.C
         return [{"type": "text", "text": text},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": got["jpeg"]}}]
 
-    return grab_still
+    return says_its_copy(grab_still)
 
 
 class RecallArgs(BaseModel):
@@ -371,7 +470,8 @@ def build_recall_video_tool(*, library):
             return "Couldn't search your video library: page and stills_page start at 1."
         from aerys_v2.video_library import ENTRIES_PER_PAGE, STILLS_PER_PAGE, recall
         try:
-            found = recall(library, person_id=who, words=str(words or ""), page=page, stills_page=stills_page)
+            found = recall(library, person_id=who, words=str(words or ""), page=page, stills_page=stills_page,
+                           **({"without": "desktop"} if _desktop_refused(DESKTOP) else {}))
         except Exception:
             log.warning("recall_video failed", exc_info=True)
             return "Couldn't search your video library just now."
@@ -414,10 +514,13 @@ def _prepared(http, root: str, headers: dict, url) -> tuple[str | None, str | No
     target = url.strip() if isinstance(url, str) else ""
     if not target:
         return None, "Couldn't: no video link was given."
+    if refused := _desktop_refused(target):
+        return None, refused
     try:
         r = http.post(f"{root}/clips", headers=headers, json={"url": target})
         if r.status_code != 200:
             return None, f"Couldn't prepare the video: {_err(r)}."
+        _note_copy(r.json())
         return r.json()["id"], None
     except httpx.HTTPError as err:
         return None, f"Couldn't reach the forge, where videos are watched: {err}."
@@ -491,7 +594,7 @@ def build_video_text_tool(*, base_url: str, token: str, client: httpx.Client | N
                  for sp in spans]
         return "\n".join([head, SCREEN_NOTE, *lines])
 
-    return read_video_text
+    return says_its_copy(read_video_text)
 
 
 def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None):
@@ -544,7 +647,7 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
         return "\n".join([f"{len(moments)} moment(s) hold \"{_one(words)}\":", SCREEN_NOTE, *limits, *lines,
                           "To look closer, call watch_video with start and end around a moment."])
 
-    return find_in_video
+    return says_its_copy(find_in_video)
 
 
 def video_for_card(*, base_url: str, token: str, max_bytes: int, client: httpx.Client | None = None):
@@ -762,4 +865,4 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         return (f"MAY HAVE GONE: the connection to Discord broke {when}, so {what} may or may not be in his DM. Tell him "
                 "that and ask him to look; send it again (again=true) only if he says it isn't there.")
 
-    return send_video_clip
+    return says_its_copy(send_video_clip)

@@ -278,8 +278,8 @@ decide which path handles it:
   that is "chat". An image is "action" only when his words also ask for a tool
   (search the web about it, set something up from it, save it somewhere).
   Every OTHER attachment or media link is "action": a .pdf/.docx link, any
-  other CDN attachment, a youtube.com or youtu.be link, or a request to read or
-  summarize a document or video — you have no eyes for those without the media
+  other CDN attachment, a youtube.com or youtu.be link, or a request to read,
+  watch or summarize a document or video (a recording on his desktop too) — you have no eyes for those without the media
   tools, and only the action path carries them.
   LIVE WEB LOOKUP is "action" too: current events, breaking news, today's
   weather or forecast, sports scores, prices, stock quotes, exchange rates —

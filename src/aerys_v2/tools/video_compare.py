@@ -11,7 +11,7 @@ import threading
 import httpx
 from langchain_core.tools import tool
 
-from aerys_v2.tools.video import (FORGE_WAIT_S, _caller, _err, _mmss, _one, _prepared, _whose, covers_whole,
+from aerys_v2.tools.video import (FORGE_WAIT_S, _caller, _err, _mmss, _one, _prepared, _whose, covers_whole, says_its_copy,
                                   keep_whole_look, parse_time)
 
 log = logging.getLogger(__name__)
@@ -203,4 +203,4 @@ def build_compare_videos_tool(*, base_url: str, token: str, client: httpx.Client
                              name="video-compare-keep", daemon=True).start()
         return blocks
 
-    return compare_videos
+    return says_its_copy(compare_videos)
