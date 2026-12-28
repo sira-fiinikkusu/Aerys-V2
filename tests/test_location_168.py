@@ -114,9 +114,9 @@ def test_registration(token, sensor, guest, expected):
 
 
 def test_extraction_location_rule():
-    # 12/14 (item 23): a place he tells her in his own lines may be kept; her lookup answers never.
-    for phrase in ["A place Chris tells you in his own lines", "or where someone he mentions is",
-                   "quoted from his line", "Never keep an address or coordinates from Aerys's lines"]:
+    # 12/14 (item 23): a place told in one's own lines may be kept; 12/28: and the address of somewhere she found.
+    for phrase in ["A place the speaker tells you in their own lines", "or where someone they mention is",
+                   "quoted from that line", "Never coordinates from her lines, and never where anyone is right now"]:
         assert phrase in EXTRACTION_SYSTEM_PROMPT
     # the two rules that were in the prompt at a2e68ce are gone
     for gone in ["Never save Chris's current location", "Without an end date, do not save the trip"]:
@@ -284,14 +284,9 @@ def test_nearby_marker_survives_graph_tool_threads():
 
 def test_direct_memory_writers_refuse_before_embedding(monkeypatch):
     from unittest.mock import Mock
-    from aerys_v2.transports.discord_commands import tell, correct
     import aerys_v2.services.context as context
-    conn = Mock()
     embed = Mock(side_effect=AssertionError('must not embed'))
     fact = 'Chris is currently in Springfield'
-    assert 'Nothing was kept' in tell(conn, OWNER, fact, embed, 'private')
-    assert 'Nothing was kept' in correct(conn, OWNER, 'old fact', fact, embed)
-    conn.execute.assert_not_called()
     cfg = settings(memories_database_url='postgresql://synthetic/synthetic',
                    owner_person_id=OWNER, embeddings_api_key='synthetic')
     monkeypatch.setattr(context, 'embedder_from_settings', lambda _: embed)
@@ -426,22 +421,17 @@ def test_round3_memory_entrypoints(monkeypatch):
     from unittest.mock import Mock
     from aerys_v2.services.location_guard import LOCATION_TURN, mark_location_turn, LOCATION_REFUSAL
     from aerys_v2.tools.remember import build_remember_tool
-    from aerys_v2.transports.discord_commands import tell, correct
     import aerys_v2.services.context as context
     token = LOCATION_TURN.set(set())
-    conn = Mock()
     embed = Mock(side_effect=AssertionError('must not embed'))
     try:
         mark_location_turn(values=['Springfield'])
         fact = 'Enjoys coffee in Springfield'
         assert build_remember_tool(embed).invoke({'fact': fact}) == LOCATION_REFUSAL
-        assert tell(conn, OWNER, fact, embed, 'private') == LOCATION_REFUSAL
-        assert correct(conn, OWNER, 'old fact', fact, embed) == LOCATION_REFUSAL
         monkeypatch.setattr(context, 'embedder_from_settings', lambda _: embed)
         writer = factory.remember_writer_for(settings(memories_database_url='postgresql://synthetic/synthetic', embeddings_api_key='synthetic'))
         assert writer({'fact': fact}) == LOCATION_REFUSAL
         embed.assert_not_called()
-        conn.execute.assert_not_called()
     finally:
         LOCATION_TURN.reset(token)
 

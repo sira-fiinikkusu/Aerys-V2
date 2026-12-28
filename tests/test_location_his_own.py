@@ -25,7 +25,6 @@ from test_extraction import CHRIS, ROBIN, FakeConn, FakeLlm, lease_conn, row
 
 OWNER = CHRIS
 GUEST = ROBIN
-MEMBER = "22222222-3333-4444-5555-666666666666"
 HIS_DM = {"user_id": OWNER, "display_name": "Chris", "privacy_context": "private", "platform": "discord",
           "channel_kind": "dm", "channel_id": "dm-1"}
 SAID = "I was out most of the day"
@@ -59,8 +58,10 @@ NOT_HIS_TURNS = {
     "unsure voice": ({"user_id": OWNER, "privacy_context": "private", "voice": True,
                       "speaker": {"id": "chris", "confidence": 0.3, "unsure": True}}, "person:owner", SAID),
     "his DM with none of his words": (HIS_DM, "person:owner", ""),
-    "a guest": (dict(HIS_DM, user_id=GUEST, display_name="Sam"), "person:guest", SAID),
-    "a household member": (dict(HIS_DM, user_id=MEMBER, display_name="Robin"), "person:member", SAID),
+    "a guest nobody linked": (dict(HIS_DM, user_id="discord:42", display_name="Sam"), "person:guest", SAID),
+    "a guest's voice": ({"user_id": "voice-guest", "privacy_context": "private", "voice": True,
+                         "speaker": {"id": "unknown"}}, "guest:satellite", SAID),
+    "a bare /ask with a friend's id": ({"user_id": GUEST, "privacy_context": "private"}, "http:default", SAID),
     "the household voice": ({"user_id": HOUSEHOLD_VOICE_ID, "privacy_context": "private", "voice": True},
                             "guest:satellite", SAID),
     "no identity": ({}, "", SAID),
@@ -154,10 +155,20 @@ def test_every_place_lands_through_the_real_writer_in_his_turn_private(real_writ
 
 
 @pytest.mark.parametrize("text", PLACES)
-def test_every_place_is_refused_in_a_guests_turn(real_writer, text):
+def test_a_friend_with_an_account_tells_her_a_place_and_it_is_theirs_and_private(real_writer, text):
+    """Chris 12/28 08:58, on "a place a friend tells her from their own account": "okay yeah thats fine then too"."""
     writer, conn = real_writer
-    out = _remember(writer, text, dict(HIS_DM, user_id=GUEST), "person:guest", SAID)
-    assert out.startswith("Nothing was kept") and _inserted(conn) == []
+    guild = dict(HIS_DM, user_id=GUEST, privacy_context="public", channel_kind="guild")
+    assert _remember(writer, text, guild, "person:guest", SAID) == f"Kept: {text}"
+    (params,) = _inserted(conn)
+    assert params["person_id"] == GUEST and params["privacy_level"] == "private"
+
+
+@pytest.mark.parametrize("text", PLACES)
+def test_every_place_is_refused_for_a_guest_without_an_id(real_writer, text):
+    writer, conn = real_writer
+    out = _remember(writer, text, dict(HIS_DM, user_id="discord:42"), "person:guest", SAID)
+    assert "othing was kept" in out and _inserted(conn) == []
 
 
 def test_the_old_default_is_untouched():
@@ -319,9 +330,7 @@ def test_the_extractor_keeps_where_he_says_someone_else_is():
 @pytest.mark.parametrize("person,channel,thread,owner", [
     (OWNER, "http", "http:default", OWNER),         # a scheduled or plain /ask
     (OWNER, "person", "person:owner", OWNER),       # an /ask on his person thread (the panel, a scheduled turn)
-    (OWNER, "glasses", "glasses:owner", OWNER),
-    (OWNER, "portable", "portable:stick", OWNER),
-    (GUEST, "discord_dm", "person:guest", OWNER),
+    (GUEST, "http", "http:default", OWNER),
     (OWNER, "discord_dm", "person:owner", None),    # no owner configured: nobody's rows are his
 ])
 def test_the_extractor_refuses_a_place_from_rows_that_are_not_his_typing(person, channel, thread, owner):
@@ -342,8 +351,18 @@ def test_v1_history_rows_are_never_his_for_places():
     assert inserted == [] and stats["rejected"] == {"location": 1}
 
 
+@pytest.mark.parametrize("person,channel,thread", [
+    (OWNER, "portable", "portable:stick"),          # 12/28: a stick the door trusted (V2_TURNS_SQL leaves the others out)
+    (OWNER, "glasses", "person:owner"),             # his glasses, marked his_glasses by the brain
+    (GUEST, "discord_dm", "person:guest"), (GUEST, "guild", "person:guest"),
+])
+def test_the_extractor_keeps_a_place_from_his_stick_his_glasses_and_a_friends_account(person, channel, thread):
+    stats, inserted = _extract([row(person, SAID_PLACE, platform=channel, thread=thread)], [[HIS_VISIT]])
+    assert inserted[0]["person_id"] == person and inserted[0]["privacy_level"] == "private"
+
+
 def test_a_place_he_says_aloud_is_kept_and_a_member_speaks_for_herself(monkeypatch):
-    """12/24: "remove it ... she is family" (item 23). His named voice, and the household's own turns; a guest's still not."""
+    """12/24: "remove it ... she is family" (item 23). His named voice, and the household's own turns."""
     from aerys_v2.services import household as hh
 
     stats, inserted = _extract([row(OWNER, SAID_PLACE, platform="voice", thread="person:owner")], [[HIS_VISIT]], owner=OWNER)
@@ -357,7 +376,7 @@ def test_a_place_he_says_aloud_is_kept_and_a_member_speaks_for_herself(monkeypat
     assert is_his_own_turn(typed, OWNER) and not is_his_own_turn({**typed, "unattended": True}, OWNER)
     assert not is_his_own_turn({**typed, "platform": "http", "voice": True, "speaker": {"id": "unknown"}}, OWNER, thread="voice:x")
     monkeypatch.setattr(hh, "_CURRENT", hh.Household())
-    assert not is_his_own_turn(typed, OWNER)
+    assert is_his_own_turn(typed, OWNER)            # 12/28: a friend's own account counts, member or not
 
 
 def test_his_typing_and_a_plain_ask_in_one_pass_are_extracted_apart():
@@ -370,17 +389,24 @@ def test_his_typing_and_a_plain_ask_in_one_pass_are_extracted_apart():
     assert "12 Oak Street" in inserted[0]["content"]
 
 
-def test_grouping_is_unchanged_for_everyone_but_his_own_rows():
+def test_a_friends_own_rows_are_read_apart_from_a_plain_ask_under_their_id():
     rows = [dict(zip(ex.SOURCE_COLUMNS, row(GUEST, f"line {i}", id=str(i), platform=p, thread="person:guest")))
             for i, p in enumerate(("discord_dm", "voice", "http"))]
-    assert len(ex.group_by_person(rows, owner_person_id=OWNER)) == len(ex.group_by_person(rows)) == 1
+    assert [len(g["messages"]) for g in ex.group_by_person(rows, owner_person_id=OWNER)] == [2, 1]
+    assert len(ex.group_by_person(rows)) == 1
 
 
-def test_the_extractor_refuses_an_address_from_her_lookup_answer():
-    reply = "Aerys found a pharmacy at 12 Oak Street near you."
+def test_the_extractor_keeps_an_address_she_found_private_and_never_where_he_is():
+    """12/28 (Chris, "loosen"): a shop she found for him, a month later. Where he is stays out."""
+    reply = "There's a pharmacy at 12 Oak Street."
     stats, inserted = _extract(
         [row(OWNER, "I need a pharmacy", platform="discord_dm", thread="person:owner", reply=reply)],
         [[_obs("aerys.told.pharmacy", "Aerys told him a pharmacy is at 12 Oak Street", reply)]])
+    assert inserted[0]["privacy_level"] == "private" and "12 Oak Street" in inserted[0]["content"]
+    reply = "You're currently at 12 Oak Street."
+    stats, inserted = _extract(
+        [row(OWNER, "I need a pharmacy", platform="discord_dm", thread="person:owner", reply=reply)],
+        [[_obs("aerys.told.where", "Aerys told him he is currently at the Oak Hotel", reply)]])
     assert inserted == [] and stats["rejected"] == {"location": 1}
 
 
@@ -444,15 +470,15 @@ def test_the_worker_passes_the_owner_to_the_extractor(monkeypatch):
 
 # ── (E, F) /aerys-tell and /aerys-correct ──────────────────────────────────────────────────────
 
-def test_tell_keeps_his_place_private_and_refuses_anyone_elses_address():
+def test_tell_keeps_a_place_private_whoever_types_it():
     from test_discord_commands import FakeConn as SlashConn
     from aerys_v2.transports.discord_commands import tell
     conn = SlashConn()
     assert tell(conn, OWNER, "Was at 12 Oak Street today", lambda t: [0.1], "public", owner=True) != LOCATION_REFUSAL
     assert conn.writes()[0][1]["privacy_level"] == "private"
     conn = SlashConn()
-    assert tell(conn, GUEST, "Sam lives at 12 Oak Street", lambda t: [0.1], "private") == LOCATION_REFUSAL
-    assert conn.calls == []                         # F: a bare street address, refused on the default path too
+    assert tell(conn, GUEST, "Sam lives at 12 Oak Street", lambda t: [0.1], "public") != LOCATION_REFUSAL
+    assert conn.writes()[0][1]["privacy_level"] == "private"     # 12/28: a friend's own account, their own telling
     conn = SlashConn()
     assert tell(conn, GUEST, "Likes tea", lambda t: [0.1], "public") != LOCATION_REFUSAL
     assert conn.writes()[0][1]["privacy_level"] == "public"
@@ -470,8 +496,8 @@ def test_correct_onto_a_public_row_lands_private_when_it_holds_a_place():
     assert "12 Oak Street" in correct(conn, OWNER, "tea", "Was at 12 Oak Street today", lambda t: [0.1], owner=True)
     assert replaced(conn)["privacy_level"] == "private"
     conn = SlashConn([("ILIKE", [old])])
-    assert correct(conn, GUEST, "tea", "Sam lives at 12 Oak Street", lambda t: [0.1]) == LOCATION_REFUSAL
-    assert conn.writes() == []
+    assert "12 Oak Street" in correct(conn, GUEST, "tea", "Sam lives at 12 Oak Street", lambda t: [0.1])
+    assert replaced(conn)["privacy_level"] == "private"
     conn = SlashConn([("ILIKE", [old])])
     correct(conn, OWNER, "tea", "likes green tea", lambda t: [0.1], owner=True)
     assert replaced(conn)["privacy_level"] == "public"      # no place: the old row's level, as before

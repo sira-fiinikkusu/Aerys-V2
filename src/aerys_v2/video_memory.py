@@ -48,8 +48,13 @@ def configure(*, library, memory_writer, judge=None, narrator=None, owner=None) 
 
 def _his_own(identity: dict, thread: str, said: str | None) -> bool:
     """The remember tool's test (tools.remember.is_his_own_turn), decided in the turn that watched the video."""
+    from aerys_v2.services.household import current
     from aerys_v2.tools.remember import is_his_own_turn
 
+    # Her note on a friend's video is not that friend telling her a place (12/28): his and his household's only, as before.
+    who = str((identity or {}).get("user_id") or "")
+    if who != str(_state.get("owner") or "") and not current().is_member(who):
+        return False
     return is_his_own_turn(identity, _state.get("owner"), thread=thread, said=said)
 
 

@@ -213,8 +213,8 @@ def test_the_remember_tool_still_keeps_ordinary_numbers(fact):
 
 # --- extraction -----------------------------------------------------------------
 
-@pytest.mark.parametrize("field", ["value_text", "context", "source_text", "key_label"])
-def test_parse_drops_a_secret_in_any_field_and_logs_only_its_kind(field, caplog):
+@pytest.mark.parametrize("field", ["value_text", "context", "key_label"])     # never the quote: it isn't stored (12/28)
+def test_parse_drops_a_secret_in_any_field_it_keeps_and_logs_only_its_kind(field, caplog):
     caplog.set_level(logging.WARNING)
     card = "4111 1111 1111 1111"
     observation = {"key_label": "basic.payment", "value_text": "Uses a Visa card",

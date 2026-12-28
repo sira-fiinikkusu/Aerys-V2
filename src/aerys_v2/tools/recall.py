@@ -116,6 +116,14 @@ def _other_peoples_words(runtime) -> None:
         sink["outside"] = True
 
 
+def _kaels_words(runtime, rows) -> None:
+    """12/28: Kael's words are not the asker's, though the rows carry his id. They count like a page she read for him:
+    her memory and her notes stay free, a message to somebody else waits as it does after any reading (outside_guard)."""
+    sink = ((getattr(runtime, "config", None) or {}).get("configurable") or {}).get("room_sink")
+    if isinstance(sink, dict) and any(r.get("channel") == recall_search.KAEL_CHANNEL for r in rows):
+        sink["kael"] = True
+
+
 def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[str] = (),
                               sealed_ids: Iterable[str] = (), shared_surfaces: Iterable[str] = ()):
     surfaces = frozenset(str(s) for s in shared_surfaces or ())
@@ -132,6 +140,8 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
         a room, or about anything older than the recent conversation in front of you: "what did
         you tell me about the router last week?", "what did I say on Tuesday?", "when did we talk
         about the trip?". Quote and date from what it returns; never guess a date or a quote.
+        In a private talk it also finds what you and Kael said to each other ("what did Kael tell you about
+        the backup?"): those lines are marked Kael, and are Kael's words, not the asker's.
 
         query: words to find (may be empty when since/until are given).
         since, until: optional days, YYYY-MM-DD, Eastern time, both inclusive.
@@ -139,7 +149,7 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
         turn: to read one exchange whole, the number shown where a line says it was cut (nothing else is needed then).
         """
         identity, thread = runtime_identity(runtime)
-        scope = scope_for(identity, thread, shared_surfaces=surfaces)
+        scope = scope_for(identity, thread, shared_surfaces=surfaces, kael_ok=True)
         if scope is None:
             return NOT_LINKED
         if turn:
@@ -154,6 +164,7 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
                 return f"No turn {turn} that you can read here."
             if str(rows[0].get("person_id") or "") != scope.person_id:
                 _other_peoples_words(runtime)
+            _kaels_words(runtime, rows)
             return recall_search.format_turn(rows[0], scope)
         q = " ".join((query or "").split())[:QUERY_CAP]
         try:
@@ -178,6 +189,7 @@ def build_search_history_tool(turns_db: ConnFactory, *, test_bodies: Sequence[st
             return HISTORY_FAILED
         if any(str(r.get("person_id") or "") != scope.person_id for r in rows):
             _other_peoples_words(runtime)
+        _kaels_words(runtime, rows)
         return format_history(rows, q, scope)
 
     return search_history

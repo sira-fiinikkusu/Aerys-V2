@@ -35,6 +35,7 @@ def test_real_questions_skip(text):
 def test_short_tool_correction_replaces():
     conn = Mock()
     conn.execute.return_value.fetchone.return_value = ('old', 'He lives in a big blue house')
+    conn.execute.return_value.fetchall.return_value = []
     actions = []
     def writer(record):
         action = triage(conn, record['fact'])
@@ -53,6 +54,7 @@ def test_extracted_question_cannot_replace_short_correction():
 def test_explicit_extracted_statement_can_shorten():
     conn = Mock()
     conn.execute.return_value.fetchone.return_value = ('old', 'He lives in a big blue house')
+    conn.execute.return_value.fetchall.return_value = []
     assert triage(conn, 'He lives in a red house', mined_from_turn=True,
                   source_text='He lives in a red house') == 'replace'
 

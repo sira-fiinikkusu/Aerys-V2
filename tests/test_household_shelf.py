@@ -279,7 +279,7 @@ def test_household_rows_come_under_their_own_heading_marked_with_who_told_her():
 def test_the_shelf_dedups_caps_and_vetoes_at_read(caplog):
     _on()
     rows = [_shelf(0, "basic.location: Lives in Exampleville", "basic.location"),   # same words as her own line
-            _shelf(1, "pet.cat.vet: The cat sees the vet for her anxiety meds", "pet.cat.vet"),   # content veto
+            _shelf(1, "pet.cat.vet: My anxiety meds are beside the cat food", "pet.cat.vet"),   # content veto
             _shelf(2, "home.wifi: The wifi password is on the router", "home.wifi"),               # content veto
             _shelf(3, "home.x: A not-household row", "home.x", scope="person"),                 # not household
             _shelf(4, "aerys.told.x: Aerys told them the cats eat at 6", "aerys.told.x"),         # her own words
@@ -438,7 +438,7 @@ def test_triage_restatement_only_tightens():
                      routes=[same])
     assert vetoed == ("update", [(SCOPE_TIGHTEN_SQL, {"id": "old-id"})])
     # privacy review of cb0c636: a person's own life never rides a restatement onto the shelf
-    for words in ("I'm pregnant and the cats are Alpha and Beta", "The vet found a tumor on Alpha",
+    for words in ("I'm pregnant and the cats are Alpha and Beta", "The doctor found a tumor on my side",
                   "Lonely and sad since the cats are Alpha and Beta", "Splitting up but the cats are Alpha and Beta",
                   "The alarm code is by the cats' food"):
         action, scoped = _triage(scope=PERSON_SCOPE, over={"value_text": words, "content": f"pet.cat.names: {words}"},
@@ -512,7 +512,7 @@ def test_the_extractor_files_new_pet_and_home_facts_on_the_shelf():
 
 
 @pytest.mark.parametrize("person,obs", [
-    (MEMBER, _obs("pet.cat.health", "The cat has a chronic illness", "the cat has a chronic illness")),
+    (MEMBER, _obs("pet.cat.meds", "Mom's meds are beside the cat food", "mom's meds are beside the cat food")),
     (MEMBER, _obs("pet.cat.names", "The cats are Alpha and Beta", "the cats are Alpha", privacy="private")),
     (MEMBER, _obs("home.job", "Works from the home office for her employer", "I work from home")),
     (STRANGER, _obs("pet.cat.names", "The cats are Alpha and Beta", "the cats are Alpha")),     # not on the roster
@@ -648,7 +648,7 @@ def test_remember_needs_a_public_privacy_verdict(judge, why):
 
 @pytest.mark.parametrize("label", ["home.alarm", "home.wifi", "home.door_code", "home.security.cameras",
                                    "home.garage_code", "home.lockbox", "home.address", "home.street", "home.gate_pin",
-                                   "pet.address", "pet.therapy", "pet.surgery", "remember.security",
+                                   "pet.address", "remember.security",
                                    "remember.password", "basic.zip"])
 def test_the_private_key_check_covers_every_key(label):
     """No exemption for home., pet. or remember.: a NEW household row never carries one of these keys."""

@@ -284,6 +284,28 @@ def _safe_record(record_turn: Callable[[dict], None], row: dict) -> None:
         log.warning("v2_turns record failed — turn not audited", exc_info=True)
 
 
+def _place_marks(configurable: dict, text: str, *replies: object) -> list[str]:
+    """Two facts only this moment knows, for the memory worker (12/28, extraction.V2_TURNS_SQL): this line came from his
+    glasses and was his own (his_glasses: the row says 'person', the same as the panel), and her reply named an address
+    read from his phone (his_place_said). A failure marks nothing: then nothing extra is kept from the glasses."""
+    from aerys_v2 import factory
+    from aerys_v2.services.location_guard import HIS_PLACE_SAID, says_his_place
+    from aerys_v2.state import is_lens_surface
+    from aerys_v2.tools.remember import is_his_own_turn
+
+    marks = []
+    try:
+        identity = configurable.get("identity") or {}
+        if (is_lens_surface(identity) and factory._OWNER_ID and str(identity.get("user_id") or "") == str(factory._OWNER_ID)
+                and is_his_own_turn(identity, factory._OWNER_ID, thread=str(configurable.get("thread_id") or ""), said=text)):
+            marks.append("his_glasses")
+    except Exception:
+        log.warning("couldn't tell whether this glasses line was his own", exc_info=True)
+    if says_his_place(*replies):
+        marks.append(HIS_PLACE_SAID)
+    return marks
+
+
 def _fire_turn_record(
     record_turn: Callable[[dict], None] | None,
     config: dict,
@@ -327,6 +349,9 @@ def _fire_turn_record(
             fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), "untrusted_read"]))
         if outside.get("guard_error"):   # the guard itself failed (and refused): a real gap, never by-design
             fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), "outside_guard_failed"]))
+        marks = _place_marks(configurable, text, fields.get("raw_reply"), fields.get("emitted_reply"))
+        if marks:
+            fields["extra_degraded"] = list(dict.fromkeys([*(fields.get("extra_degraded") or []), *marks]))
         row = build_turn_row(
             thread_id=str(configurable.get("thread_id", "")),
             identity=configurable.get("identity") or {},

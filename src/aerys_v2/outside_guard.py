@@ -90,7 +90,9 @@ FREE_TICKET_ACTIONS = frozenset({'update'})
 #: unsure voice, another asker, an unattended run, a home job's return, Kael's line), which the #324 rule never frees.
 #: (D29, older, still lets her memory and her note to Kael go on a turn whose only outside text is her own home job's
 #: result, a job's return included.)
-OWN_READ_SOURCES = HOLDING_READERS | HOME_JOB_READERS
+#: 12/28: her own search of her talks with Kael (KAELS_WORDS) is such a read too: Kael's words, found for whoever asked.
+KAELS_WORDS = 'kael_talks'
+OWN_READ_SOURCES = HOLDING_READERS | HOME_JOB_READERS | {KAELS_WORDS}
 #: How a job's return is named on the fact she keeps from it (a source name the remember tool records).
 HOME_JOB_RETURN_READ = 'home_job_return'
 
@@ -324,6 +326,8 @@ def sources_for(request):
     room = config.get('room_sink') or {}
     if room.get('outside'):
         sources.add('room')
+    if room.get('kael'):
+        sources.add(KAELS_WORDS)          # she read her talks with Kael this turn (tools/recall._kaels_words)
     messages = request.state['messages']
     if not isinstance(messages, (list, tuple)):
         raise ValueError('unreadable messages')

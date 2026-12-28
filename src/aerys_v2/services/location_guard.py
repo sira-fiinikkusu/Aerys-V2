@@ -16,7 +16,7 @@ from collections.abc import Iterable
 LOCATION_TURN: contextvars.ContextVar[set[str] | None] = contextvars.ContextVar(
     "aerys_location_turn", default=None)
 LOCATION_REFUSAL = ("Nothing was kept: a place (where someone is, an address, coordinates) is kept only "
-                    "when someone of the household tells me, in their own turn.")
+                    "when the person tells me themselves, in their own turn.")
 
 
 # Only timestamps survive a request; no place data is stored in this process map.
@@ -110,6 +110,48 @@ def place_observation_blocked(values: Iterable, *, his_own: bool = False) -> boo
     """The memory writers' place check (the extractor's parse and triage_memory): a location or street-address
     shape in any field refuses the memory, unless it is Chris's own turn (his_own, set by code only)."""
     return not his_own and has_place(values)
+
+
+def says_his_place(*texts: object) -> bool:
+    """Do these words hold an address this turn read from HIS phone (12/28)? Such a reply is where he is, not a place she
+    found for him, so the turn carries HIS_PLACE_SAID and her words on it are never mined. A town alone is no address."""
+    marker = LOCATION_TURN.get() or ()
+    places = set()
+    for value in tuple(marker):
+        if value.startswith(("place:", "street:")):
+            # the street alone: a geocoder says "12 Oak Street, Springfield, MA 01103", she says "12 Oak Street"
+            for part in _street_spelled(value.partition(":")[2]).split(","):
+                part = part.strip()
+                if _ENDS_AS_STREET.search(part) or re.match(r"\d+\s+[a-z]", part):
+                    places |= {part, re.sub(r"^\d+\s+", "", part)}
+    return any(re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", _street_spelled(t))
+               for p in places for t in texts if isinstance(t, str))
+
+
+def loose_address(text: object) -> bool:
+    """An address as people type it, in any spelling, with or without its number. Only for how private a place she found
+    is, never to refuse one: address_shaped (capitals) decides that."""
+    return isinstance(text, str) and bool(_LOOSE.search(_street_spelled(text)))
+
+
+_STREET_SHORTS = {"street": "st", "avenue": "ave", "road": "rd", "boulevard": "blvd", "drive": "dr", "lane": "ln",
+                  "court": "ct", "place": "pl", "highway": "hwy", "parkway": "pkwy", "circle": "cir", "terrace": "ter",
+                  "trail": "trl"}
+_ENDS_AS_STREET = re.compile(r"\w\s+(?:" + "|".join([*_STREET_SHORTS.values(), "way"]) + r")\b")
+
+_LOOSE = re.compile(r"\b(?:\d+|at|on|near|by|address(?::|\s+is)?)\s+(?:[\w'\u2019-]+\s+){1,4}?(?:"
+                    + "|".join([*_STREET_SHORTS.values(), "way"]) + r")\b"
+                    r"|\w\s+(?:ave|rd|blvd|cir|hwy|pkwy|trl)\b")       # these are never an everyday word or a title
+
+
+def _street_spelled(text: str) -> str:
+    """One spelling for an address: "Elm Street", "Elm St." and "elm st" are the same street."""
+    words = re.sub(r"\b(\w+)\.(?=\s|,|$)", r"\1", " ".join(text.casefold().split()))
+    return re.sub(r"\b(?:" + "|".join(_STREET_SHORTS) + r")\b", lambda m: _STREET_SHORTS[m.group()], words)
+
+
+#: The turn's mark for the above (v2_turns.degraded), read by extraction.V2_TURNS_SQL.
+HIS_PLACE_SAID = "his_place_said"
 
 
 def _place_in(text: str | None) -> bool:

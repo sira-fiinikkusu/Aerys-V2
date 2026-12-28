@@ -482,13 +482,12 @@ def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str 
     line all arrive as the same OWNER_ASK identity, and nothing in it tells them apart). Never: an unattended run or
     a wake-up (platform "wake"), a job's return, a kael: thread (any case), or a turn whose words (said, when the
     caller knows them) hold none of his."""
-    from aerys_v2.hands_gate import OWNER_ASK, OWNER_TEXT, OWNER_VOICE, asker
+    from aerys_v2.hands_gate import OTHER, OWNER_ASK, OWNER_TEXT, OWNER_VOICE, asker
     from aerys_v2.rooms import on_his_face
 
     if not owner_person_id or not isinstance(identity, dict):
         return False
-    from aerys_v2.hands_gate import MEMBER, MEMBER_VOICE
-    from aerys_v2.services.household import current
+    from aerys_v2.hands_gate import MEMBER, MEMBER_VOICE, TEXT_PLATFORMS
 
     if (identity.get("unattended") or str(identity.get("platform") or "").strip().lower() == "wake"
             or identity.get("home_job_return")):
@@ -496,10 +495,16 @@ def is_his_own_turn(identity: dict, owner_person_id: str | None, *, thread: str 
     if str(thread or "").strip().lower().startswith("kael:") or (said is not None and not str(said).strip()):
         return False
     person = str(identity.get("user_id") or "")
-    if person != str(owner_person_id) and current().is_member(person):
+    if person != str(owner_person_id):
         # 12/24: his word (item 23) was about the rule itself, "remove it ... she is family", and it was still standing
-        # for the rest of the household: their own typing, or a voice matched to them by name, tells her places too.
-        return asker(identity, thread, owner_person_id, members={person: ""}) in (MEMBER, MEMBER_VOICE)
+        # for the rest of the household. 12/28 (Chris, "loosen"): and for a friend, who has a person id of their own:
+        # their own typing, or a voice matched to them by name, tells her places too, kept private under that id. A
+        # guest without an id is nobody she can keep anything for.
+        if not _UUID_RE.match(person):
+            return False
+        who = asker(identity, thread, owner_person_id, members={person: ""})
+        return who in (MEMBER, MEMBER_VOICE) or (
+            who == OTHER and str(identity.get("platform") or "").strip().lower() in TEXT_PLATFORMS)
     who = asker(identity, thread, owner_person_id)
     return who in (OWNER_TEXT, OWNER_VOICE) or (who == OWNER_ASK and on_his_face(identity))
 
@@ -511,7 +516,8 @@ HOUSEHOLD_HELP = """
         Household: pass household=true when the fact is about the shared home
         or its pets (the cats' names, the thermostat schedule, a plan the whole
         household shares) and everyone living there should be able to hear it
-        from you too. Never for health, money, work, feelings or anything one
+        from you too. A pet's own meds or weight too. Never for a person's
+        health, money, work, feelings or anything one
         person told you for themselves. It only goes on the household shelf on a
         household member's own turn, when you're sure who is talking; otherwise
         it is kept as theirs alone, and the reply says so."""
@@ -523,9 +529,11 @@ HOUSEHOLD_KEPT = "(on the household shelf: everyone in the household may hear it
 def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | None = None, their_words=None,
                         owner_person_id: str | None = None, household_shelf: bool = False,
                         privacy_judge: Callable[[str], str] | None = None,
-                        relabel: Callable[[dict, str], str] | None = None):
+                        relabel: Callable[[dict, str], str] | None = None, own_turn: Callable[[], bool] | None = None):
     """relabel(record, label), when the back end can move a row (the house's writer.relabel): the fact is kept at once and
     its label follows in the background (_label_later). Without it (a portable body) the label comes first, briefly waited for.
+    own_turn (12/28): a portable body's own answer to "is somebody talking to me now?" (its owner's, by its pairing), for
+    keeping a place; it knows no account or voice. None (the house): is_his_own_turn decides.
     their_words (#261, optional): the Jev-judged check on top of the word check (_judged): a veto when the same
     words changed meaning, and (D107) an upgrade when a paraphrase clearly restates what they said.
     owner_person_id (12/04): the owner may have a code kept when he asks in his own words (owner_asked_to_keep).
@@ -553,9 +561,9 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         don't keep it. Keep the lasting taste behind it instead, if one was
         said ("always buys oat creamer").
 
-        Places: a place that Chris or someone else of the household tells you
-        in their own turn may be kept (write where they were as where they
-        were, with the date). It is kept private. In a guest's turn it is not.
+        Places: a place someone tells you in their own turn may be kept
+        (write where they were as where they were, with the date). It is kept
+        private, as theirs.
 
         ONE fact per call, and keep it under 900 characters. If there are several
         things to keep, call this once for each — they are stored and found
@@ -569,9 +577,13 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         caller = identity_from_config(config) if config else {}
         # 12/14 (Chris, item 23: "remove it, this wasnt my call, she is family"): in his own turn (is_his_own_turn)
         # a place may be kept, private; anyone else's turn keeps the old block.
-        his_own = is_his_own_turn(caller, owner_person_id,
-                                  thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
-                                  said=CURRENT_TURN_TEXT.get())
+        try:
+            his_own = own_turn() is True if own_turn is not None else is_his_own_turn(
+                caller, owner_person_id, thread=str(((config or {}).get("configurable") or {}).get("thread_id") or ""),
+                said=CURRENT_TURN_TEXT.get())
+        except Exception:                     # a tool never raises; then only a place is refused, as before 12/14
+            log.warning("remember: couldn't tell whose turn this is", exc_info=True)
+            his_own = False
         if location_memory_blocked(text, his_own=his_own):
             return LOCATION_REFUSAL
         # Before the length check (TOO_LONG asks her to split it, and a key in pieces
@@ -638,25 +650,34 @@ def build_remember_tool(writer: Writer, *, key_labeler: Callable[[str], str] | N
         record["owner_asked"] = owner_asked is True
         # 12/14: set by code from the verified identity, read by the writer and triage_memory (his place may land).
         record["his_own"] = his_own is True
+        # 12/28: private for the room alone, so a fact the group already knows stays there (triage_memory's room_only).
+        if record["privacy_level"] == "private" and not identity.get("sealed_room") and not household_wish:
+            record["room_only"] = True
         note = ""
         if household_wish is not None:
             # #344: the shelf only from a turn that opened it (a verified member, private or household-only, sure who
             # is talking), and only for a fact the household checks pass; otherwise it is kept as theirs alone.
-            from aerys_v2.services.household import HOUSEHOLD_SCOPE, PERSON_SCOPE, household_allowed
+            from aerys_v2.services.household import (HOUSEHOLD_SCOPE, PERSON_SCOPE, household_allowed, judged_words,
+                                                           shelf_key)
             from aerys_v2.services.household import household_shelf as shelf_for
 
             open_ = bool(shelf_for(identity, str(((config or {}).get("configurable") or {}).get("thread_id")
                                                        or "")))
-            checks = bool(household_wish and open_ and household_allowed(label, text))
+            # its own label when that one may go there (a row she already has keeps being the same row), else pet.* or home.*
+            shelved = next((k for k in (label, shelf_key(label, text)) if household_wish and open_
+                            and household_allowed(k, text)), None)
+            checks = shelved is not None
             verdict, judged = "private", False
             if checks and privacy_judge is not None:
                 judged = True
                 try:
-                    verdict = str(privacy_judge(text) or "").strip().lower()
+                    verdict = str(privacy_judge(judged_words(shelved, text)) or "").strip().lower()
                 except Exception:
                     log.warning("remember: the privacy judge failed; kept as theirs only")
                     verdict = "private"
             on_shelf = checks and verdict == "public"
+            if on_shelf:
+                record["key_label"] = shelved
             record["scope"] = HOUSEHOLD_SCOPE if on_shelf else PERSON_SCOPE
             record["scope_explicit"] = bool(on_shelf)
             # the judge's own private call (a restatement it calls private leaves the shelf); unjudged = no verdict

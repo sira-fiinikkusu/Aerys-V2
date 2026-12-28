@@ -52,6 +52,10 @@ SEARCHABLE_CHANNELS = frozenset({
     "voice", "person", "glasses", "portable",
     "desk",          # his typed line at his desk: his own private line, searchable like his DMs
 })
+#: 12/28 (Chris: "Let her search it when you ask in private, marked as mine"): her talks with Kael, found only by her
+#: search_history tool on somebody's own private turn (scope_for(kael_ok=True)), never on a run nobody asked for. They are filed under Chris's id, so
+#: nobody else's search can hold one; never the public view, the recap or the nightly reading.
+KAEL_CHANNEL = "kael"
 #: Markers that keep a turn out (mirrors extraction.V2_TURNS_SQL, plus the voice room's
 #: dropped-as-background captures, which were never said to her).
 BLOCKED_MARKERS = frozenset({"voice_owner_assumed", "dropped_unaddressed"})
@@ -88,10 +92,19 @@ class RecallScope:
     #: #344 (HOUSEHOLD_SHELF): the roster whose household rows this turn may also find ('' tuple = closed). Set only
     #: by scope_for(household_ok=True), from services/household.household_shelf (the identity, never the model).
     household: tuple = ()
+    #: 12/28: this search may also find her talks with Kael (KAEL_CHANNEL). Set only by scope_for(kael_ok=True).
+    kael: bool = False
 
     @property
     def in_room(self) -> bool:
         return bool(self.room_id and self.room_channel)
+
+    @property
+    def channels(self) -> frozenset:
+        """The surfaces this search reads."""
+        if not self.own:
+            return PUBLIC_CHANNELS
+        return SEARCHABLE_CHANNELS | {KAEL_CHANNEL} if self.kael else SEARCHABLE_CHANNELS
 
 
 def _is_uuid(value: object) -> bool:
@@ -151,11 +164,13 @@ def unsure_who(identity: dict, thread_id: str = "", shared_surfaces: Iterable[st
 
 
 def scope_for(identity: dict | None, thread_id: str = "", *,
-              shared_surfaces: Iterable[str] = (), household_ok: bool = False) -> RecallScope | None:
+              shared_surfaces: Iterable[str] = (), household_ok: bool = False,
+              kael_ok: bool = False) -> RecallScope | None:
     """The caller's scope from the per-call identity, or None for anyone not linked to a person.
 
     household_ok (#344): only her search_memory tool asks; then a turn that opens the household shelf also carries
-    the roster (with the setting off, or for any other caller, the scope is exactly as before)."""
+    the roster (with the setting off, or for any other caller, the scope is exactly as before).
+    kael_ok (12/28): only her search_history tool asks; it counts on an own-scope turn alone."""
     ident = identity if isinstance(identity, dict) else {}
     person = str(ident.get("user_id") or "").strip()
     if not _is_uuid(person):
@@ -181,6 +196,7 @@ def scope_for(identity: dict | None, thread_id: str = "", *,
         **extra,
         person_id=person,
         own=own,
+        kael=bool(own and kael_ok and not ident.get("unattended")),
         levels=("public", "private") if own else ("public",),
         room_channel=room_channel,
         room_id=room_id,
@@ -236,7 +252,7 @@ def turn_allowed(row: dict, scope: RecallScope, *, test_bodies: Sequence[str] = 
     """May this v2_turns row reach this caller? The Python half of the gate (the SQL is the other)."""
     channel = str(row.get("channel") or "")
     person = str(row.get("person_id") or "")
-    if channel not in SEARCHABLE_CHANNELS or not person or not str(row.get("input_text") or "").strip():
+    if channel not in SEARCHABLE_CHANNELS | scope.channels or not person or not str(row.get("input_text") or "").strip():
         return False
     if row.get("guard_verdict") == "portable_untrusted":
         return False
@@ -415,7 +431,7 @@ def parse_day(text: str, *, end: bool = False) -> datetime | None:
 def history_params(scope: RecallScope, *, test_bodies: Sequence[str], sealed_ids: Iterable[str],
                    since: datetime | None, until: datetime | None, limit: int) -> dict:
     return {
-        "channels": sorted(SEARCHABLE_CHANNELS if scope.own else PUBLIC_CHANNELS),
+        "channels": sorted(scope.channels),
         "test_bodies": list(test_bodies),
         "sealed_ids": sorted(set(sealed_ids or ())),
         "current_sealed": scope.sealed_room,
@@ -517,18 +533,27 @@ def room_label(row: dict, scope: RecallScope) -> str:
         return "your desk window"
     if channel in ("person", "glasses"):
         return "glasses or panel"
+    if channel == KAEL_CHANNEL:
+        return "your line with Kael"
     if channel == "portable":
         body = cid.split(":")[1] if cid.count(":") >= 1 else ""
         return f"your portable body ({body})" if body else "your portable body"
     return channel or "somewhere"
 
 
+def _speaker(row: dict, scope: RecallScope) -> str:
+    """Whose line it is. On Kael's line the words are Kael's, whatever name the row carries: never read as Chris's."""
+    if row.get("channel") == KAEL_CHANNEL:
+        return "Kael"
+    mine = str(row.get("person_id") or "") == scope.person_id
+    return _label(row.get("display_name"), (scope.display_name or "them") if mine else "Someone")
+
+
 def format_turn(row: dict, scope: RecallScope) -> str:
     """One whole exchange, nothing cut."""
     said = row.get("said_at")
     when = said.astimezone(EASTERN).strftime("%Y-%m-%d %a %H:%M") if isinstance(said, datetime) else "?"
-    mine = str(row.get("person_id") or "") == scope.person_id
-    who = _label(row.get("display_name"), (scope.display_name or "them") if mine else "Someone")
+    who = _speaker(row, scope)
     out = [HISTORY_HEADER, f"- {when} · {room_label(row, scope)} · {who}: {str(row.get('input_text') or '').strip()}",
            f"  Aerys (you): {str(row.get('emitted_reply') or '').strip() or '(nothing)'}"]
     if row.get("then"):
@@ -550,8 +575,7 @@ def format_history(rows: list[dict], query: str, scope: RecallScope) -> str:
     for row in rows:
         said = row.get("said_at")
         when = said.astimezone(EASTERN).strftime("%Y-%m-%d %a %H:%M") if isinstance(said, datetime) else "?"
-        mine = str(row.get("person_id") or "") == scope.person_id
-        who = _label(row.get("display_name"), (scope.display_name or "them") if mine else "Someone")
+        who = _speaker(row, scope)
         cut = any(len(_one_line(row.get(k))) > EXCERPT_CAP for k in ("input_text", "emitted_reply", "then"))
         more = f" (turn {row['id']}, cut here)" if cut and row.get("id") is not None else ""
         lines.append(f"- {when} · {room_label(row, scope)}{more} · {who}: {excerpt(row.get('input_text'), words)}")

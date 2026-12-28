@@ -315,7 +315,9 @@ def test_shadow_staging_drops_a_said_code():
 @pytest.mark.parametrize("where", ["key_label", "value_text", "context", "source_text", "event_date", "nowhere"])
 def test_both_extractors_ask_about_every_word_they_would_keep(runner, where):
     """12/24: the two check at different places (live inside triage_memory, shadow before it stages); neither may let a
-    code through in a field the other looks at."""
+    code through in a field the other looks at. 12/28 (Chris): the quote is evidence, never stored, so a code in it
+    alone doesn't cost the fact beside it."""
+    kept_whole = where in ("nowhere", "source_text")
     from test_extraction import CHRIS, FakeConn, FakeLlm, fake_embedder, lease_conn, row
     from aerys_v2.workers.extraction import run_extraction, run_live_extraction
     sg.set_said_check(lambda t: 0.99 if "tulip" in t else 0.0)
@@ -335,10 +337,10 @@ def test_both_extractors_ask_about_every_word_they_would_keep(runner, where):
         kept = FakeConn([("last_processed_at", [("2026-07-03 11:00:00+00",)])])
         summary = run_extraction(prod, kept, model, embedder)
     # and a refused fact never went to the embedding service, which is outside the house
-    assert any(w.startswith(f"{fact['key_label']}: ") for w in sent) == (where == "nowhere"), sent
+    assert any(w.startswith(f"{fact['key_label']}: ") for w in sent) == kept_whole, sent
     rows = [sql for sql, _ in kept.calls if "INSERT" in sql and "memories" in sql]
-    assert bool(rows) == (where == "nowhere"), summary
-    assert summary["sources"]["prod_chat"]["skipped"] == (where != "nowhere")
+    assert bool(rows) == kept_whole, summary
+    assert summary["sources"]["prod_chat"]["skipped"] == (not kept_whole)
 
 
 def test_his_own_tell_is_his_ask_so_an_outage_of_the_code_check_does_not_refuse_it():

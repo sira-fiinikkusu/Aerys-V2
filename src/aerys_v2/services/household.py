@@ -274,6 +274,82 @@ _PRIVATE_LIFE = re.compile(
     re.I)
 
 
+#: 12/28 (Chris: "Allow it for pets and house. People's health, money, codes and Wi-Fi stay off"): what a pet.* or home.*
+#: key may name after all. "Service" and "work" are a house's own words (the pool service, the workbench); health words are a pet's own (his meds, her weight) and stay a person's under home.*.
+_HOUSE_WORDS = re.compile(r"service|work", re.I)
+_PET_WORDS = re.compile(r"service|work|health|medic|diagnos|birth|weight|allerg|pregnan|therap|surgery|cancer|"
+                        r"tumou?r", re.I)
+#: The health words of the two word lists below, taken out of a PET's text before they judge it. Everything else in them
+#: (money, codes, Wi-Fi, relationships, drinking, a doctor: a pet has a vet) still refuses.
+_HEALTH = re.compile(
+    r"\b(?:diagnos\w*|symptoms?|therap\w*|anxiety|anxious|medications?|meds|prescri\w*|disorders?|disabilit\w*|cancer|"
+    r"chronic|illness|sick|disease|injur\w*|pregnan\w*|hospital\w*|surgery|surgeries|tumou?rs?|biopsy|chemo\w*|"
+    r"depress\w*|stress\w*|scared|worried|upset|sad|crying)\b", re.I)
+#: ...unless the health in it is a person's: "Mom's meds", "my surgery", "I take medication", "she was diagnosed" beside a
+#: person's word. Giving a pet its meds is not that.
+_PERSON = (r"(?:i|we|my|our|mom|mum|dad|mother|father|wife|husband|son|daughter|brother|sister|grandma|grandpa|aunt|uncle|"
+           r"cousin|friend|neighbou?r|guest|kid|baby|people|person|someone{names})")
+#: What a fact was said beside (after " -- ") is about people: there "her therapy" is a person's.
+_SOMEBODY = r"|he|she|they|him|her|his|their"
+_TAKES = (r"(?:['\u2019](?:m|s|re|ve)|\s+(?:is|are|was|were|am|has|have|had|takes?|took|started|stopped))\s+(?:been\s+)?(?:(?:on|off|taking|"
+          r"having|in|at|to|the|a|an|some|new|daily|for|with|his|her|their|my)\s+){{0,3}}")
+#: "Oak Street" is an address with or without its number; "out to the street" is not.
+_PETS = frozenset("pet pets cat cats kitten kitty dog dogs puppy pup bird fish rabbit bunny hamster horse lizard snake "
+                  "turtle animal vet".split())
+_CLAUSES = re.compile(r"[,.;:]|\b(?:and|but|while|when|after|before|because|so)\b", re.I)
+_NAMED_STREET = re.compile(r"\b[A-Z][\w'’-]*\s+(?:Street|Avenue|Road|Lane|Drive|Boulevard|Court)\b")
+_STREET = re.compile(r"\bstreet\b", re.I)
+#: A pet's bill is money, whatever it was for.
+_BILL = re.compile(r"\bbills?\b|\$\s?\d", re.A)
+
+
+def _a_persons_health(text: str, pronouns: str = "") -> bool:
+    names = "".join("|" + re.escape(str(n).lower()) for _, n in _CURRENT.names if str(n).strip())
+    person = _PERSON.format(names=names + pronouns)
+    sick = _HEALTH.pattern
+    # With a person in the text, a health word is the pet's only where the pet is named beside it: "Mom feeds the cat,
+    # after taking her blood pressure medication" (the real model's own words, 12/28) is about Mom.
+    if re.search(rf"\b{person}\b", text, re.I) and any(
+            _HEALTH.search(part) and not _PETS & {re.sub(r"['\u2019]s?$", "", w) for w in re.findall(r"[\w'\u2019]+", part.lower())}
+            for part in _CLAUSES.split(text)):
+        return True
+    # "Alex has stage IV lung cancer", "Mom's bad back injury": a few words between, unless a pet is named among them
+    for m in re.finditer(rf"\b{person}(?:['\u2019]s|['\u2019](?:m|ve)|\s+(?:is|are|was|were|am|has|have|had|takes?|took))\s+"
+                         rf"((?:[\w'\u2019-]+\s+){{0,6}}?){sick}", text, re.I):
+        between = m.group(1).split()
+        if "caught" in between or not any(re.sub(r"['\u2019]s?$", "", w.lower()) in _PETS for w in between):
+            return True
+    return bool( re.search(rf"\b(?:my|our{pronouns})\s+(?:own\s+)?{sick}", text, re.I)
+                or re.search(rf"\b{person}{_TAKES.format()}{sick}", text, re.I))
+
+
+def _own_words_out(key_label: object, text: object) -> str:
+    """TEXT without the words that are ordinary under this key (pet.* or home.*); any other key: TEXT as it is."""
+    from aerys_v2.services.location_guard import address_shaped
+
+    key, text = str(key_label or "").strip().lower(), str(text or "")
+    if not key.startswith(("pet.", "home.")):
+        return text
+    if not (address_shaped(text) or _NAMED_STREET.search(text)):
+        text = _STREET.sub(" ", text)
+    said = text[len(key) + 1:] if text.lower().startswith(key + ":") else text       # a stored line begins with its label
+    fact, sep, beside = said.partition(" -- ")
+    if key.startswith("pet.") and not (_BILL.search(text) or _a_persons_health(fact)
+                                       or _a_persons_health(beside, _SOMEBODY)):
+        text = _HEALTH.sub(" ", text)
+    return text
+
+
+def shelf_key(key_label: object, text: object) -> str:
+    """12/28: the key a fact she is asked to put on the shelf goes under. The labeler knows no pet.* or home.*, so a pet's
+    meds came back as somebody's own ("user.pet_meds") and stayed off."""
+    key = str(key_label or "").strip()
+    if key.lower().startswith(("pet.", "home.")) or "." not in key:
+        return key
+    pet = any(w in _PETS for w in re.findall(r"[a-z]+", str(text or "").lower()))
+    return ("pet." if pet else "home.") + key.split(".", 1)[1]
+
+
 def key_denied(key_label: object) -> bool:
     """New writes only: may a NEW household row carry this key?"""
     key = str(key_label or "").strip().lower()
@@ -283,6 +359,10 @@ def key_denied(key_label: object) -> bool:
         return True
     if key.startswith("relationship."):
         return not key.startswith("relationship.pet")
+    if key.startswith("pet."):
+        key = "pet." + _PET_WORDS.sub(" ", key[4:])
+    elif key.startswith("home."):
+        key = "home." + _HOUSE_WORDS.sub(" ", key[5:])
     return bool(_PRIVATE_KEY.search(key))
 
 
@@ -305,13 +385,18 @@ def write_vetoed(*texts: object) -> bool:
 
 def household_allowed(key_label: object, *texts: object) -> bool:
     """May a NEW row with this key and these words be a household row? (key deny-list + the full content veto)"""
-    return not key_denied(key_label) and not write_vetoed(*texts)
+    return not key_denied(key_label) and restatement_allowed(*texts, key_label=key_label)
 
 
-def restatement_allowed(*texts: object) -> bool:
+def judged_words(key_label: object, text: object) -> str:
+    """The words the privacy judge reads: a pet's or the house's fact without the words that are ordinary there."""
+    return " ".join(_own_words_out(key_label, text).split())
+
+
+def restatement_allowed(*texts: object, key_label: object = None) -> bool:
     """May a row already on the shelf stay there with these new words? The full word veto (never the key list: an
-    approved row's key is Chris's call)."""
-    return not write_vetoed(*texts)
+    approved row's key is Chris's call). A pet's or the house's own words pass (_own_words_out)."""
+    return not write_vetoed(*(_own_words_out(key_label, t) for t in texts))
 
 
 def clamp_scope(wish: object, key_label: object, *texts: object, private: bool = False) -> str:
@@ -391,7 +476,7 @@ def read_allowed(row: dict) -> bool:
     label = str(row.get("key_label") or "")
     if label.startswith(("a2a_", "skill.", "aerys.")):
         return False
-    return not _keyword(str(row.get("content") or ""))
+    return not _keyword(_own_words_out(label, row.get("content")))
 
 
 def shelf_text(content: object, key_label: object = None) -> str:

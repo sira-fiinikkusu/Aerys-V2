@@ -91,10 +91,10 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import partial
-from typing import Any, Callable, NamedTuple, Sequence
+from typing import Any, Callable, Iterable, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
-from ..services.location_guard import has_place, place_observation_blocked
+from ..services.location_guard import has_place, location_shaped as current_place_shaped, loose_address, place_observation_blocked
 from ..services.secret_guard import UNCHECKED_KIND, memory_secret_kind, secret_kind
 from ..test_bodies import DEFAULT_PATTERNS as DEFAULT_TEST_BODY_PATTERNS
 from ..services.memory import Embedder, embedding_to_pgvector, without_key
@@ -174,8 +174,12 @@ EXTRACTION_SYSTEM_PROMPT = """You extract memories from conversation transcripts
 - A request to add, buy, set, remind or turn something on or off is never evidence of a taste, need or habit: never turn "add creamer to the list" into "uses creamer regularly" or "keeps a shopping list". Keep a taste only when it is stated as lasting ("I always buy oat creamer").
 
 ## Places (overrides all other extraction rules):
-- A place Chris tells you in his own lines (where he is or was, or where someone he mentions is) may be kept, quoted from his line. Write where he was as where he was, with its date (e.g. "Was at a conference in Springfield on Nov 3, 2026").
-- Never keep an address or coordinates from Aerys's lines (what she looked up or answered): those are not his telling.
+- A place the speaker tells you in their own lines (where they live, are or were, or where someone they mention is) may be kept, quoted from that line. Write where they were as where they were, with its date (e.g. "Was at a conference in Springfield on Nov 3, 2026").
+- From Aerys's lines, the address of somewhere she found for them (a shop, a restaurant, an office) may be kept under aerys.told or aerys.suggested ("Aerys told him the tire shop is at 12 Oak Street"). Never coordinates from her lines, and never where anyone is right now.
+
+## Passwords and codes:
+- A password, a PIN or a code is never kept: never write it, or hint at it, in key_label, value_text or context.
+- Another fact said beside one is still a fact: keep it on its own, without the code ("the gate code is ... and her parents land Sunday" -> only that her parents land on that Sunday).
 
 ## Test-only observations (SKIP):
 - Testing, probing, or evaluating the assistant/system or its memory is not a memory about the person.
@@ -251,7 +255,8 @@ HOUSEHOLD_PROMPT_ADDENDUM = """
 Two more prefixes, for facts about the shared home that everyone living there would naturally know:
 - pet.<subject>: the household's pets (names, breed, age, habits, food, vet visits that are routine), e.g. pet.cat.names, pet.cat.food. Use pet. for these instead of relationship. or basic.
 - home.<subject>: the house itself, its rooms, devices and routines, and plans the household shares (a holiday they host, a delivery for the house), e.g. home.thermostat.schedule, home.garden.tomatoes.
-NEVER use pet. or home. for health, money, work, relationships, feelings or anything one person told in confidence, or for one person's own tastes, history or plans: those keep their usual prefix. When unsure, use the usual prefix."""
+A pet's own health (its meds, weight, allergies, the vet) belongs under pet. too.
+NEVER use pet. or home. for a person's health, for money, work, relationships, feelings or anything one person told in confidence, or for one person's own tastes, history or plans: those keep their usual prefix. When unsure, use the usual prefix."""
 #: The prefixes whose new rows the household shelf may take (after the code's checks).
 HOUSEHOLD_PREFIXES = ("pet.", "home.")
 
@@ -327,8 +332,12 @@ SELECT
       (SELECT substring(marker from 22) FROM jsonb_array_elements_text(t.degraded) marker
        WHERE marker LIKE 'portable_observed_at:%%' LIMIT 1), 'unknown') || '] ' || t.input_text
     ELSE t.input_text END AS content,
-  t.channel AS source_platform,
-  CASE WHEN t.channel = 'guild' THEN 'public' ELSE 'private' END AS privacy_level,
+  -- 12/28 (Chris, "loosen"): his glasses are filed under 'person', the same as the panel; a turn the brain knew was his own,
+  -- on his lens, carries his_glasses (service.py), and only that one counts as his telling (HIS_OWN_CHANNELS).
+  CASE WHEN COALESCE(t.degraded, '[]'::jsonb) @> '["his_glasses"]'::jsonb THEN 'glasses'
+       WHEN t.channel = 'glasses' THEN 'person' ELSE t.channel END AS source_platform,
+  -- 12/28: a Telegram group is a shared room, as the server is (room_context.PUBLIC_CHANNELS).
+  CASE WHEN t.channel IN ('guild', 'telegram_group') THEN 'public' ELSE 'private' END AS privacy_level,
   -- Portable turns are admitted later than they happened (the door bumps
   -- created_at so the watermark sees them); the DATE the extractor reasons from
   -- must be the observation time, or "see you tomorrow" lands on the wrong day.
@@ -354,7 +363,9 @@ SELECT
   -- 12/24: by voice that is often only her short first line ("Let me check"); what she then said is in raw_reply.
   -- 12/25 (#324): never her reply on a turn that looked up where he is, refusals and unknown outcomes included: it can
   -- hold his position. The audit stores tool names, not location payloads. His own line on that turn is read like any other.
+  -- 12/28: nor one that named an address read from his phone by any other tool (location_guard.HIS_PLACE_SAID).
   CASE WHEN COALESCE(t.tool_calls, '[]'::jsonb) @> '[{"name":"where_is_chris_nearby"}]'::jsonb THEN NULL
+       WHEN COALESCE(t.degraded, '[]'::jsonb) @> '["his_place_said"]'::jsonb THEN NULL
        WHEN t.channel = 'voice' AND COALESCE(t.raw_reply, '') NOT IN ('', COALESCE(t.emitted_reply, ''))
         AND (t.classifier_intent = 'action' OR COALESCE(t.degraded, '[]'::jsonb) @> '["voice_handoff"]'::jsonb)
         AND COALESCE(t.degraded, '[]'::jsonb)::text NOT LIKE '%%followup_unsaid_%%'
@@ -432,8 +443,22 @@ TRIAGE_SELECT_SQL = """\
 SELECT id, content FROM memories
 WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s
   AND deleted_at IS NULL
-ORDER BY created_at DESC
+ORDER BY (privacy_level = %(privacy_level)s) DESC, created_at DESC
 LIMIT 1
+"""
+
+# 12/28 (Chris): a fact he said in a shared room, said again in private, stays known in the room. One state key can then
+# hold two live rows: the room's own words, and what was only said in private. The select above meets the one of the
+# write's own level first, and a changed value retires both (_retire_twins).
+ROOM_ROWS_SQL = """\
+SELECT /* room_rows */ id, content, event_date, privacy_level FROM memories
+WHERE person_id = %(person_id)s::uuid AND key_label = %(key_label)s
+  AND deleted_at IS NULL
+ORDER BY created_at DESC
+"""
+ROW_LEVEL_SQL = """\
+SELECT /* row_level */ content, key_label, privacy_level FROM memories
+WHERE id = %(id)s::uuid AND person_id = %(person_id)s::uuid AND deleted_at IS NULL
 """
 
 EVENT_DATE_SQL = "SELECT event_date FROM memories WHERE id = %(id)s"
@@ -1015,6 +1040,63 @@ def at_least_as_specific(value: str, current: str) -> bool:
     return new[0] >= old[0] and new[1] >= old[1]
 
 
+#: Words that turn a fact around: one text with them and one without are not the same fact said twice.
+_TURNS_IT_AROUND = re.compile(r"\b(?:no|not|never|none|without|longer|anymore|stopped|quit|former|formerly|sold|ex)\b"
+                              r"|n['\u2019]t\b|\bused to\b", re.I)
+
+
+#: Ways to say somebody has a thing: "Owns a Ram" is "Drives a Ram" said again, not a change.
+_HAS_IT = frozenset("has have owns own drives drive got uses use".split())
+
+
+def _told_words(text: str) -> list[str]:
+    words = [w for w in re.findall(r"\w+", str(text or "").casefold()) if w not in _SPECIFICITY_STOP]
+    return words[1:] if len(words) > 1 and words[0] in _HAS_IT else words       # the verb only: "Google Drive" keeps its name
+
+
+def _in_order(some: list[str], whole: list[str]) -> bool:
+    """Every word of SOME stands in WHOLE, in the same order ("tea to coffee" is not "coffee to tea")."""
+    left = iter(whole)
+    return all(w in left for w in some)
+
+
+def compared(new: str, known: str) -> str:
+    """What NEW says beside KNOWN, one key's two values: 'repeat' (every word of it is there already), 'more' (all of
+    KNOWN and something besides), else 'other' (a changed or a different value). Words only, no guess at meaning."""
+    a, b = _told_words(new), _told_words(known)
+    if not a or not b or bool(_TURNS_IT_AROUND.search(new)) != bool(_TURNS_IT_AROUND.search(known)):
+        return "other"
+    return "repeat" if _in_order(a, b) else "more" if _in_order(b, a) else "other"
+
+
+#: What she told him and what she suggested: a shop she recommends comes back under either (seen live 12/28).
+HER_FOUND = ("aerys.told.", "aerys.suggested.")
+
+
+def her_told_place(key_label: object, values: Iterable) -> bool:
+    """12/28 (Chris): a place she found for someone (a shop's address) may be kept, private, as what SHE told them. Never
+    coordinates and never where anybody is now: the shapes of those (location_shaped) still refuse."""
+    return (str(key_label or "").strip().lower().startswith(HER_FOUND)
+            and not any(current_place_shaped(v) or _IS_THERE_NOW.search(_SHORT_DOT.sub(r"\1", v))
+                        for v in values if isinstance(v, str)))
+
+
+#: "Robin is at 12 Oak Street right now", "right now you're at ...". "The shop at 12 Oak Street is open right now" is not.
+_NOW = r"(?:(?:right )?now(?!\s+(?:open|closed|has|have|serv|offer|sell))|currently|at the moment|at this moment)"
+#: "12 Oak St. now": that dot ends no sentence.
+_SHORT_DOT = re.compile(r"\b((?i:St|Ave|Rd|Blvd|Dr|Ln|Ct|Pl|Hwy|Pkwy|Cir|Ter|Trl))\.(?=\s+[a-z])")
+_IS_THERE_NOW = re.compile(rf"(?:\bis|\bare|\bam|\bwas|['\u2019](?:s|re|m))\s+(?:{_NOW}\s+|now\s+)?(?:at|in|near|by|on)\b(?:(?!\band\b)[^.;]){{0,160}}?\b{_NOW}\b"
+                           rf"|\b{_NOW}\b(?:(?!\bopen\b)[^.;]){{0,160}}?(?:\bis|\bare|['\u2019](?:s|re|m))\s+(?:at|in|near|by|on)\b"
+                           rf"|(?:\bis|\bare|['\u2019](?:s|re|m))\s+{_NOW}\s+(?:at|in|near|by|on)\b", re.I)
+
+
+def holds_place(key_label: object, values: Iterable) -> bool:
+    """Is there a place in this memory, so that it is kept private whatever the room? Hers in any spelling (loose_address)."""
+    values = tuple(values)
+    return has_place(values) or (str(key_label or "").strip().lower().startswith(HER_FOUND)
+                                 and any(loose_address(v) for v in values))
+
+
 _NOT_ASKED = object()
 
 
@@ -1045,6 +1127,7 @@ def triage_memory(
     scope_private: bool = False,
     scope_explicit: bool = False,
     secret: object = _NOT_ASKED,
+    room_only: bool = False,
 ) -> str:
     """The "Insert Memory" node's real dedup branch, ported to prod `memories`.
 
@@ -1058,6 +1141,9 @@ def triage_memory(
     his_own (12/14, item 23): set by code only, when the memory comes from Chris's own verified turn (the remember
     tool's is_his_own_turn, or an extractor group of his own rows: his_group); then a place may land, and it lands
     PRIVATE whatever the room (a place is never public). Every other caller keeps the old block.
+
+    room_only (12/28, Chris): this is private only because of WHERE it was said (a DM), not for what it says. Then a fact
+    already known in a shared room stays there, its words untouched; whatever is new lands in a private row beside it.
 
     secret (#324): what memory_secret_kind answered for these very fields a moment ago. Only the live extraction pass
     gives it, which asks about everything before it writes anything; every other caller leaves it out and is asked here.
@@ -1085,10 +1171,11 @@ def triage_memory(
         must never be allowed to overwrite one that does.
     """
     fields = (key_label, value_text, content, context, source_text, event_date)
-    if place_observation_blocked(fields, his_own=his_own):
+    if place_observation_blocked(fields, his_own=his_own) and not her_told_place(key_label, fields):
         return "skipped"
-    if his_own and has_place(fields):
+    if holds_place(key_label, fields):
         privacy_level = PRIVATE_LEVEL     # 12/14 (item 23): a memory holding a place never lands public
+        room_only = False
     # Keys and card numbers never become memories (services/secret_guard). Kind only in the log.
     # The write funnel: shapes first, then (when installed) Jev's said-secret check, #257.
     if secret is not _NOT_ASKED:
@@ -1099,7 +1186,10 @@ def triage_memory(
         kind = (memory_secret_kind(key_label, context, source_text, event_date)
                 or memory_secret_kind(value_text, content, owner_asked=True))
     else:
-        kind = memory_secret_kind(key_label, value_text, content, context, source_text, event_date)
+        # 12/28 (Chris): what is KEPT is asked about. A mined fact's quote is never stored, so a code said in the same
+        # sentence no longer costs the fact beside it.
+        kind = memory_secret_kind(key_label, value_text, content, context,
+                                  None if mined_from_turn else source_text, event_date)
     if kind == UNCHECKED_KIND:
         # Chris 12/04 10:50: fail closed. Not 'skipped' (gone for good): 'held', so the extractor keeps this
         # conversation behind its watermark and asks again on the next run (the parse-failure hold).
@@ -1157,7 +1247,9 @@ def triage_memory(
         if outcome is not None and row_id is not None:
             outcome["id"] = str(row_id)
         if scope is not None and row_id is not None:
-            _apply_scope(conn, action, row_id, scope, key_label=key_label, texts=(value_text, content, context),
+            # the moment it came up in is read as such (household._own_words_out: beside, not the fact)
+            _apply_scope(conn, action, row_id, scope, key_label=key_label,
+                         texts=(value_text, content, f" -- {context}" if context else None),
                          private=scope_private, explicit=scope_explicit,
                          old_id=scope_old[0] if scope_old else None, outcome=outcome)
         # Optional portable provenance is committed in the SAME transaction as
@@ -1200,6 +1292,27 @@ def triage_memory(
                   "key_label": key_label})
         return action
 
+    room_rows, beside = [], False
+    if room_only and privacy_level == PRIVATE_LEVEL:
+        room_rows = [(*r, None, None)[:4] for r in conn.execute(
+            ROOM_ROWS_SQL, {"person_id": person_id, "key_label": key_label}).fetchall()]
+        for row_id, row_content, row_date, level in room_rows:
+            if level != "public":
+                continue
+            says = compared(value_text, _value_text_from_content(row_content, key_label))
+            same_day = not event_date or str(row_date or "").strip().lower() == str(event_date).strip().lower()
+            if says == "repeat" and same_day:
+                # Nothing new: the room's row keeps its words, its level and where it came from.
+                conn.execute(TRIAGE_APPEND_REFRESH_SQL, {"id": row_id, "privacy_level": "public"})
+                if outcome is not None:
+                    outcome["id"] = str(row_id)
+                return "update"
+            beside = beside or says == "more" or (says == "repeat" and not row_date)
+        if replace_id:
+            old = conn.execute(ROW_LEVEL_SQL, {"id": replace_id, "person_id": person_id}).fetchone()
+            if old and old[2] == "public" and compared(value_text, _value_text_from_content(old[0], old[1])) != "other":
+                replace_id = None         # the room's own fact, said again with more: it isn't superseded
+
     retired = None
     if replace_id:
         # D95-B: the extractor said this fact supersedes ONE row it was shown (the caller
@@ -1223,6 +1336,8 @@ def triage_memory(
                                   {"person_id": person_id, "key_label": key_label}).fetchall():
             row_id, row_content = found[0], found[1]
             row_date = found[2] if len(found) > 2 else None
+            if any(r[0] == row_id and r[3] == "public" for r in room_rows):
+                continue                  # 12/28: said in private, it never rewrites the room's row
             row_value = _value_text_from_content(row_content, key_label)
             # Codex r4: the same description on two DIFFERENT dates is two occurrences (a concert on
             # Nov 1 and again on Nov 20), never a restatement of one.
@@ -1241,7 +1356,11 @@ def triage_memory(
         inserted = conn.execute(TRIAGE_INSERT_SQL.rstrip() + "\nRETURNING id", params).fetchone()
         return finish("replace" if retired else "insert", inserted[0] if inserted else None)
 
-    existing = conn.execute(TRIAGE_SELECT_SQL, {"person_id": person_id, "key_label": key_label}).fetchone()
+    if beside:
+        existing = next((r[:2] for r in room_rows if r[3] != "public"), None)
+    else:
+        existing = conn.execute(TRIAGE_SELECT_SQL, {"person_id": person_id, "key_label": key_label,
+                                                    "privacy_level": privacy_level}).fetchone()
     if existing is None:
         inserted = conn.execute(TRIAGE_INSERT_SQL.rstrip() + "\nRETURNING id", params).fetchone()
         return finish("replace" if retired else "insert", inserted[0] if inserted else None)
@@ -1263,12 +1382,24 @@ def triage_memory(
              "event_date": event_date, "embedding": embedding,
              "privacy_level": privacy_level},
         )
+        if not beside and compared(value_text, existing_value) == "other":
+            _retire_twins(conn, person_id, key_label, existing_value, keep=existing_id)      # changed, not reworded
         return finish("update", existing_id)
 
     if scope is not None:
         scope_old.append(existing_id)
     replaced = conn.execute(TRIAGE_REPLACE_SQL.rstrip() + "\nRETURNING id", {**params, "old_id": existing_id}).fetchone()
+    if replaced and not beside and compared(value_text, existing_value) == "other":
+        _retire_twins(conn, person_id, key_label, existing_value, keep=replaced[0])
     return finish("replace", replaced[0] if replaced else None)
+
+
+def _retire_twins(conn: Any, person_id: str, key_label: str, old_value: str, *, keep) -> None:
+    """12/28: the value just changed. Its other live row (the room's words beside the private ones, see ROOM_ROWS_SQL) says
+    the same old thing, so it goes too, softly like every replace. A row that says something else is left alone."""
+    for row in conn.execute(ROOM_ROWS_SQL, {"person_id": person_id, "key_label": key_label}).fetchall():
+        if str(row[0]) != str(keep) and compared(_value_text_from_content(row[1], key_label), old_value) != "other":
+            conn.execute(TRIAGE_RETIRE_SQL, {"old_id": row[0], "person_id": person_id})
 
 
 #: #344 (privacy review of cb0c636): the only turns a household row may come from: a resolved account (Discord,
@@ -1348,7 +1479,7 @@ def _apply_scope(conn: Any, action: str, row_id, wish: str, *, key_label, texts,
     if action not in ("insert", "update", "replace"):
         return
     # a row already on the shelf (the approved backfill included) is judged by its new WORDS only, never its key
-    allowed = restatement_allowed(*texts) and not private
+    allowed = restatement_allowed(*texts, key_label=key_label) and not private
     clamped = clamp_scope(wish, key_label, *texts, private=private)
     if action == "insert" and old_id is None:
         if clamped == HOUSEHOLD_SCOPE:
@@ -1782,8 +1913,8 @@ def parse_observations(text: str, rejected: dict | None = None, *, his_own: bool
     summary at all (Codex review round 1).
 
     his_own (12/14, item 23): the group is Chris's own verified rows (his_group), so a place he told may be kept.
-    Her own words (aerys.* keys) with a place are still refused: that is a source check, not a guess, because
-    quoted_observations keeps an aerys.* fact only when it quotes HER reply and any other fact only when it quotes
+    Her own words (aerys.* keys) with a place are refused, except a place she found for them (her_told_place, 12/28):
+    that is a source check, not a guess, because quoted_observations keeps an aerys.* fact only when it quotes HER reply and any other fact only when it quotes
     HIS line (D97 I1), so a place reaches memory only from his own words. Default: the old block.
 
     explicit (12/21): the remember tool's labeler (key_label_for), where the fact was chosen on purpose and only a key
@@ -1806,13 +1937,15 @@ def parse_observations(text: str, rejected: dict | None = None, *, his_own: bool
         if not isinstance(obs, dict):
             continue
         # Inspect decoded fields so escaped newlines cannot bypass the guard.
-        if place_observation_blocked(obs.values(), his_own=his_own and not is_her_key(obs.get("key_label"))):
+        if (place_observation_blocked(obs.values(), his_own=his_own and not is_her_key(obs.get("key_label")))
+                and not her_told_place(obs.get("key_label"), obs.values())):
             log.warning("memory skipped: location-shaped observation")
             refuse("location")
             continue
-        # Non-string values are read as their JSON: a bare number is still a card number.
+        # Non-string values are read as their JSON: a bare number is still a card number. The quote is only evidence and
+        # is never stored, so a code in it doesn't cost the fact beside it (Chris 12/28).
         kind = next(filter(None, (secret_kind(v if isinstance(v, str) else json.dumps(v))
-                                  for v in obs.values())), None)
+                                  for k, v in obs.items() if k != "source_text")), None)
         if kind:
             log.warning("memory skipped: secret-shaped observation (%s)", kind)
             refuse("secret")
@@ -1845,6 +1978,8 @@ def _compose_content(obs: dict) -> tuple[str, str | None]:
     # 12/24 read-through: a fact without a date used to get the day it was MENTIONED, so "I saw that band once" became a
     # concert that evening. created_at already says when it was told, so no date is no date.
     event_date = obs.get("event_date") or None
+    if str(event_date or "").strip().lower() in ("null", "none", "n/a"):
+        event_date = None                 # the model's word for "no date" (seen live 12/28), never a date
     content = f"{obs.get('key_label') or ''}: {obs.get('value_text') or ''}"
     if obs.get("context"):
         content += f" -- {obs['context']}"
@@ -2293,7 +2428,10 @@ def _extract_messages(llm: Llm, messages: list[dict], stats: dict, known: Sequen
 #: panel and a plain /ask look the same), 'kael', 'portable', and V1's 'discord' rows (n8n history, voice mixed in).
 #: 12/24: 'voice' too. A clip that was his only by default, or that nobody placed, never gets here (V2_TURNS_SQL), so a
 #: voice row left is a voice matched by name; a place he said aloud was dropped, against his "remove it" (item 23).
-HIS_OWN_CHANNELS = frozenset({"discord_dm", "guild", "telegram_dm", "telegram_group", "desk", "voice"})
+#: 12/28 (Chris): and a stick the door trusted (V2_TURNS_SQL leaves the others out), and his glasses when the brain was
+#: sure it was him (his_glasses, the only turns the query calls 'glasses').
+HIS_OWN_CHANNELS = frozenset({"discord_dm", "guild", "telegram_dm", "telegram_group", "desk", "voice", "portable",
+                              "glasses"})
 
 
 def his_own_row(row: dict) -> bool:
@@ -2303,12 +2441,10 @@ def his_own_row(row: dict) -> bool:
 
 
 def speaks_for_the_house(person_id: object, owner_person_id: str | None) -> bool:
-    """Chris, or a member of his household (12/24): whose own turns may tell her a place. A guest's still don't."""
-    from aerys_v2.services.household import current
-
-    if not owner_person_id or not person_id:
-        return False
-    return str(person_id) == str(owner_person_id) or current().is_member(person_id)
+    """Whose own turns may tell her a place: anybody with a person id of their own (Chris 12/28, for a friend's own
+    account; his household since 12/24). It is kept private, under that id. A guest without one has no rows at all
+    (V2_TURNS_SQL), so nothing of theirs is ever kept. Unset owner: nobody's, as before."""
+    return bool(owner_person_id and person_id)
 
 
 def his_group(group: dict, owner_person_id: str | None) -> bool:
@@ -2415,8 +2551,9 @@ def run_extraction(
             checked, held = [], False
             for obs in observations:
                 content, event_date = _compose_content(obs)
+                # 12/28: the words kept here; the quote isn't one of them.
                 kind = memory_secret_kind(obs.get("key_label"), obs.get("value_text"), content, obs.get("context"),
-                                          obs.get("source_text"), event_date)
+                                          event_date)
                 if kind == UNCHECKED_KIND:
                     held = True
                     break
@@ -2443,7 +2580,7 @@ def run_extraction(
                         "embedding": embedding_to_pgvector(embedder(content)),
                         "source_platform": group["source_platform"],
                         # 12/14 (item 23): a place from his own turn lands private, as in triage_memory
-                        "privacy_level": PRIVATE_LEVEL if his_own and has_place(
+                        "privacy_level": PRIVATE_LEVEL if holds_place(obs.get("key_label"),
                             (obs.get("key_label"), obs.get("value_text"), content, obs.get("context"),
                              obs.get("source_text"), event_date)) else observation_privacy(obs, group),
                         # original message time, not now() — the h.created_at lesson
@@ -2627,8 +2764,9 @@ def run_live_extraction(
             checked = []
             for obs in quoted if not held else ():
                 content, event_date = _compose_content(obs)
+                # 12/28 (Chris): what is kept is asked about, never the quote.
                 secret = memory_secret_kind(obs.get("key_label"), obs.get("value_text") or "", content, obs.get("context"),
-                                            obs.get("source_text"), event_date)
+                                            event_date)
                 if secret == UNCHECKED_KIND:
                     held = 1
                     break
@@ -2655,7 +2793,8 @@ def run_live_extraction(
                 # so an UPDATEd memory's embedding never silently goes stale.
                 portable = group["source_platform"] == "portable"
                 # A named code never goes to the review inbox either: triage refuses and counts it.
-                if portable and quarantine_hook is not None and not secret:
+                # It may store the quote, so a fact whose quote holds a code goes straight to memory, which never does.
+                if portable and quarantine_hook is not None and not secret and not memory_secret_kind(obs.get("source_text")):
                     try:
                         quarantine_hook(staging_conn, group, obs, content, event_date)
                         stats["quarantined"] = stats.get("quarantined", 0) + 1
@@ -2695,6 +2834,9 @@ def run_live_extraction(
                     outcome=outcome,
                     his_own=his_own,
                     secret=secret,
+                    # 12/28: private for the room alone, not for what it says (the model's own call) and not a sealed one
+                    room_only=(group["privacy_level"] == PRIVATE_LEVEL and not group.get("sealed")
+                               and obs.get("privacy_level") == "public"),
                     **(household_write_args(household, group, obs, verified=verified) if shelf_on else {}),
                 )
                 if replace_id:

@@ -1611,6 +1611,7 @@ def remember_writer_for(settings: Settings):
                 + [f"from:{name}" for name in record.get("read") or ()],
                 owner_asked=record.get("owner_asked") is True,   # 12/04: set by the tool, from code-owned facts only
                 his_own=his_own,                                  # 12/14: his own place may land (item 23)
+                room_only=record.get("room_only") is True,        # 12/28: private for the room, not for what it says
                 # #344: only a flag-on remember sets "scope" (the tool checked the gate and the household checks)
                 **({"scope": record["scope"], "scope_explicit": record.get("scope_explicit") is True,
                     "scope_private": record.get("scope_private") is True}

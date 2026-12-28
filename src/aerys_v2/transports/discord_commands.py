@@ -54,8 +54,7 @@ import json
 import uuid
 from typing import Any, Callable, Sequence
 
-from aerys_v2.services.location_guard import (LOCATION_REFUSAL, has_place, location_memory_blocked,
-                                              place_observation_blocked)
+from aerys_v2.services.location_guard import has_place
 from aerys_v2.services.secret_guard import (UNCHECKED_KIND, memory_secret_kind, refusal_text)
 from aerys_v2.services.memory import embedding_to_pgvector
 
@@ -343,11 +342,8 @@ def correct(
     owner (12/04, Chris: "if i ask her to keep a code she should be allowed to keep it"): the invoker is
     owner_person_id, typing his own words; only Jev's said-code question is skipped, the shapes still refuse.
     """
-    # 12/14 (item 23): a place may be kept when he is the one typing (owner: his own Discord account). Anyone
-    # else's turn keeps the old block, plus the street-address check every other writer runs (it was missing here).
-    if (location_memory_blocked(value, his_own=owner) or location_memory_blocked(fact, his_own=owner)
-            or place_observation_blocked((value,), his_own=owner)):
-        return LOCATION_REFUSAL
+    # 12/14 (item 23), and since 12/28 for everybody with an account of their own: a place they type here is their own
+    # telling. It is kept private (below).
     # Keys and card numbers never become memories, from this door either (#257, Chris 12/03 19:49).
     # Checked before the search, the embedder and the audit: the audit keeps the words too.
     kind = memory_secret_kind(value, fact, owner_asked=owner)
@@ -378,9 +374,6 @@ def correct(
         off_shelf = HOUSEHOLD_SCOPE in scopes and old_scope is None
         if HOUSEHOLD_SCOPE in scopes and not (household.owner_id and norm_id(person_id) == household.owner_id):
             return CORRECT_REFUSAL
-    if (any(location_memory_blocked(v, his_own=owner) for v in (old_content, key_label, context))
-            or place_observation_blocked((key_label, context), his_own=owner)):   # copied into the new row
-        return LOCATION_REFUSAL
     if has_place((value, key_label, context)):
         privacy_level = "private"     # 12/14: a memory holding a place never lands public, whatever the old row was
     # A secret already in the OLD row (Codex review of 295f313): its label or context would be copied
@@ -417,7 +410,7 @@ def correct(
 
         new_row = conn.execute(CORRECT_REPLACE_SQL.rstrip() + "\nRETURNING id", replace_params).fetchone()
         if (old_scope == HOUSEHOLD_SCOPE and new_row is not None and household.owner_id
-                and norm_id(person_id) == household.owner_id and restatement_allowed(value, context)):
+                and norm_id(person_id) == household.owner_id and restatement_allowed(value, f" -- {context or ''}", key_label=key_label)):
             conn.execute(SCOPE_HOUSEHOLD_SQL, {"id": new_row[0]})
     else:
         conn.execute(CORRECT_REPLACE_SQL, replace_params)
@@ -455,10 +448,8 @@ def tell(
     room-not-person rule as resolver._privacy_for. Embeds before writing:
     a raising embedder means no row and an honest reply.
     """
-    # 12/14 (item 23): a place may be kept when he is the one typing; anyone else's turn keeps the old block plus
-    # the street-address check every other writer runs. A place he keeps lands private, whatever the room.
-    if location_memory_blocked(fact, his_own=owner) or place_observation_blocked((fact,), his_own=owner):
-        return LOCATION_REFUSAL
+    # 12/14 (item 23), and since 12/28 for everybody with an account of their own: a place they type here is kept. It
+    # lands private, whatever the room.
     if has_place((fact,)):
         privacy_level = "private"
     # #257: the same guard remember() has, before the embedder sees it; the owner may keep a code (12/04, see correct)

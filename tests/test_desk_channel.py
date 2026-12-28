@@ -149,5 +149,5 @@ def test_a_desk_turn_is_him_for_the_follow_ups_and_private_for_her_memory():
     for sql in (_OWNER_REPLIED_SQL, PLAN_MINER_TURNS_SQL):
         assert "NOT IN ('kael', 'sentinel', 'http')" in sql and "desk" not in sql   # an exclusion list the desk is not on
     # every channel but a public guild room is private, and the channel itself is the memory's source
-    assert "CASE WHEN t.channel = 'guild' THEN 'public' ELSE 'private' END AS privacy_level" in V2_TURNS_SQL
-    assert "t.channel AS source_platform" in V2_TURNS_SQL
+    assert "CASE WHEN t.channel IN ('guild', 'telegram_group') THEN 'public' ELSE 'private' END AS privacy_level" in V2_TURNS_SQL
+    assert "ELSE t.channel END AS source_platform" in V2_TURNS_SQL
