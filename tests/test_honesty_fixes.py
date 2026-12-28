@@ -249,6 +249,26 @@ def test_parse_reset_eastern_direct_and_none():
     assert _parse_reset_eastern("no reset time here", now=now) is None
 
 
+# A limit more than a day away comes with its date, and with the year when that is another one (the CLI's own form).
+@pytest.mark.parametrize("words,when", [
+    ("You've hit your weekly limit · resets Dec 31, 5pm (UTC)", "12:00pm on Thursday, December 31."),
+    ("You've hit your weekly limit · resets Jan 2, 2027, 5:30pm (UTC)", "12:30pm on Saturday, January 2."),
+    ("You've hit your Opus limit · resets Jan 1, 2027, 3am (UTC)", "10:00pm on Thursday, December 31."),
+    ("You're out of usage credits · resets 7:10pm (UTC)", "2:10pm."),
+])
+def test_rate_limit_reply_says_the_day_of_a_weekly_limit(words, when):
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=EASTERN)
+    reply = rate_limit_reply(f"oauth backend error: subtype='success' result={words!r} num_turns=1", now=now)
+    assert reply is not None and f"until about {when}" in reply
+
+
+@pytest.mark.parametrize("when", ["Feb 30, 5pm (UTC)", "Dec 1, 5pm (UTC)"])
+def test_a_date_that_cannot_be_right_is_not_said(when):
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=EASTERN)
+    reply = rate_limit_reply(f"You've hit your weekly limit · resets {when}", now=now)
+    assert reply is not None and "a little while" in reply
+
+
 # ── FIX 2: honest reply wiring through ask() (all transports, one seam) ──────────
 
 class RaisingGraph:
@@ -292,6 +312,44 @@ def test_rate_limited_action_turn_emits_honest_reply():
     assert row["classifier_intent"] == "action"
     assert row["emitted_reply"] == out
     assert "turn_failed" in json.loads(row["degraded"])
+
+
+def _plan_and_local_both_down(plan_error):
+    """Her chat graph on the real failover wrapper: the plan says no, and the local model isn't there either."""
+    from langchain_core.language_models import BaseChatModel
+
+    from aerys_v2.factory import LocalFailoverModel
+
+    class Down(BaseChatModel):
+        error: object
+
+        @property
+        def _llm_type(self):
+            return "down"
+
+        def _generate(self, *_a, **_k):
+            raise self.error
+
+    return build_graph(LocalFailoverModel(primary=Down(error=plan_error),
+                                          lifeboat=Down(error=ConnectionError("Connection error."))), soul="s")
+
+
+@pytest.mark.parametrize("window", ["session", "weekly"])
+def test_a_used_up_plan_is_said_when_the_local_model_is_down_too(window):
+    from aerys_v2.oauth_model import PlanRefused
+
+    rec = Recorder()
+    graph = _plan_and_local_both_down(PlanRefused(SESSION_LIMIT_ERR.replace("session", window), kind="limit"))
+    out = ask(graph, "Are you sure?", identity={}, thread_id="cli", record_turn=rec)
+    assert out.startswith("I'm rate-limited")
+    row = rec.wait(1)[0]
+    assert row["emitted_reply"] == out
+    assert {"turn_failed", "local_model_fallback"} <= set(json.loads(row["degraded"]))
+
+
+def test_an_outage_with_the_local_model_down_still_raises():
+    with pytest.raises(ConnectionError):
+        ask(_plan_and_local_both_down(RuntimeError("API Error: 529 Overloaded")), "hi", identity={}, thread_id="cli")
 
 
 def test_non_limit_chat_failure_still_raises_unchanged():

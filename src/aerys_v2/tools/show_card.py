@@ -127,9 +127,24 @@ def _left_off(card: dict) -> list[str]:
     return out
 
 
+#: What she is told about videos on a card; only when they can be (video_piece).
+VIDEO_PIECE_DOC = """
+          {"t": "picture", "video": "https://...", "start": "0:03", "end": "0:08", "caption": "..."}   part of a video
+                                                             someone sent (its link exactly as it appeared), playing
+                                                             silently over and over: "put that up on my screen",
+                                                             "make that a gif". Left out, start and end are the
+                                                             video's own. With "at": "0:05" instead: the picture at
+                                                             that moment; and "beside_video" and "beside_at" too: the
+                                                             same moment of two videos side by side. The clip with its
+                                                             sound goes to his DM instead (send_video_clip)."""
+_AFTER_PIECE = "picture_file, a screenshot your job saved)"
+
+
 def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.Response] | None = None,
-                         home_file: Callable[[str], bytes | str] | None = None):
-    """home_file: reads a picture from her home workspace (home_file_reader); None when there is no home machine."""
+                         home_file: Callable[[str], bytes | str] | None = None,
+                         video_piece: Callable[[dict], tuple[bytes, str] | str] | None = None):
+    """home_file: reads a picture from her home workspace (home_file_reader); None when there is no home machine.
+    video_piece: makes a picture out of a video (tools/video.py video_for_card); None when she has no video service."""
 
     def _post(body: dict) -> httpx.Response:
         if post is not None:
@@ -138,8 +153,8 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         heavy = any(isinstance(p, dict) and p.get("data") for p in (body.get("card") or {}).get("items") or [])
         return httpx.post(mirror_url, json=body, timeout=20.0 if heavy else 4.0)
 
-    def _one(c: dict) -> dict | str:
-        """A card from her arguments, bounded; or why it can't be one."""
+    def _one(c: dict, notes: list[str]) -> dict | str:
+        """A card from her arguments, bounded; or why it can't be one. NOTES: what she should know about its pictures."""
         if not isinstance(c, dict):
             return "a card must be an object"
         pieces = c.get("items") if isinstance(c.get("items"), list) else []
@@ -152,8 +167,19 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         # a picture from her home machine goes along as its bytes (his desktop can't reach her home machine)
         sent = []
         for it in pieces[:CARD_PIECES]:
+            # part of a video, made into a picture that plays (#305 step 4, owner 12/24): the forge makes it, it goes as bytes
+            if it.get("t") == "picture" and str(it.get("video") or "").strip():
+                if video_piece is None:
+                    return "a video on a card needs the machine that watches videos, and it isn't set up here"
+                got = video_piece(it)
+                if isinstance(got, str):
+                    return got
+                got, note = got
+                notes += [note] if note else []
+                import base64
+                it = {"t": "picture", "data": base64.b64encode(got).decode("ascii"), "caption": str(it.get("caption") or "")[:120]}
             # a file wins over a url given with it: the picture she named from home is the one that goes (Codex 12/02)
-            if it.get("t") == "picture" and str(it.get("file") or "").strip():
+            elif it.get("t") == "picture" and str(it.get("file") or "").strip():
                 if home_file is None:
                     return "a picture from your home machine needs your home machine, and it isn't set up here"
                 got = home_file(str(it["file"]))
@@ -254,9 +280,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
         raw = list(spread) if isinstance(spread, list) and spread else [
             {"title": title, "items": items, "size": size, "importance": importance, "label": label, "key": key,
              "place": place, "stay": stay}]
-        cards = []
+        cards, notes = [], []
         for c in raw:
-            one = _one(c)
+            one = _one(c, notes)
             if isinstance(one, str):
                 return f"Not done: {one}; nothing went up."
             cards.append(one)
@@ -305,6 +331,9 @@ def build_show_card_tool(*, mirror_url: str, post: Callable[[str, dict], httpx.R
                 "hasn't seen them yet.") if waiting else f"{SHOWN} ({count}): {listed}."
         return (head + (f"\nNot shown ({len(missed)}): " + "; ".join(missed) + "." if missed else "")
                 + ("\nLeft off, no room for it: " + "; ".join(left) + ". Put it on another card if he should see it."
-                   if left else ""))
+                   if left else "") + ("\n" + " ".join(notes) if notes else ""))
 
+    if video_piece is not None:
+        assert show_card.description.count(_AFTER_PIECE) == 1
+        show_card.description = show_card.description.replace(_AFTER_PIECE, _AFTER_PIECE + VIDEO_PIECE_DOC)
     return show_card

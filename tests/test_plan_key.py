@@ -338,6 +338,38 @@ def test_kinds(words, kind):
     assert pk.refusal_kind(words) == kind
 
 
+#: How the CLI words a used-up plan, beside "You've hit your session limit" (its own list, read out of version 2.1.292).
+USED_UP = ["You're out of usage credits · resets 7:10pm (UTC)", "You're out of extra usage · resets 7pm (UTC)",
+           "You've reached your Fable limit. Switch to another model to continue.",
+           "You've hit your org's monthly spend limit · ask your admin for a higher limit",
+           "You've hit your team's shared budget · ask your admin to raise it",
+           "Your org is out of usage · contact your admin"]
+
+
+@pytest.mark.parametrize("status", [None, 429])
+@pytest.mark.parametrize("words", USED_UP)
+def test_every_way_the_plan_says_it_is_used_up(words, status):
+    assert pk.refusal_kind(words, status=status) == pk.LIMIT
+
+
+@pytest.mark.parametrize("words", ["Opus 5.6 requires usage credits. Switch to another model to continue.",
+                                   "Usage credits are required for long context requests",
+                                   "You're now using usage credits", "Your seat type doesn't include usage credits"])
+def test_a_model_the_plan_never_had_is_not_a_used_up_plan(words):
+    assert pk.refusal_kind(words) is None
+
+
+def test_out_of_credits_he_is_told_and_the_plan_is_left_alone(monkeypatch):
+    """Read as a passing "too many requests" (429), the key answered without a word to him, and the plan was asked again
+    every two minutes."""
+    said, no = [], _no(USED_UP[0])
+    no.api_error_status = 429
+    model, key, metered, _ = make(monkeypatch, [[no]] * 3, tell=said.append)
+    assert model.invoke(ASK).response_metadata["wallet"] == "api_key" and len(metered.asked) == 1
+    assert len(said) == 1 and "usage limit" in said[0]
+    assert key._out[model.model] == (NOW + timedelta(seconds=pk.RECHECK_LIMIT_S), pk.LIMIT)
+
+
 def test_needs_a_database_and_an_amount():
     s = SimpleNamespace(plan_key_monthly_usd=0, database_url="x", plan_key_cycle_day=7)
     assert pk.plan_key_for(s) is None

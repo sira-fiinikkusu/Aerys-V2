@@ -167,6 +167,9 @@ def test_an_answer_the_speaker_refused_goes_as_text_to_the_one_who_asked():
     assert bring({"user_id": "m1"}, "Your show is on.") is True and told[0][0] == "m1"
     assert bring({**CHRIS, "voice_owner_assumed": True}, "private") is False and len(desk.store.rows) == 1
     assert bring({}, "x") is False
+    assert row.headline.startswith("You asked me out loud, and the speaker")
+    assert bring({**CHRIS, "device_id": "pendant"}, "Rain after six.") is True
+    assert list(desk.store.rows.values())[-1].headline == "You asked me on the pendant, and I couldn't reach it any more when I had your answer. Here it is:"
 
 
 def test_her_thread_knows_it_wasnt_heard(monkeypatch):
@@ -187,6 +190,26 @@ def test_her_thread_knows_it_wasnt_heard(monkeypatch):
     assert brought == ["Rain after six."]
     last = thread(graph, "v:9")[-1].content
     assert last.startswith("Rain after six.") and "wasn't heard" in last and "message instead" in last
+
+
+@pytest.mark.parametrize("sent,how", [(True, "it went to them as a message instead"), (False, "it went no other way")])
+def test_a_pendant_that_is_off_is_no_broken_speaker(monkeypatch, sent, how):
+    from aerys_v2.factory import build_graph
+    from aerys_v2.router import RouteDecision
+    from aerys_v2.state import PendantNotWorn
+    from test_turns import fake_model
+
+    monkeypatch.setattr(service, "UNHEARD", lambda who, words: sent)
+    graph, rows = build_graph(fake_model("unused"), soul="s"), []
+
+    def off(text, device):
+        raise PendantNotWorn("off")
+    service.ask(graph, "rain?", identity={**CHRIS, "voice": True, "device_id": "pendant"}, thread_id="v:10",
+                router=lambda _t: RouteDecision(route="action", ack="Let me check"), action_graph=Loop([SENT, "Rain after six."]),
+                followup_router=off, activity_registry={}, confirm_writes=True, record_turn=rows.append)
+    wait_for(lambda: rows and len(thread(graph, "v:10")) > 1)
+    assert f"(That wasn't heard: the pendant was off or out of reach" in thread(graph, "v:10")[-1].content and how in thread(graph, "v:10")[-1].content
+    assert "followup_unsaid_unworn" in str(rows[-1]) and "followup_unsaid_failed" not in str(rows[-1])
 
 
 # ---- storms ----------------------------------------------------------------------------------------------------

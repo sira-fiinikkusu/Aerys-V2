@@ -631,7 +631,8 @@ TWO_LINE_INTENTS = ("action",)
 TWO_LINE_MARK = "voice_handoff"
 UNSAID_PREFIX = "followup_unsaid_"
 UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "he had stopped you on that speaker",
-              "failed": "the speaker could not be reached", "nowhere": "there was no speaker to say it on"}
+              "failed": "the speaker could not be reached", "unworn": "the pendant was off or out of reach",
+              "nowhere": "there was no speaker to say it on"}
 SECOND_LINES_SQL = "SELECT id, raw_reply, classifier_intent FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])"
 #: #291 (owner 12/08 13:15): what she saw, kept 14 days (migration 038). Read apart from the rest, so a database without
 #: the columns costs only these lines.

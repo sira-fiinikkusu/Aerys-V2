@@ -819,7 +819,7 @@ def test_a_videos_words_are_labeled_but_never_hold_her():
     """The video tools' answers are labeled outside text (she knows the words came from the clip), but they never hold
     a remember or a reach-out for his tap (owner 12/07 20:11/20:16: "im trying to give her autonomy")."""
     from aerys_v2.outside_guard import HOLDING_READERS, READERS, UNHELD_READERS
-    video = {"watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video"}
+    video = {"watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video", "compare_videos"}
     assert video <= READERS and video == UNHELD_READERS and not (video & HOLDING_READERS)
     assert {"analyze_image", "read_web_page"} <= HOLDING_READERS
 

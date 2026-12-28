@@ -80,7 +80,8 @@ _READ_WHAT = {"read_web_page": "a web page", "web_search": "a web search", "read
               "search_web": "a web search", "read_document": "a document", "analyze_image": "an image",
               "read_his_email": "an email", "search_his_email": "an email", "youtube_summary": "a video",
               "watch_video": "a video", "grab_still": "a video", "recall_video": "a video",
-              "read_video_text": "a video", "find_in_video": "a video", "outside_seed": "outside text it started from"}
+              "read_video_text": "a video", "find_in_video": "a video",
+              "compare_videos": "two videos", "outside_seed": "outside text it started from"}
 #: What each mark means, said once under the lines (only for the marks shown).
 SOURCE_NOTES = {
     "hers": (f"Lines marked {HER_WORDS_LABEL} are what you (Aerys) said at the time, not verified facts and not "

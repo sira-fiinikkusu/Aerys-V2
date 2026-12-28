@@ -138,6 +138,13 @@ def is_desk_surface(identity: Identity | dict | None) -> bool:
 PENDANT_SURFACE = "pendant"
 #: the one device id its turns carry, whatever the caller sent: her late answers find their way back by it
 PENDANT_DEVICE = "pendant"
+
+
+class PendantNotWorn(RuntimeError):
+    """Nobody has the pendant on (or it is out of reach) when she has something to say on it: an ordinary thing, unlike a
+    speaker that fails."""
+
+
 #: identity["pendant"], set by the /ask door only: how it is worn at this moment, or that somebody else is speaking
 PENDANT_KEY, PENDANT_HANGING, PENDANT_HELD, PENDANT_OTHER = "pendant", "hanging", "held", "other"
 

@@ -28,12 +28,14 @@ READERS = frozenset({'search_web', 'read_web_page', 'analyze_image', 'read_docum
                      'check_async_task', 'list_async_tasks',
                      # #305 (12/07): a video's speech, frames and on-screen text are outside text like a web page or
                      # an image; a kept still and a recalled video bring the same content back (D27/D28 unchanged)
-                     'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video'})
+                     'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video',
+                     'compare_videos'})
 #: Readers whose answers stay LABELED as outside text (wrapped: she knows the words came from the video, not from him)
 #: but never hold her next action for a tap (owner 12/07 20:11 "with Jev gating this, i really dont think i should
 #: need to tap these"; 20:16 "yeah please. im trying to give her autonomy"). Kael flagged once that Jev checks her
 #: video MEMORY, not a message she sends in the same turn; his call stands, as with D98 below.
-UNHELD_READERS = frozenset({'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video'})
+UNHELD_READERS = frozenset({'watch_video', 'grab_still', 'recall_video', 'read_video_text', 'find_in_video',
+                            'compare_videos'})
 #: The readers that DO hold a remember or a reach-out for his tap (and mark the turn untrusted_read).
 #: 12/24: not a tool, but read like one: he forwarded somebody else's message to her.
 FORWARDED_MESSAGE = 'a forwarded message'

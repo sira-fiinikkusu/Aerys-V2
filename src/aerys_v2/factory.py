@@ -539,6 +539,9 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
                            json={"text": text}, timeout=httpx.Timeout(1800.0, connect=5.0))
         except httpx.ReadTimeout as e:
             raise RuntimeError("the pendant's door never said whether it was spoken") from e
+        if r.status_code == 409:
+            from .state import PendantNotWorn
+            raise PendantNotWorn("nobody has the pendant on")
         r.raise_for_status()
         said = r.json().get("said")
         if said is True:
@@ -920,16 +923,21 @@ def reply_refused() -> bool:
     return REPLY_REFUSED_FLAG in (TURN_FLAGS.get() or ())
 
 
-def refusal_in_chain(exc: BaseException | None) -> bool:
-    """#340 r3: a ModelRefusal anywhere in EXC's cause/context chain (the real lifeboat client wraps its own
-    connection error several hops deep, so one hop is not enough)."""
+def in_chain(exc: BaseException | None, kind: type) -> BaseException | None:
+    """The first KIND in EXC's cause/context chain (the real lifeboat client wraps its own connection error several
+    hops deep, so one hop is not enough), or None."""
     seen = set()
     while exc is not None and id(exc) not in seen:
-        if isinstance(exc, ModelRefusal):
-            return True
+        if isinstance(exc, kind):
+            return exc
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
-    return False
+    return None
+
+
+def refusal_in_chain(exc: BaseException | None) -> bool:
+    """#340 r3: a ModelRefusal anywhere in EXC's cause/context chain."""
+    return in_chain(exc, ModelRefusal) is not None
 
 
 class LocalFailoverModel(BaseChatModel):
@@ -3073,10 +3081,16 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
             # to the same listener her voice state uses. His turns only: guests never get it, and a household
             # member on this graph is refused (owner_only.OWNER_ONLY). Turns she starts herself (wake-ups,
             # a home job's return) get the same tool; their cards wait on his desktop when he is out (owner 12/06).
-            from aerys_v2.tools.show_card import build_show_card_tool, home_file_reader_for
+            from aerys_v2.tools.show_card import PICTURE_BYTES, build_show_card_tool, home_file_reader_for
 
+            video_piece = None
+            if settings.video_clips and settings.eyes_url and settings.eyes_token is not None:
+                # #305 step 4 (owner 12/24): part of a video on a card, as a silent loop
+                from aerys_v2.tools.video import video_for_card
+                video_piece = video_for_card(base_url=settings.eyes_url, token=settings.eyes_token.get_secret_value(),
+                                             max_bytes=PICTURE_BYTES)
             tools.append(build_show_card_tool(mirror_url=str(settings.panel_mirror_url),
-                                              home_file=home_file_reader_for(settings)))
+                                              home_file=home_file_reader_for(settings), video_piece=video_piece))
 
         if settings.ha_calendar_entities:
             # CALENDAR (gap #27, Aerys's own pitch, owner-blessed 2026-08-07):
@@ -3176,6 +3190,8 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
         # #305 Find (owner 12/06 23:01: Grab, then Find, then Cut): reads, available wherever watch_video is
         tools.append(build_video_text_tool(base_url=settings.eyes_url, token=eyes_key))
         tools.append(build_find_in_video_tool(base_url=settings.eyes_url, token=eyes_key))
+        from aerys_v2.tools.video_compare import build_compare_videos_tool
+        tools.append(build_compare_videos_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
         if library is not None:
             tools.append(build_grab_still_tool(base_url=settings.eyes_url, token=eyes_key, library=library))
             tools.append(build_recall_video_tool(library=library))
@@ -3878,7 +3894,7 @@ HOUSEHOLD_TOOLS = frozenset({
     "home_control", "search_entities", "timer", "get_weather", "music",
     "calendar_events", "dinners",
     "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "watch_video",
-    "read_video_text", "find_in_video",
+    "read_video_text", "find_in_video", "compare_videos",
     "no_action",
 })
 

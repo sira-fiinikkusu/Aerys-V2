@@ -169,7 +169,7 @@ def _card_said(args) -> str:
         elif t in ("picture", "live", "web"):
             what = ("a page she wrote" if t == "web" and it.get("html") else
                     (it.get("caption") or it.get("entity") or it.get("url")
-                     or ("from her home machine" if it.get("file") else "from the web")))
+                     or ("part of a video" if it.get("video") else "from her home machine" if it.get("file") else "from the web")))
             bits.append(f"[{'live page' if t == 'web' else 'picture'}: {what}]")
         elif t == "timeline":
             bits.append("timeline: " + ", ".join(f"{e.get('start', '')} {e.get('title', '')}" for e in seq(it.get("events"))[:10] if isinstance(e, dict)))
@@ -304,7 +304,11 @@ WORDS = {
     "recall_video": lambda a: f"looked up '{_a(a, 'words')}' in her video library",
     "read_video_text": lambda a: "read the text shown on screen in a video he sent",
     "find_in_video": lambda a: f"searched a video he sent for '{_a(a, 'words')}' in what's said and shown",
-    "send_video_clip": lambda a: ("sent Chris " + (f"the picture at {_a(a, 'still')} of a video" if _a(a, "still") else
+    "compare_videos": lambda a: ("compared two videos he sent" if _a(a, "other_url") else "compared two parts of a video he sent")
+                                + " (the same moments side by side, and what was said)",
+    "send_video_clip": lambda a: ("sent Chris " + (f"the picture at {_a(a, 'still')} of a video"
+                                                   + (f" beside the one at {_a(a, 'beside_still')} of another"
+                                                      if _a(a, "beside_still") else "") if _a(a, "still") else
                                                    f"the part of a video from {_a(a, 'start') or 'its start'} to "
                                                    f"{_a(a, 'end') or 'its end'}") + " in his Discord DM"),
     "watch_video": lambda a: ("watched a video he sent (its frames and what was said)"

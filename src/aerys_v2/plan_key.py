@@ -48,7 +48,15 @@ _SIGN_IN = re.compile(r"failed to authenticate|not logged in|invalid (?:bearer t
 #: The CLI's words for a passing hiccup: "Server is temporarily limiting requests (not your usage limit)".
 _NOT_THE_LIMIT = re.compile(r"\(?not your usage limit\)?", re.I)
 _BUSY = re.compile(r"temporarily limiting requests|api error: 429\b|rate_limit_error", re.I)
-_LIMIT = re.compile(r"hit your [\w ]*limit|(?:session|usage|weekly) limit reached|usage limit", re.I)
+#: A used-up plan, in the CLI's own words (read out of 2.1.292). "<model> requires usage credits" is not one: that model
+#: was never in the plan.
+_LIMIT = re.compile(r"(?:hit|reached) your [\w' -]*(?:limit|budget)|out of (?:extra )?usage\b|"
+                    r"(?:session|usage|weekly) limit reached|usage limit", re.I)
+
+
+def says_used_up(text: str) -> bool:
+    """TEXT holds the CLI's words for a used-up plan."""
+    return bool(_LIMIT.search(text or ""))
 
 
 def someone_is_talking() -> bool:

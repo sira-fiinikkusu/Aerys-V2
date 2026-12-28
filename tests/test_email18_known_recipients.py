@@ -495,7 +495,7 @@ def test_after_outside_text_a_known_recipient_still_waits_for_his_tap():
     assert t.opened.calls == 0 and len(led.rows) == 1
 
 
-@pytest.mark.parametrize("video", ["watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video"])
+@pytest.mark.parametrize("video", ["watch_video", "grab_still", "recall_video", "read_video_text", "find_in_video", "compare_videos"])
 def test_a_video_read_in_the_turn_takes_the_freedom_away_but_his_yes_still_sends(video):
     g3_on()
     led = ledger((SAM, es.HIS_YES))

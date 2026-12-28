@@ -467,12 +467,23 @@ def _in_parts(text: str, most: int) -> list[str]:
     return parts
 
 
+#: What her YouTube tool says when she can only read a video's words, and when she can also watch it (the forge).
+_ONLY_WORDS = """CALL THIS TOOL IMMEDIATELY when a youtube.com (watch, shorts, live) or youtu.be
+        link appears in the conversation. You cannot watch videos — this tool reads
+        the video's whole caption transcript and summarizes it for you."""
+_OR_WATCH = """The quick way to know what is SAID in a youtube.com (watch, shorts, live) or youtu.be video: it reads the
+        whole caption transcript and summarizes it, in seconds. It sees nothing. When what matters is how it looks or what
+        happens in it, when someone asks what you think of a video, or when it has no captions, watch it yourself instead:
+        watch_video takes the same link."""
+
+
 def build_youtube_summary_tool(
     *,
     api_key: str,
     base_url: str = OPENROUTER_BASE,
     client: httpx.Client | None = None,
     transcript_fetcher: TranscriptFetcher | None = None,
+    can_watch: bool = False,
 ):
     """Return the YouTube summary tool: caption transcript -> LLM summary.
 
@@ -565,6 +576,9 @@ def build_youtube_summary_tool(
                                f"Be concise.\n\n{joined}")
         return (whole if whole is not None else joined) + gap        # the parts themselves, if putting them together fails
 
+    if can_watch:
+        assert youtube_summary.description.count(_ONLY_WORDS) == 1
+        youtube_summary.description = youtube_summary.description.replace(_ONLY_WORDS, _OR_WATCH)
     return youtube_summary
 
 
@@ -598,5 +612,6 @@ def build_media_tools(
             base_url=base_url,
             client=vision_client,
             transcript_fetcher=transcript_fetcher,
+            can_watch=watch_video,
         ),
     ]

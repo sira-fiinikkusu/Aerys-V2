@@ -40,8 +40,9 @@ class Forge:
                 return httpx.Response(400, json={"error": self.refuse})
             if "still" in b:
                 self.sizes["still-1.jpg"] = 1000
+                pair = {"beside_at": b["beside_still"], "beside_had_ended": False} if "beside" in b else {}
                 return httpx.Response(200, json={"id": CID, "file": "still-1.jpg", "at": b["still"], "picture_had_ended": False,
-                                                 "bytes": 1000, "duration": 10.0, **self.still})
+                                                 "bytes": 1000, "duration": 10.0, **pair, **self.still})
             s, e, top = b.get("start", 0.0), b.get("end", 10.0), b["max_bytes"]
             facts = {"id": CID, "start": s, "end": min(e, 10.0), "duration": 10.0, "ran_outside_the_video": e > 10.0}
             size = next((n for n in (self.whole, *self.smaller) if n <= top), None)
@@ -304,3 +305,24 @@ def test_what_she_may_claim_follows_what_happened(said, outcome, done):
     (e,) = this_turn([r])
     assert "sent Chris the part of a video from 0:03 to 0:07 in his Discord DM" in e["did"]
     assert (e["outcome"] == "completed") is bool(done)
+
+
+def test_the_same_moment_of_two_videos_goes_as_one_picture(as_him):
+    forge, discord, ledger = Forge(), Discord(), FileSends()
+    ask = {"url": VIDEO, "still": "5", "beside_url": VIDEO.replace("/3/", "/4/"), "beside_still": "0:02", "note": "last night, tonight"}
+    out = clip(forge, discord, ledger=ledger).invoke(ask)
+    assert out == "SENT: the picture of both, 0:05.0 beside 0:02.0 (0.0 MB) is in his Discord DM."
+    assert forge.cuts == [{"still": 5.0, "beside": CID, "beside_still": 2.0, "max_bytes": 20 * MB, "wait_s": FORGE_WAIT_S}]
+    assert discord.uploads == [("both-0m05.0-0m02.0.jpg", 1000, "last night, tonight (0:05.0 beside 0:02.0)")]
+    assert clip(forge, discord, ledger=ledger).invoke(ask).startswith("ALREADY SENT: the picture of both")
+    assert clip(forge, discord, ledger=ledger).invoke({**ask, "beside_still": "3"}).startswith("SENT"), "another moment is another picture"
+    assert clip(forge, discord, ledger=ledger).invoke({"url": VIDEO, "still": "5"}).startswith("SENT: the picture at 0:05.0")
+
+
+def test_two_moments_of_one_video_and_what_is_missing(as_him):
+    forge, discord = Forge(still={"beside_at": 9.9, "beside_had_ended": True}), Discord()
+    out = clip(forge, discord).invoke({"url": VIDEO, "still": "1", "beside_still": "30"})
+    assert forge.cuts[0]["beside"] == CID and out.endswith("He asked for 0:30.0: the picture ends before that, so this is its last one. Tell him.")
+    for kw in ({"beside_still": "3"}, {"still": "3", "beside_url": VIDEO}, {"start": "1", "end": "2", "beside_url": VIDEO, "beside_still": "3"}):
+        assert "needs a time in each" in clip(forge, discord).invoke({"url": VIDEO, **kw})
+    assert len(forge.cuts) == 1

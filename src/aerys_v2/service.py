@@ -65,7 +65,8 @@ from aerys_v2.services.content_privacy import (
     gate_for_room,
     she_started_it,
 )
-from aerys_v2.state import HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, is_desk_surface, is_lens_surface, is_voice_turn
+from aerys_v2.state import (HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, PendantNotWorn, is_desk_surface, is_lens_surface,
+                              is_voice_turn)
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
@@ -966,7 +967,7 @@ ONE_LOOP_READ_ONLY = frozenset({
     "read_email", "read_his_email", "read_my_code", "read_web_page", "search_email", "search_entities",
     "search_his_email", "search_web", "where_is_chris_nearby", "youtube_summary", "check_async_task",
     "list_async_tasks", "files_sent_to_chris", "ls", "read_file", "search_memory", "search_history", "recap_recent",
-    "watch_video", "recall_video", "read_video_text", "find_in_video", "relay_status",
+    "watch_video", "recall_video", "read_video_text", "find_in_video", "compare_videos", "relay_status",
 })
 #: Tools that keep a record (memory, a note, a list, a draft, a link) and no other kind of act.
 ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "put_on_planner", "save_contact_email", "draft_email",
@@ -1517,12 +1518,14 @@ EASTERN = ZoneInfo("America/New_York")  # Chris's timezone — the clock she rea
 
 # "resets 7:10pm (UTC)" / "resets 7pm" / "resets 07:10 pm UTC" — hour, optional
 # minutes, am/pm, optional trailing zone. Case-insensitive; scans anywhere in the text.
+# More than a day away the date stands before it: "resets Dec 31, 5pm (UTC)", "resets Jan 2, 2027, 5pm (UTC)".
 _RESET_RE = re.compile(
-    r"reset[s]?\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)\s*\(?\s*([A-Za-z_/]+)?",
+    r"reset[s]?\s+(?:(?P<day>[a-z]{3} \d{1,2})(?:, (?P<year>\d{4}))?, )?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<ampm>[ap]m)\s*\(?\s*(?P<zone>[A-Za-z_/]+)?",
     re.IGNORECASE,
 )
-# Signatures that mean "the model's word/usage budget is spent", not a normal error.
-_RATE_LIMIT_SIGNALS = ("session limit", "rate limit", "usage limit", "rate_limit")
+# Signatures that mean "the model's word/usage budget is spent", not a normal error; the plan's own are plan_key's.
+_RATE_LIMIT_SIGNALS = ("session limit", "rate limit", "rate_limit")
 
 
 def _parse_reset_eastern(error_text: str, *, now: datetime | None = None) -> str | None:
@@ -1532,34 +1535,43 @@ def _parse_reset_eastern(error_text: str, *, now: datetime | None = None) -> str
     The zone defaults to UTC (the backend reports UTC); an unknown zone label also
     falls back to UTC rather than failing. If the reset clock time is already past
     relative to `now`, it is rolled to the next day — a limit 'resets 7:10pm' names
-    the upcoming boundary, never one in the past. `now` is injectable so the
-    conversion is deterministic under test."""
+    the upcoming boundary, never one in the past. One that comes with its date says the
+    day too ('12:00pm on Thursday, December 31'); a date that can't be, or is past, is None.
+    `now` is injectable so the conversion is deterministic under test."""
     m = _RESET_RE.search(error_text or "")
     if not m:
         return None
-    hour = int(m.group(1))
-    minute = int(m.group(2) or 0)
+    hour = int(m["hour"])
+    minute = int(m["minute"] or 0)
     if not (1 <= hour <= 12) or minute > 59:
         return None
-    ampm = m.group(3).lower()
+    ampm = m["ampm"].lower()
     if ampm == "pm" and hour != 12:
         hour += 12
     elif ampm == "am" and hour == 12:
         hour = 0
-    zone = (m.group(4) or "UTC").upper()
+    zone = (m["zone"] or "UTC").upper()
     try:
-        src_tz = ZoneInfo("UTC") if zone in ("UTC", "GMT", "Z") else ZoneInfo(m.group(4))
+        src_tz = ZoneInfo("UTC") if zone in ("UTC", "GMT", "Z") else ZoneInfo(m["zone"])
     except Exception:
         src_tz = ZoneInfo("UTC")
     now = now or datetime.now(EASTERN)
     now_src = now.astimezone(src_tz)
     reset = now_src.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if reset <= now_src:
+    if m["day"]:
+        try:
+            day = datetime.strptime(f"{m['day']} {m['year'] or now_src.year}", "%b %d %Y")
+        except ValueError:
+            return None
+        reset = reset.replace(year=day.year, month=day.month, day=day.day)
+        if reset <= now_src:
+            return None
+    elif reset <= now_src:
         reset = reset + timedelta(days=1)
     eastern = reset.astimezone(EASTERN)
     h12 = eastern.strftime("%I").lstrip("0") or "12"
     suffix = eastern.strftime("%p").lower()
-    return f"{h12}:{eastern:%M}{suffix}"
+    return f"{h12}:{eastern:%M}{suffix}" + (f" on {eastern:%A, %B} {eastern.day}" if m["day"] else "")
 
 
 def rate_limit_reply(error_text: str, *, now: datetime | None = None) -> str | None:
@@ -1568,8 +1580,10 @@ def rate_limit_reply(error_text: str, *, now: datetime | None = None) -> str | N
     decides). No emotion tags on purpose: the SAME string goes to voice AND text
     transports, and a bracketed tag would print literally in a Discord/Telegram
     message (the voice pipeline is the only surface that strips them)."""
+    from aerys_v2.plan_key import says_used_up
+
     low = (error_text or "").lower()
-    if not any(sig in low for sig in _RATE_LIMIT_SIGNALS):
+    if not says_used_up(low) and not any(sig in low for sig in _RATE_LIMIT_SIGNALS):
         return None
     reset = _parse_reset_eastern(error_text, now=now)
     if reset:
@@ -1595,12 +1609,14 @@ def _honest_reply_for_failure(exc: BaseException) -> str | None:
             "I ran out of steps before finishing that one. "
             "Ask me again, or narrow it down a little."
         )
-    from aerys_v2.factory import refusal_in_chain
+    from aerys_v2.factory import in_chain, refusal_in_chain
+    from aerys_v2.oauth_model import PlanRefused
 
     if refusal_in_chain(exc):
         # #340: the model declined and no backup could answer: say so plainly instead of going silent.
         return "I can't help with that one, sorry."
-    return rate_limit_reply(str(exc) or type(exc).__name__)
+    # With the local model down too, EXC is that one's connection error; the plan's own no stands behind it.
+    return rate_limit_reply(str(in_chain(exc, PlanRefused) or exc) or type(exc).__name__)
 
 
 
@@ -3418,8 +3434,10 @@ def _needs_spoken_followup(
 #: as "stopped at the announcement"). A follow-up that was handed to the house gets no mark: "sent" means the
 #: house took it, never that he heard it.
 FOLLOWUP_UNSAID = "followup_unsaid_"
-FOLLOWUP_SENT, FOLLOWUP_SILENT, FOLLOWUP_HUSHED, FOLLOWUP_FAILED, FOLLOWUP_NOWHERE = (
-    "sent", "silent", "hushed", "failed", "nowhere")
+FOLLOWUP_SENT, FOLLOWUP_SILENT, FOLLOWUP_HUSHED, FOLLOWUP_FAILED, FOLLOWUP_NOWHERE, FOLLOWUP_UNWORN = (
+    "sent", "silent", "hushed", "failed", "nowhere", "unworn")
+#: Nobody heard it, and nobody chose that: the answer goes another way.
+FOLLOWUP_UNHEARD = frozenset({FOLLOWUP_FAILED, FOLLOWUP_UNWORN})
 
 
 def _followup_mark(outcome: str) -> list[str]:
@@ -3431,18 +3449,22 @@ def _followup_mark(outcome: str) -> list[str]:
 #: Where a spoken answer goes when the speaker didn't take it (12/24: "Let me check", and then nothing, ever). Set by
 #: the brain's own start (cli.py): (identity, words) -> True when it went another way. None: tests, dev.
 UNHEARD: Callable[[dict, str], bool] | None = None
-UNHEARD_NOTE = "\n(That wasn't heard: the speaker didn't take it{how}.)"
+UNHEARD_NOTE = "\n(That wasn't heard: {why}{how}.)"
 
 
-def _bring_unheard(identity: dict, words: str) -> str:
-    """Bring WORDS another way after a speaker failed; answers the note her thread keeps with them."""
+def _bring_unheard(identity: dict, words: str, outcome: str = FOLLOWUP_FAILED) -> str:
+    """Bring WORDS another way after a speaker failed or the pendant was off (OUTCOME); answers the note her thread keeps
+    with them, or "" when nothing went unheard."""
+    if outcome not in FOLLOWUP_UNHEARD:
+        return ""
     sent = False
     if UNHEARD is not None:
         try:
             sent = UNHEARD(identity or {}, words) is True
         except Exception:
             log.warning("an unheard answer couldn't be sent another way", exc_info=True)
-    return UNHEARD_NOTE.format(how="; it went to them as a message instead" if sent else ", and it went no other way")
+    why = "the pendant was off or out of reach" if outcome == FOLLOWUP_UNWORN else "the speaker didn't take it"
+    return UNHEARD_NOTE.format(why=why, how="; it went to them as a message instead" if sent else ", and it went no other way")
 
 
 def _with_mic(config: dict, router: object, device_id: str | None) -> dict:
@@ -3470,7 +3492,8 @@ def _deliver_followup(
     is logged and swallowed — the durable history write never depends on it.
 
     Returns what became of it: "sent" (handed to the house), "hushed" (he had stopped her on that
-    device, so it stayed unsaid), "failed" (the delivery raised) or "nowhere" (nothing to say it on)."""
+    device, so it stayed unsaid), "failed" (the delivery raised), "unworn" (nobody has the pendant on) or "nowhere"
+    (nothing to say it on)."""
     try:
         if followup_router is not None:
             return FOLLOWUP_HUSHED if followup_router(text, device_id) == FOLLOWUP_HUSHED else FOLLOWUP_SENT
@@ -3485,6 +3508,9 @@ def _deliver_followup(
             # HA answers when she has finished speaking: past 90 s she was still talking, not unheard (12/24).
             log.info("spoken follow-up: still being spoken when the wait ended; counted as said")
             return FOLLOWUP_SENT
+        if isinstance(e, PendantNotWorn):
+            log.info("spoken follow-up: nobody has the pendant on")
+            return FOLLOWUP_UNWORN
         log.warning("spoken follow-up delivery failed", exc_info=True)
         return FOLLOWUP_FAILED
 
@@ -4075,8 +4101,7 @@ def _voice_parallel_start(
                     final, device_id, followup_router, speak_fn, satellite_for
                 )
                 _she_just_spoke(followup, final, device_id, time.monotonic() - handed)
-            unheard = (_bring_unheard(real_configurable.get("identity") or {}, final)
-                       if followup == FOLLOWUP_FAILED else "")
+            unheard = _bring_unheard(real_configurable.get("identity") or {}, final, followup)
 
             # History write happens EITHER WAY (silent record) — the next turn's
             # model must see what actually happened, spoken aloud or not. The
@@ -4312,7 +4337,7 @@ def _voice_parallel_start(
             handed = time.monotonic()
             followup = _deliver_followup(final, device_id, followup_router, speak_fn, satellite_for)
             _she_just_spoke(followup, final, device_id, time.monotonic() - handed)
-        unheard = _bring_unheard(real_configurable.get("identity") or {}, final) if followup == FOLLOWUP_FAILED else ""
+        unheard = _bring_unheard(real_configurable.get("identity") or {}, final, followup)
         # #147: where she spoke first and then reached for a tool, the thread keeps both halves of what he heard.
         # #340 r3: after a refusal her thread keeps only the honest answer, not what the refused pass said first.
         heard = f"{box['spoken']} {final}" if box.get("spoken") and not box.get("spoken_refused") else final

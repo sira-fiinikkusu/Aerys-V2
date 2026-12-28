@@ -128,7 +128,8 @@ def test_a_late_answer_goes_to_the_pendant_or_is_recorded_as_unsaid(door_says):
     assert deliver(**WAY) == "sent" and calls[0][0] == "http://door/say" and calls[0][1]["json"] == {"text": "done"} and calls[0][1]["headers"]["Authorization"] == "Bearer k2"
     reply["json"] = {"said": False}; assert deliver(**WAY) == "hushed"                       # he stopped her
     for odd in ({}, {"said": None}, {"said": "true"}): reply["json"] = odd; assert deliver(**WAY) == "failed"    # no clear yes or no
-    reply["code"] = 409; assert deliver(**WAY) == "failed"                                   # nobody wears it
+    reply["code"] = 409; assert deliver(**WAY) == "unworn"                                   # nobody wears it: ordinary, no fault
+    reply["code"] = 502; assert deliver(**WAY) == "failed"
     reply["code"] = httpx.ReadTimeout("slow"); assert deliver(**WAY) == "failed"             # not "still talking": she may never have begun
 
 

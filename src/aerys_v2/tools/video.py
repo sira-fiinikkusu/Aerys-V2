@@ -10,6 +10,7 @@ the whole request) and a picture's long edge at most 2,000 px (the forge refuses
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -68,6 +69,8 @@ def timeline(look: dict, *, reply_guidance: bool = True) -> str:
             + f". {len(frames)} frames below, in order, each with its time in the corner"
             + (f" ({look['near_duplicates_folded']} more samples looked the same as the frame before them)" if look.get("near_duplicates_folded") else "")
             + "."]
+    if _whose(look):
+        head.append(_whose(look))
     sure = [x for x in look.get("speech", []) if x.get("sure", True)]
     if not look.get("audio"):
         head.append("The clip has no sound track.")
@@ -119,9 +122,10 @@ def timeline(look: dict, *, reply_guidance: bool = True) -> str:
 
 
 def _err(r: httpx.Response) -> str:
+    """The forge's reason, as one line: it can carry the file's own words, which must never look like a line of the tool's."""
     try:
-        return str(r.json().get("error") or r.status_code)
-    except ValueError:
+        return _one(r.json().get("error") or r.status_code)
+    except (ValueError, AttributeError):
         return f"HTTP {r.status_code}"
 
 
@@ -170,6 +174,46 @@ def covers_whole(look: dict, slack: float = 0.05) -> bool:
     return dur > 0 and w0 <= slack and w1 >= dur - slack
 
 
+def keep_whole_look(library, look: dict, *, cid: str, link: str, only_new: bool = False) -> str:
+    """A video looked over whole goes into this person's library, and her private note of it into her memory, off the turn.
+    Answers the line her look ends with: KEPT_LINE, or why it isn't kept. ONLY_NEW: a video she knows already stays as it
+    is, and no second note is written."""
+    who = _caller()
+    if not who:
+        log.warning("video library: %s seen whole but no caller on this turn; not kept", cid)
+        return "(This video couldn't be kept in your video library: this turn has no one to keep it for.)"
+    seen = timeline(look, reply_guidance=False)              # what was seen/said, not advice to her
+    try:
+        from aerys_v2.video_library import record_watch
+        new = record_watch(library, clip_id=cid, person_id=who, source=look.get("source") or "discord", link=link,
+                           duration=float(look.get("duration") or 0), timeline=seen, **({"only_new": True} if only_new else {}))
+        if only_new and not new:
+            return KEPT_LINE.format(cid=cid)
+    except Exception:
+        log.warning("video library: the entry couldn't be written", exc_info=True)
+        return "(Your video library couldn't be written just now, so this video isn't kept there.)"
+    # owner 12/07 10:59: her private note of what it shows is written now, for her memory, off the turn
+    try:
+        from aerys_v2 import video_memory
+        from aerys_v2.tools.remember import CURRENT_TURN_TEXT
+        # (the identity is for who and privacy downstream; the note writer sees only frames + timeline)
+        video_memory.after_watch(clip_id=cid, frames=[f["jpeg"] for f in look.get("frames", [])], timeline=seen,
+                                 identity=_identity(), thread=_thread(), said=CURRENT_TURN_TEXT.get())
+    except Exception:
+        log.warning("video library: the private note couldn't be started; not in memory", exc_info=True)
+    return KEPT_LINE.format(cid=cid)
+
+
+def _whose(look: dict) -> str:
+    """Where a YouTube video comes from, in one line. Whoever put it up chose the title and the channel's name: they are
+    quoted so nothing in them can end the quote."""
+    if look.get("source") != "youtube":
+        return ""
+    title, by = _one(look.get("title") or ""), _one(look.get("by") or "")
+    said = " by ".join(json.dumps(x, ensure_ascii=False) for x in (title, by) if x)
+    return "From YouTube" + (f": {said} (its uploader's words)" if said else "") + "."
+
+
 def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | None = None, library=None):
     """The tool, closed over the forge's address and key (the factory passes Settings values)."""
     if not base_url or not token:
@@ -182,8 +226,10 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
     def watch_video(url: str, start: str = "", end: str = "", frames: int = 0, size: int = 0) -> list | str:
         """Watch a video yourself: frames across it as pictures, what is said, the quiet stretches, its cuts.
 
-        CALL THIS for a video link in the conversation (a Discord attachment ending .mp4, .mov, .webm, .mkv, .m4v
-        or .avi). The first call looks over the whole clip; then zoom into any moment by calling again with start
+        CALL THIS for a video link in the conversation: a Discord attachment ending .mp4, .mov, .webm, .mkv, .m4v
+        or .avi, or a YouTube video (watch, shorts, youtu.be) when how it looks or what happens in it matters, or someone wants
+        to know what you think of it (for only what is said, youtube_summary is quicker). A YouTube video takes about half a
+        minute to fetch the first time. Your other video tools take the same link. The first call looks over the whole clip; then zoom into any moment by calling again with start
         and end (like "1:05" and "1:20", or seconds). frames = how many pictures you want in this look (0 = a
         sensible default for its length; up to 100), size = their long edge in pixels (0 = default; up to 2000).
         Short windows read best for motion; bigger pictures for small text.
@@ -216,42 +262,15 @@ def build_watch_video_tool(*, base_url: str, token: str, client: httpx.Client | 
         except (ValueError, KeyError) as err:
             return f"Couldn't read the forge's answer: {err}."
         text = timeline(look)
-        kept = False
         if library is not None and covers_whole(look):
             # #305 step 2: every video she looks over whole goes into her library (her timeline, who sent it, when).
             # Whole = what the forge actually covered, not how she asked (start "0" with no end is the whole clip too).
-            who = _caller()
-            if not who:
-                log.warning("watch_video: %s watched whole but no caller on this turn; not kept in the library", cid)
-                text += "\n(This video couldn't be kept in your video library: this turn has no one to keep it for.)"
-            else:
-                try:
-                    from aerys_v2.video_library import record_watch
-                    record_watch(library, clip_id=cid, person_id=who, source="discord", link=target,
-                                 duration=float(look.get("duration") or 0),
-                                 timeline=timeline(look, reply_guidance=False))   # what was seen/said, not advice to her
-                    kept = True
-                    text += "\n" + KEPT_LINE.format(cid=cid)
-                except Exception:
-                    log.warning("watch_video: the library entry couldn't be written", exc_info=True)
-                    text += "\n(Your video library couldn't be written just now, so this video isn't kept there.)"
-        if kept:
-            # owner 12/07 10:59: her private note of what it shows is written now, for her memory, off the turn
-            try:
-                from aerys_v2 import video_memory
-                from aerys_v2.tools.remember import CURRENT_TURN_TEXT
-                video_memory.after_watch(clip_id=cid, frames=[f["jpeg"] for f in look.get("frames", [])],
-                                         timeline=timeline(look, reply_guidance=False), identity=_identity(),
-                                         thread=_thread(), said=CURRENT_TURN_TEXT.get())
-                # (the identity is for who and privacy downstream; the note writer sees only frames + timeline)
-            except Exception:
-                log.warning("watch_video: the private note couldn't be started; not in memory", exc_info=True)
+            text += "\n" + keep_whole_look(library, look, cid=cid, link=target)
         blocks: list = [{"type": "text", "text": text}]
         for f in look.get("frames", []):
             blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": f["jpeg"]}})
         log.info("watch_video: %s %s-%s, %d frames", cid, look["window"][0], look["window"][1], len(look.get("frames", [])))
         return blocks
-
     return watch_video
 
 
@@ -528,6 +547,61 @@ def build_find_in_video_tool(*, base_url: str, token: str, client: httpx.Client 
     return find_in_video
 
 
+def video_for_card(*, base_url: str, token: str, max_bytes: int, client: httpx.Client | None = None):
+    """Part of a video as a picture for a card on his desktop (#305 step 4, owner 12/24 "sure"): from start to end as a
+    silent loop, or with `at` the picture showing then, or with `beside_video`/`beside_at` two of them as one. The answer is
+    the picture's bytes and what she should know about it ('' = just as asked), or why not (a plain reason, show_card's
+    "Not done: ...")."""
+    root = base_url.rstrip("/")
+    headers = {"Authorization": f"Bearer {token}"}
+    http = client or httpx.Client(timeout=httpx.Timeout(FORGE_WAIT_S, connect=10.0))
+
+    def made(piece: dict) -> tuple[bytes, str] | str:
+        try:
+            s, e, at, at2 = (parse_time(piece.get(k)) for k in ("start", "end", "at", "beside_at"))
+        except ValueError as err:
+            return f"a time for the video can't be read ({err})"
+        other = str(piece.get("beside_video") or "").strip()
+        if (other or at2 is not None) and (at is None or at2 is None):
+            return "two moments side by side need a time in each video: at and beside_at"
+        if at is not None and (s is not None or e is not None):
+            return "give start and end for a loop, or at for one picture, not both"
+        cid, bad = _prepared(http, root, headers, piece.get("video"))
+        body: dict = {"wait_s": FORGE_WAIT_S, "max_bytes": max_bytes}
+        if not bad and at2 is not None:
+            second, bad = _prepared(http, root, headers, other) if other else (cid, None)
+            body |= {"beside": second, "beside_still": at2}
+        if bad:
+            return bad.rstrip(".")
+        body |= {"still": at} if at is not None else {"loop": True, **{k: v for k, v in (("start", s), ("end", e)) if v is not None}}
+        try:
+            r = http.post(f"{root}/clips/{cid}/cut", headers=headers, json=body)
+            if r.status_code != 200:
+                return _err(r).rstrip(".")
+            got = r.json()
+            if got.get("too_big"):
+                return (f"that part of the video is too long for a card (about {got['would_fit_s']:.0f} seconds of it would fit); "
+                        "show a shorter part, or send him the clip")
+            r = http.get(f"{root}/clips/{cid}/{got['file']}", headers=headers)
+            if r.status_code != 200 or len(r.content) != got["bytes"]:
+                return "the picture was made, but it didn't come across whole"
+        except httpx.HTTPError as err:
+            return f"I couldn't reach the forge, where videos are cut ({type(err).__name__})"
+        except (ValueError, KeyError, TypeError) as err:
+            return f"I couldn't read the forge's answer ({type(err).__name__})"
+        if len(r.content) > max_bytes:
+            return "that picture is too big for a card"
+        notes = []
+        if got.get("ran_outside_the_video"):
+            notes.append(f"The video runs only from 0:00 to {_mmss(got['duration'], got['duration'] <= 120)}, so the loop does too.")
+        for asked, real in ((at, got.get("at")), (at2, got.get("beside_at"))):
+            if asked is not None and real is not None and _mmss(asked, True) != _mmss(real, True):
+                notes.append(f"Showing at {_mmss(asked, True)} is the picture from {_mmss(real, True)}.")
+        return r.content, " ".join(notes)
+
+    return made
+
+
 def _mb(n: float) -> str:
     return f"{n / 1024 ** 2:.1f} MB"
 
@@ -549,11 +623,12 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
 
     @tool("send_video_clip")
     def send_video_clip(url: str, start: str = "", end: str = "", still: str = "", note: str = "",
-                        again: bool = False) -> str:
+                        again: bool = False, beside_url: str = "", beside_still: str = "") -> str:
         """Send Chris a part of a video as a clip of its own: it lands in his Discord DM, ready to play.
 
         CALL THIS when he wants a piece of a video: "cut out the part where the lights come on", "send me 3 to 7
-        seconds of that", "clip that for me"; or one picture out of it ("send me that frame": use still). It goes to
+        seconds of that", "clip that for me"; or one picture out of it ("send me that frame": use still); or the same
+        moment of two videos as one picture (still, beside_url and beside_still). It goes to
         his Discord DM wherever he asks from, so when he asks out loud or at his desk, tell him that's where it is.
         No times yet? Find them first: find_in_video for words said or shown, watch_video for something seen.
 
@@ -563,6 +638,8 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         still: one moment, instead of start and end: he gets the full-size picture at that time.
         note: a short line to send with it (optional).
         again: true to send another copy of one that went out in the last few minutes.
+        beside_url, beside_still: with still, another video's link and the time in it: he gets both pictures as one, this
+        video's on the left or on top.
 
         Returns SENT with the real times once he has it, ALREADY SENT when this same send just went, NOT SENT and why,
         or MAY HAVE GONE when the connection broke; never say he has it otherwise.
@@ -570,14 +647,22 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         if _caller() != str(owner_person_id):
             return "NOT SENT: clips go only to Chris, when he asks."
         try:
-            s, e, t = parse_time(start), parse_time(end), parse_time(still)
+            s, e, t, t2 = parse_time(start), parse_time(end), parse_time(still), parse_time(beside_still)
         except ValueError as err:
             return f"NOT SENT: that time can't be read ({err})."
+        both = bool(str(beside_url or "").strip()) or t2 is not None
+        if both and (t is None or t2 is None):
+            return "NOT SENT: a picture of two moments side by side needs a time in each: still and beside_still."
         cid, bad = _prepared(http, root, headers, url)
         if bad:
             return f"NOT SENT: {bad}"
         body = {k: v for k, v in (("start", s), ("end", e), ("still", t)) if v is not None}
         body |= {"max_bytes": max_bytes, "wait_s": FORGE_WAIT_S}
+        if both:                                # left out: another moment of the same video
+            other, bad = _prepared(http, root, headers, beside_url) if str(beside_url or "").strip() else (cid, None)
+            if bad:
+                return f"NOT SENT: {bad}"
+            body |= {"beside": other, "beside_still": t2}
         got, bad = _cut(cid, body)
         if bad:
             return f"NOT SENT: {bad}"
@@ -588,6 +673,10 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         else:
             at = _mmss(got["at"], True)
             what, name, exact = f"the picture at {at}", f"still-{at}.jpg", f"{got['at']}"
+            if both:
+                at2 = _mmss(got["beside_at"], True)
+                what, name = f"the picture of both, {at} beside {at2}", f"both-{at}-{at2}.jpg"
+                at, exact = f"{at} beside {at2}", f"{got['at']} beside {body['beside']} {got['beside_at']}"
         name, key = name.replace(" to ", "-").replace(":", "m"), f"video {cid} {exact}"
         try:
             with ledger.claim(owner_person_id, key):
@@ -660,12 +749,13 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
             if got.get("smaller"):
                 said += (f" At full quality it was {over}, so this is a smaller version ({got['width']}x{got['height']}). "
                          "Tell him.")
-            asked = _mmss(body.get("still", 0), True)
-            if "still" in body and asked != _mmss(got["at"], True):
-                said += (f" He asked for {asked}: " + (
-                    "the picture ends before that, so this is its last one." if got.get("picture_had_ended") else
-                    "the picture only begins later, so this is its first one." if got["at"] > body["still"] else
-                    "this one came up earlier and was still showing then.") + " Tell him.")
+            for asked, real, ended in ((body.get("still"), got.get("at"), got.get("picture_had_ended")),
+                                       (body.get("beside_still"), got.get("beside_at"), got.get("beside_had_ended"))):
+                if asked is not None and _mmss(asked, True) != _mmss(real, True):
+                    said += (f" He asked for {_mmss(asked, True)}: " + (
+                        "the picture ends before that, so this is its last one." if ended else
+                        "the picture only begins later, so this is its first one." if real > asked else
+                        "this one came up earlier and was still showing then.") + " Tell him.")
             return said
 
     def _maybe(what: str, when: str) -> str:

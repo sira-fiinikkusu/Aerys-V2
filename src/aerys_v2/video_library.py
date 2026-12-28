@@ -30,16 +30,20 @@ def connector(database_url: str) -> Callable:
     return connect
 
 
-def record_watch(connect, *, clip_id: str, person_id: str, source: str, link: str, duration: float, timeline: str) -> None:
+def record_watch(connect, *, clip_id: str, person_id: str, source: str, link: str, duration: float, timeline: str,
+                 only_new: bool = False) -> bool:
     """This person's entry for a video she just looked over whole: made on first sight, its timeline, link and
-    last-seen refreshed after. Another person's entry for the same clip is never touched."""
+    last-seen refreshed after. Another person's entry for the same clip is never touched. ONLY_NEW: an entry that is
+    there already stays as it is. Answers whether one was written."""
+    then = ("DO NOTHING" if only_new else
+            "DO UPDATE SET timeline = EXCLUDED.timeline, link = EXCLUDED.link, last_seen = now()")
     with connect() as conn, conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO v2_video_library (person_id, clip_id, source, link, duration, timeline)
+            f"""INSERT INTO v2_video_library (person_id, clip_id, source, link, duration, timeline)
                VALUES (%s, %s, %s, %s, %s, %s)
-               ON CONFLICT (person_id, clip_id) DO UPDATE
-               SET timeline = EXCLUDED.timeline, link = EXCLUDED.link, last_seen = now()""",
+               ON CONFLICT (person_id, clip_id) {then}""",
             (person_id, clip_id, source, link, float(duration), timeline))
+        return not only_new or cur.rowcount == 1
 
 
 def keep_still(connect, *, clip_id: str, person_id: str, at_s: float, caption: str, jpeg: bytes) -> int | None:

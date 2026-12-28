@@ -118,6 +118,7 @@ class ReachEvent:
 
 
 UNHEARD_LEAD = "You asked me out loud, and the speaker didn't take my answer. Here it is:"
+UNHEARD_ON_PENDANT = "You asked me on the pendant, and I couldn't reach it any more when I had your answer. Here it is:"
 
 
 def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNHEARD_LEAD):
@@ -126,7 +127,7 @@ def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNH
     was only his by default, or nobody she knows: False, for a private answer must not reach the wrong person."""
     import uuid
 
-    from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY
+    from aerys_v2.state import PENDANT_DEVICE, VOICE_OWNER_ASSUMED_KEY
 
     owner = str(getattr(settings, "owner_person_id", "") or "")
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -135,14 +136,15 @@ def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNH
         person = str((identity or {}).get("user_id") or "")
         if not person or not (words or "").strip() or identity.get(VOICE_OWNER_ASSUMED_KEY):
             return False
+        said = UNHEARD_ON_PENDANT if identity.get("device_id") == PENDANT_DEVICE else lead
         if person == owner and desk is not None:
             now = clock()
-            desk.store.add_new(ReachEvent(source="answer", topic="answers", headline=lead, detail=words, urgency="timely",
+            desk.store.add_new(ReachEvent(source="answer", topic="answers", headline=said, detail=words, urgency="timely",
                                           owed=True, text_only=True, dedupe_key=f"unheard:{uuid.uuid4().hex}"),
                                now, status="queued", reason="the speaker didn't take it", not_before=now)
             return True
         if person != owner and tell_member is not None:
-            tell_member(person, f"{lead}\n\n{words}", False)
+            tell_member(person, f"{said}\n\n{words}", False)
             return True
         return False
 
