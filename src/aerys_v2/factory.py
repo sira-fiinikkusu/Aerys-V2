@@ -33,7 +33,8 @@ from aerys_v2.history import prompt_with_context, window_messages
 from aerys_v2.kept_db import reading
 from aerys_v2.router import DEFAULT_TIER, HANDOFF_MARKER, normalize_tier
 from aerys_v2.mood import mood_fn_for, mood_for_turn
-from aerys_v2.state import ChatState, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
+from aerys_v2.state import (PENDANT_DEVICE, PENDANT_KEY, ChatState, identity_from_config, is_desk_surface, is_lens_surface,
+                            is_pendant_surface, is_voice_turn)
 from aerys_v2.turns import channel_enum
 from aerys_v2.workers.extraction import VIDEO_KEY_PREFIX
 from contextlib import ExitStack, contextmanager
@@ -524,6 +525,28 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         """Whether a question of hers on this device opens its microphone again, so he can answer her."""
         return bool(device_id and device_id in satellite_map and toggle.enabled())
 
+    def to_the_pendant(text: str) -> str | None:
+        """Only the pendant's own door reaches it. Not worn (409), no door set up, or no word from the door: this raises
+        and the turn's row says the answer stayed unsaid. Never a room's speaker or the phone event instead: he may be
+        out, and somebody else would hear it."""
+        if not settings.pendant_say_url or settings.pendant_say_key is None:
+            raise RuntimeError("the pendant has no way back set up")
+        try:
+            # The door answers once she has said it, and it first lets him finish speaking, so this waits long. Unlike at
+            # a speaker, silence from it doesn't mean she is still talking: she may never have begun.
+            r = httpx.post(settings.pendant_say_url,
+                           headers={"Authorization": f"Bearer {settings.pendant_say_key.get_secret_value()}"},
+                           json={"text": text}, timeout=httpx.Timeout(1800.0, connect=5.0))
+        except httpx.ReadTimeout as e:
+            raise RuntimeError("the pendant's door never said whether it was spoken") from e
+        r.raise_for_status()
+        said = r.json().get("said")
+        if said is True:
+            return None
+        if said is False:
+            return "hushed"                                      # he stopped her
+        raise RuntimeError("the pendant's door gave no clear answer whether it was spoken")
+
     def route(text: str, device_id: str | None, *, chime: bool = False) -> str | None:
         # chime (D93, his 11/22 20:21): her UNSOLICITED lines open with HA's chime, which wakes a speaker that
         # slept through the quiet (#253: the office Pebbles lost her first word) and tells him she's about to
@@ -533,6 +556,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         # What's SPOKEN is plain speech (D55: never cut by length; brevity is taught); a display gets
         # the whole text as written (Codex 11/13).
         read, text = text, spoken(text)
+        if device_id == PENDANT_DEVICE:
+            return to_the_pendant(text)                      # before any room: no mapping may send it to a speaker
         open_mic = bool(device_id and device_id in satellite_map
                         and text.strip().endswith("?") and toggle.enabled())
         if redirect is not None and redirect.handles(device_id):
@@ -2124,6 +2149,26 @@ DESK_SURFACE_OVERLAY = (
 )
 
 
+# Appended when identity.surface == 'pendant' (state.is_pendant_surface). The owner, 12/27, asked whether private things
+# need a wall there or her judgment: "im okay with the 2nd one. not everything needs a hard switch". So these are facts
+# about where she is and one ask, not a filter: her memory is whole on this surface.
+PENDANT_OVERLAYS = {
+    "hanging": ("Right now you hang on their chest as a small pendant and speak out loud, so people nearby can hear you. "
+                "Don't bring up private things on your own there. If they ask you something, answer them. Keep it short."),
+    "held": ("Right now they are holding you, a small pendant, close to their face: this is just the two of you, and "
+             "you speak softly. Keep it short."),
+    "other": ("Right now you hang on someone's chest as a small pendant and speak out loud. The person speaking to you "
+              "is not the one who wears you. Keep it short."),
+}
+
+
+def pendant_line(identity: dict | None) -> str:
+    """The pendant's paragraph for this turn, or ''. Anything unclear reads as hanging among others."""
+    if not is_pendant_surface(identity):
+        return ""
+    return "\n\n" + PENDANT_OVERLAYS.get(str((identity or {}).get(PENDANT_KEY) or ""), PENDANT_OVERLAYS["hanging"])
+
+
 # The counterpart the text path never had. Her thread is PERSON-keyed, so voice,
 # glasses and typed turns share one history — and the voice branch styles only the
 # turn it is on. On a typed turn nothing was said at all, so the thread's own
@@ -2564,6 +2609,7 @@ def _action_prompt_builder(
             ack_block = f"{ack_block}\n\n{LENS_SURFACE_OVERLAY}"
         elif is_desk_surface(identity):
             ack_block = f"{ack_block}\n\n{DESK_SURFACE_OVERLAY}"
+        ack_block += pendant_line(identity)
         # Identity facts for the action path (2026-07-03 live gap): "does the
         # car have enough charge to get to Tampa FROM HOME?" routed here, the
         # tool read the battery fine, but this prompt had no profile block —
@@ -4891,6 +4937,7 @@ def build_graph(
             voice_style = f"{voice_style}\n\n{LENS_SURFACE_OVERLAY}"
         elif is_desk_surface(identity):
             voice_style = f"{voice_style}\n\n{DESK_SURFACE_OVERLAY}"
+        voice_style += pendant_line(identity)
         messages = window_messages(messages, history_window_messages)
         # Her own eyes (2026-09-28): the current turn's Discord images are fetched and
         # inlined for THIS call, so the model answering him is the one looking. The

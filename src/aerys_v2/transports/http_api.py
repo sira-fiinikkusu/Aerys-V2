@@ -23,7 +23,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from aerys_v2.state import (DESK_SURFACE, HOUSEHOLD_VOICE_ID, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity,
-                            VOICE_OWNER_ASSUMED_KEY, is_lens_surface)
+                            VOICE_OWNER_ASSUMED_KEY, PENDANT_DEVICE, PENDANT_HANGING, PENDANT_HELD, PENDANT_KEY,
+                            PENDANT_OTHER, PENDANT_SURFACE, is_lens_surface, is_pendant_surface)
 
 log = logging.getLogger(__name__)
 
@@ -207,6 +208,8 @@ class AskRequest(BaseModel):
     # summarizer stays a fallback instead of a paraphrase layer (owner ask
     # 2026-08-26). Absent/None = no surface styling, byte-for-byte old behavior.
     surface: str | None = None
+    # surface "pendant" only: True while they hold it close (its motion sensor). Anything else reads as hanging.
+    held: Any = None
     # Speaker ID (2026-09-20): set by HA's aerys_conversation from the
     # aerys_speaker_stt wrapper's verdict — {"id": "chris"|"<another enrolled voice>"|"unknown",
     # "confidence": 0.71}. Absent = untagged = the owner (pre-speaker-ID behavior).
@@ -415,7 +418,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
     members = home_job_member_map(settings) if settings is not None else {}
 
-    def resolve_speaker(speaker_id: str, confidence: float, scores=None) -> tuple[str, str] | None:
+    def resolve_speaker(speaker_id: str, confidence: float, scores=None, pendant: bool = False) -> tuple[str, str] | None:
         """(user_id, display_name) for a tagged voice turn, or None = leave it the owner's.
 
         Enrolled name -> that person (the owner's own name -> unchanged). "unknown", an
@@ -452,7 +455,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if person == owner_person_id:
                 return None
             return person, f"{name.capitalize()} (Voice)"
-        if settings.voice_unknown_speaker == "guest":
+        if settings.voice_unknown_speaker == "guest" or pendant:      # that setting is about the rooms, never the pendant
             return GUEST_VOICE_ID, "Guest (Voice)"
         return None
 
@@ -553,7 +556,9 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                                    window_s=settings.voice_house_shared_minutes * 60)
 
     def heard_owner(device_id) -> None:
-        if not device_id:
+        # The pendant is worn among people: there an unclear clip right after his is as likely somebody else's, so his
+        # turns are not remembered for it and nothing is carried over (in his office the same clip is nearly always his).
+        if not device_id or device_id == PENDANT_DEVICE:
             return
         with guest_lock:
             now = clock()
@@ -755,6 +760,11 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
     @app.post("/ask", response_model=AskReply)
     def ask_route(body: AskRequest, _: None = Depends(require_token)) -> AskReply:
         arrived = time.time()                   # #330: an ambient turn let in later still dates from here
+        if (body.surface or "").strip().lower() == PENDANT_SURFACE:
+            # Always spoken, always from the one pendant; and a clip that came without a verdict on the voice is an
+            # unknown voice, never his by default: anybody near it can touch it.
+            body = body.model_copy(update={"surface": PENDANT_SURFACE, "voice": True, "device_id": PENDANT_DEVICE,
+                                           "ambient": False, "speaker": body.speaker or SpeakerTag()})
         # #330: heard without a wake word. A turn from a device that can listen that way, sent without the mark at all,
         # counts as ambient (review 12/18); only voice turns are ever ambient (checked below).
         ambient_mark = bool(body.ambient) if body.ambient is not None else str(body.device_id or "") in ambient_devices
@@ -818,7 +828,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             else:
                 # Who spoke decides WHOSE turn this is. The Bearer proved the owner's
                 # infrastructure is calling; the voice decides the person.
-                who = resolve_speaker(body.speaker.id, body.speaker.confidence, body.speaker.scores)
+                who = resolve_speaker(body.speaker.id, body.speaker.confidence, body.speaker.scores,
+                                      pendant=is_pendant_surface(identity))
                 leaned = (who is not None and who[0] != GUEST_VOICE_ID
                           and (body.speaker.id or "unknown").strip().lower() == "unknown")
                 # D43 (11/13): the recognizer named no one, and this speaker heard him moments ago ("Thank
@@ -839,7 +850,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     # carried from him moments before on the same speaker (D43, kept 12/05 21:03), and the setting
                     # that sends unknown voices to him on purpose.
                     if (carried is None and not leans_owner(body.speaker.scores)
-                            and settings is not None and speaker_persons and settings.voice_unknown_speaker == "guest"
+                            and settings is not None and (is_pendant_surface(identity) or (
+                                speaker_persons and settings.voice_unknown_speaker == "guest"))
                             and not is_lens_surface(identity)):
                         # D43 holds here too: an unsure clip that names no one, moments after him on the same
                         # speaker ("ten minutes" to her "for how long?"), stays his by default only. Without
@@ -893,6 +905,11 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 thread_id = f"duplex-test:{tag}"
                 identity["channel_id"] = f"portable:duplex-test:{tag}"
         is_voice = bool(identity.get("voice"))
+        if is_pendant_surface(identity):
+            # Held close is only the two of them when it is surely him; an unsure clip reads as hanging among others.
+            his = bool(owner_person_id) and identity.get("user_id") == http_user_id
+            identity[PENDANT_KEY] = (PENDANT_OTHER if not his else PENDANT_HELD if body.held is True
+                                     and not identity.get(VOICE_OWNER_ASSUMED_KEY) else PENDANT_HANGING)
         # #343: a line in the house room (a mapped satellite, voice, not his glasses). Voice ID placed it as a person
         # only on a scored, named match at or above the floor that the door kept as theirs; anything else (carried,
         # unsure, leaning, untagged, demoted, a guest, the household tier) is a voice nobody placed. Of those, a clip

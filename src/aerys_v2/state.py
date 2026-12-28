@@ -133,6 +133,19 @@ def is_desk_surface(identity: Identity | dict | None) -> bool:
     return (identity or {}).get(SURFACE_KEY) == DESK_SURFACE
 
 
+#: A small round screen the owner wears (his ruling 12/27: her own judgment there, no wall). It arrives through its own
+#: door, always as a voice turn; anybody near it can touch it, so unlike the glasses it is never "his by device".
+PENDANT_SURFACE = "pendant"
+#: the one device id its turns carry, whatever the caller sent: her late answers find their way back by it
+PENDANT_DEVICE = "pendant"
+#: identity["pendant"], set by the /ask door only: how it is worn at this moment, or that somebody else is speaking
+PENDANT_KEY, PENDANT_HANGING, PENDANT_HELD, PENDANT_OTHER = "pendant", "hanging", "held", "other"
+
+
+def is_pendant_surface(identity: Identity | dict | None) -> bool:
+    return (identity or {}).get(SURFACE_KEY) == PENDANT_SURFACE
+
+
 def identity_from_config(config: RunnableConfig | None) -> Identity:
     """Returns the identity of the user making the request, or the unknown caller if not found."""
     configurable = (config or {}).get("configurable") or {}

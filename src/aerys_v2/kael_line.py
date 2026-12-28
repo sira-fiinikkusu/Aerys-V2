@@ -39,6 +39,7 @@ from zoneinfo import ZoneInfo
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from aerys_v2.kept_db import reading
+from aerys_v2.state import PENDANT_DEVICE
 from aerys_v2.test_bodies import patterns_for
 from aerys_v2.tickets import TEXT_SURFACES, ask_surface  # ask_surface re-exported for callers
 
@@ -152,7 +153,9 @@ def _owner_last_surface(settings) -> tuple[str, str | None]:
     channel, device_id, age_s = str(row[0]), row[1], float(row[2] or 0)
     if channel.startswith("telegram"):
         return ("telegram", None)
-    if channel == "voice" and device_id and age_s <= DEVICE_RECENT_S:
+    # Never the pendant: a line of her own is written without knowing it would be said aloud among people there. What he
+    # asked her on it still comes back on it (factory.to_the_pendant); this is only where she reaches out by herself.
+    if channel == "voice" and device_id and device_id != PENDANT_DEVICE and age_s <= DEVICE_RECENT_S:
         return ("device", str(device_id))
     return ("discord", None)
 

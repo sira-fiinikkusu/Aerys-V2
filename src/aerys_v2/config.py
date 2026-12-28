@@ -929,6 +929,10 @@ class Settings(BaseSettings):
     # single-satellite behavior) — never a silent drop. Same CSV convention as
     # ha_canary_entities.
     ha_satellite_map: str = ""
+    # The pendant (12/27): where an answer she finishes later is handed to its door, and the key for that one thing.
+    # Unset = such an answer stays unsaid (and is recorded so); it never goes to a room's speaker instead.
+    pendant_say_url: str = ""
+    pendant_say_key: SecretStr | None = None
     # csv of entity-id prefixes for the owner's own phone and watch readings (D47, 11/14): her HA reads
     # show them only to him in his own rooms (a DM, his voice, his glasses), never a room others read.
     # Kept in .env, never here (public repo). Empty = no reading is held back.
