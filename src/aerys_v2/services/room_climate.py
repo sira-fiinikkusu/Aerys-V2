@@ -10,13 +10,11 @@ someone asked her to look one up. Now:
 - B (the watcher, climate_watch.py): when a room stays clearly outside its usual range for an hour, one note through
   the reach-out desk, under the rain heads-up's rules (07:00-22:00, once per episode, short, says what's off).
 
-"USUAL" is learned from each room's OWN last week in Home Assistant's history (the recorder keeps ~10 days), never a
-fixed comfort band: the garage running at 80F is normal for the garage. The backtest over the retained days
-(2026-11-24 -> 12-04, 8 rooms x 2 readings) chose the rule:
-- the band is the room's 1st-99th percentile of the last 7 days, resampled onto a 5-minute grid (history rows are
-  change events, not time samples: a chatty sensor must not outvote a quiet one), widened by 2F / 5 points;
-- with that band A's out-of-range line showed 1.8% of the time and B fired twice in 7.3 judged days (the kitchen at
-  87F, the sunroom at 82.6F, both the hot afternoon of 12/02). The p2-p98 band showed 4.6% and fired five times.
+"USUAL" is learned from each room's OWN last two weeks in Home Assistant's hourly statistics, never a fixed comfort band:
+the garage running at 80F is normal for the garage. The band is the room's 1st-99th percentile of those hours, widened by
+2F / 5 points. TODAY is left out: until 12/28 it was the last 7 days up to a 6-hourly refresh, so a cold morning could make
+itself "usual" before anybody heard of it. Backtest (kael-notes/rooms296/fresh1228; notes worth saying, old way against this
+one): 71% / 73% in Oct-Nov, 39% / 51% in Nov-Dec, 54% / 78% on 12/24-12/28, days neither rule had been chosen on.
 Light has NO usual range (a light switch is not an anomaly): it is described, never flagged.
 
 Baselines are computed in a background thread, every 6 hours per process (30 minutes after a read that failed
@@ -35,6 +33,7 @@ import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
 
@@ -55,8 +54,9 @@ SUFFIXES = ("temperature", "humidity", "illuminance")
 BAND = (0.01, 0.99)
 MARGIN = {"temperature": 2.0, "humidity": 5.0}  # F and percentage points (a Celsius house gets MARGIN_C)
 MARGIN_C = {"temperature": 1.1, "humidity": 5.0}
-WINDOW = timedelta(days=7)
-MIN_SPAN = timedelta(days=3)                    # under three days of history, no "usual" is claimed
+USUAL_DAYS = 14                                 # full local days, up to last midnight
+MIN_HOURS = 72                                  # under three days of readings, no "usual" is claimed
+EASTERN = ZoneInfo("America/New_York")
 STEP = timedelta(minutes=5)
 REFRESH = timedelta(hours=6)
 RETRY = timedelta(minutes=30)                   # a FAILED read (HA dark, a timeout) is tried again this soon
@@ -160,22 +160,31 @@ def _quantile(sorted_values: list[float], f: float) -> float:
     return sorted_values[min(len(sorted_values) - 1, int(f * len(sorted_values)))]
 
 
-def usual_from(points: list[tuple[datetime, float | None]], metric: str, now: datetime, unit: str = "°F",
-               window: timedelta = WINDOW) -> Usual | None:
-    """A room's usual range from its own history, or None when there isn't enough of it to say."""
-    start = now - window
-    known = [p for p in points if p[1] is not None]
-    if not known:
+def usual_from(hours: list[float], metric: str, unit: str = "°F") -> Usual | None:
+    """A room's usual range from its own hourly means, or None when there aren't enough of them to say."""
+    if len(hours) < MIN_HOURS:
         return None
-    first = min(p[0] for p in points)
-    if now - max(first, start) < MIN_SPAN:
-        return None
-    grid = [v for v in resample(points, max(first, start), now) if v is not None]
-    if len(grid) < int(MIN_SPAN / STEP) // 2:       # mostly unavailable: not enough to say
-        return None
-    grid.sort()
+    known = sorted(hours)
     margin = (MARGIN_C if unit == "°C" else MARGIN)[metric]
-    return Usual(round(_quantile(grid, BAND[0]) - margin, 1), round(_quantile(grid, BAND[1]) + margin, 1), unit)
+    return Usual(round(_quantile(known, BAND[0]) - margin, 1), round(_quantile(known, BAND[1]) + margin, 1), unit)
+
+
+def usual_window(now: datetime) -> tuple[datetime, datetime]:
+    """The USUAL_DAYS full days before today, house time: what today does never counts as usual today."""
+    today = now.astimezone(EASTERN).date()
+    start, end = (datetime.combine(d, datetime.min.time(), EASTERN) for d in (today - timedelta(days=USUAL_DAYS), today))
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def parse_statistics(payload, wanted: set[str]) -> dict[str, list[float]]:
+    """HA recorder.get_statistics (hourly means) -> {entity_id: [value]}. An hour without a reading is left out."""
+    stats = ((payload or {}).get("service_response") or {}).get("statistics") if isinstance(payload, dict) else None
+    out: dict[str, list[float]] = {}
+    for entity, rows in (stats.items() if isinstance(stats, dict) else ()):
+        if entity in wanted and isinstance(rows, list):
+            values = [_num(r.get("mean")) for r in rows if isinstance(r, dict)]
+            out[entity] = [v for v in values if v is not None]
+    return out
 
 
 def parse_history(payload, wanted: set[str]) -> dict[str, list[tuple[datetime, float | None]]]:
@@ -207,7 +216,7 @@ def history_url(base: str, entities: list[str], start: datetime, end: datetime) 
             + "&minimal_response&no_attributes")
 
 
-def compute_baselines(history: dict[str, list], rooms: dict[str, str], now: datetime,
+def compute_baselines(hours: dict[str, list[float]], rooms: dict[str, str],
                       units: dict[str, str] | None = None) -> dict[tuple[str, str], Usual]:
     """Every room's usual range. A temperature range only for a room whose unit is known (Codex on bc570ed: a band
     learned in one unit must never be read against another, nor take the other unit's margin)."""
@@ -217,7 +226,7 @@ def compute_baselines(history: dict[str, list], rooms: dict[str, str], now: date
             unit = (units or {}).get(room)
             if metric == "temperature" and unit not in ("°F", "°C"):
                 continue
-            usual = usual_from(history.get(f"{prefix}_{metric}", []), metric, now, unit or "°F")
+            usual = usual_from(hours.get(f"{prefix}_{metric}", []), metric, unit or "°F")
             if usual is not None:
                 out[(room, metric)] = usual
     return out
@@ -273,19 +282,28 @@ class Baselines:
 
 
 def ha_baseline_fetch(base: str, token: str, rooms: dict[str, str], timeout: float = 60.0):
-    """The real fetch: ONE history call for every room's temperature and humidity over the window (~850 KB for 16
-    entities over 10 days; every 6 hours, off the turn path)."""
+    """The real fetch: ONE read of every room's hourly means (Home Assistant keeps those for good; its history of single
+    readings only ~10 days). Every 6 hours, off the turn path."""
     import httpx
 
     entities = [f"{prefix}_{metric}" for prefix in rooms.values() for metric in METRICS]
 
     def fetch(now: datetime) -> dict[tuple[str, str], Usual]:
+        start, end = usual_window(now)
         with httpx.Client(timeout=timeout) as http:
-            r = http.get(history_url(base, entities, now - WINDOW, now), headers={"Authorization": f"Bearer {token}"})
+            r = http.post(f"{base.rstrip('/')}/api/services/recorder/get_statistics?return_response",
+                          headers={"Authorization": f"Bearer {token}"},
+                          json={"start_time": start.isoformat(), "end_time": end.isoformat(), "statistic_ids": entities,
+                                "period": "hour", "types": ["mean"]})
         if r.status_code != 200:
-            raise RuntimeError(f"history answered {r.status_code}")      # a failed read: tried again sooner
+            raise RuntimeError(f"statistics answered {r.status_code}")      # a failed read: tried again sooner
+        hours = parse_statistics(json.loads(r.text), set(entities))
+        if not any(hours.values()):
+            log.warning("room climate: Home Assistant has no hourly statistics for these rooms, so no usual ranges")
         units = _units(base, token, rooms)
-        return compute_baselines(parse_history(json.loads(r.text), set(entities)), rooms, now, units)
+        if not units and any(v for k, v in hours.items() if k.endswith("_temperature")):
+            raise RuntimeError("the rooms' units did not come")      # what is known stays; asked again sooner
+        return compute_baselines(hours, rooms, units)
 
     return fetch
 
@@ -377,7 +395,7 @@ def format_climate(readings: dict[str, Reading], baselines: dict[tuple[str, str]
                      f"its usual {_range(usual, metric, unit)}.")
     if not lines:
         return ""
-    return ("Room sensors at home (Home Assistant, right now; each room's \"usual\" is its own last week). "
+    return ("Room sensors at home (Home Assistant, right now; each room's \"usual\" is its own last two weeks). "
             "Background only: bring it up when it bears on what he says or a room is clearly off, never as a "
             "report.\n" + "\n".join(lines))
 
@@ -389,7 +407,7 @@ _SHARED_LOCK = threading.Lock()
 
 
 def shared_baselines(base: str, token: str, rooms: dict[str, str]) -> Baselines:
-    """ONE cache per process and configuration, so the turn path and the watcher share a single history read."""
+    """ONE cache per process and configuration, so the turn path and the watcher share a single read."""
     key = (base, tuple(rooms.items()))
     with _SHARED_LOCK:
         cache = _SHARED.get(key)

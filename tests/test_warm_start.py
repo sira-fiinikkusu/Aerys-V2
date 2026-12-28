@@ -403,7 +403,7 @@ def test_one_somebody_used_meanwhile_is_not_sent_again(monkeypatch):
     assert again.check() == 0 and again.warmed == []
 
 
-@pytest.mark.parametrize("hours_later,hour,ready", [(0.1, 12, 2), (11, 12, 2), (13, 12, 0), (0.1, 3, 0)])
+@pytest.mark.parametrize("hours_later,hour,ready", [(0.1, 12, 2), (11, 12, 2), (13, 12, 1), (29, 12, 1), (31, 12, 0), (0.1, 3, 0)])
 def test_only_within_her_hours_and_only_what_was_used_lately(monkeypatch, hours_later, hour, ready):
     store = Kept()
     before = Stack(monkeypatch, store)

@@ -122,6 +122,9 @@ def warning_key(props: dict, message_id: str) -> str:
 
 ALERT_EVERY_TICKS = 1      # every minute (12/24: it was ten, and a tornado warning can be all of ten minutes)
 DARK_AFTER_POLLS = 30      # half an hour without an answer: he hears that she can't see warnings
+#: Kept with the warnings she has said (StormSeenStore), so a restart in between doesn't forget that he was told she
+#: couldn't see (12/28: the service came back, she restarted, and he had to ask).
+BLIND = "she-said-she-cannot-see"
 FORGET_AFTER_POLLS = 60    # answers in a row without a warning before it counts as over
 OUTLOOK_EVERY_TICKS = 360  # 6 h — NHC issues four outlooks a day
 
@@ -190,7 +193,7 @@ def event_matches(event: str, families: tuple, exact: tuple) -> bool:
 class StormNotice:
     """One message, with what the desk needs beside the legs' (title, message, image)."""
 
-    kind: str          # warning | alert | outlook | storm
+    kind: str          # warning | alert | outlook | storm | dark | sees (quiet: a line of text, nothing else)
     key: str           # stable per thing announced: the desk's dedupe key
     title: str
     spoken: str        # the short line she may say out loud
@@ -258,7 +261,10 @@ class StormWatcher:
 
     def _notify(self, notice: StormNotice) -> None:
         """The legs (the phone, and Discord when there's no desk), then the desk."""
-        self._deliver(notice.title, notice.message, notice.image_url)
+        if notice.kind != "sees":
+            self._deliver(notice.title, notice.message, notice.image_url)
+        elif self._reach is None:
+            self._deliver(notice.title, notice.spoken, notice.image_url)
         if self._reach is not None:
             self._reach(notice)
 
@@ -270,16 +276,17 @@ class StormWatcher:
             self._dark_polls += 1
             if self._dark_polls in (1, DARK_AFTER_POLLS) or self._dark_polls % 360 == 0:
                 log.warning("storm watch: the weather service didn't answer (%d in a row)", self._dark_polls, exc_info=True)
-            if self._dark_polls == DARK_AFTER_POLLS:
+            if self._dark_polls == DARK_AFTER_POLLS and BLIND not in self._seen_alerts:      # a restart doesn't say it again
                 self._notify(StormNotice(
-                    kind="dark", key=f"storm:dark:{int(time.time() // 86400)}", title="Weather warnings: no signal",
+                    kind="dark", key=f"storm:dark:{int(time.time() // 60)}", title="Weather warnings: no signal",
                     spoken="The weather service isn't answering me, so I can't see storm warnings right now.",
                     message=("The weather service hasn't answered for half an hour, so I can't see tornado or storm warnings "
                              "right now. Your phone's own alerts still work. I keep trying every minute."),
                     image_url=RADAR_IMAGE_URL))
+                self._seen_alerts.add(BLIND)
+                if self._store is not None:
+                    self._store.replace_alerts(self._seen_alerts)
             return
-        if self._dark_polls >= DARK_AFTER_POLLS:
-            log.warning("storm watch: the weather service answers again")
         self._dark_polls = 0
         current: set[str] = set()
         for feature in data.get("features", []):
@@ -318,6 +325,14 @@ class StormWatcher:
                 kind="warning" if "Warning" in event else "alert", key=f"storm:alert:{alert_id}",
                 title=f"⚠️ {event}", spoken=f"Heads up: the weather service has a {event} out for here.",
                 message=message, image_url=RADAR_IMAGE_URL))
+        if BLIND in self._seen_alerts:          # after the warnings: a real one never waits behind this
+            log.warning("storm watch: the weather service answers again")
+            # Each outage has a key of its own: with one a day, the desk dropped the second "I can't see" and the
+            # "I can again" of the first one stood there while she was blind (review 12/28).
+            self._notify(StormNotice(
+                kind="sees", key=f"storm:sees:{int(time.time() // 60)}", title="Weather warnings: back",
+                spoken="The weather service answers again, so I can see storm warnings again.", message="", image_url=""))
+            self._seen_alerts.discard(BLIND)
         # Every current id is now either old news or just delivered; dropping
         # expired ids keeps the set from growing across a whole season. 12/24: only once it has been gone for an
         # hour: the service sometimes answers with an empty list, and the warning's return paged him again.
@@ -486,7 +501,7 @@ def storm_reach_for(desk, *, fallback: Callable[[str, str, str], None] | None = 
         try:
             outcome = desk.reach_out(ReachEvent(
                 source="storm_watch", topic="weather", headline=notice.spoken,
-                detail=f"{notice.message}\n{notice.image_url}", urgency=URGENCY.get(notice.kind, "timely"),
+                detail=f"{notice.message}\n{notice.image_url}".strip(), text_only=notice.kind == "sees", urgency=URGENCY.get(notice.kind, "timely"),
                 dedupe_key=notice.key))
             log.info("storm %s: %s by the desk", notice.kind, outcome)
         except Exception:
@@ -508,7 +523,7 @@ def storm_reach_for(desk, *, fallback: Callable[[str, str, str], None] | None = 
             log.warning("storm %s: the desk failed; sending the DM directly", notice.kind, exc_info=True)
             if fallback is not None:
                 try:
-                    fallback(notice.title, notice.message, notice.image_url)
+                    fallback(notice.title, notice.message or notice.spoken, notice.image_url)
                 except Exception:
                     log.warning("storm %s: the direct DM failed too", notice.kind, exc_info=True)
 

@@ -83,6 +83,15 @@ def test_non_kael_threads_write_nothing():
     assert log == []
 
 
+def test_a_writing_job_leaves_no_note():
+    log: list = []
+    write = writer_with(log)
+    write("kael:draft:job-digest-1231", "put this in your own words", "Five new ones this week.")
+    assert log == []
+    write("kael:drafty-window", "the window is drafty", "then I would close it tonight")   # only the exact prefix is a writing job
+    assert log[-1] == ("commit", None)
+
+
 def test_blank_sides_write_nothing():
     log: list = []
     write = writer_with(log)

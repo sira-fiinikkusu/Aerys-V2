@@ -377,6 +377,8 @@ WHERE t.person_id IS NOT NULL
   -- D2 (Chris 2026-11-08): a voice turn that stayed the owner's only by default
   -- (untagged, or the recognizer unsure) never becomes his memory.
   AND NOT COALESCE(t.degraded, '[]'::jsonb) @> '["voice_owner_assumed"]'::jsonb
+  -- 12/28: nor does a text she words for somewhere else (a2a_memory.DRAFT_THREAD).
+  AND COALESCE(t.thread_id, '') NOT LIKE 'kael:draft:%%'
   -- 12/24: nor does a voice nobody placed.
   AND NOT COALESCE(t.degraded, '[]'::jsonb) @> '["voice_unplaced"]'::jsonb
   -- A test body's turns (Kael's gate body, home test jobs) were never his words (11/09).

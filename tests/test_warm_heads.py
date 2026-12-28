@@ -20,8 +20,16 @@ class Rig:
         self.sent.append(blocks)
         return {"cache_read_input_tokens": 30000}
 
-    def turn(self, key="a", blocks=TURN, kept=34_322):
-        self.keeper.note((key,), blocks, self.ask, kept)
+    def turn(self, key="a", blocks=TURN, kept=34_322, who=None, thread=None):
+        recipe = who and {"node": "model", "partial": True, "conf": {"identity": {"user_id": who}, "thread_id": thread or f"person:{who}"}}
+        self.keeper.note((key,), blocks, self.ask, kept, recipe)
+
+    def says(self, who, thread=None):
+        """Somebody talks to her: each one's opening is another text."""
+        self.turn(blocks=[{**HEAD, "text": f"{who} {thread} " + HEAD["text"]}, TURN[1]], who=who, thread=thread)
+
+    def warmed(self):
+        return sorted(b[0]["text"].split(" h")[0] for b in self.sent)
 
     def after(self, seconds):
         self.now += seconds
@@ -145,6 +153,70 @@ def test_a_night_with_nobody_there_is_a_morning_with_nothing_to_send():
     rig.after(6 * 3600)
     rig.hour = 7
     assert rig.after(5 * 3600) == 0
+
+
+def test_the_morning_is_ready_for_the_people_who_live_here_whoever_spoke_last():
+    """12/28: he last spoke at 17:51, a guest at 21:33, her heartbeat at 03:43. His first words at 08:02 were read anew."""
+    rig = Rig(hour=17, idle_stop_h=12)
+    rig.says("him")
+    rig.says("her")
+    rig.now += 4 * 3600
+    rig.says("voice-guest:pendant:1")
+    rig.says("him", "kael:letters")
+    rig.says("him", "person:voice-unplaced:a1")                             # a clip nobody placed carries his id too
+    rig.says("voice-household")
+    rig.says("voice-guest:2")
+    rig.hour = 3
+    rig.after(6 * 3600)
+    rig.says("him", "sentinel:heartbeat")
+    rig.hour = 7
+    rig.busy = True
+    assert rig.after(4 * 3600) == 0                                         # somebody is just talking to her
+    rig.busy = False
+    assert rig.after(60) == 2 and rig.warmed() == ["her None", "him None"]
+    assert rig.after(REFRESH_AFTER_S) == 2                                  # and stays so until they come
+
+
+@pytest.mark.parametrize("proven", [True, None])
+@pytest.mark.parametrize("order", [("person:voice-unplaced:a1", None), (None, "person:voice-unplaced:a1")])
+def test_the_same_opening_from_a_clip_nobody_placed_is_still_his(proven, order):
+    rig = Rig(hour=20, idle_stop_h=12)
+    for thread in order:
+        rig.turn(who="him", thread=thread)
+        for head in rig.keeper._heads.values():
+            head.proven = head.proven or proven
+    rig.says("sam")
+    rig.hour = 3
+    rig.after(6 * 3600)
+    rig.hour = 7
+    assert rig.after(5 * 3600) == 2 and HEAD in [b[0] for b in rig.sent]
+
+
+def test_a_morning_short_of_memory_waits_as_long_as_it_takes(monkeypatch):
+    rig = Rig(hour=20, idle_stop_h=12)
+    rig.says("him")
+    rig.hour = 3
+    rig.after(6 * 3600)
+    rig.hour = 7
+    monkeypatch.setattr(warm_heads, "_room", lambda mb=None: False)
+    assert rig.after(5 * 3600) == 0 and rig.after(KEPT_S + 60) == 0
+    monkeypatch.setattr(warm_heads, "_room", lambda mb=None: True)
+    assert rig.after(60) == 1
+
+
+def test_a_persons_newest_opening_outlasts_the_others_but_not_for_ever():
+    rig = Rig(idle_stop_h=12)
+    rig.says("him", "person:him:old")
+    rig.now += 60
+    rig.says("him")
+    rig.says("voice-guest:1")
+    for _ in range(15):                                                     # 12.5 hours, a look at every refresh
+        rig.after(REFRESH_AFTER_S)
+    rig.sent.clear()
+    assert rig.after(REFRESH_AFTER_S) == 1 and rig.warmed() == ["him None"]
+    for _ in range(21):                                                     # 30.8 hours
+        rig.after(REFRESH_AFTER_S)
+    assert rig.after(REFRESH_AFTER_S) == 0
 
 
 # ---- the real model and the real pool --------------------------------------------------------------------------------

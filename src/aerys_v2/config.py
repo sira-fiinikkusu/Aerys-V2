@@ -552,7 +552,7 @@ class Settings(BaseSettings):
     # WARM_HEADS (#350, warm_heads.py): send her fixed opening again before the hour it is kept for runs out, so the
     # first thing asked after a quiet hour is not 2.4 s slower. One small call an hour per opening, on the plan, never
     # the paid key; only between these hours (Eastern), and not after this many hours
-    # without a word to her. Needs PROMPT_CONTEXT_TRAILING.
+    # without a word to her (each person's own newest one: two and a half times as long). Needs PROMPT_CONTEXT_TRAILING.
     warm_heads: bool = False
     warm_heads_start_hour: int = 7
     warm_heads_end_hour: int = 24

@@ -5,8 +5,9 @@ his private turns Kael's shared notes and her stick's history. The service keeps
 use; past that the next turn waits for it to be read again: 4.5 s for that model call against 2.1 s (12 of 50 calls,
 12/23). So when an opening a person's turn used has been quiet for REFRESH_AFTER_S, it is sent once more, to the same
 service, with a one-line question whose answer is thrown away. That call touches nothing: no thread, no record, no
-memory, no tool runs, and never the paid key (that path exists only inside a turn, plan_key.py). In the morning the
-opening used last goes once although it is cold, so the day's first words are not the slow ones.
+memory, no tool runs, and never the paid key (that path exists only inside a turn, plan_key.py). In the morning each
+person's own newest opening goes once although it is cold, so the day's first words are not the slow ones. It is kept
+PERSON_TIMES as long as the others: of 30 mornings to 12/28, 10 began within 12 hours of his last word and 29 within 30.
 
 AFTER A RESTART (12/24) the keeper knows no opening, so it writes down which ones people really used: not their text, only
 who asked, where and how (v2_followup_state, WHICH). A few seconds after the next start each is made again by the code that
@@ -42,6 +43,7 @@ REFRESH_AFTER_S = 50 * 60       # of the hour it is kept for; a check a minute n
 KEPT_S = 59 * 60                # past this it has gone cold: a refresh would only pay for reading it again
 MIN_TOKENS = 15_000             # what the service kept for the call, TOOLS INCLUDED: less is quick to read again. (Counting the
                                 # opening's own letters was wrong: hers are 9,000 to 18,000, the 25,000 tokens of tools stand before it.)
+PERSON_TIMES = 2.5              # a person's own newest opening outlasts the idle limit this many times (12 h: 30 h)
 MAX_HEADS = 6                   # conversation and action, his, hers and the shared room's
 FIRST_CHECK_S = 5.0             # after a start: soon, but not in the way of it
 ROOM_MB = 1200                  # free memory a warm-up after a restart wants: it starts a process of about 200 MB, in the very
@@ -59,7 +61,7 @@ class _Head:
     talked: float = field(default=0.0)      # the last turn that carried it
     recipe: dict | None = None  # who asked, where and how: enough to make it again after a restart
     proven: bool | None = None  # made again from the recipe it came out the same; None = not looked at yet
-    cold: bool = False          # made again after a restart and not sent yet
+    cold: bool = False          # made again after a restart, or the morning's first, and not sent yet
     tries: int = 0              # how often sending it then failed
 
 
@@ -86,6 +88,20 @@ def _recipe(partial: bool) -> dict | None:
             k: conf[k] for k in ("identity", "thread_id", "specialist", "tier") if k in conf}}))
     except (RuntimeError, KeyError, TypeError, ValueError):
         return None
+
+
+def _person(recipe: dict | None) -> str | None:
+    """Whose own conversation this is. None for a guest or a voice nobody placed, and for what is no person talking: her
+    heartbeat, the morning bell, Kael's threads. Those carry the owner's id too, so the thread has to be his own."""
+    conf = (recipe or {}).get("conf") or {}
+    who = str((conf.get("identity") or {}).get("user_id") or "")
+    return who if who and not who.startswith("voice-") and str(conf.get("thread_id")).startswith(f"person:{who}") else None
+
+
+def _own(heads: dict[tuple, _Head]) -> set[tuple]:
+    """Each person's newest opening."""
+    by_age = sorted(heads, key=lambda k: heads[k].talked)
+    return set({who: k for k in by_age if (who := _person(heads[k].recipe))}.values())
 
 
 def _room(mb: int | None = None) -> bool:
@@ -179,17 +195,22 @@ class HeadKeeper:
         key = _key(key, head)
         with self._lock:
             old = self._heads.get(key)
+            proven = True if old and old.proven else None
             if old is None:
                 log.info("warm head: keeping one more (%d letters, %d tokens with her tools)", len(head["text"]), kept_tokens)
             if old is not None and old.recipe:
                 # Two pools share his opening, and one process is made ready after a restart. Once it was spoken aloud, it
                 # is the speaking pool's: that is the answer somebody stands and waits for.
                 aloud = bool(old.recipe.get("partial") or (recipe or {}).get("partial"))
-                if old.proven:                      # still the one that was proven; only the pool may be another
+                # In a shared room a clip nobody placed and his own voice send the same opening: it is his (review 12/28).
+                if _person(recipe) and not _person(old.recipe):
+                    proven = None                   # made again from his, to be sure
+                elif old.proven or _person(old.recipe):     # still the one that was proven; only the pool may be another
                     recipe = old.recipe
                 recipe = recipe and {**recipe, "partial": aloud}
-            self._heads[key] = _Head(dict(head), ask, now, now, recipe, True if old and old.proven else None)
-            for old in sorted(self._heads, key=lambda k: self._heads[k].talked)[:-MAX_HEADS]:
+            self._heads[key] = _Head(dict(head), ask, now, now, recipe, proven)
+            own = _own(self._heads)             # a guest and a few threads of Kael's never push a person's out
+            for old in sorted(self._heads, key=lambda k: (k in own, self._heads[k].talked))[:-MAX_HEADS]:
                 del self._heads[old]
 
     def _about(self) -> bool:
@@ -198,7 +219,7 @@ class HeadKeeper:
 
     def recall(self) -> None:
         """Once after a start, within the hours: make the openings people used again, to be sent once. `due` decides
-        which: none that was last used too long ago, and past the night only the newest, as every morning."""
+        which: none that was last used too long ago, and past the night only each person's newest, as every morning."""
         if self._recalled or not self._about():
             return
         kept = _rows(self._store.get_state(WHICH))      # a database that is away raises here, and is asked again in a minute
@@ -241,14 +262,18 @@ class HeadKeeper:
             return []
         now = self._clock()
         with self._lock:
-            for key in [k for k, h in self._heads.items() if now - h.talked >= self._idle_stop_s]:
-                del self._heads[key]
+            own = _own(self._heads)
+            for key, head in list(self._heads.items()):
+                if now - head.talked >= self._idle_stop_s * (PERSON_TIMES if key in own else 1):
+                    del self._heads[key]
             if self._night:
                 self._night = False
-                newest = max(self._heads, key=lambda k: self._heads[k].talked, default=None)
-                self._heads = {newest: self._heads[newest]} if newest is not None else {}
+                first = [k for k in self._heads if k in own] or sorted(self._heads, key=lambda k: self._heads[k].talked)[-1:]
+                self._heads = {k: self._heads[k] for k in first}
+                for head in self._heads.values():       # as after a restart: tried again when somebody is just talking to her
+                    head.used, head.cold = now, True
                 return list(self._heads)
-            for key in [k for k, h in self._heads.items() if now - h.used >= KEPT_S]:
+            for key in [k for k, h in self._heads.items() if now - h.used >= KEPT_S and not h.cold]:   # cold: nothing to lose
                 del self._heads[key]
             return [k for k, h in self._heads.items() if h.cold or now - h.used >= REFRESH_AFTER_S]
 
@@ -283,7 +308,7 @@ class HeadKeeper:
                 if self._heads.get(key) is head and head.used == before:       # a turn may have used it meanwhile
                     head.used = began
             log.info("warm head: %s (%d letters, %.1f s, %s read from the warm copy, %s written)",
-                     "ready again after the restart" if head.cold else "refreshed", len(block["text"]),
+                     "ready again" if head.cold else "refreshed", len(block["text"]),
                      self._clock() - began, usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens"))
             head.cold = False
         return sent

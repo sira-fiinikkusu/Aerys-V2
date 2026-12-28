@@ -228,3 +228,83 @@ def test_the_warnings_are_read_every_minute_and_a_dark_feed_is_said_once():
     w._fetch_json = lambda url: {"features": []}
     w.poll_alerts()
     assert w._dark_polls == 0
+    assert [n.kind for n in notices] == ["dark", "sees"]
+
+
+def test_she_says_once_and_quietly_that_she_can_see_warnings_again():
+    """12/28: the weather service was down from 11:29 to 12:09. She told him, never told him it was over, and had restarted
+    in between."""
+    class Store:
+        kept = set()
+
+        def load(self): return {"alerts": set(self.kept), "storms": set(), "outlook_hw": 0}
+        def replace_alerts(self, now): type(self).kept = set(now)
+
+    def watch(up):
+        legs, notices = [], []
+
+        def feed(url):
+            if not up:
+                raise OSError("503")
+            return {"features": []}
+        return storm_watch.StormWatcher(point="1,1", deliver=lambda *a: legs.append(a), fetch_json=feed, fetch_text=lambda u: "",
+                                        store=Store(), reach=notices.append), legs, notices
+
+    w, legs, notices = watch(False)
+    for _ in range(storm_watch.DARK_AFTER_POLLS - 1):
+        w.poll_alerts()
+    w._fetch_json = lambda url: {"features": []}
+    w.poll_alerts()
+    assert notices == [] and Store.kept == set()                    # a short gap he never heard of needs no all-clear
+    w, legs, notices = watch(False)
+    for _ in range(storm_watch.DARK_AFTER_POLLS):
+        w.poll_alerts()
+    assert [n.kind for n in notices] == ["dark"] and len(legs) == 1
+    w, legs, notices = watch(True)                                  # she restarted; the service is back
+    for _ in range(3):
+        w.poll_alerts()
+    assert [(n.kind, n.spoken) for n in notices] == [("sees", "The weather service answers again, so I can see storm warnings again.")]
+    assert legs == [] and Store.kept == set()                       # nothing on his phone for it
+
+    sent = []
+    desk = type("D", (), {"reach_out": lambda self, e: sent.append(e) or "sent"})()
+    storm_watch.storm_reach_for(desk)(notices[0])
+    assert sent[0].text_only and sent[0].detail == "" and sent[0].urgency == "timely"
+
+
+def test_a_second_outage_the_same_day_is_told_and_a_warning_never_waits_behind_the_all_clear(monkeypatch):
+    """Review 12/28: with one key a day the desk dropped the second "I can't see", and "I can again" stood there."""
+    now = [1_000_000.0]
+    monkeypatch.setattr(storm_watch.time, "time", lambda: now[0])
+    notices, up = [], [False]
+    tornado = {"features": [{"properties": {"id": "x1", "event": "Tornado Warning", "headline": "Tornado Warning"}}]}
+
+    def feed(url):
+        if not up[0]:
+            raise OSError("503")
+        return tornado if len(notices) >= 3 else {"features": []}
+    w = storm_watch.StormWatcher(point="1,1", deliver=lambda *a: None, fetch_json=feed, fetch_text=lambda u: "", reach=notices.append)
+    for _ in range(2):
+        up[0] = False
+        for _ in range(storm_watch.DARK_AFTER_POLLS + 5):
+            now[0] += 60
+            w.poll_alerts()
+        up[0] = True
+        now[0] += 60
+        w.poll_alerts()
+    assert [n.kind for n in notices] == ["dark", "sees", "dark", "warning", "sees"]
+    assert len({n.key for n in notices}) == 5
+
+
+def test_still_blind_after_a_restart_is_not_said_again():
+    class Store:
+        def load(self): return {"alerts": {storm_watch.BLIND}, "storms": set(), "outlook_hw": 0}
+        def replace_alerts(self, now): self.kept = set(now)
+
+    def down(url):
+        raise OSError("503")
+    notices = []
+    w = storm_watch.StormWatcher(point="1,1", deliver=lambda *a: None, fetch_json=down, fetch_text=lambda u: "", store=Store(), reach=notices.append)
+    for _ in range(storm_watch.DARK_AFTER_POLLS + 5):
+        w.poll_alerts()
+    assert notices == []

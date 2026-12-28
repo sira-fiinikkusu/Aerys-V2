@@ -60,6 +60,11 @@ VALUES
 """
 
 
+#: Kael asks her to put a text into her own words (a post for a channel). 44 such notes lay in her memory by 12/28, each the
+#: opening of a post, beside what was really said. The turn itself is kept like any other (v2_turns).
+DRAFT_THREAD = "kael:draft:"
+
+
 def _clip(text: str) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= _CLIP else text[:_CLIP].rsplit(" ", 1)[0] + CUT_NOTE
@@ -130,6 +135,8 @@ def a2a_memory_writer_for(
     def write(thread_id: str, kael_text: str, reply_text: str) -> None:
         if not str(thread_id).startswith("kael:"):
             return
+        if str(thread_id).startswith(DRAFT_THREAD):
+            return                          # a writing job: its words go out elsewhere, there is nothing to remember here
         if not str(kael_text).strip() or not str(reply_text).strip():
             return
         if test_shaped(kael_text) or memory_test_led(kael_text) or len(str(reply_text).split()) <= 3:

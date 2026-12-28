@@ -64,30 +64,55 @@ def series(start, steps, value_at, step=timedelta(minutes=5)):
     return [(start + i * step, value_at(i)) for i in range(steps)]
 
 
-def test_usual_is_time_weighted_not_event_weighted():
-    """A quiet sensor sat at 70 for a week; in the last 40 minutes it chattered at 90 every minute. Counting rows, 90
-    would be the median; counting time, it is under 1% of the week and not 'usual' at all."""
-    quiet = [(NOW - timedelta(days=7), 70.0)]
-    chatty = series(NOW - timedelta(minutes=40), 40, lambda i: 90.0 + (i % 2) * 0.1, timedelta(minutes=1))
-    rows_say = sorted(v for _, v in quiet + chatty)[len(quiet + chatty) // 2]
-    usual = rc.usual_from(quiet + chatty, "temperature", NOW)
-    assert rows_say >= 90
-    assert usual == rc.Usual(68.0, 72.0) and usual.off(90.0) == "high"
-
-
-def test_under_three_days_or_mostly_unavailable_claims_no_usual():
-    assert rc.usual_from([(NOW - timedelta(days=2), 70.0)], "temperature", NOW) is None
-    assert rc.usual_from([(NOW - timedelta(days=6), None)], "temperature", NOW) is None
-    assert rc.usual_from([], "humidity", NOW) is None
+def test_under_three_days_of_hours_claims_no_usual():
+    assert rc.usual_from([70.0] * 71, "temperature") is None and rc.usual_from([], "humidity") is None
+    assert rc.usual_from([70.0] * 72, "temperature") == rc.Usual(68.0, 72.0)
 
 
 def test_the_band_is_the_rooms_own_percentiles_widened():
-    pts = series(NOW - timedelta(days=7), 7 * 288, lambda i: 70.0 + (i % 288) / 288 * 10)   # 70..80 every day
-    usual = rc.usual_from(pts, "temperature", NOW)
-    assert 67.5 <= usual.lo <= 68.5 and 81.5 <= usual.hi <= 82.5
+    hours = [70.0 + (i % 24) / 23 * 10 for i in range(14 * 24)]                              # 70..80 every day
+    usual = rc.usual_from(hours, "temperature")
+    assert usual == rc.Usual(68.0, 82.0)
     assert usual.off(83) == "high" and usual.off(67) == "low" and usual.off(75) is None
-    hum = rc.usual_from([(p[0], 60 + (p[1] - 70)) for p in pts], "humidity", NOW)
-    assert hum.lo < 56 and hum.hi > 74                              # the 5-point margin
+    assert rc.usual_from([v - 10 for v in hours], "humidity") == rc.Usual(55.0, 75.0)         # the 5-point margin
+
+
+def test_the_window_is_the_fourteen_full_days_before_today_house_time():
+    start, end = rc.usual_window(NOW)                                                         # 12/04 14:00 Eastern
+    assert (start.isoformat(), end.isoformat()) == ("2026-11-20T05:00:00+00:00", "2026-12-04T05:00:00+00:00")
+    late = datetime(2026, 12, 5, 4, 30, tzinfo=timezone.utc)                                  # still 12/04 at home
+    assert rc.usual_window(late)[1] == end
+    assert rc.usual_window(datetime(2026, 11, 5, 17, tzinfo=timezone.utc))[0].hour == 4       # 14 days back it was summer time
+
+
+def test_the_fetch_asks_for_hourly_means_and_never_for_today(monkeypatch):
+    asked = []
+
+    class C:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+        def post(self, url, headers=None, json=None):
+            asked.append((url, json))
+            if url.endswith("/api/template"):
+                return SimpleNamespace(status_code=200, text='["°F"]')
+            rows = [{"start": "x", "end": "y", "mean": 70.0 + i % 3} for i in range(100)] + [{"mean": None}, {}, "junk"]
+            return SimpleNamespace(status_code=200, text=__import__("json").dumps({"changed_states": [], "service_response": {
+                "statistics": {"sensor.a_temperature": rows, "sensor.other": rows}}}))
+
+    monkeypatch.setattr(httpx, "Client", C)
+    got = rc.ha_baseline_fetch("http://ha/", "t", {"office": "sensor.a"})(NOW)
+    assert got == {("office", "temperature"): rc.Usual(68.0, 74.0)}
+    url, body = asked[0]
+    assert url == "http://ha/api/services/recorder/get_statistics?return_response"
+    assert body["end_time"] == "2026-12-04T05:00:00+00:00" and body["period"] == "hour" and body["types"] == ["mean"]
+    assert body["statistic_ids"] == ["sensor.a_temperature", "sensor.a_humidity"]
+
+
+def test_a_strange_statistics_answer_is_nothing():
+    for junk in (None, [], {}, {"service_response": None}, {"service_response": {"statistics": []}}):
+        assert rc.parse_statistics(junk, {"sensor.a_temperature"}) == {}
 
 
 def test_history_url_always_carries_end_time():
@@ -273,7 +298,7 @@ def test_an_hour_clearly_off_raises_one_note_through_the_desk():
     assert keys == ["climate:kitchen:temperature:high:2026-12-04"]
     spoken, detail, key = desk.sent[0]
     assert spoken == "The kitchen has been at 87 degrees for the past hour, above its usual 67 to 83."
-    assert "°" not in spoken and "67-83°F" in detail and "own last 7 days" in detail
+    assert "°" not in spoken and "67-83°F" in detail and "own last two weeks" in detail
     assert w.tick() == [] and len(desk.sent) == 1              # once per room, reading, direction and day
 
 
@@ -350,10 +375,10 @@ def test_a_range_is_only_read_in_the_unit_it_was_learned_in():
 
 
 def test_no_known_unit_no_temperature_range():
-    pts = series(NOW - timedelta(days=7), 7 * 288, lambda i: 70.0 + (i % 288) / 288 * 10)
-    hist = {"sensor.a_temperature": pts, "sensor.a_humidity": pts}
-    assert set(rc.compute_baselines(hist, {"office": "sensor.a"}, NOW, {})) == {("office", "humidity")}
-    got = rc.compute_baselines(hist, {"office": "sensor.a"}, NOW, {"office": "°C"})
+    hours = [70.0 + (i % 24) / 23 * 10 for i in range(14 * 24)]
+    hist = {"sensor.a_temperature": hours, "sensor.a_humidity": hours}
+    assert set(rc.compute_baselines(hist, {"office": "sensor.a"}, {})) == {("office", "humidity")}
+    got = rc.compute_baselines(hist, {"office": "sensor.a"}, {"office": "°C"})
     assert got[("office", "temperature")].unit == "°C"
     assert got[("office", "temperature")].hi - 80 < 2.0             # the Celsius margin (1.1), not 2F
 
@@ -365,14 +390,14 @@ def test_the_watcher_says_nothing_about_temperature_in_the_wrong_or_an_unknown_u
         assert w.tick() == [] and desk.sent == []
 
 
-def test_a_failed_history_read_is_retried_sooner_not_taken_as_no_history(monkeypatch):
+def test_a_failed_statistics_read_is_retried_sooner_not_taken_as_no_history(monkeypatch):
     class R:
         status_code, text = 503, ""
     class C:
         def __init__(self, **kw): pass
         def __enter__(self): return self
         def __exit__(self, *a): return False
-        def get(self, *a, **k): return R()
+        def post(self, *a, **k): return R()
     monkeypatch.setattr(httpx, "Client", C)
     with pytest.raises(RuntimeError):
         rc.ha_baseline_fetch("http://ha", "t", {"office": "sensor.a"})(NOW)
@@ -471,7 +496,7 @@ def test_when_she_tells_him_it_is_in_her_own_words():
     w.tick()
     spoken, detail, key = desk.sent[0]
     assert spoken == "The kitchen's been hot for an hour. Is the oven still on?" and desk.topics == ["rooms:kitchen"]
-    assert "own last 7 days" in detail                               # the numbers still go as text
+    assert "own last two weeks" in detail                               # the numbers still go as text
 
 
 def test_a_failed_turn_never_loses_the_note():
@@ -593,3 +618,17 @@ def test_her_words_go_whole():
     w._decide = lambda note: ("tell", long)
     w.tick()
     assert desk.sent[0][0] == " ".join(long.split())
+
+
+def test_when_the_units_do_not_come_what_is_known_stays(monkeypatch):
+    monkeypatch.setattr(rc, "_units", lambda *a: {})
+    monkeypatch.setattr(rc, "parse_statistics", lambda *a: {"sensor.a_temperature": [70.0] * 100, "sensor.a_humidity": [50.0] * 100})
+
+    class C:
+        def __init__(self, **kw): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def post(self, *a, **k): return SimpleNamespace(status_code=200, text="{}")
+    monkeypatch.setattr(httpx, "Client", C)
+    with pytest.raises(RuntimeError):
+        rc.ha_baseline_fetch("http://ha", "t", {"office": "sensor.a"})(NOW)
