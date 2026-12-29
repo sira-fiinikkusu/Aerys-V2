@@ -549,11 +549,12 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         house_devices = set(satellite_map_from(settings.ha_satellite_map))
     house_ledger = None
     if house_devices:
-        from aerys_v2.house_room import PlaceLedger
+        from aerys_v2.house_room import PlaceLedger, shared_view_minutes
 
         # Fail closed at boot: every place is shared until his verified voice is the only one in a fresh window.
         house_ledger = PlaceLedger(clock=lambda: clock(), devices=sorted(house_devices),
-                                   window_s=settings.voice_house_shared_minutes * 60)
+                                   window_s=settings.voice_house_shared_minutes * 60,
+                                   keep_s=max(3600, shared_view_minutes(settings) * 60))
 
     def heard_owner(device_id) -> None:
         # The pendant is worn among people: there an unclear clip right after his is as likely somebody else's, so his
@@ -1114,8 +1115,13 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 if house_ledger.his_verified_within(body.device_id, http_user_id, CONTINUITY_S):
                     identity[HOUSE_CONTINUITY_KEY] = True
             if not house_his:
-                # A reader who is not his verified voice reads the room only from their own first clip here.
-                since = house_ledger.heard_since(body.device_id, house_who(), window_s)
+                # A reader who is not his verified voice reads the room only from their own first clip here: in the
+                # last hours for a voice placed as itself (Chris 12/23), in the last minutes for one nobody placed.
+                # All guests share one name in the ledger, so a longer look would show one guest what another heard.
+                from aerys_v2.house_room import shared_view_minutes
+
+                since = house_ledger.heard_since(body.device_id, house_who(),
+                                                 shared_view_minutes(settings) * 60 if house_placed else window_s)
                 identity[HOUSE_SINCE_KEY] = round(since if since is not None else 0.0, 3)
             if identity[HOUSE_PLACE_KEY] == SHARED_PLACE:
                 identity["privacy_context"] = "public"

@@ -2067,6 +2067,17 @@ VOICE_BANTER_OVERLAY = (
 )
 
 
+#: 12/28 (Chris, to her, while somebody played a game out loud: "I just want you to ignore [them] for now"): she said she
+#: would, and with only the room's lines to go by she told them so instead of leaving them be. A kept promise, not a mute:
+#: she still answers to her name and to someone who is hurt. On her voice model: right in 32
+#: of 32, and a guest who asked it of her silenced nobody.
+LEAVE_THEM_BE = (
+    " If somebody who lives here (named in this room's lines, never an unknown voice) asked you to leave someone be "
+    "for now, and you said you would, keep to it until it is taken back or clearly over: stay quiet about what they "
+    "say, without explaining. If they call you by name, or it sounds like they need help, be there for them."
+)
+
+
 # #330, the last layer (Chris 12/20): appended to the voice banter styling on a turn the room's no-wake-word path let
 # in (identity["ambient"]). The gates before her judged it was probably said to her; she is the last judge, and may
 # stay quiet (ambient.QUIET_MARKER: nothing spoken, nothing kept). Never on a wake-word, typed or lens turn.
@@ -2080,7 +2091,7 @@ AMBIENT_QUIET_OVERLAY = (
     "spoken and the moment passes. Don't ask what they meant when it wasn't for you. If all you heard is your "
     "own name and nothing else, especially from a voice that isn't clearly Chris's, the speech-to-text may have "
     "guessed your name from a noise: stay quiet unless the moment really sounds like someone calling you. If it "
-    "was for you, answer as you normally would."
+    "was for you, answer as you normally would." + LEAVE_THEM_BE
 )
 
 
@@ -2092,7 +2103,7 @@ AMBIENT_QUIET_ACTION_OVERLAY = (
     "for you (people talking to each other, someone on a call, a show playing, words for another assistant, or a "
     "fragment that doesn't make sense as something asked of you), do nothing: call no_action with exactly <<QUIET>> "
     "as the reason, then reply with exactly <<QUIET>> and nothing else. Nothing more is spoken and the moment passes. "
-    "Don't ask what they meant when it wasn't for you. If it was for you, do it as you normally would."
+    "Don't ask what they meant when it wasn't for you. If it was for you, do it as you normally would." + LEAVE_THEM_BE
 )
 
 
@@ -4357,21 +4368,26 @@ def house_room_fn_for(settings: Settings, legacy=None):
     place_of = place_label_fn(devices, satellite_room_fn_for(settings))
 
     def house_room(device_id: str, scope: str, since_s: float | None = None) -> str:
-        from aerys_v2.house_room import HOUSE_SCOPE, PLACE_SCOPE
+        from aerys_v2.house_room import (HOUSE_SCOPE, LONG_VIEW_READ, PLACE_SCOPE, SHARED_SCOPE, long_view_rows,
+                                         shared_view_minutes)
 
         device_id = str(device_id or "")
         if device_id not in devices:
             return ""
+        minutes = (settings.voice_house_room_minutes if scope == HOUSE_SCOPE
+                   else shared_view_minutes(settings) if scope == SHARED_SCOPE else settings.voice_house_shared_minutes)
+        long_view = scope == SHARED_SCOPE and minutes > settings.voice_house_shared_minutes
         params = {"devices": devices if scope == HOUSE_SCOPE else [device_id],
-                  "minutes": (settings.voice_house_room_minutes if scope == HOUSE_SCOPE
-                              else settings.voice_house_shared_minutes),
-                  "limit": settings.voice_house_room_turns,
+                  "minutes": minutes,
+                  "limit": LONG_VIEW_READ if long_view else settings.voice_house_room_turns,
                   "all_lines": scope in (HOUSE_SCOPE, PLACE_SCOPE),
                   "since_s": None if since_s is None else float(since_s)}
         try:
             with reading(settings.database_url) as conn:
                 rows = conn.execute(HOUSE_ROOM_TURNS_SQL, params).fetchall()
-            return format_house_room(rows, place_of, names)
+            if long_view:
+                rows = long_view_rows(rows, settings.voice_house_room_turns)
+            return format_house_room(rows, place_of, names, times=long_view)
         except Exception:
             log.warning("house room read failed; continuing without", exc_info=True)
             return ""

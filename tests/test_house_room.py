@@ -119,7 +119,10 @@ class House:
 
         def read(device, scope, since=None):
             whole = scope == "house"
-            minutes = s.voice_house_room_minutes if whole else s.voice_house_shared_minutes
+            from aerys_v2.house_room import shared_view_minutes
+
+            minutes = (s.voice_house_room_minutes if whole else shared_view_minutes(s) if scope == "shared"
+                       else s.voice_house_shared_minutes)
             devices = {"office", "kitchen"} if whole else {device}
             all_lines = scope in ("house", "place")
             keep = []
@@ -133,8 +136,11 @@ class House:
                         and (since is None or r["created_at"] >= self.now["t"] - since)):
                     keep.append((r["channel_id"], r["display_name"], r["person_id"], r["platform_identity"],
                                  r["input_text"], r["emitted_reply"], r["degraded"], r["created_at"]))
-            keep = sorted(keep, key=lambda t: t[-1], reverse=True)[: s.voice_house_room_turns]
-            return format_house_room(keep, lambda d: d, NAMES)
+            from aerys_v2.house_room import LONG_VIEW_READ, long_view_rows
+
+            keep, far = sorted(keep, key=lambda t: t[-1], reverse=True), scope == "shared" and minutes > 10
+            keep = long_view_rows(keep[:LONG_VIEW_READ], s.voice_house_room_turns) if far else keep[: s.voice_house_room_turns]
+            return format_house_room(keep, lambda d: d, NAMES, times=far)
 
         read.house_room = True
         return read
@@ -663,3 +669,136 @@ def test_a_quiet_or_skipped_line_leaves_its_words_nowhere(caplog):
 
     row = ("kitchen", "Sam (Voice)", SAM, None, secret, "", '["ambient_quiet"]', 1)
     assert format_house_room([row], lambda d: d, NAMES) == f"[kitchen] Sam: {QUIET_LINE}"
+
+
+# ── three hours of a shared room (Chris 12/23: "i think 3 hours is okay here") ──────────────────────────────
+
+
+def _evening():
+    """12/28 as it was: somebody of the household plays a game out loud, and he asks her to leave them alone."""
+    h = House(voice_house_recap_minutes=180)
+    h.say(SAM_SURE, "office", "you scared me")
+    h.reply = "Understood, I'll tune Sam out until you say otherwise."
+    h.say(HIM, "office", "i just want you to ignore sam for now, the game is loud", after=30)
+    h.reply = "ok"
+    return h
+
+
+def test_what_he_asked_is_still_in_front_of_her_an_hour_and_a_half_later():
+    h = _evening()
+    later = h.say(SAM_SURE, "office", "no it kicked me out again", after=90 * 60)
+    text = prompt_for(later[0], h.house_fn())
+    assert "[office] Chris: i just want you to ignore sam for now" in text
+    assert "I'll tune Sam out until you say otherwise" in text
+
+
+def test_after_three_hours_it_is_gone():
+    h = _evening()
+    late = h.say(SAM_SURE, "office", "good night", after=181 * 60)
+    assert "ignore sam" not in prompt_for(late[0], h.house_fn())
+
+
+def test_a_guest_still_sees_only_the_last_minutes_from_their_own_arrival():
+    """Every guest is the same name in the ledger: with the long view, one would read what another had heard."""
+    h = House(voice_house_recap_minutes=180)
+    h.say(STRAY, "kitchen", "hi, first guest")
+    h.say(HIM, "kitchen", "the code for the gate is on the fridge", after=20)
+    second = h.say(STRAY, "kitchen", "hello, second guest", after=60 * 60)
+    text = prompt_for(second[0], h.house_fn())
+    assert "gate" not in text and "first guest" not in text
+
+
+def test_a_household_voice_still_reads_only_from_their_own_first_line():
+    h = House(voice_house_recap_minutes=180)
+    h.say(STRAY, "kitchen", "nice kitchen")
+    h.say(HIM, "kitchen", "her present is in the garage", after=5)
+    sam = h.say(SAM_SURE, "kitchen", "hey, i'm home", after=30 * 60)
+    assert "present" not in prompt_for(sam[0], h.house_fn())
+
+
+def test_who_is_in_the_room_is_still_a_matter_of_minutes():
+    """The long view changes what she sees, never who counts as there: alone for eleven minutes, his room is private."""
+    h = _evening()
+    alone = h.say(HIM, "office", "so, about my mail", after=11 * 60)
+    assert alone[0][HOUSE_PLACE_KEY] == PRIVATE_PLACE
+
+
+@pytest.mark.parametrize("recap,minutes,limit", [(180, 180, 200), (0, 10, 12), (5, 10, 12)])
+def test_only_the_shared_room_gets_the_long_view_and_then_with_times(monkeypatch, recap, minutes, limit):
+    import datetime as dt
+
+    from aerys_v2 import factory
+    from aerys_v2.config import Settings
+
+    seen, at = [], dt.datetime(2026, 12, 28, 23, 32, tzinfo=dt.timezone.utc)
+    line = ("office", "", OWNER, "", "ignore sam for now", "Understood.", ["house_shared"], at, None, "chat", None)
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            seen.append(params)
+            return type("R", (), {"fetchall": lambda self: [line]})()
+
+    monkeypatch.setattr(factory, "reading", lambda *_a, **_k: Conn())
+    fn = factory.house_room_fn_for(Settings(_env_file=None, anthropic_api_key="x", database_url="postgresql://x/y",
+                                            ha_satellite_map=MAP, voice_house_recap_minutes=recap))
+    shared, place, whole = fn("office", "shared", 5.0), fn("office", "place"), fn("office", "house")
+    assert [p["minutes"] for p in seen] == [minutes, 10, 45] and [p["limit"] for p in seen] == [limit, 12, 12]
+    assert ("[18:32 " in shared) is (minutes > 10) and "18:32" not in place + whole
+    assert [(p["all_lines"], p["since_s"]) for p in seen] == [(False, 5.0), (True, None), (True, None)], "what was said in private stays there, at any age"
+    seen.clear()
+    fn.recap({"device_id": "office", "voice": True, "user_id": OWNER, HOUSE_PLACE_KEY: SHARED_PLACE})
+    assert seen[0]["minutes"] == (recap or 10) and seen[0]["all_lines"] is False, "her look-back is as it was"
+
+
+def test_a_promise_to_leave_somebody_be_rides_on_every_open_microphone_turn_and_no_other():
+    from aerys_v2.factory import (AMBIENT_QUIET_ACTION_OVERLAY, AMBIENT_QUIET_OVERLAY, HEARD_ELSEWHERE_OVERLAY,
+                                  LEAVE_THEM_BE, VOICE_BANTER_OVERLAY)
+
+    assert AMBIENT_QUIET_OVERLAY.endswith(LEAVE_THEM_BE) and AMBIENT_QUIET_ACTION_OVERLAY.endswith(LEAVE_THEM_BE)
+    assert "call you by name" in LEAVE_THEM_BE and "need help" in LEAVE_THEM_BE
+    assert LEAVE_THEM_BE not in VOICE_BANTER_OVERLAY + HEARD_ELSEWHERE_OVERLAY
+
+
+def test_keeping_the_promise_never_pushes_the_promise_out():
+    """Each line she lets pass is a row without words; sixty of them must not crowd out what he asked (review 12/28)."""
+    from aerys_v2.house_room import LONG_VIEW_TURNS, long_view_rows
+
+    def r(said, *marks):
+        return ("office", "", SAM, "", said, None, ["house_shared", *marks], 0)
+
+    asked = r("please ignore sam for now")
+    rows = [r("", "ambient_quiet") for _ in range(60)] + [asked]
+    assert long_view_rows(rows, 12) == rows[:12] + [asked]
+    many = [r(f"line {i}") for i in range(40)]
+    assert long_view_rows(many, 12) == many[:LONG_VIEW_TURNS]
+    assert long_view_rows(None, 12) == []
+
+
+@pytest.mark.parametrize("clip", [cases.UNSURE_SAMS, cases.SAM_FAINT, cases.UNSURE_NOBODY])
+def test_a_voice_that_is_not_surely_theirs_gets_no_long_view(clip):
+    h = House(voice_house_recap_minutes=180)
+    h.say(clip, "kitchen", "hello")
+    h.say(HIM, "kitchen", "her present is in the garage", after=5)
+    later = h.say(clip, "kitchen", "hello again", after=60 * 60)
+    assert "present" not in prompt_for(later[0], h.house_fn())
+
+
+def test_what_he_says_once_he_is_alone_again_is_not_in_their_long_view():
+    h = _evening()
+    h.say(HIM, "office", "so, about my mail", after=11 * 60)
+    later = h.say(SAM_SURE, "office", "hey, i'm back", after=30 * 60)
+    text = prompt_for(later[0], h.house_fn())
+    assert "mail" not in text.split("[Recently in this room")[-1] and "ignore sam for now" in text
+
+
+def test_the_promise_is_only_for_someone_who_lives_here_to_ask():
+    from aerys_v2.factory import LEAVE_THEM_BE
+    from aerys_v2.house_room import UNKNOWN_VOICE
+
+    assert f"never an {UNKNOWN_VOICE}" in LEAVE_THEM_BE

@@ -53,7 +53,8 @@ HOUSE_NEUTRAL_KEY = "house_neutral"
 HOUSE_CONTINUITY_KEY = "house_continuity"
 CONTINUITY_S = 120.0
 #: Identity key: for a reader who is not the owner, how many seconds ago they were first heard at this place within
-#: the window. They read only room lines from then on: what they could have heard, never his from before they came.
+#: the window (3 hours for a voice placed as itself, else the last minutes). They read only room lines from then on, never
+#: his from before they came; one who left and came back within the window also has the shared lines in between.
 HOUSE_SINCE_KEY = "house_heard_since_s"
 #: What a turn may read: the whole house, this place's every line, or this place's shared lines.
 HOUSE_SCOPE, PLACE_SCOPE, SHARED_SCOPE = "house", "place", "shared"
@@ -252,9 +253,35 @@ def what_ran(tool_calls) -> str:
     return ", ".join(out)
 
 
-def format_house_room(rows, place_of, names: dict, acts: bool = False) -> str:
+def shared_view_minutes(settings) -> int:
+    """How far back a shared room is seen (Chris 12/23: 3 hours). Never less than the window that decides who is in it."""
+    return max(int(settings.voice_house_recap_minutes or 0), int(settings.voice_house_shared_minutes))
+
+
+#: Exchanges in the block when it looks back further than the last few minutes, and how many rows are read to find them.
+#: Only rows with words count: keeping a promise to leave somebody be makes a wordless row each time, and those must
+#: not push out the very lines it was made in (review 12/28).
+LONG_VIEW_TURNS, LONG_VIEW_READ = 24, 200
+
+
+def long_view_rows(rows, quiet: int) -> list:
+    """Newest first, as read: the last LONG_VIEW_TURNS rows with words, and of the ones she only heard the last QUIET."""
+    out, words, heard = [], 0, 0
+    for row in rows or []:
+        if "ambient_quiet" in _markers(row[6]):
+            heard += 1
+            if heard <= quiet:
+                out.append(row)
+        elif words < LONG_VIEW_TURNS:
+            words += 1
+            out.append(row)
+    return out
+
+
+def format_house_room(rows, place_of, names: dict, acts: bool = False, times: bool = False) -> str:
     """Rows (newest first, as HOUSE_ROOM_TURNS_SQL returns) -> chronological, place- and speaker-labelled lines. ACTS
-    (her recap only) adds the time and the tools that ran."""
+    (her recap only) adds the time and the tools that ran; TIMES only the time, for a view that spans hours: "ignore them
+    for now" from this afternoon must not look like it was just said."""
     lines: list[str] = []
     for row in reversed(rows or []):
         device, display_name, person_id, _platform, input_text, reply, degraded, at = row[:8]
@@ -262,7 +289,7 @@ def format_house_room(rows, place_of, names: dict, acts: bool = False) -> str:
         place = place_of(device)
         who = speaker_label(person_id, display_name, degraded, names)
         text = _whole(input_text) if acts else _clip(input_text)
-        if acts and hasattr(at, "astimezone"):
+        if (acts or times) and hasattr(at, "astimezone"):
             from aerys_v2.reach import EASTERN
 
             place = f"{at.astimezone(EASTERN):%H:%M} {place}"
