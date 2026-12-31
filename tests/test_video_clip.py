@@ -71,7 +71,7 @@ class Discord:
                 return SimpleNamespace(status_code=answer, content=b"{}")
             return SimpleNamespace(status_code=200, content=b'{"id": "dm-1"}')
         (name, data, _), = kw["files"].values()
-        self.uploads.append((name, len(data), json.loads(kw["data"]["payload_json"])["content"]))
+        self.uploads.append((name, len(data.read()), json.loads(kw["data"]["payload_json"])["content"]))
         answer = self.answers.pop(0) if self.answers else 200
         if isinstance(answer, Exception):
             raise answer
@@ -163,9 +163,14 @@ def test_a_send_that_may_have_gone_says_so_and_is_never_sent_twice(as_him, broke
     discord, ledger = Discord(broke), FileSends()
     tool = clip(Forge(), discord, ledger=ledger)
     out = tool.invoke({"url": VIDEO, "start": "3", "end": "7"})
-    assert out.startswith("MAY HAVE GONE: the connection to Discord broke while sending") and "ask him to look" in out
+    assert out.startswith("MAY HAVE GONE:") and "ask him to look" in out
+    if broke == 502:
+        assert "HTTP 502" in out and "broke" not in out
+    else:
+        assert "the connection to Discord broke while sending" in out
     assert not ledger.rows, "not recorded as sent"
-    assert tool.invoke({"url": VIDEO, "start": "3", "end": "7"}).startswith("MAY HAVE GONE:") and len(discord.uploads) == 1
+    repeat = tool.invoke({"url": VIDEO, "start": "3", "end": "7"})
+    assert repeat.startswith("MAY HAVE GONE:") and "broke" not in repeat and len(discord.uploads) == 1
     assert tool.invoke({"url": VIDEO, "start": "3", "end": "7", "again": True}).startswith("SENT:")
     assert tool.invoke({"url": VIDEO, "start": "3", "end": "7"}).startswith("ALREADY SENT:"), "it is sure now"
 

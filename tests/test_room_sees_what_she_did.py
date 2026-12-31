@@ -51,11 +51,12 @@ def test_a_line_she_only_heard_keeps_no_words_even_now():
 
 
 def test_the_recap_adds_the_time_and_what_ran():
-    broke = row("text him", "On it", "I couldn't.", tools=[{"name": "send_message", "ok": False, "uncertain": True},
+    broke = row("text him", "On it", "I couldn't.", tools=[{"name": "send_message", "ok": False, "uncertain": True,
+                                                           "error_class": "connection_broke_mid_send"},
                                                           {"name": "look", "ok": False, "error_class": "Timeout"}])
     out = format_house_room([broke, PUT], lambda d: d, NAMES, acts=True)
     assert "[18:58 office] (you ran: manage_list (worked))" in out
-    assert "send_message (may have gone, it broke midway), look (FAILED: Timeout)" in out
+    assert "send_message (may have gone: the connection broke while sending), look (FAILED: Timeout)" in out
 
 
 # ── her recap tool, through the real reader and its fence ──────────────────────────────────────────────────────────

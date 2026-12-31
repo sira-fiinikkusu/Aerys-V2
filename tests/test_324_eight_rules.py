@@ -567,3 +567,15 @@ def test_a_fact_said_beside_a_code_on_the_stick_skips_the_inbox_that_stores_quot
             FakeLlm([json.dumps([obs])]), lambda t: [0.5], owner_person_id=OWNER)
         assert len(inbox) == held and out["sources"]["v2_turns"]["inserted"] == 1 - held
         assert "tulip" not in str(inbox) and not any("tulip" in str(p) for _, p in write.calls)
+
+
+def test_what_is_only_so_today_is_not_kept_but_what_she_made_of_it_is():
+    """12/30: 45 of her 64 "I told him" memories were one day's weather, meetings or shopping list, three more every morning.
+    The second half is her own: advice, a decision or a promise on top of such a fact stays."""
+    from aerys_v2.workers.extraction import extraction_system_prompt
+
+    for prompt in (extraction_system_prompt(), extraction_system_prompt(household=True)):
+        rule = next(line for line in prompt.splitlines() if line.startswith("- aerys.told.<subject>:"))
+        assert "Not what is only so today or tomorrow" in rule and "coming up in a few days" in rule
+        assert "Advice, a decision or a promise she put on top" in rule and "aerys.suggested" in rule
+        assert "a list she put together for him" in rule and "the shopping or to-do list" in rule      # hers stays, his errands don't

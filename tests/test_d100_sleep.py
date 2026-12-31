@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from aerys_v2 import sleep as sl
+from aerys_v2.services.profile import PROFILE_SQL
 
 ME = "11111111-1111-4111-8111-111111111111"
 A, B, C, D, E = (f"{c * 8}-0000-4000-8000-000000000000" for c in "abcde")
@@ -43,12 +44,15 @@ class Jev:
 
 
 class Mem:
-    def __init__(self, facts=(), pairs=(), claims=()):
+    def __init__(self, facts=(), pairs=(), claims=(), shown=()):
         self.facts, self.pairs, self.claims, self.calls = list(facts), list(pairs), list(claims), []
+        self.shown = list(shown)            # ids of the claims that ride on every turn
 
     def execute(self, sql, params=None):
         self.calls.append((sql, params))
         rows = {sl.LIVE_FACTS_SQL: self.facts, sl.PAIRS_SQL: self.pairs, sl.CLAIMS_SQL: self.claims}.get(sql, [])
+        if sql == PROFILE_SQL:
+            rows = [(c[0], c[1], c[2], "approved", True, 1.0, "P2", "all") for c in self.claims if c[0] in self.shown]
         return SimpleNamespace(fetchall=lambda: rows)
 
 
@@ -127,6 +131,81 @@ def test_an_old_momentary_claim_is_proposed_for_the_claims_table():
     out, _ = run(mem, lambda q, s: .05 if q == "lasting" else (.9 if "Restarted" in s["line"] else .05))
     assert [(p.kind, p.retire_table, p.retire_ids, p.status) for p in out] == [
         ("old_claim", "core_claim", [C], "proposed"), ("old_claim", "core_claim", [D], "clear")]
+
+
+#: Enough else about him that a shared name or a rare word tells something.
+ELSE = [fact(f"{n:08d}-1111-4111-8111-111111111111", f"interest.topic{n}", f"Enjoys subject{n} on weekends", 30) for n in range(60)]
+CATS = (C, "relationship.pet", "relationship.pet: Has two cats: Pip (tabby) and Moss (black)", T0)
+WED = (D, "relationship.status", "Recently married or about to be married", T0)
+
+
+def outdated(yes):
+    return lambda q, s: (.97 if yes(s["newer"]["text"]) else .1) if q == "outdated" else .05
+
+
+def test_a_line_on_every_turn_is_held_against_what_she_learned_since():
+    """12/30: "Has two cats" (March) rode on every turn and won over nine newer memories of the third. She asked him about it."""
+    mem = Mem([fact(A, "basic.pets", "Has three cats: Pip, Moss and Juniper, the kitten", 10),
+               fact(B, "relationship.pet_moss", "Has a black cat named Moss", 12), *ELSE], claims=[CATS, WED], shown=[C, D])
+    out, j = run(mem, outdated(lambda t: "three cats" in t))
+    (p,) = proposed(out)
+    assert (p.kind, p.retire_table, p.retire_ids, p.keep_ids) == ("contradiction", "core_claim", [C], [A])
+    assert p.careful is True                      # the names go with it: he reads it, "Approve all" leaves it alone
+    assert p.snapshot == {C: "relationship.pet: relationship.pet: Has two cats: Pip (tabby) and Moss (black)",
+                          A: "basic.pets: Has three cats: Pip, Moss and Juniper, the kitten"}
+    asked = [s for q, s in j.client.asked if q == "outdated"]
+    assert asked[0]["older"] == {"text": "Has two cats: Pip (tabby) and Moss (black)", "written_on": "2026-10-01"}
+    assert not any("subject" in s["newer"]["text"] for s in asked)               # nothing in common: not asked
+
+
+def test_only_newer_facts_and_only_the_lines_she_sees_are_compared():
+    three = fact(A, "basic.pets", "Has three cats: Pip, Moss and Juniper", 10)
+    before = fact(A, "basic.pets", "Has three cats: Pip, Moss and Juniper", 300)
+    for facts, shown in (([before], [C]), ([three], [])):
+        out, j = run(Mem([*facts, *ELSE], claims=[CATS], shown=shown), outdated(lambda t: True))
+        assert proposed(out) == [] and "outdated" not in [q for q, _ in j.client.asked]
+
+
+def test_a_line_that_still_holds_is_not_asked_about_again():
+    mem = Mem([fact(B, "relationship.pet_moss", "Has a black cat named Moss", 12), *ELSE], claims=[CATS], shown=[C])
+    out, _ = run(mem, outdated(lambda t: False))
+    assert proposed(out) == [] and [p.reason for p in out if p.kind == "contradiction"] == ["Still holds."]
+    again, j = run(mem, outdated(lambda t: True), known={p.key: p.status for p in out})
+    assert again == [] and j.client.asked == []
+
+
+def test_what_still_fits_never_stands_in_front_of_what_does_not():
+    """Review 12/30: four that share more words were judged once and kept all the places, so the fifth was never asked about."""
+    four = [fact(f"{n:08d}-2222-4222-8222-222222222222", f"pet.both{n}", f"Pip the tabby and Moss the black one: nap place {n}", 12)
+            for n in range(sl.SHOWN_NEWER)]
+    third = fact(A, "event.third", "Adopted a third cat, a kitten named Juniper", 11)
+    mem, known = Mem([*four, third, *ELSE], claims=[CATS], shown=[C]), {}
+    for night in range(3):
+        out, _ = run(mem, outdated(lambda t: "third cat" in t), known=known)
+        known |= {p.key: p.status for p in out}
+        if proposed(out):
+            break
+    (p,) = proposed(out)
+    assert p.keep_ids == [A] and night == 1               # an event counts as well
+
+
+def test_his_no_is_about_the_line_and_stands_until_it_changes():
+    three = [fact(f"{n:08d}-3333-4333-8333-333333333333", f"pet.all{n}", f"Three cats at home, seen {n} times: Pip, Moss, Juniper", 12)
+             for n in range(5)]
+    (p,) = proposed(run(Mem([*three, *ELSE], claims=[CATS], shown=[C]), outdated(lambda t: True))[0])
+    no = {p.key: "rejected"}
+    again, j = run(Mem([*three, *ELSE], claims=[CATS], shown=[C]), outdated(lambda t: True), known=dict(no))
+    assert proposed(again) == [] and "outdated" not in [q for q, _ in j.client.asked]
+    other = (C, "relationship.pet", "relationship.pet: Has two cats, Pip and Moss, and a parrot", T0)
+    assert len(proposed(run(Mem([*three, *ELSE], claims=[other], shown=[C]), outdated(lambda t: True), known=dict(no))[0])) == 1
+
+
+def test_a_corrected_line_counts_from_its_correction():
+    assert "GREATEST(created_at, last_seen)" in sl.CLAIMS_SQL
+
+
+def test_the_lines_she_sees_come_in_a_fixed_order():
+    assert "cc.core_id" in PROFILE_SQL.split("ORDER BY")[1]             # most stand at the same confidence
 
 
 def test_a_line_that_also_holds_something_lasting_is_proposed_but_marked_careful():
@@ -276,6 +355,19 @@ def test_a_dry_run_changes_nothing():
     v2, rows = V2([approved()]), Rows({A: LIVE_A, B: LIVE_B})
     (r,) = sl.apply_approved(db(v2), db(rows), dry_run=True)
     assert r["status"] == "applied" and retires(rows) == [] and not [s for s, _ in v2.calls if s == sl.MARK_SQL]
+
+
+@pytest.mark.parametrize("still_there, status", [(True, "applied"), (False, "stale")])
+def test_an_outdated_line_goes_only_while_the_newer_memory_still_stands(still_there, status):
+    """What tidy itself wrote goes through apply: the line is a claim, what is kept beside it a memory."""
+    three = fact(A, "basic.pets", "Has three cats: Pip, Moss and Juniper", 10)
+    out, _ = run(Mem([three, *ELSE], claims=[CATS], shown=[C]), outdated(lambda t: True))
+    (p,) = proposed(out)
+    row = p.row(ME)
+    v2 = V2([(7, ME, row["kind"], row["retire_table"], row["retire_ids"], row["keep_ids"], row["snapshot"])])
+    rows = Rows(memories={A: (three[1], three[2], still_there, [])}, claims={C: (CATS[1], CATS[2], "approved")})
+    (r,) = sl.apply_approved(db(v2), db(rows))
+    assert r["status"] == status and retires(rows) == ([{"id": C, "person_id": ME}] if still_there else [])
 
 
 def test_nothing_is_ever_hard_deleted():

@@ -44,6 +44,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 TICK_S = 10.0
@@ -293,12 +295,7 @@ class DeskSignals:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick
         log.info("desk signals armed | every %ss", self.tick_s)
-        while not self._stop.is_set():
-            try:
-                self.tick()
-            except Exception:
-                log.warning("desk signals tick failed", exc_info=True)
-            self._stop.wait(self.tick_s)
+        tick_forever(self.tick, self.tick_s, "desk signals", log, stop=self._stop)
 
     def start(self) -> threading.Thread:  # pragma: no cover - live only
         t = threading.Thread(target=self.run_forever, name="desk-signals", daemon=True)

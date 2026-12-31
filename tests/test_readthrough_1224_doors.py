@@ -181,6 +181,29 @@ def test_a_reply_that_never_goes_out_is_brought_another_way(monkeypatch):
     assert kept == [("p1", "Here you go.")]
 
 
+def test_a_telegram_reply_that_never_goes_out_is_brought_another_way_too(monkeypatch):
+    """Stitch Loop 12/29: it was only logged there. What did arrive isn't brought again, and a group's never goes to his desk."""
+    from contextlib import AsyncExitStack
+
+    monkeypatch.setattr(tg.ChatActionSender, "typing", lambda **kw: AsyncExitStack())
+    monkeypatch.setattr(tg, "TELEGRAM_MESSAGE_LIMIT", 12)
+    for kind, want in (("private", [("p1", "second part")]), ("group", [])):
+        said, kept = [], []
+
+        async def answer(text):
+            if said:
+                raise RuntimeError("bot was blocked")
+            said.append(text)
+        c = tg.AerysTelegramClient(ask_fn=lambda *a: "first part\nsecond part", resolve_fn=lambda e: {"user_id": "p1"},
+                                   allowed_chat_ids=frozenset({5}), bot_username="her",
+                                   undelivered=lambda who, words: kept.append((who["user_id"], words)) or True)
+        m = SimpleNamespace(from_user=SimpleNamespace(id=2, is_bot=False, full_name="Sam", username="sam"), text="@her hi", caption=None,
+                            chat=SimpleNamespace(id=5, type=kind, title=None), answer=answer, photo=None, media_group_id=None,
+                            reply_to_message=None, message_id=1, date=T0)
+        asyncio.run(c._on_message(m, SimpleNamespace(id=1)))
+        assert said == ["first part"] and kept == want
+
+
 def test_forwards_replies_and_stickers_reach_her():
     room = Room(5)
     fwd = msg(room, message_snapshots=[SimpleNamespace(content="Dinner is at 7", attachments=[SimpleNamespace(url="https://x/y.png")])])

@@ -52,6 +52,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -300,12 +302,7 @@ class CheckinWatcher:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("check-ins up | every %d s", self._tick_s)
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("check-in tick failed", exc_info=True)
-            self._sleep(self._tick_s)
+        tick_forever(self.tick, self._tick_s, "check-in", log, sleep=self._sleep)
 
 
 def owner_note_for(desk) -> Callable[[Checkin, date], None] | None:

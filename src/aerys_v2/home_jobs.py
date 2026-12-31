@@ -100,8 +100,8 @@ _BROKE: ContextVar[BaseException | None] = ContextVar("home_job_broke", default=
 #: How long she goes on asking her home server after a lost answer: a restart of a few seconds is waited for, and his other
 #: calls on his jobs give up waiting for this one after LOCK_WAIT_S.
 ASK_S = 9.0
-#: Said when it can't be known (service.MAY_HAVE_GONE and the hands watcher read the first words): neither failed nor done.
-MAY_HAVE_GONE = "MAY HAVE GONE: the connection to the home machine broke before it answered, so "
+#: Said when it can't be known, whether nothing came back or a server error did (service.MAY_HAVE_GONE and the hands watcher read the first words): neither failed nor done.
+MAY_HAVE_GONE = "MAY HAVE GONE: the home machine gave no clear answer, so "
 START_UNSURE = MAY_HAVE_GONE + "this job may have started. Look at the list of home jobs before it is asked for again."
 CHANGE_UNSURE = MAY_HAVE_GONE + "this change may have reached the job. Look at how that job stands before it is asked for again."
 EXTEND_UNSURE = MAY_HAVE_GONE + "the job may have its time and still be waiting to go on. His keep going can be said again."

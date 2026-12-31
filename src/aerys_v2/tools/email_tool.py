@@ -64,7 +64,9 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2 import email_sent
+from aerys_v2.tools import big_mail
 from aerys_v2.tools.gmail_drafts import html_text, part_of
+from aerys_v2.tools.kept_text import KeptTexts, whose
 
 log = logging.getLogger(__name__)
 
@@ -241,6 +243,12 @@ def _headers_by_uid(imap: Any, uids: list[str]) -> dict[str, bytes]:
     return found
 
 
+def _size(part: Any) -> int:
+    """How big an attachment is; one that stayed with the server says it itself (big_mail)."""
+    there = getattr(part, "size_there", None)
+    return len(part.get_payload(decode=True) or b"") if there is None else there
+
+
 def _close_quietly(client: Any, method_names: tuple[str, ...]) -> None:
     """Best-effort teardown — a hung LOGOUT/QUIT must never cost the turn."""
     for name in method_names:
@@ -272,6 +280,7 @@ def build_email_tools(
         # a bogus self address is a wiring bug, caught here, not at first send.
         raise ValueError("build_email_tools needs a real self_address (got %r)" % self_address)
     sender = self_address.strip()
+    kept = KeptTexts()
 
     def _uid_search_utf8(imap: Any, query: str) -> list[bytes]:
         """The same search for a query with an accent or a curly quote (12/24): imaplib writes plain ASCII only, so
@@ -409,7 +418,7 @@ def build_email_tools(
         return _read_with_retry("search", _search)
 
     @tool
-    def read_email(uid: str, start: int = 0) -> str:
+    def read_email(uid: str, config: RunnableConfig, start: int = 0) -> str:
         """Read ONE email from your own inbox — headers, its text, and what is attached.
 
         CALL THIS TOOL after search_email, passing a uid from its results, when
@@ -434,16 +443,36 @@ def build_email_tools(
                 f"'{uid_s}' is not a message uid — uids are plain numbers from "
                 "search_email's results."
             )
+
+        def _told(about: tuple[str, str], body: str) -> str:
+            headers, attached = about
+            return headers + "\n\n" + part_of(body, start, BODY_TRUNCATE_AT) + attached
+
+        key = (*whose(config), uid_s)
+        opened = kept.get(key) if start > 0 else None      # reading on in what this person opened here minutes ago
+        if opened is not None:
+            return _told(*opened)
+        kept.drop(key)
+
         def _read(imap: Any) -> str:
             imap.select("INBOX", readonly=True)
-            typ, data = imap.uid("FETCH", uid_s, "(BODY.PEEK[])")
-            raw = _fetch_payload(data) if typ == "OK" else None
+
+            def _raw(what: str) -> bytes | None:
+                typ, data = imap.uid("FETCH", uid_s, f"(BODY.PEEK[]{what})")
+                return _fetch_payload(data) if typ == "OK" else None
+
+            raw = _raw(f"<0.{big_mail.HEAD_BYTES}>")
+            msg = None
+            if raw is not None and len(raw) >= big_mail.HEAD_BYTES:      # there is more of it: without its attachments
+                msg = big_mail.opened(imap, uid_s)
+                raw = _raw("") if msg is None else raw
             if raw is None:
                 return (
                     f"No email with uid {uid_s} was found — the uid may be stale; "
                     "run search_email again for fresh uids."
                 )
-            msg = email.message_from_bytes(raw, policy=email.policy.default)
+            if msg is None:
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
             header_lines = [
                 f"From: {_decode_hdr(msg.get('From')) or '(unknown)'}",
                 f"To: {_decode_hdr(msg.get('To')) or '(unknown)'}",
@@ -456,12 +485,14 @@ def build_email_tools(
                 if body_part is not None:
                     body = str(body_part.get_content()).strip()
                     body = html_text(body) if kind == "html" else body
-            body = part_of(body or "(this message has no readable text body)", start, BODY_TRUNCATE_AT)
-            attached = [f"{_trim(_decode_hdr(p.get_filename()), 300) or '(unnamed)'} "
-                        f"({len(p.get_payload(decode=True) or b'')} bytes)"
+            body = body or "(this message has no readable text body)"
+            attached = [f"{_trim(_decode_hdr(p.get_filename()), 300) or '(unnamed)'} ({_size(p)} bytes)"
                         for p in msg.walk() if p.get_filename() or p.get_content_disposition() == "attachment"]
-            return "\n".join(header_lines) + "\n\n" + body + (
-                "\n\nAttachments (names and sizes only):\n" + "\n".join(attached) if attached else "")
+            about = ("\n".join(header_lines),
+                     "\n\nAttachments (names and sizes only):\n" + "\n".join(attached) if attached else "")
+            if len(body) > BODY_TRUNCATE_AT:
+                kept.put(key, about, body)
+            return _told(about, body)
 
         return _read_with_retry("read", _read)
 

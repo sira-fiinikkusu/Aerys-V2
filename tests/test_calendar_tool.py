@@ -151,6 +151,36 @@ def test_all_dead_is_honest_unreachable():
     assert "unreachable" in out and "personal" in out and "home" in out
 
 
+def last_first(names, answers):
+    """A stand-in Home Assistant that answers only once every one of NAMES has been asked, and the first of them last.
+    ANSWERS: name -> an answer, or an error to raise."""
+    import threading
+
+    everybody, done = threading.Barrier(len(names)), {n: threading.Event() for n in names}
+
+    def handler(request):
+        name = request.url.path.rsplit("/", 1)[-1]
+        everybody.wait(timeout=5)                          # breaks when they are asked one after another
+        later = names[names.index(name) + 1:]
+        assert all(done[n].wait(5) for n in later)
+        done[name].set()
+        if isinstance(answers[name], Exception):
+            raise answers[name]
+        return answers[name]
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_the_calendars_are_read_side_by_side_and_told_in_their_order():
+    """Stitch Loop 12/29: one after another, so one that hung held up the others."""
+    names = ("calendar.a", "calendar.b", "calendar.c", "calendar.d")
+    http = last_first(names, {"calendar.a": httpx.Response(200, json=[timed(10, "09:00", "10:00", "Same time")]),
+                              "calendar.b": httpx.Response(500), "calendar.c": httpx.Response(200, json={"not": "a list"}),
+                              "calendar.d": httpx.Response(200, json=[timed(10, "09:00", "10:00", "Same time")])})
+    out = build_calendar_tool(base_url="http://ha.test", token="t", entities=names, client=http).invoke({"days": 7})
+    assert out.index("Same time [a]") < out.index("Same time [d]")
+    assert out.endswith("[couldn't read: b, c \u2014 answers may be partial]")
+
+
 def home(events, now, **kw):
     """The tool on a stand-in Home Assistant that answers by window, as the real one does (events: title, start, end)."""
     from test_calendar_edit import CAL, House
@@ -203,6 +233,15 @@ def test_any_day_ahead_or_past_and_by_its_words():
                   {"days": 10 ** 9}):
         out = tool.invoke(wrong)
         assert out.startswith("Couldn't") and not _one_loop_done_kinds("calendar_events", wrong, out), wrong
+
+
+def test_too_many_events_name_the_last_day_asked_for_not_the_end_of_one_of_them():
+    """12/29: the last all-day event read left its own last day behind, and the call to go on with named that one."""
+    many = [timed(10, "09:00", "10:00", f"Event {i}") for i in range(EVENT_CAP + 5)]
+    span = {"from_date": "2026-08-10", "to_date": "2026-08-30"}
+    plain = make_tool({PERSONAL: many, HOME: []})[0].invoke(span)
+    out = make_tool({PERSONAL: many, HOME: [all_day(11, 13, "Guests")]})[0].invoke(span)
+    assert "to_date=2026-08-30]" in plain and "to_date=2026-08-30]" in out
 
 
 def test_travelling_the_day_ends_where_he_is():

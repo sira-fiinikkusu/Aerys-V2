@@ -28,6 +28,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from aerys_v2.jev import client_with, score
+
 SECRET_REFUSAL = ("Nothing was kept: I don't keep secrets or card numbers in my memory "
                   "(passwords, keys, tokens, card numbers), so none of it was saved.")
 #: Chris 12/04 10:50 ("shouldnt we fail close here?"): when the installed said-code check can't answer (an outage,
@@ -264,8 +266,7 @@ def jev_said_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 
     log = logging.getLogger(__name__)
     _quiet_sdk_bodies()
     if client is None:
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+        client = client_with(api_key, model=model, timeout_s=timeout_s)
 
     def check(text: str):
         try:
@@ -273,7 +274,7 @@ def jev_said_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: float = 
         except Exception:  # noqa: BLE001
             log.warning("said-secret check unavailable")
             return None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 else None
+        return score(v)
 
     return check
 
@@ -383,8 +384,7 @@ def jev_keep_ask_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: floa
     log = logging.getLogger(__name__)
     _quiet_sdk_bodies()
     if client is None:
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+        client = client_with(api_key, model=model, timeout_s=timeout_s)
 
     def check(speaker: str, message: str, fact: str):
         try:
@@ -393,7 +393,7 @@ def jev_keep_ask_check(api_key: str, *, model: str = SAID_MODEL, timeout_s: floa
         except Exception:  # noqa: BLE001
             log.warning("keep-ask check unavailable")
             return None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0 else None
+        return score(v)
 
     return check
 

@@ -9,6 +9,7 @@ outcome is a plain NOT SENT, and only he is ever offered the tool.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -44,6 +45,9 @@ class Resp:
     def __init__(self, status_code=200, content=b"", headers=None):
         self.status_code, self.content, self.headers = status_code, content, headers or {}
 
+    def iter_bytes(self):
+        yield from (self.content[i:i + 65536] for i in range(0, len(self.content), 65536))
+
 
 class Rig:
     def __init__(self, resp=None, deliver_fails=None):
@@ -57,12 +61,12 @@ class Rig:
         self.got.append((url, headers))
         if isinstance(self.resp, Exception):
             raise self.resp
-        return self.resp
+        return nullcontext(self.resp)           # opened as httpx.stream opens one
 
     def deliver(self, surface, name, data, note):
         if self.deliver_fails:
             raise self.deliver_fails
-        self.sent.append((surface, name, data, note))
+        self.sent.append((surface, name, data.read(), note))
 
     def call(self, identity, path="esphome-voice-satellite-fixed-ip.md", note=""):
         return self.tool.invoke({"path": path, "note": note},
@@ -144,7 +148,7 @@ def _through(post, content=HOWTO):
     ledger, clock = FileSends(), Clock()
     tool = build_send_file_tool(home_url=HOME_URL, home_token="home-api-token", owner_person_id=OWNER, ledger=ledger, now=clock,
                                 deliver=deliver_for(_settings(), post=post, owner_id=lambda platform: f"{platform}-user-1"),
-                                get=lambda url, headers: Resp(200, content, {"X-File-Name": "vacation.mp4"}))
+                                get=lambda url, headers: nullcontext(Resp(200, content, {"X-File-Name": "vacation.mp4"})))
 
     def call(identity=DISCORD, again=False):
         return tool.invoke({"path": "clips/vacation.mp4", "again": again},
@@ -159,8 +163,14 @@ def test_a_file_that_may_have_gone_says_so_and_isnt_sent_twice(broke, identity, 
     post = Upload(broke)
     call, ledger, clock = _through(post)
     said = call(identity)
-    assert said.startswith("MAY HAVE GONE: the connection to") and "vacation.mp4" in said and where in said and "NOT SENT" not in said
-    assert call(identity).startswith("MAY HAVE GONE: the connection to") and post.tried == 1
+    assert said.startswith("MAY HAVE GONE:") and "vacation.mp4" in said and where in said and "NOT SENT" not in said
+    if broke == 502:
+        assert "HTTP 502" in said and "broke" not in said
+    else:
+        assert "the connection to" in said and "HTTP" not in said
+    repeat = call(identity)
+    assert repeat.startswith("MAY HAVE GONE:") and post.tried == 1
+    assert "broke" not in repeat and where in repeat and "ask him to look" in repeat
     sent = build_files_sent_tool(ledger=ledger, owner_person_id=OWNER, now=clock)
     assert "vacation.mp4 (may not have arrived)" in sent.invoke({}, config={"configurable": {"identity": DISCORD}})
     clock.at += timedelta(seconds=30)
@@ -175,6 +185,23 @@ def test_when_nothing_left_it_is_not_sent_and_asking_again_sends_it(post):
     assert call().startswith("NOT SENT: I got the file") and ledger.rows == []
     post.opening = None
     assert call().startswith("SENT")
+
+
+def test_an_upload_error_stays_uncertain_in_the_turn_room_and_reflection():
+    from aerys_v2.house_room import what_ran
+    from aerys_v2.sleep import transcript
+    from aerys_v2.turns import extract_tool_calls
+
+    call, _, clock = _through(Upload(503))
+    first = call()
+    assert "HTTP 503" in first
+    for answer in (first, call()):
+        calls = extract_tool_calls([ToolMessage(content=answer, tool_call_id="u", name=TOOL_NAME)])
+        (receipt,) = calls
+        assert receipt["uncertain"] and not receipt["ok"] and receipt["error_class"] == "upload_unconfirmed"
+        turn = {"said_at": clock(), "input_text": "send it", "emitted_reply": "Please check.", "tool_calls": calls}
+        for summary in (what_ran(calls), transcript([turn], [])):
+            assert "may have gone" in summary and "broke" not in summary
 
 
 def test_when_discord_itself_says_too_big_he_hears_how_big_it_is():

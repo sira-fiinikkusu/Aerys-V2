@@ -397,6 +397,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         ambient_gate = AmbientGate()
     from aerys_v2.ambient import on_follow_up
 
+    from aerys_v2.ambient import OneRoom
+    one_room = OneRoom(guest_clock or time.monotonic)      # one sentence, one answer, whoever heard it
     on_follow_up(ambient_gate.replied)       # her real answer after "Let me check" opens the window too (12/24)
 
     if heard_cue_fn is None:
@@ -950,6 +952,18 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             only his by default never borrows his verified arrival)."""
             who = str(identity.get("user_id") or "")
             return who if house_placed else f"unplaced:{who}"
+        def surely_placed() -> bool:
+            """Did the recognizer itself place this clip as the person it is answered as?"""
+            sp = identity.get("speaker") if isinstance(identity.get("speaker"), dict) else {}
+            return (body.speaker is not None and identity.get("user_id") not in (GUEST_VOICE_ID, HOUSEHOLD_VOICE_ID)
+                    and not identity.get(VOICE_OWNER_ASSUMED_KEY)
+                    and not any(sp.get(k) for k in ("carried", "unsure", "demoted", "household")))
+
+        def already_answered() -> AskReply:
+            log.info("voice: ambient on %s skipped after all (being answered in another room)", body.device_id)
+            house_heard()
+            return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+
         ambient = ambient_mark and (is_voice or body.ambient is True)
         if ambient and not is_voice:
             raise HTTPException(status_code=422, detail="ambient is for voice turns only")
@@ -979,6 +993,10 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if (just_spoke and she_said and not _ends_with_stop(body.text, she_said)
                     and (_is_echo(body.text, she_said) or echoes_her(body.text, she_said))):
                 log.info("voice: ambient on %s skipped (her own voice)", body.device_id)
+                return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            if one_room.same_sentence(body.device_id, identity.get("user_id"), surely_placed()):
+                log.info("voice: ambient on %s skipped (being answered in another room)", body.device_id)
+                house_heard()
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
         if ambient and named:
             # Her name in his voice is a wake word said in a sentence: an ordinary turn with no outside judge, as
@@ -1024,6 +1042,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if not verdict.answer:
                 house_heard()           # #343: not for her, but heard near this satellite
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            if not one_room.claim(body.device_id, identity.get("user_id"), surely_placed()):
+                return already_answered()       # the other speaker's turn came in while the gate judged this one
             from aerys_v2.speaker_redirect import turn_started
 
             # For her: from here it is a turn like any other, dated from when it ARRIVED, so a hush he pressed while
@@ -1032,6 +1052,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             if owner_turn:
                 heard_owner(body.device_id)
         if ambient and named:
+            if not one_room.claim(body.device_id, identity.get("user_id"), surely_placed()):
+                return already_answered()
             from aerys_v2.speaker_redirect import turn_started
 
             turn_started(body.device_id, at=arrived)
@@ -1058,6 +1080,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 # Only her own voice came back through the mic: nobody spoke, so she carries on.
                 log.info("voice: on %s the mic heard only her own voice; dropped, she carries on", body.device_id)
                 return AskReply(reply="", thread_id=thread_id, keep_listening=False)
+            if not ambient:
+                one_room.took_turn(body.device_id, identity.get("user_id"), surely_placed())
             hushed = hush(body.device_id)
             speaker_redirect.stop(body.device_id, hush_at=hushed)
             if _ends_with_stop(body.text, said):
@@ -1069,6 +1093,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                 body = body.model_copy(update={"text": asked})      # "turn off the lights, that's enough": both (12/24)
             turn_started(body.device_id)        # his new words start after the hush: their answer plays
             log.info("voice: barge-in on %s; she stopped for his new words", body.device_id)
+        elif is_voice and not ambient:
+            one_room.took_turn(body.device_id, identity.get("user_id"), surely_placed())     # open microphones elsewhere hear it too
         if dismissed and toggle.enabled():
             house_heard()               # #343: a person spoke there
             return AskReply(reply="", thread_id=thread_id)

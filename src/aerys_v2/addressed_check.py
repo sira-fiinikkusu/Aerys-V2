@@ -13,10 +13,7 @@ last exchange; nothing else is sent. The real fix is the Enterprise SDK's speake
 """
 from __future__ import annotations
 
-import contextvars
-import math
-import threading
-import time
+from aerys_v2.jev import Bounded, client_for, score
 
 MODEL = "jev-1.14.0"
 TIMEOUT_S = 1.0
@@ -60,55 +57,22 @@ def skip(p: float | None) -> bool:
     return p is not None and p < SKIP_BELOW
 
 
-class AddressedCheck:
+class AddressedCheck(Bounded):
     """check(heard, she_said, he_said_before) -> the chance the words were said to her, or None (unavailable:
     timeout, error, bad score). One request, bounded; a late answer is never used."""
 
     def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S,
                  questions: dict | None = None, question_id: str = QUESTION_ID):
-        self.client, self.model, self.timeout_s = client, model, timeout_s
+        super().__init__(client, model=model, timeout_s=timeout_s, at_once=8)
         # #330: the no-wake-word satellite asks its own question through the same bounded call.
         self.questions, self.question_id = (questions or QUESTIONS), question_id
-        self._inflight = threading.BoundedSemaphore(8)
 
     def __call__(self, heard: str, she_said: str, he_said_before: str) -> float | None:
-        started = time.monotonic()
-        state = build_state(heard, she_said, he_said_before)
-        box: dict = {}
-        done = threading.Event()
-
-        def run():
-            try:
-                response = self.client.system_one(state=state, questions=self.questions, model=self.model)
-                v = response.answers[self.question_id].noul
-                if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and 0.0 <= v <= 1.0:
-                    box["p"] = float(v)
-            except Exception:  # noqa: BLE001 -- the check never blocks a reply
-                pass
-            finally:
-                box["at"] = time.monotonic()
-                done.set()
-                self._inflight.release()
-
-        if not self._inflight.acquire(blocking=False):
-            return None
-        try:
-            threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-        except Exception:  # noqa: BLE001
-            self._inflight.release()
-            return None
-        if not done.wait(self.timeout_s) or box.get("at", float("inf")) - started > self.timeout_s:
-            return None
-        return box.get("p")
+        return self._ask(build_state(heard, she_said, he_said_before), self.questions,
+                         lambda answers: score(answers[self.question_id].noul))[0]
 
 
 def check_for(settings) -> AddressedCheck | None:
     """On the reflex's TypeSafe key, like the honesty judge; None without one (then nothing is ever skipped)."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                            retry=RetryPolicy(max_retries=0))
-    return AddressedCheck(client)
+    client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
+    return AddressedCheck(client) if client else None

@@ -92,8 +92,9 @@ BY_DESIGN_MARKERS = frozenset({"chat_handoff", "escalated_from_chat", "dropped_u
                                # 11/29: a voice turn's full answer stayed unsaid BY RULE (a quick clean
                                # action needs no second line) or because he stopped her on that speaker.
                                # followup_unsaid_failed stays a gap: the speaker could not be reached.
-                               # Nor is a pendant he has taken off (12/28).
+                               # Nor is a pendant he has taken off (12/28), or a watch with no app to say it (#361).
                                "followup_unsaid_silent", "followup_unsaid_hushed", "followup_unsaid_unworn",
+                               "followup_unsaid_unlistened",
                                # #330 (12/20): with no wake word she may judge a sentence wasn't for her and stay
                                # quiet (ambient.AMBIENT_QUIET_MARKER). That is her choice working, not a broken
                                # subsystem (mined as her gap #244 on 12/21). model_refusal stays a gap.

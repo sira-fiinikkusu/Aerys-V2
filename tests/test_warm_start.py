@@ -371,13 +371,12 @@ def test_it_waits_while_the_machine_has_little_memory_and_her_own_upkeep_does_no
     """12/23 20:43 the machine froze from too little memory, in the first minute of a check like an update's own."""
     room, sent = [False], []
     keeper = HeadKeeper(start_hour=7, end_hour=24, idle_stop_h=12, clock=lambda: 5000.0, hour=lambda: 12)
-    monkeypatch.setattr(warm_heads, "_room", lambda: room[0])
+    monkeypatch.setattr(warm_heads, "_room", lambda mb=None: room[0] or mb == warm_heads.SPARE_MB)     # between the two limits
     ask = lambda blocks: sent.append(blocks[0]["text"]) or USAGE         # noqa: E731
     keeper._heads = {("a",): warm_heads._Head({"text": "after a restart"}, ask, 5000.0, 4900.0, cold=True)}
     assert keeper.refresh() == 0 and sent == [], "it waits"
     keeper._heads[("b",)] = warm_heads._Head({"text": "in use"}, ask, 5000.0 - REFRESH_AFTER_S, 4900.0)
-    keeper._heads = dict(sorted(keeper._heads.items(), reverse=True))
-    assert keeper.refresh() == 1 and sent == ["in use"], "what is in use already has its process"
+    assert keeper.refresh() == 1 and sent == ["in use"], "what is in use already has its process, also behind one that waits"
     room[0] = True
     assert keeper.refresh() == 1 and sent[-1] == "after a restart", "and it goes as soon as there is room"
 
@@ -403,7 +402,7 @@ def test_one_somebody_used_meanwhile_is_not_sent_again(monkeypatch):
     assert again.check() == 0 and again.warmed == []
 
 
-@pytest.mark.parametrize("hours_later,hour,ready", [(0.1, 12, 2), (11, 12, 2), (13, 12, 1), (29, 12, 1), (31, 12, 0), (0.1, 3, 0)])
+@pytest.mark.parametrize("hours_later,hour,ready", [(0.1, 12, 2), (11, 12, 2), (13, 12, 2), (29, 12, 2), (31, 12, 0), (0.1, 3, 0)])
 def test_only_within_her_hours_and_only_what_was_used_lately(monkeypatch, hours_later, hour, ready):
     store = Kept()
     before = Stack(monkeypatch, store)
@@ -413,10 +412,12 @@ def test_only_within_her_hours_and_only_what_was_used_lately(monkeypatch, hours_
     before.check()
     again = restarted(monkeypatch, store, now=before.now + hours_later * 3600, hour=hour)
     assert again.check() == ready
-    if hour == 3:                                       # a restart in the night: in the morning the newest one, as every day
+    if hour == 3:                                       # a restart in the night: in the morning each way he talks to her, as every day
         monkeypatch.setitem(STICK, CHRIS, "AND WHAT HE SAID ON IT LATER THAT NIGHT")       # made in the morning, not at 3
         again.now, again.hour = again.now + 4 * 3600, 7
-        assert again.check() == 1 and opening(again.warmed[0]) == opening(again.turn("his voice, talking")[0])
+        assert again.check() == 2
+        warm = [opening(w) for w in again.warmed]
+        assert opening(again.turn("his voice, talking")[0]) in warm and opening(again.turn("his voice, a command")[0]) in warm
 
 
 def test_a_restart_of_a_restart_still_knows(monkeypatch):

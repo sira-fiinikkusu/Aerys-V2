@@ -116,9 +116,11 @@ def test_owner_side_only_never_guests():
 
 # --- D22: she never changes her own code ----------------------------------------------------------
 
-#: Every place one of her tools writes a file, with the reason it may. Empty on 11/15: none does.
+#: Every place one of her tools writes a file, with the reason it may. Empty until 12/29.
 #: A new writer must be added here on purpose, and must never reach her own package.
-REGISTERED_WRITERS: dict[str, str] = {}
+REGISTERED_WRITERS: dict[str, str] = {
+    "on_disk.py": "a file on its way to him, laid down in an anonymous temporary file instead of memory; it has no path",
+}
 _WRITE_METHODS = {"write_text", "write_bytes", "write", "writelines", "unlink", "mkdir", "rmdir", "rename",
                   "touch", "symlink_to", "hardlink_to", "chmod", "truncate"}
 _WRITE_MODULES = {"shutil", "subprocess", "tempfile"}
@@ -183,6 +185,17 @@ def writers_in(folder: Path) -> dict[str, list[int]]:
 def test_no_tool_of_hers_writes_files_unless_registered():
     found = writers_in(ROOT / "tools")
     assert set(found) == set(REGISTERED_WRITERS), f"a tool now writes files; register it with a reason: {found}"
+
+
+def test_the_one_writer_has_no_file_anybody_could_name():
+    from aerys_v2.tools import on_disk
+
+    with on_disk.nameless_file() as f:
+        assert isinstance(f.name, int)                              # a bare descriptor: no path, so never a file of her code
+        assert on_disk.lay_down([b"ab", b"cd", b"ef"], f, most=4) == 6 and f.read() == b"abcd"
+        assert on_disk.lay_down([b"x"], f) == 1 and f.read() == b"x"  # nothing of the last one is left
+    source = (ROOT / "tools" / "on_disk.py").read_text()
+    assert len(write_calls(source)) == 3 and "open(" not in source  # the temporary file, emptying it, writing it
 
 
 @pytest.mark.parametrize("source", [

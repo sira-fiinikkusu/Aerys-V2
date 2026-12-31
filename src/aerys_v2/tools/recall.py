@@ -28,6 +28,7 @@ from aerys_v2.services.recall_search import (
 )
 from aerys_v2.services import recall_search
 from aerys_v2.services.room_context import people_in_room
+from aerys_v2.turns import unsure_how
 
 log = logging.getLogger(__name__)
 
@@ -301,9 +302,9 @@ def build_recap_recent_tool(turns_db: ConnFactory, *, test_bodies: Sequence[str]
             if calls:
                 parts = []
                 for c in calls:
-                    if c.get("uncertain"):   # a send that broke mid-way: it may have gone (review 12/12; as her reflection says it)
+                    if c.get("uncertain"):   # a send that wasn't confirmed: it may have gone (review 12/12; as her reflection says it)
                         unsure += 1
-                        parts.append(f"{c.get('name', '?')} (MAY HAVE GONE: it broke mid-send)")
+                        parts.append(f"{c.get('name', '?')} (MAY HAVE GONE: {unsure_how(c)})")
                         continue
                     ok = bool(c.get("ok"))
                     worked += ok

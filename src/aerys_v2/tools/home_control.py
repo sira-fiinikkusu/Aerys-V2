@@ -25,6 +25,7 @@ Three safety layers, outermost first:
 """
 
 import colorsys
+import contextvars
 import json
 import logging
 import math
@@ -495,6 +496,7 @@ _DETAIL_SKIP = frozenset({"friendly_name", "icon", "entity_picture", "supported_
                           "restored", "editable", "id", "options", "effect"})
 DETAIL_MAX = 1500                 # characters of attributes per entity
 FIELD_MAX = 64                    # unit, class, timestamps: short by nature, clipped anyway (Codex 11/14)
+READS_AT_ONCE = 8                 # readings asked for at the same time (one after another until 12/29)
 READ_MAX = 12000                  # one get_state/history answer, all targets together
 _WHEREABOUTS_DOMAINS = ("device_tracker.", "person.", "zone.")
 HISTORY_MAX_HOURS = 168
@@ -1305,7 +1307,16 @@ def build_home_control_tool(
                 return PRECISE_PLACE
         if op in ("get_state", "history"):
             him = _him(runtime)
-            results = [_read_state(e, full=True, him=him) if op == "get_state" else _history(e, hours, READ_MAX // len(targets)) for e in targets]
+
+            def look(e: str) -> dict | str:
+                return (_read_state(e, full=True, him=him) if op == "get_state"
+                        else _history(e, hours, READ_MAX // len(targets)))
+
+            # Each in a copy of this turn's context: the mark that a place of his was read (location_guard) lives there, and
+            # a bare worker would lose it without a word.
+            with ThreadPoolExecutor(READS_AT_ONCE) as side_by_side:
+                asked = [side_by_side.submit(contextvars.copy_context().run, look, e) for e in targets]
+            results = [a.result() for a in asked]
             text = (results[0] if isinstance(results[0], str) else json.dumps(results[0])) if len(results) == 1 \
                 else json.dumps(results)
             if len(text) > READ_MAX:

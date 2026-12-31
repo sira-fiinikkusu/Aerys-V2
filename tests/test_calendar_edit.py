@@ -951,3 +951,20 @@ def test_the_try_again_time_is_rounded_up_so_it_is_true_when_it_arrives():
     from aerys_v2.tools.calendar_edit import _at
     assert _at(datetime(2026, 12, 14, 14, 10, 45, tzinfo=timezone.utc)) == "9:11 AM Eastern"
     assert _at(datetime(2026, 12, 14, 14, 10, 0, tzinfo=timezone.utc)) == "9:10 AM Eastern"
+
+
+def test_the_search_asks_every_calendar_at_once_and_the_first_that_fails_is_the_one_named(house):
+    """Stitch Loop 12/29: one calendar after another. The last to fail is the first in his order, and it is the one told."""
+    from test_calendar_tool import last_first
+
+    change = {"action": "change", "event": "Dentist", "title": "Dentist again"}
+    broken = last_first((CAL, WORK), {CAL: httpx.Response(500), WORK: httpx.ConnectError("away")})
+    out = make(house, client=broken).invoke(change, config=HIM)
+    assert "(personal test) to find the event (HTTPStatusError)" in out and out.endswith("Nothing was changed.")
+    away = last_first((CAL, WORK), {CAL: httpx.ConnectError("away"), WORK: httpx.Response(500)})
+    assert make(house, client=away).invoke(change, config=HIM).startswith(
+        "Not done: Home Assistant is unreachable right now (ConnectError), so I couldn't find the event.")
+    events = {n: httpx.Response(200, json=[{"summary": "Dentist", "uid": n, "start": {"dateTime": "2026-12-20T15:00:00-05:00"},
+                                            "end": {"dateTime": "2026-12-20T16:00:00-05:00"}}]) for n in (CAL, WORK)}
+    both = make(house, client=last_first((CAL, WORK), events)).invoke(change, config=HIM)
+    assert "on more than one of his calendars (personal test: " in both and both.index("personal test:") < both.index("work test:")

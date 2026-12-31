@@ -167,7 +167,7 @@ def test_an_answer_the_speaker_refused_goes_as_text_to_the_one_who_asked():
     assert bring({"user_id": "m1"}, "Your show is on.") is True and told[0][0] == "m1"
     assert bring({**CHRIS, "voice_owner_assumed": True}, "private") is False and len(desk.store.rows) == 1
     assert bring({}, "x") is False
-    assert row.headline.startswith("You asked me out loud, and the speaker")
+    assert row.headline == "I couldn't say my answer where you asked me. Here it is:"
     assert bring({**CHRIS, "device_id": "pendant"}, "Rain after six.") is True
     assert list(desk.store.rows.values())[-1].headline == "You asked me on the pendant, and I couldn't reach it any more when I had your answer. Here it is:"
 

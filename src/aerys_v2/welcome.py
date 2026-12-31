@@ -48,13 +48,14 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable
 
-from aerys_v2.brief import Facts, _at, _csv, _ha, _loop, held_detail, plain_brief, report_house, stamped
+from aerys_v2.brief import TICK_S, Facts, _at, _csv, _ha, held_detail, plain_brief, report_house, stamped
 from aerys_v2.followups import (CHECK_IN_TOPICS, CHECKIN_FOR, CHECKIN_LOCK, DATA_ONLY, HELLO_ASKED, HELLO_KEPT, Appointment,
                                 appointment_key)
 from aerys_v2.followups import SOURCE as FOLLOWUP_SOURCE
 from aerys_v2.followups import TOPIC as FOLLOWUP_TOPIC
 from aerys_v2.places import coords, places_near_for
 from aerys_v2.reach import EASTERN, ReachEvent, basis_of, local_day_start, muted_topics, next_local, told_quietly
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -945,7 +946,7 @@ class WelcomeHome:
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("welcome home armed | %s, after %d min away", "/".join(self.rooms),
                  int(self.away_for.total_seconds() // 60))
-        _loop(self.tick, "welcome home")
+        tick_forever(self.tick, TICK_S, "welcome home", log)
 
 
 def start_welcome_home(hello: "WelcomeHome | None") -> threading.Thread | None:
@@ -1022,7 +1023,7 @@ TOLD_BUDGET_S = 6.0
 TOLD_CHANNELS = ("discord_dm", "voice", "person", "telegram_dm", "telegram", "desk")      # the desk: typed to him, read by him
 
 TOLD_SQL = """
-SELECT created_at, input_text, emitted_reply FROM v2_turns
+SELECT created_at, input_text, emitted_reply, raw_reply, channel, classifier_intent, degraded FROM v2_turns
  WHERE person_id = %(owner)s AND thread_id = %(thread)s AND channel = ANY(%(channels)s)
    AND sealed_room IS NULL AND created_at >= %(start)s AND created_at <= %(end)s
    AND guard_verdict IS DISTINCT FROM 'portable_untrusted'
@@ -1031,6 +1032,20 @@ SELECT created_at, input_text, emitted_reply FROM v2_turns
    AND input_text IS NOT NULL AND btrim(input_text) <> ''
  ORDER BY created_at DESC LIMIT %(n)s
 """
+
+
+def how_it_ended(emitted, raw=None, channel=None, intent=None, degraded=None) -> str:
+    """What she answered in the end. By voice her first line is often only "One second"; the answer that followed is the one
+    that says how it ended (12/30: under all he had told her that day stood nothing but her first lines). One she had but
+    didn't say aloud counts too, and says so."""
+    from aerys_v2.sleep import second_line
+
+    two = second_line({"channel": channel, "raw_reply": raw, "emitted_reply": emitted, "classifier_intent": intent,
+                       "degraded": degraded})
+    if two is None:
+        return str(emitted or "")
+    full, unsaid = two
+    return f"(not said aloud: {unsaid}) {full}" if unsaid else full
 
 
 def told_rows(rows, *, lines: int = TOLD_LINES, chars: int = TOLD_CHARS) -> list:
@@ -1046,7 +1061,7 @@ def told_rows(rows, *, lines: int = TOLD_LINES, chars: int = TOLD_CHARS) -> list
         words = one_line(text)
         if not words or not isinstance(when, datetime):
             continue
-        answer = one_line(reply[0]) if reply else ""
+        answer = one_line(how_it_ended(*reply)) if reply else ""
         out.append((when, words, answer) if answer else (when, words))
     out.sort(key=lambda r: r[0])
     return out[-lines:]

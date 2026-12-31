@@ -422,6 +422,13 @@ def test_voice_followup_router_owns_delivery_and_carries_device_id():
     assert speak_calls == []  # speak_fn bypassed entirely when the router is present
 
 
+def phone_app_listens(url, **kw):
+    """HA's listener list with the phone app connected (#361; without one: test_361_nobody_listening.py)."""
+    import httpx
+
+    return httpx.Response(200, json=[{"event": "aerys_followup", "listener_count": 1}], request=httpx.Request("GET", url))
+
+
 def test_followup_router_three_branch_delivery(monkeypatch):
     """The factory router's real branches: mapped satellite -> announce, mapped
     DISPLAY (speakerless e-ink, owner ask 8/08) -> its ESPHome show-followup
@@ -442,6 +449,7 @@ def test_followup_router_three_branch_delivery(monkeypatch):
         return FakeResp()
 
     monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(httpx, "get", phone_app_listens)
     s = Settings(
         _env_file=None,
         anthropic_api_key="sk-test",
@@ -999,6 +1007,7 @@ def test_followup_router_for_routes_mapped_to_announce_and_phone_to_event(monkey
         return FakeResp()
 
     monkeypatch.setattr("httpx.post", fake_post)
+    monkeypatch.setattr("httpx.get", phone_app_listens)
     s = Settings(
         _env_file=None, anthropic_api_key="sk-test", ha_token="tok",
         ha_base_url="http://ha.test",

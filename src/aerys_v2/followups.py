@@ -33,6 +33,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Callable
 
 from aerys_v2.reach import CHECK_IN_SOURCE, EASTERN, ReachEvent, muted_topics
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -636,13 +637,7 @@ class FollowUps:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("follow-ups armed | plans: %s", self.plans)
-        pause = threading.Event()
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("follow-ups tick failed", exc_info=True)
-            pause.wait(TICK_S)
+        tick_forever(self.tick, TICK_S, "follow-ups", log)
 
 
 def start_followups(runner: "FollowUps | None") -> threading.Thread | None:

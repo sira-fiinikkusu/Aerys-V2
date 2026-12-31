@@ -7,13 +7,14 @@ it to him alone: a Discord attachment in his DM, or a Telegram document when he 
 
 It only ever goes to him, so it isn't messaging other people (the owner's 11/08 line), and it needs
 no tap. Honest by construction: SENT only after Discord or Telegram took the file; MAY HAVE GONE when
-the connection broke with the file on its way; anything else is a plain NOT SENT that says why. Only
+the connection broke with the file on its way, or the answer was a server error; anything else is a plain NOT SENT that says why. Only
 he is offered the tool (send_file_middleware), and a call from anyone else is refused anyway. The
 file's contents are never logged.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -22,7 +23,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import IO, Callable
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -30,6 +31,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 from aerys_v2.state import identity_from_config
+from aerys_v2.tools.on_disk import lay_down, nameless_file
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +55,8 @@ NAME_CHARS = 120
 DISCORD_API = "https://discord.com/api/v10"
 USER_AGENT = "DiscordBot (aerys-files, 1.0)"   # the default UA gets 403 from Discord (kael_line)
 
-Deliver = Callable[[str, str, bytes, str], None]
+#: The file is handed over open, at its start (a file, not its bytes: 50 MB in memory took about 95, Stitch Loop 12/29).
+Deliver = Callable[[str, str, IO[bytes], str], None]
 
 
 def _too_big(rel: str, size, surface: str, room: int) -> str:
@@ -280,21 +283,23 @@ def _where(surface: str) -> str:
     return "his Telegram chat" if surface == "telegram" else "his Discord DM"
 
 
-def _maybe(name: str, surface: str, when: str) -> str:
-    return (f"MAY HAVE GONE: the connection to {surface.title()} broke {when}, so {name} may or may not be in {_where(surface)}. "
+def _maybe(name: str, surface: str, what: str) -> str:
+    """what: only what is known. A connection that broke, an error that came back, or (from the record, which
+    doesn't keep the reason) that it was never confirmed."""
+    return (f"MAY HAVE GONE: the {what}, so {name} may or may not be in {_where(surface)}. "
             "Tell him that and ask him to look; send it again (again=true) only if he says it isn't there.")
 
 
 def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str, deliver: Deliver,
                          get: Callable | None = None, ledger: FileSends | None = None,
                          now: Callable[[], datetime] | None = None, discord_bytes: int = 20 * 1024 * 1024):
-    """The tool, closed over her home server and a delivery leg. get(url, headers) and now() are the
-    test seams. ledger: the record of sends (#187); None keeps no record and guards nothing."""
+    """The tool, closed over her home server and a delivery leg. get(url, headers), which opens an answer as
+    httpx.stream does, and now() are the test seams. ledger: the record of sends (#187); None keeps no record and guards nothing."""
     import httpx
 
     base = str(home_url).rstrip("/")
     headers = {"Authorization": f"Bearer {home_token}"}
-    fetch = get or (lambda url, hdrs: httpx.get(url, headers=hdrs, timeout=60.0))
+    fetch = get or (lambda url, hdrs: httpx.stream("GET", url, headers=hdrs, timeout=60.0))
     clock = now or (lambda: datetime.now(timezone.utc))
 
     @tool(TOOL_NAME)
@@ -315,7 +320,7 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
         again: true to send another copy of a file that went out in the last few minutes.
 
         Returns SENT once he has it, ALREADY SENT when this same send just went, NOT SENT and why,
-        or MAY HAVE GONE when the connection broke; never say he has it otherwise.
+        or MAY HAVE GONE when it was never confirmed; never say he has it otherwise.
         """
         identity = identity_from_config(config)
         if str(identity.get("user_id") or "") != str(owner_person_id):
@@ -346,15 +351,29 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
                 log.warning("send_file: couldn't read the record of sends (%s)", type(e).__name__)
                 prev = None
             if prev is not None and prev.unsure:
-                return _maybe(prev.name.removesuffix(UNSURE), prev.surface, f"at {_when(prev.sent_at, clock())}")
+                return _maybe(prev.name.removesuffix(UNSURE), prev.surface,
+                              f"upload to {prev.surface.title()} at {_when(prev.sent_at, clock())} was never confirmed")
             if prev is not None:
                 return (f"ALREADY SENT: {prev.name} ({prev.bytes} bytes) went to {_where(prev.surface)} at "
                         f"{_when(prev.sent_at, clock())}. It's there: that was this same send. To send another copy, call with again=true.")
         surface = "telegram" if str(identity.get("platform") or "").strip().lower() == "telegram" else "discord"
         room = TELEGRAM_BYTES if surface == "telegram" else discord_bytes
         try:
-            r = fetch(f"{base}/files/{quote(rel, safe='/')}", {**headers, ROOM_HEADER: str(room)})
+            with nameless_file() as data:
+                return _carry(rel, data, surface, room, config, note)
+        except OSError as e:             # this machine's own disk: neither the home machine's fault nor Discord's
+            return f"NOT SENT: I couldn't set the file down on its way to him ({e.strerror or type(e).__name__})."
+
+    def _carry(rel: str, data: IO[bytes], surface: str, room: int, config, note: str) -> str:
+        """From her home machine into DATA, a piece at a time, and from there to him."""
+        size = 0
+        try:
+            with fetch(f"{base}/files/{quote(rel, safe='/')}", {**headers, ROOM_HEADER: str(room)}) as r:
+                if r.status_code == 200:
+                    size = lay_down(r.iter_bytes(), data, most=room)
         except Exception as e:
+            if getattr(e, "errno", None) == errno.ENOSPC:
+                raise
             log.warning("send_file: home machine unreachable (%s)", type(e).__name__)
             return f"NOT SENT: I couldn't reach my home machine ({type(e).__name__}); try again in a moment."
         if r.status_code == 404:
@@ -365,9 +384,8 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
             return "NOT SENT: my home machine refused the request (its key didn't match)."
         if r.status_code != 200:
             return f"NOT SENT: my home machine answered HTTP {r.status_code}."
-        data = bytes(r.content or b"")
-        if len(data) > room:
-            return _too_big(rel, len(data), surface, room)
+        if size > room:
+            return _too_big(rel, size, surface, room)
         name = _name((r.headers or {}).get("X-File-Name"), rel)
 
         def record(as_name: str) -> None:
@@ -375,7 +393,7 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
                 return
             try:
                 thread = str(((config or {}).get("configurable") or {}).get("thread_id") or "")
-                ledger.record(owner_person_id, FileSend(clock(), rel, as_name, len(data), surface), thread)
+                ledger.record(owner_person_id, FileSend(clock(), rel, as_name, size, surface), thread)
             except Exception as e:       # what happened stands either way; only the record is missing
                 log.warning("send_file: the record of a send failed (%s)", type(e).__name__)
 
@@ -388,15 +406,16 @@ def build_send_file_tool(*, home_url: str, home_token: str, owner_person_id: str
             log.warning("send_file: %s didn't take the file (%s, HTTP %s)", surface, type(e).__name__, status)
             if not getattr(e, "nothing_left", False):
                 if status == 413:            # its own limit is lower than the one we have
-                    return _stays(rel, f"{surface.title()} refused it as too big, and it is {len(data) / 1e6:.1f} MB")
+                    return _stays(rel, f"{surface.title()} refused it as too big, and it is {size / 1e6:.1f} MB")
                 if status >= 500 if status else isinstance(e, httpx.TransportError) and may_have_gone(e):
                     record(name + UNSURE)
-                    return _maybe(name, surface, "while sending")
+                    return _maybe(name, surface, f"upload to {surface.title()} got an error back (HTTP {status})" if status
+                                  else f"connection to {surface.title()} broke while sending")
             return (f"NOT SENT: I got the file from my home machine, but {surface.title()} wouldn't take it "
                     f"({f'HTTP {status}' if status else type(e).__name__}).")
-        log.info("send_file: a file went to him on %s (%d bytes)", surface, len(data))
+        log.info("send_file: a file went to him on %s (%d bytes)", surface, size)
         record(name)
-        return f"SENT: {name} ({len(data)} bytes) is in {_where(surface)}."
+        return f"SENT: {name} ({size} bytes) is in {_where(surface)}."
 
     return send_file_to_chris
 
@@ -471,7 +490,7 @@ def deliver_for(settings, *, post: Callable | None = None,
             raise refused
         return r
 
-    def to_discord(name: str, data: bytes, note: str) -> None:
+    def to_discord(name: str, data: IO[bytes], note: str) -> None:
         if discord is None:
             raise RuntimeError("no Discord bot")
         user = owner_id("discord")
@@ -490,7 +509,7 @@ def deliver_for(settings, *, post: Callable | None = None,
                 data={"payload_json": json.dumps(payload)},
                 files={"files[0]": (name, data, "application/octet-stream")}), "Discord")
 
-    def to_telegram(name: str, data: bytes, note: str) -> None:
+    def to_telegram(name: str, data: IO[bytes], note: str) -> None:
         if telegram is None:
             raise RuntimeError("no Telegram bot")
         chat = owner_id("telegram")
@@ -499,7 +518,7 @@ def deliver_for(settings, *, post: Callable | None = None,
         ok(send(f"https://api.telegram.org/bot{telegram.get_secret_value()}/sendDocument",
                 data={"chat_id": chat, "caption": note}, files={"document": (name, data)}), "Telegram")
 
-    def deliver(surface: str, name: str, data: bytes, note: str) -> None:
+    def deliver(surface: str, name: str, data: IO[bytes], note: str) -> None:
         (to_telegram if surface == "telegram" else to_discord)(name, data, note)
 
     return deliver

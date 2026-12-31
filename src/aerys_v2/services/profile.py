@@ -83,7 +83,8 @@ WHERE cc.speaker_id = %(pid)s::uuid
     OR (cc.visibility = 'server' AND %(pctx)s = 'public')
     OR (cc.visibility = 'dm' AND %(pctx)s = 'private'))
 ORDER BY CASE WHEN cc.locked THEN 0 ELSE 1 END,
-         cc.confidence DESC NULLS LAST
+         cc.confidence DESC NULLS LAST,
+         cc.core_id                      -- most are at 1.0: without this the same fifteen came out in another order, or others
 LIMIT {FETCH_LIMIT}
 """
 

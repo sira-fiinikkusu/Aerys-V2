@@ -11,9 +11,11 @@ through WakeGate), as factory.action_stack_for builds it. Placeholder ids, names
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import httpx
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
@@ -271,9 +273,9 @@ def test_the_glasses_conversation_mode_keeps_the_public_view_it_had():
 def file_tools(sent):
     from aerys_v2.tools.send_file import build_send_file_tool, send_file_middleware
 
-    got = SimpleNamespace(status_code=200, content=b"hello", headers={"X-File-Name": "report.md"})
+    got = nullcontext(httpx.Response(200, content=b"hello", headers={"X-File-Name": "report.md"}))
     file_tool = build_send_file_tool(home_url="http://home.test", home_token="placeholder", owner_person_id=OWNER,
-                                     deliver=lambda surface, name, data, note: sent.append((surface, name, data, note)),
+                                     deliver=lambda surface, name, data, note: sent.append((surface, name, data.read(), note)),
                                      get=lambda url, headers: got)
     return file_tool, send_file_middleware(file_tool, OWNER)
 

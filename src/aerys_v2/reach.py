@@ -66,6 +66,8 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Callable, Iterable, Protocol
 from zoneinfo import ZoneInfo
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 EASTERN = ZoneInfo("America/New_York")
@@ -117,12 +119,13 @@ class ReachEvent:
     basis: str = ""                   # #291: the facts it was built from, for her nightly reflection (kept 14 days)
 
 
-UNHEARD_LEAD = "You asked me out loud, and the speaker didn't take my answer. Here it is:"
+#: True for a speaker that refused, and for a watch or phone with nothing there to say it, spoken or typed (#361).
+UNHEARD_LEAD = "I couldn't say my answer where you asked me. Here it is:"
 UNHEARD_ON_PENDANT = "You asked me on the pendant, and I couldn't reach it any more when I had your answer. Here it is:"
 
 
 def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNHEARD_LEAD):
-    """(identity, words) -> True when a spoken answer the speaker refused went as text to the person who asked (12/24).
+    """(identity, words) -> True when a spoken answer nobody could hear went as text to the person who asked (12/24).
     Him: queued on his desk, owed, text only (its own tick delivers it). A household member: their own DM. A voice that
     was only his by default, or nobody she knows: False, for a private answer must not reach the wrong person."""
     import uuid
@@ -141,7 +144,7 @@ def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNH
             now = clock()
             desk.store.add_new(ReachEvent(source="answer", topic="answers", headline=said, detail=words, urgency="timely",
                                           owed=True, text_only=True, dedupe_key=f"unheard:{uuid.uuid4().hex}"),
-                               now, status="queued", reason="the speaker didn't take it", not_before=now)
+                               now, status="queued", reason="it couldn't be said there", not_before=now)
             return True
         if person != owner and tell_member is not None:
             tell_member(person, f"{said}\n\n{words}", False)
@@ -1647,13 +1650,7 @@ class ReachDesk:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("reach-out desk up | every %d s", TICK_S)
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("reach desk tick failed", exc_info=True)
-            self.wake.wait(TICK_S)
-            self.wake.clear()
+        tick_forever(self.tick, TICK_S, "reach desk", log, wake=self.wake)
 
 
 def start_reach_desk(desk: "ReachDesk | None") -> threading.Thread | None:

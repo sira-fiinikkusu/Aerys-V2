@@ -65,8 +65,8 @@ from aerys_v2.services.content_privacy import (
     gate_for_room,
     she_started_it,
 )
-from aerys_v2.state import (HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, PendantNotWorn, is_desk_surface, is_lens_surface,
-                              is_voice_turn)
+from aerys_v2.state import (HOUSEHOLD_VOICE_ID, VOICE_OWNER_ASSUMED_KEY, Identity, NobodyListening, PendantNotWorn, is_desk_surface,
+                              is_lens_surface, is_voice_turn)
 from aerys_v2.turns import (
     ACTION_NO_TOOL_CORRECTION,
     build_turn_row, current_trace_id, derive_channel, extract_tool_calls, surface_channel,
@@ -3181,8 +3181,8 @@ def _one_loop_with_evidence(line: str, receipts: list[dict]) -> str:
         out += f" Before that, this went through: {', '.join(ran)}."
     if maybe:
         # G3: always told, even when the rest of the turn failed, so he checks before asking for it again.
-        out += (f" {'Also' if ran else 'Before that'}, {', '.join(maybe)} may have gone out: the connection broke "
-                "while sending, so it may or may not have arrived.")
+        out += (f" {'Also' if ran else 'Before that'}, {', '.join(maybe)} may have gone out: it was never "
+                "confirmed, so it may or may not have arrived.")
     unclear = [w for w in unclear if w not in ran and w not in maybe]
     if unclear:
         out += f" {'Also' if ran or maybe else 'Before that'}, I ran this and can't tell whether it worked: {', '.join(unclear)}."
@@ -3459,10 +3459,12 @@ def _needs_spoken_followup(
 #: as "stopped at the announcement"). A follow-up that was handed to the house gets no mark: "sent" means the
 #: house took it, never that he heard it.
 FOLLOWUP_UNSAID = "followup_unsaid_"
-FOLLOWUP_SENT, FOLLOWUP_SILENT, FOLLOWUP_HUSHED, FOLLOWUP_FAILED, FOLLOWUP_NOWHERE, FOLLOWUP_UNWORN = (
-    "sent", "silent", "hushed", "failed", "nowhere", "unworn")
-#: Nobody heard it, and nobody chose that: the answer goes another way.
-FOLLOWUP_UNHEARD = frozenset({FOLLOWUP_FAILED, FOLLOWUP_UNWORN})
+FOLLOWUP_SENT, FOLLOWUP_SILENT, FOLLOWUP_HUSHED, FOLLOWUP_FAILED, FOLLOWUP_NOWHERE, FOLLOWUP_UNWORN, FOLLOWUP_UNLISTENED = (
+    "sent", "silent", "hushed", "failed", "nowhere", "unworn", "unlistened")
+#: Nobody heard it, and nobody chose that: the answer goes another way. With what her thread is told about why.
+FOLLOWUP_UNHEARD = {FOLLOWUP_FAILED: "the speaker didn't take it",
+                    FOLLOWUP_UNWORN: "the pendant was off or out of reach",
+                    FOLLOWUP_UNLISTENED: "nothing was listening there to say it"}
 
 
 def _followup_mark(outcome: str) -> list[str]:
@@ -3478,8 +3480,8 @@ UNHEARD_NOTE = "\n(That wasn't heard: {why}{how}.)"
 
 
 def _bring_unheard(identity: dict, words: str, outcome: str = FOLLOWUP_FAILED) -> str:
-    """Bring WORDS another way after a speaker failed or the pendant was off (OUTCOME); answers the note her thread keeps
-    with them, or "" when nothing went unheard."""
+    """Bring WORDS another way when nobody could hear them (OUTCOME in FOLLOWUP_UNHEARD); answers the note her thread
+    keeps with them, or "" when nothing went unheard."""
     if outcome not in FOLLOWUP_UNHEARD:
         return ""
     sent = False
@@ -3488,8 +3490,7 @@ def _bring_unheard(identity: dict, words: str, outcome: str = FOLLOWUP_FAILED) -
             sent = UNHEARD(identity or {}, words) is True
         except Exception:
             log.warning("an unheard answer couldn't be sent another way", exc_info=True)
-    why = "the pendant was off or out of reach" if outcome == FOLLOWUP_UNWORN else "the speaker didn't take it"
-    return UNHEARD_NOTE.format(why=why, how="; it went to them as a message instead" if sent else ", and it went no other way")
+    return UNHEARD_NOTE.format(why=FOLLOWUP_UNHEARD[outcome], how="; it went to them as a message instead" if sent else ", and it went no other way")
 
 
 def _with_mic(config: dict, router: object, device_id: str | None) -> dict:
@@ -3517,8 +3518,8 @@ def _deliver_followup(
     is logged and swallowed — the durable history write never depends on it.
 
     Returns what became of it: "sent" (handed to the house), "hushed" (he had stopped her on that
-    device, so it stayed unsaid), "failed" (the delivery raised), "unworn" (nobody has the pendant on) or "nowhere"
-    (nothing to say it on)."""
+    device, so it stayed unsaid), "failed" (the delivery raised), "unworn" (nobody has the pendant on), "unlistened"
+    (no app was there to say it) or "nowhere" (nothing to say it on)."""
     try:
         if followup_router is not None:
             return FOLLOWUP_HUSHED if followup_router(text, device_id) == FOLLOWUP_HUSHED else FOLLOWUP_SENT
@@ -3536,6 +3537,9 @@ def _deliver_followup(
         if isinstance(e, PendantNotWorn):
             log.info("spoken follow-up: nobody has the pendant on")
             return FOLLOWUP_UNWORN
+        if isinstance(e, NobodyListening):
+            log.info("spoken follow-up: no app was there to say it")
+            return FOLLOWUP_UNLISTENED
         log.warning("spoken follow-up delivery failed", exc_info=True)
         return FOLLOWUP_FAILED
 

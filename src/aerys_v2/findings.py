@@ -30,6 +30,7 @@ from typing import Callable
 
 from aerys_v2.followups import _HOLD, PostgresFollowupStore, _her_words, _local
 from aerys_v2.reach import ReachEvent
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -124,10 +125,7 @@ class Findings:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("her findings armed | every %d s", TICK_S)
-        pause = threading.Event()
-        while True:
-            self.tick()
-            pause.wait(TICK_S)
+        tick_forever(self.tick, TICK_S, "her findings", log)
 
 
 def start_findings(runner: "Findings | None") -> threading.Thread | None:

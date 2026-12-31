@@ -22,6 +22,8 @@ def rig(monkeypatch):
 
     def get(url, **kwargs):
         gets.append((url, kwargs))
+        if url.endswith("/api/events"):                 # the phone app is connected (#361)
+            return httpx.Response(200, json=[{"event": "aerys_followup", "listener_count": 1}], request=httpx.Request("GET", url))
         if isinstance(state[0], Exception):
             raise state[0]
         return httpx.Response(200, json={"state": state[0]}, request=httpx.Request("GET", url))

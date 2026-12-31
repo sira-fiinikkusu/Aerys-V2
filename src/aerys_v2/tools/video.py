@@ -21,6 +21,8 @@ import httpx
 from pydantic import BaseModel, Field, StrictInt
 from langchain_core.tools import tool
 
+from aerys_v2.tools.on_disk import lay_down, nameless_file
+
 log = logging.getLogger(__name__)
 
 TOOL_NAME = "watch_video"
@@ -745,7 +747,7 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         video's on the left or on top.
 
         Returns SENT with the real times once he has it, ALREADY SENT when this same send just went, NOT SENT and why,
-        or MAY HAVE GONE when the connection broke; never say he has it otherwise.
+        or MAY HAVE GONE when it was never confirmed; never say he has it otherwise.
         """
         if _caller() != str(owner_person_id):
             return "NOT SENT: clips go only to Chris, when he asks."
@@ -782,11 +784,13 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
                 at, exact = f"{at} beside {at2}", f"{got['at']} beside {body['beside']} {got['beside_at']}"
         name, key = name.replace(" to ", "-").replace(":", "m"), f"video {cid} {exact}"
         try:
-            with ledger.claim(owner_person_id, key):
-                return _send(cid, body, got, what, name, key, f"{_one(note or '')[:NOTE_CHARS]} ({at})".strip(), again)
+            with ledger.claim(owner_person_id, key), nameless_file() as held:      # on disk, never in memory
+                return _send(cid, body, got, what, name, key, f"{_one(note or '')[:NOTE_CHARS]} ({at})".strip(), again, held)
         except SendInProgress:
             return ("NOT SENT: this same clip is being sent to him right now by another part of me. Give it a minute "
                     "before sending it again.")
+        except OSError as err:             # this machine's own disk
+            return f"NOT SENT: I couldn't set the clip down on its way to him ({err})."
 
     def _cut(cid: str, body: dict) -> tuple[dict | None, str | None]:
         """(the forge's facts about the file it made, None), or (None, why not)."""
@@ -798,11 +802,12 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
         except ValueError as err:
             return None, f"Couldn't read the forge's answer: {err}."
 
-    def _send(cid: str, body: dict, got: dict, what: str, name: str, key: str, caption: str, again: bool) -> str:
+    def _send(cid: str, body: dict, got: dict, what: str, name: str, key: str, caption: str, again: bool,
+              held) -> str:
         since = datetime.now(timezone.utc) - timedelta(minutes=SAME_SEND_MINUTES)
         if not again:
             if unsure.get(key, since) > since:
-                return _maybe(what, "a moment ago")
+                return _maybe(what, "upload to Discord a moment ago was never confirmed")
             try:
                 if ledger.last(owner_person_id, key, since) is not None:
                     return f"ALREADY SENT: {what} just went to his Discord DM. To send another copy, call with again=true."
@@ -814,13 +819,16 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
                 return (f"NOT SENT: {what} is {over}, and so is a smaller version. Tell him, and offer a shorter part, or "
                         "the same part in pieces.")
             try:
-                r = http.get(f"{root}/clips/{cid}/{got['file']}", headers=headers)
-                if r.status_code != 200 or len(r.content) != got["bytes"]:
-                    return f"NOT SENT: the forge made it, but it didn't come across whole ({_one(_err(r))})."
+                with http.stream("GET", f"{root}/clips/{cid}/{got['file']}", headers=headers) as r:
+                    if r.status_code != 200:
+                        r.read()
+                        return f"NOT SENT: the forge made it, but it didn't come across whole ({_one(_err(r))})."
+                    if lay_down(r.iter_bytes(), held) != got["bytes"]:
+                        return "NOT SENT: the forge made it, but it didn't come across whole (HTTP 200)."
             except httpx.HTTPError as err:
                 return f"NOT SENT: the forge made it, but it didn't come across whole ({err})."
             try:
-                deliver("discord", name, r.content, caption)
+                deliver("discord", name, held, caption)
             except Exception as err:
                 status = getattr(err, "status", None)
                 log.warning("send_video_clip: Discord didn't take it (%s, HTTP %s, %d bytes)", type(err).__name__,
@@ -837,7 +845,8 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
                     return f"NOT SENT: Discord didn't open his DM ({err or type(err).__name__}), so nothing went. Try again in a moment."
                 if status >= 500 if status else isinstance(err, httpx.TransportError) and may_have_gone(err):
                     unsure[key] = datetime.now(timezone.utc)
-                    return _maybe(what, "while sending")
+                    return _maybe(what, f"upload to Discord got an error back (HTTP {status})" if status
+                                  else "connection to Discord broke while sending")
                 return f"NOT SENT: Discord wouldn't take it ({err or type(err).__name__})."
             log.info("send_video_clip: a clip went to his Discord DM (%d bytes)", got["bytes"])
             unsure.pop(key, None)
@@ -861,8 +870,8 @@ def build_send_video_clip_tool(*, base_url: str, token: str, owner_person_id: st
                         "this one came up earlier and was still showing then.") + " Tell him.")
             return said
 
-    def _maybe(what: str, when: str) -> str:
-        return (f"MAY HAVE GONE: the connection to Discord broke {when}, so {what} may or may not be in his DM. Tell him "
+    def _maybe(what: str, why: str) -> str:
+        return (f"MAY HAVE GONE: the {why}, so {what} may or may not be in his DM. Tell him "
                 "that and ask him to look; send it again (again=true) only if he says it isn't there.")
 
     return says_its_copy(send_video_clip)

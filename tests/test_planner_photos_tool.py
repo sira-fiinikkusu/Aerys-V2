@@ -1,6 +1,7 @@
 """put_on_planner (#292, named put_on_fridge until 12/08 18:42, owner 12/07 20:43): a photo sent to her goes up on the hallway planner's photo spot through
 Home Assistant's own media upload. The fake below is Home Assistant's upload endpoint: it records exactly what landed,
 so every test reads back the file, its name and the folder it was put in."""
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -437,7 +438,9 @@ def test_every_photo_of_the_message_goes_up_and_the_answer_counts_them():
     ha, asked = FakeHA(), []
     t = tool(ha, fetch=lambda u: asked.append(u) or JPEG + u.encode())
     out = run_all(t, "put these on the planner " + " ".join(FOUR), name="beach day")
-    assert asked == FOUR and len({u["file"][0] for u in ha.uploads}) == 4, "in the order sent, each its own file"
+    assert sorted(asked) == sorted(FOUR) and len({u["file"][0] for u in ha.uploads}) == 4, "each its own file"
+    names = [__import__("hashlib").sha256(JPEG + u.encode()).hexdigest()[:8] for u in FOUR]
+    assert re.findall(r"beach day ([0-9a-f]{8})\.jpg", out) == names, "told in the order sent"
     assert out.startswith("ON THE PLANNER: 4 of the 4 photos sent to you here at ") and "NOT up" not in out
 
 
@@ -467,11 +470,10 @@ def test_the_ones_that_did_not_go_up_are_named():
     def slow(request):
         raise httpx.ReadTimeout("slow", request=request)
     for wrong in (full, slow):
-        seen, ha = [], FakeHA()
+        ha = FakeHA()
 
-        def second_goes_wrong(request, wrong=wrong, seen=seen, ha=ha):
-            seen.append(1)
-            return wrong(request) if len(seen) == 2 else ha.handler(request)
+        def second_goes_wrong(request, wrong=wrong, ha=ha):
+            return wrong(request) if b"/two.jpg" in request.content else ha.handler(request)
         some = build_planner_photo_tool(base_url="http://ha.local:8123", token="t", album=ALBUM, now_fn=lambda: NOW,
                                         client=httpx.Client(transport=httpx.MockTransport(second_goes_wrong)),
                                         fetch=lambda u: JPEG + u.encode())
@@ -480,6 +482,41 @@ def test_the_ones_that_did_not_go_up_are_named():
         assert service._one_loop_done_kinds("put_on_planner", {}, part) == {"record"}, part
     none = run_all(tool(FakeHA(status=401)), " ".join(FOUR[:2]))
     assert none.startswith("NOT DONE: none of the 2 photos") and "FAILED — Home Assistant" in none and "photo 2: Home Assistant refused it" in none
+
+
+def test_two_photos_at_a_time_never_more_over_one_kept_connection(monkeypatch):
+    """Stitch Loop 12/29: one after another, each over a new connection to Discord. Two at once and no more: each is held in
+    memory whole."""
+    import threading
+    import time
+
+    from aerys_v2.tools import planner_photos
+
+    lock, both, busy, most, made = threading.Lock(), threading.Barrier(2), set(), [], []
+    ha = FakeHA()
+
+    def discord(request):
+        with lock:
+            busy.add(str(request.url))
+            most.append(len(busy))
+        both.wait(timeout=5)                         # breaks unless a second one is on its way too
+        return httpx.Response(200, content=JPEG + str(request.url).encode())
+
+    def house(request):
+        time.sleep(0.02)
+        said = ha.handler(request)
+        with lock:
+            busy.difference_update([u for u in busy if u.encode() in request.content])
+        return said
+
+    real = httpx.Client
+    monkeypatch.setattr(planner_photos.httpx, "Client", lambda **kw: made.append(kw) or real(
+        transport=httpx.MockTransport(discord), **kw))
+    t = build_planner_photo_tool(base_url="http://ha.local:8123", token="t", album=ALBUM, now_fn=lambda: NOW,
+                                 client=real(transport=httpx.MockTransport(house)))
+    assert run_all(t, " ".join(FOUR)).startswith("ON THE PLANNER: 4 of the 4") and len(ha.uploads) == 4
+    assert max(most) == 2
+    assert made == [{"timeout": planner_photos.FETCH_TIMEOUT_S, "follow_redirects": False}]
 
 
 def test_several_telegram_photos_go_up_too():

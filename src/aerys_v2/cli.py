@@ -877,6 +877,9 @@ def main() -> None:
 
             link_fn = link_door(prod_rw_conn_factory_for(settings), "telegram",
                                 (settings.owner_person_id, *_house_ids(settings)))
+        from aerys_v2.reach import unheard_for
+        from aerys_v2.tools.pass_to_chris import relay_queue_for
+
         client = AerysTelegramClient(
             ask_fn=lambda text, identity, thread: ask(
                 graph, text, identity=identity, thread_id=thread,
@@ -895,6 +898,8 @@ def main() -> None:
             resolve_fn=resolve,
             allowed_chat_ids=chat_ids,
             link_fn=link_fn,
+            undelivered=unheard_for(settings, relay_queue_for(settings),
+                                    lead="My answer on Telegram didn't go out. Here it is:"),
         )
         # aiogram's run() is a coroutine (unlike discord.py's blocking run()), so
         # the CLI owns the event loop here via asyncio.run.

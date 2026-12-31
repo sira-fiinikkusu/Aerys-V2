@@ -112,12 +112,25 @@ def test_the_map_parses_device_to_service():
 
 @pytest.mark.parametrize("bad", ["a1", "a1=", "=esphome.x", "a1=esphome", "a1=esphome.", "a1=.x",
                                  "a1=esphome.x/../y", "a1=esphome.x y", "a1=light.turn_on", "a1=lock.unlock",
-                                 "a1=script.anything", "a1=ESPHOME.x"])
+                                 "a1=script.anything", "a1=ESPHOME.x", "a1=esphome.x?", "a1=esphome.x?effect",
+                                 "a1=esphome.x?effect=", "a1=esphome.x?=Pulse", "a1=esphome.x?effect=a/b",
+                                 "a1=light.x?effect=Pulse"])
 def test_a_malformed_entry_is_skipped_never_fatal(bad, caplog):
     s = settings(voice_heard_cue_map=f"{bad},ok=esphome.fine_heard_cue")
     with caplog.at_level(logging.WARNING):
         assert heard_cue_map(s) == {"ok": ("esphome", "fine_heard_cue")}
     assert "voice_heard_cue_map" in caplog.text
+
+
+def test_an_entry_may_say_what_to_call_it_with():
+    s = settings(voice_heard_cue_map=f"{OFFICE}=esphome.den_voice_effect?effect=Ice Comet,b2=esphome.plain_heard_cue")
+    assert heard_cue_map(s) == {OFFICE: ("esphome", "den_voice_effect", {"effect": "Ice Comet"}),
+                                "b2": ("esphome", "plain_heard_cue")}
+    d = Door(cue_map=f"{OFFICE}=esphome.den_voice_effect?effect=Pulse")
+    d.say()
+    d.wait_cue()
+    call = d.post.calls[0]
+    assert call["url"].endswith("/api/services/esphome/den_voice_effect") and call["json"] == {"effect": "Pulse"}
 
 
 def test_a_device_listed_twice_warns_and_keeps_the_last(caplog):

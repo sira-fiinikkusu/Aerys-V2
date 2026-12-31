@@ -80,7 +80,7 @@ FAILED = "Couldn't read your promises just now; say so rather than guessing."
 
 
 def _value(content: str) -> str:
-    text = " ".join(str(content or "").split())
+    text = re.sub(r"\s*\((?:null|none|n/a)\)$", "", " ".join(str(content or "").split()), flags=re.I)
     m = re.match(r"aerys\.(?:promised|standing)\.[a-z0-9_.]+:\s*", text)
     return text[m.end():] if m else text
 
@@ -90,9 +90,16 @@ def standing_promises(conn, person_id: str, *, limit: int = OPEN_LIMIT) -> list[
     return open_promises(conn, person_id, limit=limit, sql=STANDING_SQL)
 
 
+def _no_null(day) -> str:
+    """The day as it was kept. Rows from before 12/28 hold the model's word for "none" ("null"), and her brief read out
+    "(for null)" (her nightly note, 12/30)."""
+    day = str(day or "").strip()
+    return "" if day.lower() in ("null", "none", "n/a") else day
+
+
 def open_promises(conn, person_id: str, *, limit: int = OPEN_LIMIT, sql: str = OPEN_SQL) -> list[dict]:
     rows = conn.execute(sql, {"person_id": person_id, "limit": limit}).fetchall()
-    return [{"id": r[0], "text": _value(r[1]), "date": r[2] or "", "at": r[3]} for r in rows]
+    return [{"id": r[0], "text": _value(r[1]), "date": _no_null(r[2]), "at": r[3]} for r in rows]
 
 
 _DAY = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*[-\u2013]\s*(\d{1,2}))?(?:,?\s+(\d{4}))?\b")
@@ -186,6 +193,10 @@ def build_promises_tool(memories_db: ConnFactory, *, turn_text: Callable[[], str
                     if standing:
                         lines += ["Standing (how you said you'll be with them; nothing to finish or close):",
                                   *map(shown, standing)]
+                    if found:
+                        # 12/29 (#362): she listed them, told him "I'll close it", and never made the second call.
+                        lines.append("This was only the list: nothing is closed yet. To close one, call promises again in "
+                                     "this same turn with its handle, before you tell them it's closed.")
                     return "\n".join(lines)
                 if act not in ("kept", "dropped", "lapsed"):
                     return 'promises: action must be "list", "kept", "dropped" or "lapsed".'

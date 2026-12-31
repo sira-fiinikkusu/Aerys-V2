@@ -13,11 +13,9 @@ Any failure (timeout, error, no key, a bad score, no SDK) is None: the word chec
 """
 from __future__ import annotations
 
-import contextvars
-import math
-import threading
-import time
 from dataclasses import dataclass
+
+from aerys_v2.jev import Bounded, client_for, score
 
 MODEL = "jev-1.14.0"
 TIMEOUT_S = 1.5
@@ -100,64 +98,31 @@ def build_state(fact: str, their_message: str, speaker: str = "") -> dict:
             "fact": clip(fact, FACT_MAX)}
 
 
-def _score(v) -> float | None:
-    return float(v) if (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
-                        and 0.0 <= v <= 1.0) else None
-
-
-class TheirWordsCheck:
+class TheirWordsCheck(Bounded):
     """check(fact, their_message) -> Judgement, or None (unavailable). One bounded request; a late answer is
     never used."""
 
     def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S):
-        self.client, self.model, self.timeout_s = client, model, timeout_s
-        self._inflight = threading.BoundedSemaphore(4)
+        super().__init__(client, model=model, timeout_s=timeout_s, at_once=4)
 
     def __call__(self, fact: str, their_message: str, speaker: str = "") -> Judgement | None:
         state = build_state(fact, their_message, speaker)
         if not state["fact"] or not state["their_message"]:
             return None
-        started = time.monotonic()
-        box: dict = {}
-        done = threading.Event()
 
-        def run():
-            try:
-                response = self.client.system_one(state=state, questions=QUESTIONS, model=self.model)
-                scores = [_score(response.answers[q].noul) for q in ("restates", "adds", "changes")]
-                if all(s is not None for s in scores):
-                    box["j"] = Judgement(*scores, complete=fits(fact, their_message))
-            except Exception:  # noqa: BLE001 -- the check never blocks a write
-                pass
-            finally:
-                box["at"] = time.monotonic()
-                done.set()
-                self._inflight.release()
+        def read(answers) -> Judgement | None:
+            scores = [score(answers[q].noul) for q in ("restates", "adds", "changes")]
+            return None if None in scores else Judgement(*scores, complete=fits(fact, their_message))
 
-        if not self._inflight.acquire(blocking=False):
-            return None
-        try:
-            threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-        except Exception:  # noqa: BLE001
-            self._inflight.release()
-            return None
-        if not done.wait(self.timeout_s) or box.get("at", float("inf")) - started > self.timeout_s:
-            return None
-        return box.get("j")
+        return self._ask(state, QUESTIONS, read)[0]
 
 
 def their_words_for(settings) -> TheirWordsCheck | None:
     """On the reflex's TypeSafe key, like looking_back; None without one (then the word check stands alone)."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
     try:
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-        client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                                retry=RetryPolicy(max_retries=0))
+        client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
     except Exception:  # noqa: BLE001 -- Gemini review: a missing/broken SDK means no veto, never a failed build
         import logging
         logging.getLogger(__name__).warning("their-words check unavailable; the word check stands alone", exc_info=True)
         return None
-    return TheirWordsCheck(client)
+    return TheirWordsCheck(client) if client else None

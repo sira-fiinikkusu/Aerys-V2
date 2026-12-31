@@ -13,10 +13,7 @@ Judgements from Jev, the decision in code (the TypeSafe rule). The state is the 
 """
 from __future__ import annotations
 
-import contextvars
-import math
-import threading
-import time
+from aerys_v2.jev import Bounded, client_for, score
 
 MODEL = "jev-1.14.0"
 TIMEOUT_S = 1.0
@@ -53,54 +50,19 @@ def reroute(p: float | None) -> bool:
     return p is not None and p >= REROUTE_AT
 
 
-class LookingBackCheck:
+class LookingBackCheck(Bounded):
     """check(message) -> the chance the message asks her to look back, or None (unavailable: timeout, error,
     bad score, too many in flight). One request, bounded; a late answer is never used."""
 
     def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S):
-        self.client, self.model, self.timeout_s = client, model, timeout_s
-        self._inflight = threading.BoundedSemaphore(8)
+        super().__init__(client, model=model, timeout_s=timeout_s, at_once=8)
 
     def __call__(self, message: str) -> float | None:
-        started = time.monotonic()
         state = build_state(message)
-        if not state["message"]:
-            return None
-        box: dict = {}
-        done = threading.Event()
-
-        def run():
-            try:
-                response = self.client.system_one(state=state, questions=QUESTIONS, model=self.model)
-                v = response.answers[QUESTION_ID].noul
-                if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and 0.0 <= v <= 1.0:
-                    box["p"] = float(v)
-            except Exception:  # noqa: BLE001 -- the check never blocks a reply
-                pass
-            finally:
-                box["at"] = time.monotonic()
-                done.set()
-                self._inflight.release()
-
-        if not self._inflight.acquire(blocking=False):
-            return None
-        try:
-            threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-        except Exception:  # noqa: BLE001
-            self._inflight.release()
-            return None
-        if not done.wait(self.timeout_s) or box.get("at", float("inf")) - started > self.timeout_s:
-            return None
-        return box.get("p")
+        return self._ask(state, QUESTIONS, lambda answers: score(answers[QUESTION_ID].noul))[0] if state["message"] else None
 
 
 def looking_back_for(settings) -> LookingBackCheck | None:
     """On the reflex's TypeSafe key, like the honesty judge; None without one (then no turn is ever moved)."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                            retry=RetryPolicy(max_retries=0))
-    return LookingBackCheck(client)
+    client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
+    return LookingBackCheck(client) if client else None

@@ -40,6 +40,8 @@ from typing import Callable, Iterable, Protocol
 
 import httpx
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 OPEN = ("submitted", "working", "input-required")
@@ -543,13 +545,7 @@ class TicketWatcher:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("kael tickets up | every %d s (woken early by Kael's answers)", self._tick_s)
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("ticket tick failed", exc_info=True)
-            self.wake.wait(self._tick_s)
-            self.wake.clear()
+        tick_forever(self.tick, self._tick_s, "ticket", log, wake=self.wake)
 
 
 # --- Kael's side of the door -------------------------------------------------------------

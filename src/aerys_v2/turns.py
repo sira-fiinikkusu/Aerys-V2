@@ -206,6 +206,9 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     # G3 (Codex review of 4243f47): a send that broke mid-way is an infrastructure failure for gaps mining, while
     # the receipt's uncertain flag keeps its delivery unknown (never "not sent").
     ("may have gone: the connection", "connection_broke_mid_send"),
+    # 12/29 (the lifeboat's find): Discord or Telegram did answer, with a server error. Nothing broke on the way.
+    ("may have gone: the upload", "upload_unconfirmed"),
+    ("may have gone: the home machine", "home_unconfirmed"),
     ("failed — home assistant", "ha_write_failed"),  # home_control write POST failed
     ("failed — music assistant", "music_failed"),    # music: its own connection said no
     ("home assistant has no entity named", "no_entity"),  # home_control write can't-fulfil
@@ -434,6 +437,12 @@ def extract_tool_calls(messages: list) -> list[dict]:
             call["basis"] = basis
         calls.append(call)
     return calls
+
+
+def unsure_how(call: dict) -> str:
+    """Why a send's delivery is unknown, as every retelling of the turn says it: only a broken connection is one."""
+    return ("the connection broke while sending" if call.get("error_class") == "connection_broke_mid_send"
+            else "it was never confirmed")
 
 
 def degraded_markers(messages: list, extra: list[str] | None = None) -> list[str]:

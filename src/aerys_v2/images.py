@@ -33,8 +33,9 @@ from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 log = logging.getLogger(__name__)
 
 #: Discord's CDN only: the fetch is ours, so it never follows a URL of anyone's choosing.
+#: Only the path's last extension counts. Keep the whole signed link even for scan.jpg.png (#311).
 IMAGE_URL_RE = re.compile(
-    r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/\S+?\.(?:png|jpe?g|gif|webp)(?:\?\S*)?",
+    r"https://(?:cdn\.discordapp\.com|media\.discordapp\.net)/attachments/[^\s?#]+\.(?:png|jpe?g|gif|webp)(?:[?#]\S*)?(?![?#]|\.?[\w%-])",
     re.IGNORECASE,
 )
 MAX_IMAGES = 100                     # the API's own number for one request; it was 4, and she said the fifth "didn't load"

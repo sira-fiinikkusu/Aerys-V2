@@ -63,6 +63,21 @@ def test_his_lines_come_oldest_first_on_one_line_clipped_and_capped():
     assert told_rows(None) == []
 
 
+def test_by_voice_her_answer_is_the_one_that_followed_let_me_check():
+    """12/30: he asked for the stories, "One second, ..." was all her welcome saw of her answer, not that she had found none."""
+    def row(emitted, raw, channel="voice", intent="action", degraded=None):
+        return (T0, "show me the stories", emitted, raw, channel, intent, degraded or [])
+    ended = lambda *a, **k: told_rows([row(*a, **k)])[0][2]
+    none = "I couldn't find a list of stories."
+    assert ended("One second", none) == none
+    assert ended("One second", none, intent="chat", degraded=["voice_handoff"]) == none
+    assert ended("Let me get the fan", "The fan is off.", degraded=["followup_unsaid_silent"]) == (
+        "(not said aloud: a quick clean action needs no second line) The fan is off.")
+    assert ended("Sure, enjoy.", "[warmly] Sure, enjoy.", intent="chat") == "Sure, enjoy."          # one line only: as it was sent
+    assert ended("Hi", "something else", channel="discord_dm") == "Hi" and ended("Hi", None) == "Hi"
+    assert ended("", none) == none and len(told_rows([row(None, None)])[0]) == 2
+
+
 def test_her_own_answer_stands_under_his_words():
     """Her nightly note, 12/26 (#358): he asked her to say hello to somebody, she said she hadn't sent anything; when he came home
     she saw only his half and asked about a hello she had never sent."""
@@ -105,7 +120,7 @@ def test_it_reads_only_his_own_private_thread_in_the_hours_around_the_trip():
     assert TOLD_WINDOW == timedelta(hours=10)
     # the whole statement, word for word: a loosened WHERE (an OR, a dropped line) fails this
     assert " ".join(sql.split()) == (
-        "SELECT created_at, input_text, emitted_reply FROM v2_turns "
+        "SELECT created_at, input_text, emitted_reply, raw_reply, channel, classifier_intent, degraded FROM v2_turns "
         "WHERE person_id = %(owner)s AND thread_id = %(thread)s AND channel = ANY(%(channels)s) "
         "AND sealed_room IS NULL AND created_at >= %(start)s AND created_at <= %(end)s "
         "AND guard_verdict IS DISTINCT FROM 'portable_untrusted' "

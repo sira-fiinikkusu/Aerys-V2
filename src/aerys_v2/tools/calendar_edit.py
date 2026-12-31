@@ -45,6 +45,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
@@ -53,7 +54,7 @@ import httpx
 from langchain_core.runnables import RunnableConfig
 
 from aerys_v2.services.presence import EASTERN
-from aerys_v2.tools.calendar_events import _label, _parse_when
+from aerys_v2.tools.calendar_events import AT_ONCE, _label, _parse_when
 
 log = logging.getLogger(__name__)
 
@@ -594,9 +595,11 @@ def build_calendar_edit_tool(*, base_url: str, token: str, entities: tuple[str, 
         hits: list[tuple[str, dict]] = []
         titles: dict[str, None] = {}                        # in the order found: the nearest stretch first
         for first, last, where_looked in looks:
-            for entity in ([named] if named else list(entities)):
+            with ThreadPoolExecutor(AT_ONCE, thread_name_prefix="calendars") as pool:
+                asked = [(e, pool.submit(_events, e, first, last)) for e in ([named] if named else entities)]
+            for entity, answer in asked:                    # in his order: the first that failed is the one she names
                 try:
-                    rows = _events(entity, first, last)
+                    rows = answer.result()
                 except httpx.TransportError as e:
                     return (f"Not done: Home Assistant is unreachable right now ({type(e).__name__}), so I couldn't "
                             "find the event. Nothing was changed.")

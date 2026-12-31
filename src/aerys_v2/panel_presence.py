@@ -35,6 +35,8 @@ import threading
 import time
 from typing import Callable
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 #: Her sleep and wake (Chris 2026-10-26: "when her panel dims, she does the sleepy yawn, then a clip
@@ -672,12 +674,7 @@ class PanelPresenceWatcher:
             "panel presence watcher up | occupancy=%s wake=%s lights=%s poll=%.0fs",
             self._occupancy, ",".join(self._wake) or "(occupancy alone)", ",".join(self._lights), self._poll_s,
         )
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("panel presence tick failed", exc_info=True)
-            self._sleep(self._poll_s)
+        tick_forever(self.tick, self._poll_s, "panel presence", log, sleep=self._sleep)
 
 
 def start_panel_presence(settings) -> threading.Thread | None:

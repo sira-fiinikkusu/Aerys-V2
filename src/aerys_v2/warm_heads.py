@@ -6,7 +6,9 @@ use; past that the next turn waits for it to be read again: 4.5 s for that model
 12/23). So when an opening a person's turn used has been quiet for REFRESH_AFTER_S, it is sent once more, to the same
 service, with a one-line question whose answer is thrown away. That call touches nothing: no thread, no record, no
 memory, no tool runs, and never the paid key (that path exists only inside a turn, plan_key.py). In the morning each
-person's own newest opening goes once although it is cold, so the day's first words are not the slow ones. It is kept
+person's own newest openings go once although they are cold, so the day's first words are not the slow ones: one for each
+way they talk to her (aloud or typed, a talk or something to do), since each has its own tools or text and none helps
+another. Of 43 mornings to 12/30 only 13 began the way the night before had ended. They are kept
 PERSON_TIMES as long as the others: of 30 mornings to 12/28, 10 began within 12 hours of his last word and 29 within 30.
 
 AFTER A RESTART (12/24) the keeper knows no opening, so it writes down which ones people really used: not their text, only
@@ -44,10 +46,12 @@ KEPT_S = 59 * 60                # past this it has gone cold: a refresh would on
 MIN_TOKENS = 15_000             # what the service kept for the call, TOOLS INCLUDED: less is quick to read again. (Counting the
                                 # opening's own letters was wrong: hers are 9,000 to 18,000, the 25,000 tokens of tools stand before it.)
 PERSON_TIMES = 2.5              # a person's own newest opening outlasts the idle limit this many times (12 h: 30 h)
-MAX_HEADS = 6                   # conversation and action, his, hers and the shared room's
+MAX_HEADS = 10                  # his and hers, each way they talk to her, and the shared room's
 FIRST_CHECK_S = 5.0             # after a start: soon, but not in the way of it
 ROOM_MB = 1200                  # free memory a warm-up after a restart wants: it starts a process of about 200 MB, in the very
                                 # minute an update runs its checks, and the machine froze once from too little (12/23 20:43)
+SPARE_MB = 600                  # under this nothing is sent at all: each opening kept in use also keeps its process, and those are the
+                                # first the machine can have back (review 12/30)
 COLD_TRIES = 10                 # after a start the way out may not be back yet (a power cut): one try a minute, this many
 WHICH = "warm_openings"         # v2_followup_state: the openings in use, as recipes (never their text)
 ASK = {"type": "text", "text": "\n(No one is talking. Answer with a single full stop.)"}
@@ -98,10 +102,17 @@ def _person(recipe: dict | None) -> str | None:
     return who if who and not who.startswith("voice-") and str(conf.get("thread_id")).startswith(f"person:{who}") else None
 
 
+def _way(recipe: dict) -> tuple:
+    """How they talked to her, as far as it changes her opening: aloud, in a room without a wake word, something to do."""
+    conf = recipe["conf"]
+    who = conf.get("identity") or {}
+    return who.get("voice") is True, who.get("ambient") is True, conf.get("specialist") is True
+
+
 def _own(heads: dict[tuple, _Head]) -> set[tuple]:
-    """Each person's newest opening."""
+    """Each person's newest opening for each way they talk to her."""
     by_age = sorted(heads, key=lambda k: heads[k].talked)
-    return set({who: k for k in by_age if (who := _person(heads[k].recipe))}.values())
+    return set({(who, *_way(heads[k].recipe)): k for k in by_age if (who := _person(heads[k].recipe))}.values())
 
 
 def _room(mb: int | None = None) -> bool:
@@ -287,9 +298,11 @@ class HeadKeeper:
                 if head is None:
                     continue
                 block, ask, before = dict(head.block), head.ask, head.used
+            if not _room(SPARE_MB):
+                return sent                     # nothing at all; at the next check, a minute from now, it may be better
             if head.cold and not _room():
                 log.info("warm head: waiting for memory before the next one")
-                return sent                     # at the next check, a minute from now
+                continue                        # only this one waits: those in use behind it have their process (review 12/30)
             began = self._clock()
             try:
                 usage = ask([block, dict(ASK)])

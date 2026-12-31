@@ -20,16 +20,18 @@ class Rig:
         self.sent.append(blocks)
         return {"cache_read_input_tokens": 30000}
 
-    def turn(self, key="a", blocks=TURN, kept=34_322, who=None, thread=None):
-        recipe = who and {"node": "model", "partial": True, "conf": {"identity": {"user_id": who}, "thread_id": thread or f"person:{who}"}}
+    def turn(self, key="a", blocks=TURN, kept=34_322, who=None, thread=None, does=None, **how):
+        recipe = who and {"node": "model", "partial": True, "conf": {"identity": {"user_id": who, **how}, "thread_id": thread or f"person:{who}",
+                                                                     **({"specialist": True} if does else {})}}
         self.keeper.note((key,), blocks, self.ask, kept, recipe)
 
-    def says(self, who, thread=None):
-        """Somebody talks to her: each one's opening is another text."""
-        self.turn(blocks=[{**HEAD, "text": f"{who} {thread} " + HEAD["text"]}, TURN[1]], who=who, thread=thread)
+    def says(self, who, thread=None, does=None, **how):
+        """Somebody talks to her: each one's opening is another text, and so is each way of theirs."""
+        way = "".join(f"{w} " for w in (does, *how) if w)
+        self.turn(blocks=[{**HEAD, "text": f"{way}{who} {thread} " + HEAD["text"]}, TURN[1]], who=who, thread=thread, does=does, **how)
 
     def warmed(self):
-        return sorted(b[0]["text"].split(" h")[0] for b in self.sent)
+        return sorted(b[0]["text"].split(" hhhh")[0] for b in self.sent)
 
     def after(self, seconds):
         self.now += seconds
@@ -177,6 +179,35 @@ def test_the_morning_is_ready_for_the_people_who_live_here_whoever_spoke_last():
     assert rig.after(REFRESH_AFTER_S) == 2                                  # and stays so until they come
 
 
+def test_the_morning_is_ready_for_each_way_he_talks_to_her():
+    """12/30: his last words at night were talk, his first at 09:05 "turn off the fan": another set of tools, all read anew."""
+    rig = Rig(hour=20, idle_stop_h=12)
+    rig.says("him", does="fan", voice=True)
+    rig.now += 60
+    rig.says("him", "person:him:older", voice=True)
+    rig.now += 60
+    rig.says("him", voice=True)
+    rig.says("him")
+    rig.says("him", voice=True, ambient=True)
+    rig.says("her", does="fan", voice=True)
+    rig.hour = 3
+    rig.after(6 * 3600)
+    rig.hour = 7
+    assert rig.after(5 * 3600) == 5
+    assert rig.warmed() == ["fan voice her None", "fan voice him None", "him None", "voice ambient him None", "voice him None"]
+
+
+def test_a_guest_never_pushes_out_a_way_of_his():
+    rig = Rig()
+    for does in ("fan", None):
+        rig.says("him", does=does, voice=True)
+    for n in range(warm_heads.MAX_HEADS + 2):
+        rig.now += 1
+        rig.says(f"voice-guest:{n}")
+    rig.after(REFRESH_AFTER_S + 1)
+    assert len(rig.sent) == warm_heads.MAX_HEADS and {"fan voice him None", "voice him None"} <= set(rig.warmed())
+
+
 @pytest.mark.parametrize("proven", [True, None])
 @pytest.mark.parametrize("order", [("person:voice-unplaced:a1", None), (None, "person:voice-unplaced:a1")])
 def test_the_same_opening_from_a_clip_nobody_placed_is_still_his(proven, order):
@@ -202,6 +233,16 @@ def test_a_morning_short_of_memory_waits_as_long_as_it_takes(monkeypatch):
     assert rig.after(5 * 3600) == 0 and rig.after(KEPT_S + 60) == 0
     monkeypatch.setattr(warm_heads, "_room", lambda mb=None: True)
     assert rig.after(60) == 1
+
+
+def test_short_of_memory_nothing_is_sent_and_the_openings_go_cold(monkeypatch):
+    """An opening kept in use keeps its process in use too, about 200 MB, and that is what the machine needs back."""
+    rig = Rig()
+    rig.says("him")
+    asked = []
+    monkeypatch.setattr(warm_heads, "_room", lambda mb=None: asked.append(mb) or False)
+    assert rig.after(REFRESH_AFTER_S + 1) == 0 and asked == [warm_heads.SPARE_MB]
+    assert rig.after(KEPT_S) == 0 and not rig.keeper._heads
 
 
 def test_a_persons_newest_opening_outlasts_the_others_but_not_for_ever():

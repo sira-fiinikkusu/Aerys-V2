@@ -94,6 +94,7 @@ from functools import partial
 from typing import Any, Callable, Iterable, NamedTuple, Sequence
 from zoneinfo import ZoneInfo
 
+from ..jev import client_with, score
 from ..services.location_guard import has_place, location_shaped as current_place_shaped, loose_address, place_observation_blocked
 from ..services.secret_guard import UNCHECKED_KIND, memory_secret_kind, secret_kind
 from ..test_bodies import DEFAULT_PATTERNS as DEFAULT_TEST_BODY_PATTERNS
@@ -194,7 +195,7 @@ Aerys is the assistant. Keep what SHE said that has lasting value, under the aer
 - aerys.suggested.<subject>: something she recommended or suggested, with his response if it is visible ("Aerys suggested trying the Lumetri Color panel; he said he'd try it")
 - aerys.promised.<subject>: something she said she would do that gets DONE (a reminder, a check, finding out, passing on an answer). event_date is the day it's for whenever the line or the conversation gives one
 - aerys.standing.<subject>: a way she said she'll be or act from now on, with nothing to finish ("I'll keep telling you plainly what works", "I'll ease off if it's too much"). event_date null. How she'll carry out ONE task (how often a check runs, what it would message him about) belongs to that promise and is never a standing one
-- aerys.told.<subject>: specific information she gave him that he may come back to (a schedule, a list, an answer with particulars)
+- aerys.told.<subject>: specific information she gave him that he may come back to (instructions, a list she put together for him, a schedule that goes on, an address, something coming up in a few days, an answer with particulars). Not what is only so today or tomorrow and is simply looked up again: the weather or forecast, today's or tomorrow's meetings, what is on or off the shopping or to-do list, a reading of the house or the car (a temperature, a charge, what is running). Advice, a decision or a promise she put on top of such a fact is still kept, as that, with its reason in a few words ("it's freezing out, so warm the car up first" -> aerys.suggested "Aerys suggested warming the car up first that morning, because it was freezing")
 - aerys.view.<subject>: her own stated opinion or preference
 value_text for these ALWAYS starts with "Aerys" ("Aerys told him the Sunday shift is 8 am - 4 pm").
 Keep her hedges exactly as she said them ("most likely", "I think", "probably", "I couldn't confirm"): a guess of hers is saved as a guess, never upgraded into a certainty.
@@ -1704,9 +1705,7 @@ def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: floa
     None for that fact (never a yes, never a no): the caller then holds the conversation (#324). A request the service
     turns down as wrong in itself is STATED_UNREADABLE for every fact: those are not kept, and nothing waits for them."""
     if client is None:
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-        client = TypeSafeClient(api_key=api_key, model=model, timeout=timeout_s, retry=RetryPolicy(max_retries=0))
+        client = client_with(api_key, model=model, timeout_s=timeout_s)
 
     def check(message: str, facts: list[str], said_on: str | None = None) -> list:
         if not facts:
@@ -1727,9 +1726,7 @@ def jev_stated_check(api_key: str, *, model: str = STATED_MODEL, timeout_s: floa
                 continue
             for name in questions:
                 try:
-                    v = answers[name].noul
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
-                        out[int(name[1:])] = float(v)
+                    out[int(name[1:])] = score(answers[name].noul)
                 except Exception:  # noqa: BLE001
                     pass
         return out

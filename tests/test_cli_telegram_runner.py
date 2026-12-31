@@ -105,12 +105,12 @@ def test_telegram_runner_wires_client(monkeypatch):
     made = []
 
     class FakeTelegramClient:
-        def __init__(self, *, ask_fn, resolve_fn, allowed_chat_ids=frozenset(), bot_username=None, link_fn=None):
+        def __init__(self, *, ask_fn, resolve_fn, allowed_chat_ids=frozenset(), bot_username=None, link_fn=None, undelivered=None):
             self.ask_fn = ask_fn
             self.resolve_fn = resolve_fn
             self.allowed_chat_ids = allowed_chat_ids
             self.bot_username = bot_username
-            self.link_fn = link_fn
+            self.link_fn, self.undelivered = link_fn, undelivered
             self.run_token = None
             made.append(self)
 
@@ -134,6 +134,7 @@ def test_telegram_runner_wires_client(monkeypatch):
     # bot_username left for getMe to resolve live (client's own design).
     assert client.bot_username is None
     assert client.link_fn is None         # no people database here: /link says so
+    assert client.undelivered({"user_id": "p1"}, "hi") is False       # wired; without a database there is no desk
     # Graph built on the fake model/soul/checkpointer + tier map, same as --discord.
     # context_fn is now wired from context_fn_for(settings) — long-term memory recall
     # reaches Telegram text chats, closing the n8n->brain regression gap.
@@ -212,7 +213,7 @@ def test_telegram_runner_resolver_is_cold_and_room_scoped(monkeypatch):
     made = []
 
     class FakeTelegramClient:
-        def __init__(self, *, ask_fn, resolve_fn, allowed_chat_ids=frozenset(), bot_username=None, link_fn=None):
+        def __init__(self, *, ask_fn, resolve_fn, allowed_chat_ids=frozenset(), bot_username=None, link_fn=None, undelivered=None):
             self.resolve_fn = resolve_fn
             self.allowed_chat_ids = allowed_chat_ids
             made.append(self)

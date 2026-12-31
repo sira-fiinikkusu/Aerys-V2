@@ -37,6 +37,7 @@ from aerys_v2.state import Identity
 from aerys_v2.transports.discord_gateway import (
     EMPTY_PING,
     NormalizedEvent,
+    keep_unsent,
     person_thread_key,
 )
 
@@ -169,9 +170,11 @@ class AerysTelegramClient:
         allowed_chat_ids: frozenset[int] = frozenset(),
         bot_username: str | None = None,
         link_fn=None,
+        undelivered=None,
     ) -> None:
         self._ask = ask_fn
         self._link = link_fn          # (platform_user_id, name, code) -> her answer (discord_link.link_door); None: no database
+        self._undelivered = undelivered      # (identity, words) -> kept for her desk to bring (reach.unheard_for); None: no desk
         self._albums: dict[tuple, list] = {}
         self._resolve = resolve_fn
         self._resolving = asyncio.Lock()
@@ -283,9 +286,10 @@ class AerysTelegramClient:
             await self._send(message, "Sorry — something broke on my end handling that. Try me again in a moment?")
             return
         # Telegram's hard limit is 4096 chars — NOT Discord's 2000.
-        for chunk in split_message(reply, TELEGRAM_MESSAGE_LIMIT):
+        chunks = split_message(reply, TELEGRAM_MESSAGE_LIMIT)
+        for i, chunk in enumerate(chunks):
             if not await self._send(message, chunk):
-                log.warning("telegram: a reply didn't go out whole")
+                await keep_unsent("telegram", self._undelivered if message.chat.type == "private" else None, identity, chunks, i)
                 return
 
     def _together(self, batch: list, loaded: int) -> str:

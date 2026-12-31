@@ -740,3 +740,16 @@ def test_his_keep_going_settles_a_household_members_job_on_their_own_list(home, 
     assert "The last change to job" in turn(b, "continue_home_job", {"task_id": tid})
     who, job = b.ledger.rows[tid]
     assert (who, job["run_id"], job["status"]) == ("member-placeholder", "r-1", "running") and not b.ledger.load(OWNER)
+
+
+@pytest.mark.parametrize("said", [START_UNSURE, CHANGE_UNSURE, EXTEND_UNSURE])
+def test_an_unsure_job_is_retold_as_not_confirmed_never_as_a_broken_connection(said):
+    """12/29: her home machine can answer with a server error; nothing broke then, so no retelling may say it did."""
+    from langchain_core.messages import ToolMessage
+
+    from aerys_v2.house_room import what_ran
+    from aerys_v2.turns import extract_tool_calls
+
+    (receipt,) = calls = extract_tool_calls([ToolMessage(content=said, tool_call_id="j", name="start_async_task")])
+    assert receipt["uncertain"] and not receipt["ok"] and receipt["error_class"] == "home_unconfirmed"
+    assert "broke" not in said and what_ran(calls) == "start_async_task (may have gone: it was never confirmed)"

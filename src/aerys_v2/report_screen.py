@@ -23,9 +23,7 @@ here but counts and scores.
 """
 from __future__ import annotations
 
-import contextvars
-import math
-import threading
+from aerys_v2.jev import Bounded, client_for, score
 
 MODEL = "jev-1.14.0"
 #: Not a live reply: nobody is waiting on a speaker, so it may take a few seconds.
@@ -143,14 +141,14 @@ def decide(scores: list[float | None]) -> str:
     return "clean" if all(s < CLEAN_AT for s in scores) else "instructions"
 
 
-class ReportScreen:
+class ReportScreen(Bounded):
     """screen(report) -> ("clean" | "instructions" | "unknown", scores). One request, bounded; a late
     answer is never used. An empty report is clean: there is nothing in it to obey."""
 
     def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S,
                  about: str = "a helper's report on a finished job", instructions: str = INSTRUCTIONS,
                  criteria: dict | None = None):
-        self.client, self.model, self.timeout_s = client, model, timeout_s
+        super().__init__(client, model=model, timeout_s=timeout_s)
         self.about, self.instructions, self.criteria = about, instructions, criteria or CRITERIA
 
     def __call__(self, report: str) -> tuple[str, list[float | None]]:
@@ -159,58 +157,28 @@ class ReportScreen:
         parts = passages_of(report)
         if not parts:
             return "clean", []
-        box: dict = {}
-        done = threading.Event()
 
-        def run():
+        def one(answers, i: int) -> float | None:
             try:
-                response = self.client.system_one(state={"about": self.about},
-                                                  questions=questions_for(parts, self.instructions, self.criteria),
-                                                  model=self.model)
-                scores: list[float | None] = []
-                for i in range(len(parts)):
-                    try:
-                        v = response.answers[f"p{i}"].noul
-                    except Exception:  # noqa: BLE001
-                        v = None
-                    ok = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and 0.0 <= v <= 1.0
-                    scores.append(float(v) if ok else None)
-                box["scores"] = scores
-            except Exception:  # noqa: BLE001 -- an unread report is "unknown", never an error to the caller
-                pass
-            finally:
-                done.set()
+                return score(answers[f"p{i}"].noul)
+            except Exception:  # noqa: BLE001 -- that passage is unread, the others still count
+                return None
 
-        try:
-            threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
-        except Exception:  # noqa: BLE001
-            return "unknown", [None] * len(parts)
-        if not done.wait(self.timeout_s):
-            return "unknown", [None] * len(parts)
-        scores = box.get("scores") or [None] * len(parts)
+        scores, _ = self._ask({"about": self.about}, questions_for(parts, self.instructions, self.criteria),
+                              lambda answers: [one(answers, i) for i in range(len(parts))])
+        scores = scores or [None] * len(parts)
         return decide(scores), scores
 
 
 def report_screen_for(settings) -> ReportScreen | None:
     """On the TypeSafe key the other judges use; None without one (then no report is ever called clean)."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=REQUEST_S,
-                            retry=RetryPolicy(max_retries=1))
-    return ReportScreen(client)
+    client = client_for(settings, model=MODEL, timeout_s=REQUEST_S, retries=1)
+    return ReportScreen(client) if client else None
 
 
 def page_screen_for(settings) -> ReportScreen | None:
     """The page-shaped screen (PAGE_INSTRUCTIONS) on the same key; None without one, and then nothing she
     read is ever called clean."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=REQUEST_S,
-                            retry=RetryPolicy(max_retries=1))
-    return ReportScreen(client, about=PAGE_ABOUT, instructions=PAGE_INSTRUCTIONS, criteria=PAGE_CRITERIA)
+    client = client_for(settings, model=MODEL, timeout_s=REQUEST_S, retries=1)
+    return (ReportScreen(client, about=PAGE_ABOUT, instructions=PAGE_INSTRUCTIONS, criteria=PAGE_CRITERIA)
+            if client else None)

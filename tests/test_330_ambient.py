@@ -309,11 +309,7 @@ def test_a_real_answer_to_her_is_not_taken_for_her_echo():
     assert r.json()["reply"] and len(d.asked) == 2
 
 
-def test_ha_matches_the_switch_by_its_firmware_name_and_keeps_a_grace_after_off():
-    src = (Path(__file__).resolve().parents[1] / "ha_custom_components" / "aerys_conversation"
-           / "conversation.py").read_text()
-    assert 'AMBIENT_SWITCH_NAME = "Listen without wake word"' in src
-    assert '"/switch/" + AMBIENT_SWITCH_NAME' in src and "AMBIENT_OFF_GRACE_S" in src
+# (the switch found by its firmware name, and its grace after off: test_330_called_by_name.py, where the method itself runs)
 
 
 # ── round 2 (Neon 12/18) ──────────────────────────────────────────────────────────────────────────────────────────
@@ -672,3 +668,94 @@ def test_only_her_name_right_after_she_spoke_still_reaches_her():
 def test_a_wake_word_turn_that_is_only_her_name_is_unchanged():
     d = Door(p=0.0)
     assert d.say("Aerys.", ambient=False).json()["reply"] == "Sure."
+
+
+# ── one sentence, two rooms (12/29, 12/30) ────────────────────────────────────────────────────────────────────────
+
+KITCHEN = "kitchen-device"
+
+
+def test_the_kitchen_does_not_answer_what_he_asked_the_living_room():
+    door = Door(p=0.9)
+    assert door.say("start the music", ambient=False, device=OFFICE).json()["reply"] == "Sure."
+    assert door.say("Thank you, Aerys", device=KITCHEN, after=1).json()["reply"] == ""          # her name in his voice, as on 12/29
+    assert door.say("start the music", device=KITCHEN, after=1).json()["reply"] == ""
+    assert len(door.asked) == 1 and door.check.seen == []                                        # nor is it judged by anybody
+
+
+def test_a_few_seconds_later_the_kitchen_listens_again():
+    door = Door(p=0.9)
+    door.say("start the music", ambient=False, device=OFFICE)
+    assert door.say("what's for dinner", device=KITCHEN, after=5).json()["reply"] == "Sure."
+
+
+def test_the_wake_word_always_works_in_the_other_room():
+    door = Door(p=0.9)
+    door.say("start the music", ambient=False, device=OFFICE)
+    assert door.say("what's for dinner", ambient=False, device=KITCHEN, after=1).json()["reply"] == "Sure."
+
+
+def test_somebody_else_in_the_kitchen_is_not_him():
+    door = Door(p=0.9, voice_ambient_people="robin")
+    door.say("start the music", ambient=False, device=OFFICE)
+    assert door.say("Aerys, what's for dinner", speaker=HER_VOICE, device=KITCHEN, after=1).json()["reply"] == "Sure."
+
+
+def test_going_on_in_the_same_room_is_never_the_same_sentence():
+    door = Door(p=0.9)
+    door.say("start the music", ambient=False, device=OFFICE)
+    assert door.say("a bit louder", device=OFFICE, after=1).json()["reply"] == "Sure."
+
+
+def test_the_other_rooms_turn_arriving_while_the_gate_judges_wins():
+    door = Door(p=0.9)
+
+    class Late(Check):
+        def __call__(self, *a):
+            door.say("start the music", ambient=False, device=OFFICE)      # the wake word's turn comes in meanwhile
+            return super().__call__(*a)
+    door.gate.check = Late(0.9)
+    assert door.say("start the music", device=KITCHEN).json()["reply"] == ""
+    assert [who["device_id"] for _, who, _ in door.asked] == [OFFICE]
+
+
+def test_two_open_microphones_the_first_one_answers():
+    door = Door(p=0.9)
+    assert door.say("start the music", device=OFFICE).json()["reply"] == "Sure."
+    assert door.say("start the music", device=KITCHEN, after=1).json()["reply"] == ""
+
+
+def test_a_skipped_sentence_does_not_hold_the_other_room_back():
+    door = Door(p=0.05)
+    door.say("he said it was fine", device=OFFICE)
+    door.check.p = 0.9
+    assert door.say("start the music", device=KITCHEN, after=1).json()["reply"] == "Sure."
+
+
+GUEST = {"id": "unknown", "confidence": 0.2, "scores": {"chris": 0.2, "robin": 0.1}}
+
+
+def test_he_is_too_far_from_the_kitchen_to_be_recognized_there():
+    door = Door(p=0.95)
+    door.say("start the music", ambient=False, device=OFFICE)
+    assert door.say("Aerys, start the music", speaker=GUEST, device=KITCHEN, after=1).json()["reply"] == "" and len(door.asked) == 1
+
+
+def test_a_wake_word_turn_nobody_was_recognized_in_counts_too():
+    door = Door(p=0.95)
+    door.say("start the music", ambient=False, speaker=None, device=OFFICE)
+    assert door.say("Aerys, start the music", device=KITCHEN, after=1).json()["reply"] == "" and len(door.asked) == 1
+
+
+def test_two_microphones_asking_at_the_same_moment_cannot_both_have_it():
+    from aerys_v2.ambient import OneRoom
+    rooms = OneRoom(lambda: 5.0)
+    assert rooms.claim(OFFICE, OWNER, True) and not rooms.claim(KITCHEN, OWNER, True) and rooms.claim(OFFICE, OWNER, True)
+    assert rooms.claim(KITCHEN, ROBIN, True)                                 # two people, both recognized: two sentences
+
+
+def test_without_a_device_or_a_person_nothing_is_the_same_sentence():
+    from aerys_v2.ambient import OneRoom
+    rooms = OneRoom(lambda: 5.0)
+    rooms.took_turn("", OWNER, True), rooms.took_turn(OFFICE, None, True)
+    assert not rooms.same_sentence(KITCHEN, OWNER, True) and not rooms.same_sentence("", OWNER, True) and rooms.claim(KITCHEN, None, True)

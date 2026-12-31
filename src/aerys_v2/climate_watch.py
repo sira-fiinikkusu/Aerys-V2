@@ -27,6 +27,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from aerys_v2.services import room_climate as rc
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -160,12 +161,7 @@ class ClimateWatcher:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("room climate watcher up | every %d min, %02d:00-%02d:00", self._tick_s // 60, *HOURS)
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("room climate tick failed", exc_info=True)
-            self._sleep(self._tick_s)
+        tick_forever(self.tick, self._tick_s, "room climate", log, sleep=self._sleep)
 
 
 def room_topic(room: str) -> str:

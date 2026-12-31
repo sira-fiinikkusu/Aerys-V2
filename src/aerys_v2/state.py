@@ -145,6 +145,10 @@ class PendantNotWorn(RuntimeError):
     speaker that fails."""
 
 
+class NobodyListening(RuntimeError):
+    """No app is there to say the phone event (#361: asked from a watch, or the phone app is closed): ordinary too."""
+
+
 #: identity["pendant"], set by the /ask door only: how it is worn at this moment, or that somebody else is speaking
 PENDANT_KEY, PENDANT_HANGING, PENDANT_HELD, PENDANT_OTHER = "pendant", "hanging", "held", "other"
 

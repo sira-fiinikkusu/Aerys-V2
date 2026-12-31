@@ -44,6 +44,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
+from aerys_v2.ticker import tick_forever
+
 log = logging.getLogger(__name__)
 
 #: NWS requires a descriptive User-Agent and will 403 anonymous defaults.
@@ -430,12 +432,7 @@ class StormWatcher:
             ALERT_EVERY_TICKS * self._tick_s // 60,
             OUTLOOK_EVERY_TICKS * self._tick_s // 3600,
         )
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("storm watch tick failed", exc_info=True)
-            self._sleep(self._tick_s)
+        tick_forever(self.tick, self._tick_s, "storm watch", log, sleep=self._sleep)
 
 
 def _legs_for(settings) -> tuple[Callable, Callable]:

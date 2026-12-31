@@ -27,6 +27,7 @@ Contracts every tool here obeys (same as tools/home_control.py):
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from typing import Callable
 
@@ -454,6 +455,9 @@ def build_read_document_tool(*, client: httpx.Client | None = None):
 SUMMARY_ASK = ("Summarize this YouTube video transcript in English. Cover the main points, any conclusions, and anything "
                "actionable. Be concise.")
 
+#: How many parts of one very long video are summarized at the same time (one after another until 12/29).
+PARTS_AT_ONCE = 3
+
 
 def _in_parts(text: str, most: int) -> list[str]:
     """TEXT in as few equal parts of about MOST characters as it takes, each cut moved back to a space near it."""
@@ -555,9 +559,14 @@ def build_youtube_summary_tool(
 
         parts = _in_parts(transcript, TRANSCRIPT_PART_CHARS)
         told, missing = [], []
-        for i, part in enumerate(parts, 1):
+
+        def _one_part(i: int, part: str) -> tuple[str | None, str]:
             of = f" This is part {i} of {len(parts)} of the video, in order." if len(parts) > 1 else ""
-            words, problem = _ask(f"{SUMMARY_ASK}{of}\n\nTranscript:\n{part}")
+            return _ask(f"{SUMMARY_ASK}{of}\n\nTranscript:\n{part}")
+
+        with ThreadPoolExecutor(PARTS_AT_ONCE, thread_name_prefix="video-parts") as pool:
+            answers = list(pool.map(_one_part, range(1, len(parts) + 1), parts))
+        for i, (words, problem) in enumerate(answers, 1):
             if words is None:
                 missing.append((i, problem))
             else:

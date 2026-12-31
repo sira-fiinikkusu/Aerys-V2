@@ -52,6 +52,14 @@ def test_list_shows_her_open_promises_to_this_person_with_handles():
     assert [p["person_id"] for _, p in conn.calls] == [CHRIS, CHRIS]     # only promises made to the caller
 
 
+def test_the_list_says_that_nothing_is_closed_by_it():
+    """12/29 (#362): she listed them, told him "I'll close it", and the closing call never came."""
+    out = pm.build_promises_tool(db(Conn(ROWS))).func(runtime=runtime(dm()), action="list")
+    assert "nothing is closed yet" in out.splitlines()[-1] and "same turn" in out.splitlines()[-1]
+    nothing = pm.build_promises_tool(db(Conn([]))).func(runtime=runtime(dm()), action="list")
+    assert "nothing is closed yet" not in nothing
+
+
 def closes(conn):
     return [p for s, p in conn.calls if s == pm.CLOSE_SQL]
 
@@ -312,3 +320,21 @@ def test_the_brief_says_what_it_was_without_how_it_came_up_and_as_hers():
         {"text": "Aerys promised to check the radar -- Said on Sunday.", "how": "kept"}]))
     assert line == ("Promises I closed since yesterday: I sent ticket T-36 to Kael about storms (kept); "
                     "check the radar (kept).")
+
+
+def test_an_old_row_without_a_day_never_says_null():
+    """Her nightly note, 12/30: the brief listed a promise "(for null)"."""
+    from datetime import datetime, timezone
+
+    from aerys_v2.tools.promises import open_promises
+
+    at = datetime(2026, 12, 26, tzinfo=timezone.utc)
+
+    class Conn:
+        def execute(self, *_a):
+            rows = [("1", "aerys.promised.job: She'll say when it's done. -- Came up then. (null)", "null", at),
+                    ("2", "aerys.promised.trip: She'll ask about it. (Jan 6)", " Jan 6 ", at), ("3", "aerys.promised.x: A (none) thing", None, at)]
+            return type("R", (), {"fetchall": lambda self: rows})()
+    got = open_promises(Conn(), "p")
+    assert [(p["text"], p["date"]) for p in got] == [("She'll say when it's done. -- Came up then.", ""),
+                                                     ("She'll ask about it. (Jan 6)", "Jan 6"), ("A (none) thing", "")]

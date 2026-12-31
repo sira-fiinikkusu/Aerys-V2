@@ -24,10 +24,13 @@ PLANNER only after Home Assistant accepted the file; anything else is NOT DONE w
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Callable
 from zoneinfo import ZoneInfo
@@ -51,6 +54,8 @@ NAME_MAX = 255                   # the file system's own limit on one file name,
 # if it was sent in the last ten minutes, so a forgotten attachment never puts an older (or private) photo on the
 # shared hallway wall. His limit; one number to change.
 RECENT_S = 10 * 60
+#: Photos on their way at the same time. No more: each is held in memory whole.
+AT_ONCE = 2
 
 
 #: How the reason of a photo whose upload got no answer begins.
@@ -62,12 +67,16 @@ def _recorded(why: str) -> str:
     return f"Storing FAILED — Home Assistant didn't take it: {why}" if "Home Assistant" in why else why
 
 
-def fetch_sent_photo(url: str) -> bytes | None:
+def _discord() -> httpx.Client:
+    return httpx.Client(timeout=FETCH_TIMEOUT_S, follow_redirects=False)
+
+
+def fetch_sent_photo(url: str, client: httpx.Client | None = None) -> bytes | None:
     """The bytes of a photo sent on Discord (its CDN only), or None. No size cut: Discord's own attachment limit
-    bounds it."""
+    bounds it. CLIENT: a kept connection (_discord), else one of its own."""
     try:
-        with httpx.Client(timeout=FETCH_TIMEOUT_S, follow_redirects=False) as client:
-            r = client.get(url, headers={"User-Agent": "Mozilla/5.0 (aerys)"})
+        with nullcontext(client) if client is not None else _discord() as http:
+            r = http.get(url, headers={"User-Agent": "Mozilla/5.0 (aerys)"})
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         log.warning("planner photos: the photo could not be fetched (%s)", type(exc).__name__)
         return None
@@ -96,12 +105,14 @@ def file_name(words: str, now: datetime, ext: str, digest: str) -> tuple[str, bo
 
 
 def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: httpx.Client | None = None,
-                      fetch: Callable[[str], bytes | None] = fetch_sent_photo, now_fn: Callable[[], datetime] | None = None):
+                      fetch: Callable[[str], bytes | None] | None = None, now_fn: Callable[[], datetime] | None = None):
     """Close over Home Assistant's address, the house token and the album; return put_on_planner."""
     upload_url = f"{base_url.rstrip('/')}/api/media_source/local_source/upload"
     headers = {"Authorization": f"Bearer {token}"}
     http = client or httpx.Client(timeout=UPLOAD_TIMEOUT_S)
     now = now_fn or (lambda: datetime.now(HOUSE))
+    if fetch is None:
+        fetch = functools.partial(fetch_sent_photo, client=_discord())
 
     def _put_up(data: bytes | None, name: str) -> tuple[str, str]:
         """One photo into the folder: (its file name with any note, ""), or ("", why not), in plain words: the ones the
@@ -167,7 +178,8 @@ def build_planner_photo_tool(*, base_url: str, token: str, album: str, client: h
             photos = [lambda u=u: fetch(u) for u in links]
             when = datetime.fromtimestamp(sent_at, HOUSE).strftime("%-I:%M %p on %b %-d")
             one, many = f"the newest photo sent to you here, at {when}", f"photos sent to you here at {when}"
-        results = [_put_up(photo(), name) for photo in photos]
+        with ThreadPoolExecutor(AT_ONCE, thread_name_prefix="planner-photos") as pool:
+            results = list(pool.map(lambda photo: _put_up(photo(), name), photos))
         up = [stored for stored, _ in results if stored]
         soon = "the hallway planner shows"
         if not up and any(why.startswith(NO_ANSWER) for _, why in results):

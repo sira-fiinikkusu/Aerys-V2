@@ -69,9 +69,22 @@ STREAM_GAP_S = 20       # also the wait for her first line: the Brain answers on
 # the turn rides to the Brain as ambient, and the Brain decides at its door whether the words were for her.
 AMBIENT_SWITCH_SUFFIX = "_listen_without_wake_word"
 AMBIENT_SWITCH_NAME = "Listen without wake word"
+# 12/29: a speaker that listens for her name AND without it (the living room Dot) says which of the two began a turn,
+# in its "Last wake word" sensor, set as the turn begins. Called by name = asked, whatever the switch says.
+LAST_WAKE_SUFFIX = "_last_wake_word"
+LAST_WAKE_NAME = "Last wake word"
+HER_NAME_WAKES = frozenset({"hey aerys"})
 # A capture can still be transcribing when the switch goes off: for this long after it goes off, a turn still counts
 # as ambient (Neon 12/18).
 AMBIENT_OFF_GRACE_S = 30
+
+
+def _named(entries, domain: str, name: str, suffix: str) -> list:
+    """This device's DOMAIN entities that the firmware itself calls NAME, whatever they were renamed to since. Only where the
+    firmware's name isn't on record does the entity's own (SUFFIX) decide."""
+    mine = [e for e in entries if e.domain == domain]
+    return ([e for e in mine if str(e.unique_id or "").endswith(f"/{domain}/{name}") or (e.original_name or "") == name]
+            or [e for e in mine if e.entity_id.endswith(suffix)])
 
 
 async def async_setup_entry(
@@ -116,16 +129,16 @@ class AerysConversationAgent(ConversationEntity, conversation.AbstractConversati
 
             from homeassistant.util import dt as dt_util
 
-            for entry in er.async_entries_for_device(er.async_get(self.hass), device_id):
-                # Matched by what the firmware names it, not by an entity id a rename could change (Neon 12/18).
-                if entry.domain == "switch" and (
-                        str(entry.unique_id or "").endswith("/switch/" + AMBIENT_SWITCH_NAME)
-                        or (entry.original_name or "") == AMBIENT_SWITCH_NAME
-                        or entry.entity_id.endswith(AMBIENT_SWITCH_SUFFIX)):
-                    state = self.hass.states.get(entry.entity_id)
-                    if state is None or state.state != "off":
-                        return True
-                    return (dt_util.utcnow() - state.last_changed).total_seconds() < AMBIENT_OFF_GRACE_S
+            entries = er.async_entries_for_device(er.async_get(self.hass), device_id)
+            woke = [self.hass.states.get(e.entity_id) for e in _named(entries, "sensor", LAST_WAKE_NAME, LAST_WAKE_SUFFIX)]
+            # Two that disagree (one left over from before a re-install, say) prove nothing: the turn is judged.
+            if woke and all(w is not None and str(w.state).strip().casefold() in HER_NAME_WAKES for w in woke):
+                return False
+            for entry in _named(entries, "switch", AMBIENT_SWITCH_NAME, AMBIENT_SWITCH_SUFFIX):
+                state = self.hass.states.get(entry.entity_id)
+                if state is None or state.state != "off":
+                    return True
+                return (dt_util.utcnow() - state.last_changed).total_seconds() < AMBIENT_OFF_GRACE_S
             return False
         except Exception:  # noqa: BLE001
             _LOGGER.warning("ambient: couldn't read %s's wake-word switch; the turn counts as ambient", device_id)

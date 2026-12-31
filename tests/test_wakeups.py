@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -1083,7 +1085,7 @@ def test_send_file_no_longer_refuses_a_wake_up_and_her_contract_says_it_goes_day
     from aerys_v2.wakeups import CONTRACT
 
     sent = []
-    got = SimpleNamespace(status_code=200, content=b"x", headers={"X-File-Name": "r.md"})
+    got = nullcontext(httpx.Response(200, content=b"x", headers={"X-File-Name": "r.md"}))
     file_tool = build_send_file_tool(home_url="http://home.test", home_token="placeholder", owner_person_id=OWNER,
                                      deliver=lambda *a: sent.append(a), get=lambda url, headers: got)
     out = file_tool.invoke({"path": "r.md"}, config={"configurable": {"identity": wake_identity(OWNER),

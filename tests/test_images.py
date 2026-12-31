@@ -250,6 +250,35 @@ def test_an_image_link_is_never_mistaken_for_a_video():
     assert images.is_video_url("https://media.discordapp.net/attachments/1/2/CLIP.MOV?ex=1#frag")
 
 
+def test_a_second_extension_keeps_the_whole_signed_photo_out_of_the_prompt():
+    photo = URL.replace("image.png", "scan.jpg.PNG")
+    message = HumanMessage(content=f"look {photo}")
+    out = inline_current_images([message], fetch=lambda link: fetched(URL) if link == photo else None)
+    assert out[0].content[0]["text"] == f"look {ATTACHED}"
+    assert out[0].content[1]["type"] == "image"
+    later = inline_current_images([message, HumanMessage(content="look again")], fetch=fetched)
+    assert later[0].content == f"look {EARLIER}"
+
+
+def test_only_photo_paths_count_when_she_looks_back(monkeypatch):
+    monkeypatch.setattr(images, "_SENT", {})
+    photo = URL.replace("image.png", "scan.jpg.png").replace("6abc703e", "ffffffff")
+    clip = photo.replace("scan.jpg.png", "clip.jpg.mp4")
+    document = photo.replace("scan.jpg.png?", "notes.pdf?preview=x.png&")
+    images.turn_photos("thread", f"{photo}\n{clip}\n{document}")
+    newest, every = images.turn_photos("thread", "look again")
+    assert [link for link, _ in every] == [photo]
+    assert newest[0] == photo and not newest[2]
+
+
+def test_a_photo_link_ends_where_the_sentence_goes_on():
+    link = "https://cdn.discordapp.com/attachments/1/2/a.png"
+    for text in (f"({link})", f"![x]({link})", f"{link}, and", f"Look: {link}.", f"'{link}'", link):
+        assert images.IMAGE_URL_RE.findall(text) == [link], text
+    for text in (link + "x", link.replace("a.png", "clip.jpg.mp4"), link.replace("a.png", "notes.pdf") + "?preview=x.png"):
+        assert images.IMAGE_URL_RE.findall(text) == [], text
+
+
 def test_an_image_whose_name_or_query_says_mp4_is_still_inlined():
     jpg = "https://cdn.discordapp.com/attachments/1/2/photo.mp4.jpg?ex=1"
     png = "https://cdn.discordapp.com/attachments/1/2/image.png?name=x.mp4"

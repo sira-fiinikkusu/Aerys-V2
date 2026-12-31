@@ -39,6 +39,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from aerys_v2.reach import ReachEvent
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -1035,13 +1036,7 @@ class HomeNotices:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("home notices armed | every %d s", TICK_S)
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("home notices tick failed", exc_info=True)
-            self.wake.wait(TICK_S)
-            self.wake.clear()
+        tick_forever(self.tick, TICK_S, "home notices", log, wake=self.wake)
 
 
 def start_home_notices(receiver: "HomeNotices | None") -> threading.Thread | None:

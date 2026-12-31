@@ -12,9 +12,13 @@ TIDY proposes, never changes. It reads his live memories (prod `aerys.memories`)
   - stale_plan: a plan-shaped fact (code's word check) that Jev says is about a time now passed
     (>= PLAN_PASSED_AT): retire it;
   - old_claim: an active core_claim that Jev says describes a passing moment (>= MOMENTARY_AT): retire it
-    (status 'retired', the 9/21 mechanism; core_claim has had no writer since 2026-07-03).
-Never: her own words (aerys.*, so never a promise: D101 owns those), events against facts, events at all
-for duplicates (the same event on another date is a second event, D97), Kael-line logs, gap and skill rows.
+    (status 'retired', the 9/21 mechanism; core_claim has had no writer since 2026-07-03);
+  - a core_claim that rides on every turn (the few of profile.select_claims) and that something she learned since shows
+    to be out of date (>= OUTDATED_AT): retire it, a contradiction like the others. 12/30: "Has two cats" from March won over
+    nine newer memories of the third, and she asked him whether she should add it.
+Never: her own words (aerys.*, so never a promise: D101 owns those), events against facts (only against the few lines on
+every turn), events at all for duplicates (the same event on another date is a second event, D97), Kael-line logs, gap
+and skill rows.
 Every candidate judged fine is recorded 'clear' under the same stable key, so it is never judged again
 until its text changes; a proposal he rejected is never proposed again. A nightly cap on Jev questions
 (her_sleep_judgements) is logged when it bites, never silent. Chris approves on the dashboard's Memory tab;
@@ -42,15 +46,20 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
+from aerys_v2.jev import client_for, score
 from aerys_v2.reach import EASTERN
 from aerys_v2.services.reach_basis import REACH_BASIS
+from aerys_v2.ticker import tick_forever
+from aerys_v2.turns import unsure_how
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +87,9 @@ TIMEOUT_S = 8.0
 SAME_AT = 0.9
 BOTH_TRUE_BELOW = 0.2
 PLAN_PASSED_AT = 0.8
+OUTDATED_AT = 0.8          # 12/30, on his real lines, twice: the outdated ones 0.84 to 0.99, all that still held under 0.7
+SHOWN_NEWER = 4            # so many newer facts are held against one line, the nearest by their rarer words
+SHOWN_SHARED = 3.0         # what the shared words must weigh at least (one word that few of his facts have)
 MOMENTARY_AT = 0.8
 VALUE_MAX = 500
 #: A plan-shaped line: code's cheap filter before Jev is asked anything.
@@ -107,6 +119,20 @@ QUESTIONS = {
                     "a new role at the bank in July\"; \"Has a cat named Pip\" and \"Has a cat named Moss\").",
             "false": "The newer one replaced the older: both can't hold now (\"Lives in Ohio\" and \"Moved to "
                      "Florida\"; \"Drives a sedan\" and \"Sold the sedan, now drives a truck\").",
+        },
+    },
+    # Not "both_true": two cats are still true of somebody with three, and that question said so (0.48).
+    "outdated": {
+        "type": "noul",
+        "instructions": "Does `newer.text` show that `older.text` is out of date: wrong today, or no longer complete in "
+                        "what it counts or states?",
+        "criteria": {
+            "true": "The newer one changes what the older one states: a count that grew, a step that has since been taken, "
+                    "a replacement (\"Has one dog, Pip\" and \"Has two dogs, Pip and Moss\"; \"Engaged to Sam\" and "
+                    "\"Married Sam in May\"; \"Lives in Ohio\" and \"Moved to Florida\").",
+            "false": "The older one still holds as written: the newer adds a detail, says the same, or is about something "
+                     "else (\"Has two dogs, Pip and Moss\" and \"Moss is a beagle\"; \"Likes mint ice cream\" and "
+                     "\"Tried cherry ice cream\"; \"Drives a white truck\" and \"Asked about truck prices\").",
         },
     },
     "plan_passed": {
@@ -191,7 +217,7 @@ ORDER BY d
 """
 
 CLAIMS_SQL = """\
-SELECT core_id::text, key_label, claim_text, created_at
+SELECT core_id::text, key_label, claim_text, GREATEST(created_at, last_seen)     -- a corrected line is as old as its correction
 FROM core_claim
 WHERE speaker_id = %(person_id)s::uuid AND status IN ('approved', 'provisional')
   AND (ttl_ts IS NULL OR ttl_ts > now())
@@ -294,19 +320,40 @@ class Judge:
         except Exception:  # noqa: BLE001 -- a failed look proposes nothing
             log.warning("sleep: Jev %s failed", "+".join(qids), exc_info=True)
             return {}
-        return {q: float(v) for q, v in answers.items()
-                if not isinstance(v, bool) and isinstance(v, (int, float)) and 0.0 <= float(v) <= 1.0}
+        return {q: p for q, v in answers.items() if (p := score(v)) is not None}
 
 
 def judge_for(settings) -> Judge | None:
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
+    client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S, retries=1)
+    return Judge(client, budget=int(getattr(settings, "her_sleep_judgements", 600) or 600)) if client else None
 
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                            retry=RetryPolicy(max_retries=1))
-    return Judge(client, budget=int(getattr(settings, "her_sleep_judgements", 600) or 600))
+
+_WORD = re.compile(r"[^\W_]{3,}")
+_COMMON = frozenset("the and for with from are was were been have has had his her their they she him who not but this that "
+                    "about recently".split())
+
+
+def _words(text: str) -> set[str]:
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in _WORD.findall(text.lower()) if w not in _COMMON}
+
+
+def _shown_lines(mem_conn, person_id: str) -> set[str]:
+    """The core_claim rows that ride on his turns, in private and in shared rooms."""
+    from aerys_v2.services.profile import _COLUMNS, profile_query, select_claims
+
+    return {str(c["core_id"]) for where in ("private", "public")
+            for c in select_claims([dict(zip(_COLUMNS, r)) for r in
+                                    mem_conn.execute(*profile_query(person_id, where)).fetchall()])}
+
+
+def _newer_on(text: str, at, facts: dict, rare: Callable[[str], float], seen: Callable[[str], bool]) -> list[str]:
+    """His facts learned after AT that share the most telling words with TEXT, nearest first. What was SEEN already is left
+    out before the cut: four that still fit would else stand in front of the fifth, that doesn't, for good (review 12/30)."""
+    mine = _words(text)
+    near = sorted(((weight, i) for i, f in facts.items()
+                   if at and f["at"] > at and (weight := sum(map(rare, mine & f["words"]))) >= SHOWN_SHARED and not seen(i)),
+                  reverse=True)
+    return [i for _, i in near[:SHOWN_NEWER]]
 
 
 def tidy(mem_conn, person_id: str, judge: Judge, *, known: dict[str, str], busy: set[str],
@@ -397,8 +444,43 @@ def tidy(mem_conn, person_id: str, judge: Judge, *, known: dict[str, str], busy:
                      else "Still current.", p,
                      status="proposed" if p >= PLAN_PASSED_AT else "clear", key=key, careful=careful))
 
+    # The core_claim lines on every turn of his, held against what she has learned since.
+    claims = mem_conn.execute(CLAIMS_SQL, {"person_id": person_id}).fetchall()
+    known_since = {i: {**f, "words": _words(f["value"].split(" -- ")[0])} for i, f in facts.items()}
+    in_how_many = Counter(w for f in known_since.values() for w in f["words"])
+    shown = _shown_lines(mem_conn, person_id) if claims else set()
+    for core_id, key_label, text, at in claims:
+        if core_id not in shown or core_id in taken:
+            continue
+        line = f"{key_label or ''}: {' '.join(str(text or '').split())}"
+        this_line = f"{core_id}@{hashlib.sha1(line.encode('utf-8')).hexdigest()[:12]}"
+
+        def snap_of(new_id: str) -> dict:
+            return {core_id: line, new_id: f"{known_since[new_id]['key']}: {known_since[new_id]['value']}"}
+
+        def key_of(new_id: str) -> str:
+            return proposal_key("contradiction", [this_line, new_id], [], list(snap_of(new_id).values()))
+
+        # His no is about the line, not about the one memory that was held against it: it stands until the line's text changes.
+        if any(status == "rejected" and this_line in known_key for known_key, status in known.items()):
+            continue
+        for new_id in _newer_on(_value(key_label, text), at, known_since,
+                                lambda w: math.log(len(known_since) / (1 + in_how_many[w])),
+                                lambda i: i in taken or key_of(i) in known):
+            newer, snap, key = known_since[new_id], snap_of(new_id), key_of(new_id)
+            p = judge.ask("outdated", {"older": {"text": _for_jev(_value(key_label, text)), "written_on": at.date().isoformat()},
+                                       "newer": {"text": _for_jev(newer["value"]), "written_on": newer["at"].date().isoformat()}})
+            if p is None:
+                continue
+            if p >= OUTDATED_AT:
+                add(Proposal("contradiction", "core_claim", [core_id], [new_id], snap,
+                             "She sees this line on every turn, and what she learned since shows it is out of date. The whole "
+                             "line goes, also what in it is still true: read it before approving.", p, key=key, careful=True))
+                break
+            add(Proposal("contradiction", "core_claim", [core_id, new_id], [], snap, "Still holds.", p, status="clear", key=key))
+
     # Old claims: the frozen core_claim table, still injected into every reply.
-    for core_id, key_label, text, at in mem_conn.execute(CLAIMS_SQL, {"person_id": person_id}).fetchall():
+    for core_id, key_label, text, at in claims:
         if core_id in taken:
             continue
         line = f"{key_label or ''}: {' '.join(str(text or '').split())}"
@@ -632,6 +714,7 @@ TWO_LINE_MARK = "voice_handoff"
 UNSAID_PREFIX = "followup_unsaid_"
 UNSAID_WHY = {"silent": "a quick clean action needs no second line", "hushed": "he had stopped you on that speaker",
               "failed": "the speaker could not be reached", "unworn": "the pendant was off or out of reach",
+              "unlistened": "nothing was listening there to say it",
               "nowhere": "there was no speaker to say it on"}
 SECOND_LINES_SQL = "SELECT id, raw_reply, classifier_intent FROM v2_turns WHERE id = ANY(%(ids)s::bigint[])"
 #: #291 (owner 12/08 13:15): what she saw, kept 14 days (migration 038). Read apart from the rest, so a database without
@@ -955,7 +1038,7 @@ def transcript(turns: list[dict], previous: list[tuple], reached: list[dict] = (
                       else f"  Your full answer was written but NOT spoken ({two[1]}): {two[0]}")]
         if calls:
             entry.append("  Tools: " + ", ".join(
-                f"{c.get('name', '?')} ({'may have gone: the connection broke while sending' if c.get('uncertain') else 'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')}"
+                f"{c.get('name', '?')} ({'may have gone: ' + unsure_how(c) if c.get('uncertain') else 'ok' if c.get('ok') else 'error: ' + str(c.get('error_class') or '?')}"
                 + (f", {c['cards']} card{'s' if c['cards'] != 1 else ''} "
                    + ("waiting on his office screen" if c.get("waiting") else "up")
                    if isinstance(c.get("cards"), int) and not isinstance(c.get("cards"), bool) else "")
@@ -1248,13 +1331,7 @@ class HerSleep:
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("her sleep armed | %02d:%02d Eastern, tidy proposes, reflect writes her note, "
                  "his approvals apply every %ds", SLEEP_HOUR, SLEEP_MINUTE, APPLY_EVERY_S)
-        pause = threading.Event()
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("sleep tick failed", exc_info=True)
-            pause.wait(TICK_S)
+        tick_forever(self.tick, TICK_S, "sleep", log)
 
 
 def _connector(url: str, *, autocommit: bool = False):

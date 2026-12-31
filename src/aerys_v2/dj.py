@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timedelta
 from functools import lru_cache
 
+from aerys_v2.ticker import tick_forever
 from aerys_v2.wakeups import EASTERN, _inert, parse_answer, wake_config
 
 log = logging.getLogger(__name__)
@@ -358,9 +359,7 @@ class DJWatcher:
                 log.warning("DJ poll failed | player=%s", player)
 
     def run_forever(self):
-        while True:
-            self.tick()
-            time.sleep(5)
+        tick_forever(self.tick, 5, "DJ", log)
 
 
 def announcement_for(settings, http):

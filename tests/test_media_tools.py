@@ -456,9 +456,47 @@ def test_a_very_long_video_is_summarized_in_parts_and_then_together():
     assert len(words) > 4 * TRANSCRIPT_PART_CHARS
     assert tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"}) == "summary whole"
     prompts = [router.sent_json(i)["messages"][0]["content"] for i in range(len(router.requests))]
-    parts = prompts[:-1]
+    parts = sorted(prompts[:-1], key=lambda p: int(re.search(r"This is part (\d+) of", p)[1]))      # they arrive side by side
     assert [w for p in parts for w in p.split("Transcript:\n", 1)[1].split()] == words.split()     # nothing lost or cut
     assert all(f"summary {i}" in prompts[-1] for i in range(1, len(parts) + 1))
+
+
+def test_the_parts_are_read_three_at_a_time_and_told_in_order():
+    """Stitch Loop 12/29: the parts of a very long video were summarized one after another."""
+    import json
+    import threading
+    import time
+
+    class Slow(Summarizer):
+        together, lock, now, most = threading.Barrier(3), threading.Lock(), 0, 0
+
+        def handler(self, request):
+            prompt = json.loads(request.content)["messages"][0]["content"]
+            part = re.search(r"This is part (\d+) of", prompt)
+            if part is None:
+                return super().handler(request)
+            i = int(part[1])
+            with self.lock:
+                self.now += 1
+                self.most = max(self.most, self.now)
+            try:
+                if i <= 3:
+                    self.together.wait(timeout=5)       # breaks unless three are being read at once
+                time.sleep(0.05 * max(1, 6 - i))              # the first part is the last to be done
+                return super().handler(request)
+            finally:
+                with self.lock:
+                    self.now -= 1
+
+    router = Slow(fails=(1, 4))
+    tool, _ = make_yt(router, transcript=talk(400))
+    out = tool.invoke({"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert "leaves out part 1, 4 (Summarizing the transcript failed with HTTP 502)" in out
+    joined = router.sent_json(len(router.requests) - 1)["messages"][0]["content"]
+    told = re.findall(r"^Part (\d+) of (\d+):\nsummary (\d+)$", joined, re.M)
+    assert [int(i) for i, _, _ in told] == [i for i in range(1, int(told[0][1]) + 1) if i not in (1, 4)]
+    assert all(i == words for i, _, words in told) and len(told) >= 3
+    assert router.most == 3
 
 
 def test_a_part_that_failed_is_named_and_a_failed_joining_keeps_the_parts():

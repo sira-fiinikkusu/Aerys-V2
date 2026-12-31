@@ -500,7 +500,8 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
     announce-able entity: HA would otherwise play a phone turn's follow-up on a
     physical home speaker the remote owner can't hear. Those fire an `aerys_followup`
     HA event carrying the outcome text; the Myo app subscribes and speaks it itself
-    (a TTS-stage pipeline run -> playback), the only path back to a phone.
+    (a TTS-stage pipeline run -> playback), the only path back to a phone. HA takes the
+    event whether or not an app is there, so it is fired only while one listens (#361).
 
     None when ha_token is unset (dev/CI) — same arming pattern as speak_fn_for;
     ask() then falls back to its legacy speak_fn/satellite_for path. Fires are
@@ -549,6 +550,13 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         if said is False:
             return "hushed"                                      # he stopped her
         raise RuntimeError("the pendant's door gave no clear answer whether it was spoken")
+
+    def an_app_listens() -> bool:
+        """Whether anything is subscribed to the phone event right now. HA counts the listeners per event, and an app's
+        subscription ends with its connection. No clear answer raises: the words then go as text, not both ways."""
+        r = must_answer(httpx.get, f"{base}/api/events", headers=headers, timeout=5.0)
+        r.raise_for_status()
+        return any(e["event"] == "aerys_followup" and e["listener_count"] > 0 for e in r.json())
 
     def route(text: str, device_id: str | None, *, chime: bool = False) -> str | None:
         # chime (D93, his 11/22 20:21): her UNSOLICITED lines open with HA's chime, which wakes a speaker that
@@ -618,6 +626,9 @@ def followup_router_for(settings: Settings) -> Callable[[str, str | None], str |
         else:
             # Phone / unmapped -> fire the event the Myo app listens for. No entity
             # reaches a headless phone satellite; the app turns this into speech.
+            if not an_app_listens():
+                from .state import NobodyListening
+                raise NobodyListening("no app listens for the phone event")
             r = must_answer(
                 httpx.post,
                 f"{base}/api/events/aerys_followup",

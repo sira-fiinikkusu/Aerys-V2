@@ -19,6 +19,8 @@ import logging
 import re
 from typing import Callable
 
+from aerys_v2 import jev
+
 log = logging.getLogger(__name__)
 
 MODEL = "jev-1.14.0"
@@ -118,10 +120,9 @@ def told(answers, whole: list[bool], heard: list[bool]) -> str:
     A score that is missing or not a probability never counts as a yes."""
     def score(key):
         try:
-            v = answers[key].noul
+            return jev.score(answers[key].noul)
         except Exception:  # noqa: BLE001
             return None
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0 else None
 
     def yes(v):
         return v is not None and v >= YES
@@ -145,14 +146,10 @@ def told(answers, whole: list[bool], heard: list[bool]) -> str:
 
 def already_told_for(settings, *, client=None, read=None) -> Callable[[object], str] | None:
     """fn(row) -> ALL, PART, STEP or "": how much of it her own replies since it was queued already gave him. None = no judge."""
-    key = getattr(settings, "typesafe_api_key", None)
     if client is None:
-        if not key or not getattr(settings, "database_url", None):
+        client = jev.client_for(settings, model=MODEL, timeout_s=TIMEOUT_S) if getattr(settings, "database_url", None) else None
+        if client is None:
             return None
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-        client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                                retry=RetryPolicy(max_retries=0))
     if read is None:
         def read(since):
             import psycopg

@@ -52,6 +52,7 @@ from aerys_v2.own_words import AsItIs
 from aerys_v2.approvals import DEFAULT_FOR, approvals_for, person_id_for
 from aerys_v2.config import HOME_LOCAL
 from aerys_v2.state import VOICE_OWNER_ASSUMED_KEY, identity_from_config, is_desk_surface, is_lens_surface, is_voice_turn
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -994,12 +995,7 @@ class HandsWatcher:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick
         log.info("hands watcher armed | every %ss", self.tick_s)
-        while not self._stop.is_set():
-            try:
-                self.tick()
-            except Exception:
-                log.warning("hands watcher tick failed", exc_info=True)
-            self._stop.wait(self.tick_s)
+        tick_forever(self.tick, self.tick_s, "hands watcher", log, stop=self._stop)
 
     def start(self) -> threading.Thread:  # pragma: no cover - live only
         t = threading.Thread(target=self.run_forever, name="hands-watcher", daemon=True)

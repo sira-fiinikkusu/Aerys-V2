@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import base64
 import logging
-import math
 from dataclasses import dataclass
+
+from aerys_v2.jev import client_for, score
 
 log = logging.getLogger(__name__)
 
@@ -96,11 +97,6 @@ class Verdict:
     scores: dict
 
 
-def _score(v) -> float | None:
-    return float(v) if (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
-                        and 0.0 <= v <= 1.0) else None
-
-
 def jpeg_size(data: bytes) -> tuple[int, int] | None:
     """(width, height) from a JPEG's frame header, or None (pure Python: her image has no Pillow)."""
     if data[:2] != b"\xff\xd8":
@@ -174,7 +170,7 @@ class VideoJudge:
                                               timeout=self.timeout_s,
                                               extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
                                               extra_body={"assets": assets})
-            scores = {q: _score(response.answers[q].noul) for q in questions}
+            scores = {q: score(response.answers[q].noul) for q in questions}
         except Exception as exc:  # noqa: BLE001 -- unavailable means nothing changes
             if _too_long(exc):
                 log.warning("video judge: more than Jev reads in one look (%d characters of timeline, %d frames)",
@@ -189,15 +185,9 @@ class VideoJudge:
 
 
 def video_judge_for(settings) -> VideoJudge | None:
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
     try:
-        from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-        client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                                retry=RetryPolicy(max_retries=0))
+        client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
     except Exception:  # noqa: BLE001
         log.warning("video judge unavailable (no TypeSafe SDK); videos won't enter her memory", exc_info=True)
         return None
-    return VideoJudge(client)
+    return VideoJudge(client) if client else None

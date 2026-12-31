@@ -262,6 +262,20 @@ def normalize(message: object, *, self_id: int) -> NormalizedEvent:
     )
 
 
+async def keep_unsent(where: str, undelivered: Callable[[dict, str], bool] | None, identity: dict, chunks: list[str],
+                      gone: int) -> None:
+    """The rest of a reply that couldn't be sent, from part GONE on, kept so her desk brings it later. UNDELIVERED:
+    reach.unheard_for, or None where nobody may bring it (a shared room, no desk)."""
+    kept = False
+    if undelivered is not None:
+        try:
+            kept = await asyncio.to_thread(undelivered, identity, "\n".join(chunks[gone:]))
+        except Exception:
+            log.warning("%s: the unsent reply couldn't be kept for later", where, exc_info=True)
+    log.warning("%s: a reply didn't go out (%d of %d parts left); %s", where, len(chunks) - gone, len(chunks),
+                "her desk brings it" if kept else "nobody brings it")
+
+
 class AerysDiscordClient(discord.Client):
     """The I/O shell: gateway session in, ask() out, chunked replies back.
 
@@ -445,15 +459,7 @@ class AerysDiscordClient(discord.Client):
         chunks = split_message(reply, 2000)
         for i, chunk in enumerate(chunks):
             if not await self._send(message.channel, chunk):
-                rest = "\n".join(chunks[i:])
-                if message.guild is None and self._undelivered is not None:
-                    try:
-                        kept = await asyncio.to_thread(self._undelivered, identity, rest)
-                    except Exception:
-                        kept = False
-                        log.warning("discord: the unsent reply couldn't be kept for later", exc_info=True)
-                    log.warning("discord: a reply didn't go out (%d of %d parts left); %s", len(chunks) - i, len(chunks),
-                                "her desk brings it" if kept else "nobody brings it")
+                await keep_unsent("discord", self._undelivered if message.guild is None else None, identity, chunks, i)
                 return
 
     async def _send(self, channel, text: str) -> bool:

@@ -40,6 +40,7 @@ from typing import Callable
 from aerys_v2.followups import CHECK_IN_TOPICS, DATA_ONLY
 from aerys_v2.reach import (EASTERN, OVERNIGHT_SOURCE, ReachEvent, basis_of, muted_topics, stamped,
                             told_quietly)
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -385,17 +386,7 @@ class MorningBrief:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("morning brief armed | %s, %02d:00-%02d:00", self.room, self.start_hour, self.cutoff_hour)
-        _loop(self.tick, "brief")
-
-
-def _loop(tick: Callable[[], str], name: str) -> None:  # pragma: no cover - thin loop
-    pause = threading.Event()
-    while True:
-        try:
-            tick()
-        except Exception:
-            log.warning("%s tick failed", name, exc_info=True)
-        pause.wait(TICK_S)
+        tick_forever(self.tick, TICK_S, "brief", log)
 
 
 def start_morning_brief(brief: "MorningBrief | None") -> threading.Thread | None:
@@ -525,7 +516,7 @@ class EveningHeadsUp:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("evening heads-up armed | %s, %02d:00 until quiet hours", "/".join(self.rooms), self.start_hour)
-        _loop(self.tick, "evening")
+        tick_forever(self.tick, TICK_S, "evening", log)
 
 
 def start_evening_heads_up(heads_up: "EveningHeadsUp | None") -> threading.Thread | None:

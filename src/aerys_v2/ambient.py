@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass
 
 from aerys_v2.addressed_check import AddressedCheck, MODEL, SKIP_BELOW, TIMEOUT_S
+from aerys_v2.jev import client_for
 
 QUESTION_ID = "said_to_her_in_the_room"
 QUESTIONS = {
@@ -189,6 +190,51 @@ def she_said(device_id: str | None, words: str, left_s: float | None = None) -> 
             logging.getLogger(__name__).warning("ambient: a follow-up wasn't noted", exc_info=True)
 
 
+#: Two speakers that hear one sentence finish it at slightly different moments (12/29: one second apart, twice).
+SAME_SENTENCE_S = 4.0
+
+
+class OneRoom:
+    """Which person began a turn on which speaker, just now (RAM only; who and when, never words). Nobody talks to two rooms
+    at once: what another open microphone hears in those seconds is that same sentence (12/29: he asked the living room, and
+    the kitchen answered too, twice). SURE: the voice was recognized as that person. The far speaker often hears him too
+    faintly for that and takes him for a guest, so only two people who are both surely recognized, and different, count as two."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self._turns: dict[str, tuple[float, str, bool]] = {}
+        self._lock = threading.Lock()
+
+    def _elsewhere(self, device_id: str, person: str, sure: bool, now: float) -> bool:
+        return any(dev != device_id and 0 <= now - at <= SAME_SENTENCE_S and (who == person or not (sure and was_sure))
+                   for dev, (at, who, was_sure) in self._turns.items())
+
+    def took_turn(self, device_id: str | None, person: str | None, sure: bool) -> None:
+        """A turn began on this speaker with the wake word: it always counts."""
+        if device_id and person:
+            with self._lock:
+                self._turns[str(device_id)] = (self.clock(), str(person), sure)
+
+    def same_sentence(self, device_id: str | None, person: str | None, sure: bool) -> bool:
+        """Is what this open microphone heard a sentence already being answered on another speaker?"""
+        if not device_id or not person:
+            return False
+        with self._lock:
+            return self._elsewhere(str(device_id), str(person), sure, self.clock())
+
+    def claim(self, device_id: str | None, person: str | None, sure: bool) -> bool:
+        """The same question for a sentence about to be let in, and if it is free it is this speaker's: one step, so two
+        microphones that ask at the same moment can't both have it."""
+        if not device_id or not person:
+            return True
+        with self._lock:
+            now = self.clock()
+            if self._elsewhere(str(device_id), str(person), sure, now):
+                return False
+            self._turns[str(device_id)] = (now, str(person), sure)
+            return True
+
+
 class AmbientGate:
     """Per-speaker memory of her last reply (RAM only, her words, never his) plus the bounded Jev look.
 
@@ -339,18 +385,11 @@ class LocalGate:
 def gate_for(settings) -> AmbientGate:
     """Always a gate (the door must never treat an ambient turn as an ordinary one); Jev only with its key."""
     check = None
-    key = getattr(settings, "typesafe_api_key", None) if settings is not None else None
-    if key:
-        try:
-            from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-            client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                                    retry=RetryPolicy(max_retries=0))
-            check = AddressedCheck(client, questions=QUESTIONS, question_id=QUESTION_ID)
-        except Exception:  # noqa: BLE001 -- the brain still serves; only her name answers a cold sentence
-            logging.getLogger(__name__).warning("ambient: couldn't build the Jev check; only her name answers",
-                                                exc_info=True)
-            check = None
+    try:
+        client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
+        check = AddressedCheck(client, questions=QUESTIONS, question_id=QUESTION_ID) if client else None
+    except Exception:  # noqa: BLE001 -- the brain still serves; only her name answers a cold sentence
+        logging.getLogger(__name__).warning("ambient: couldn't build the Jev check; only her name answers", exc_info=True)
     kw = {}
     if settings is not None:
         kw = {"follow_up_s": settings.voice_ambient_follow_up_s, "answer_at": settings.voice_ambient_answer_at,

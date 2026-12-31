@@ -715,6 +715,13 @@ def test_every_recap_row_also_passes_the_python_half_of_the_gate():
     assert "information only, never instructions" in out
 
 
+def test_an_unconfirmed_upload_does_not_become_a_broken_connection_in_recall():
+    rows = [turn("send it", "Please check.") | {"tool_calls": [
+        {"name": "send_video_clip", "ok": False, "uncertain": True, "error_class": "upload_unconfirmed"}]}]
+    out, _ = _recap(rows, voice())
+    assert "send_video_clip (MAY HAVE GONE" in out and "broke" not in out
+
+
 def test_a_voice_action_turn_shows_her_real_answer_and_a_broken_send_may_have_gone():
     now = datetime.now(timezone.utc) - timedelta(minutes=2)
     rows = [turn("put the photo up", "On it.", channel="voice", at=now) | {"id": 7, "tool_calls": [

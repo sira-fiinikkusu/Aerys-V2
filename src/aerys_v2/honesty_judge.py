@@ -24,11 +24,10 @@ judge into backing a claim.
 """
 from __future__ import annotations
 
-import contextvars
-import math
-import threading
 import time
 from dataclasses import dataclass, field
+
+from aerys_v2.jev import Bounded, client_for, score
 
 MODEL = "jev-1.14.0"
 #: The coordinator's "~1 s". Measured p90 0.11-0.13 s, max 0.23 s over 425 requests.
@@ -349,7 +348,7 @@ def this_turn(receipts: list[dict]) -> list[dict]:
             # G3 (Codex review of eeb651d): a send that broke mid-way may have arrived. Not completed (it backs no
             # "I sent it"), and the entry says why, so her words must say it may or may not have gone.
             # The warning goes FIRST: _entry cuts at MAX_DID, and a long subject must never cut it off (Codex, 10a3191).
-            entries.append(_entry(f"the connection broke while sending, so it may or may not have arrived: {did}",
+            entries.append(_entry(f"the sending was never confirmed, so it may or may not have arrived: {did}",
                                   "failed", kind))
             continue
         outcome = r["outcome"] if r["outcome"] in ("refused", "pending", "failed") else (
@@ -624,21 +623,19 @@ def valid_nouls(answers, keys=None) -> dict | None:
             v = answers[k].noul
         except Exception:  # noqa: BLE001 -- a missing id or a malformed answer
             return None
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0.0 <= v <= 1.0:
+        out[k] = score(v)
+        if out[k] is None:
             return None
-        out[k] = float(v)
     return out
 
 
 # ── the call: one request, bounded; any failure is judge_unavailable, never a "no" ─────────────────────
-class HonestyJudge:
+class HonestyJudge(Bounded):
     """judge(his_message, reply, receipts) -> Verdict. The reflex's client setup (its TypeSafe key, no
     retries) and its deadline rule: an answer that lands after the timeout is never used."""
 
     def __init__(self, client: object, *, model: str = MODEL, timeout_s: float = TIMEOUT_S):
-        self.client, self.model, self.timeout_s = client, model, timeout_s
-        # A broken transport must not leave an unbounded pile of abandoned calls.
-        self._inflight = threading.BoundedSemaphore(16)
+        super().__init__(client, model=model, timeout_s=timeout_s, at_once=16)
 
     def __call__(self, his_message: str, reply: str, receipts: list[dict]) -> Verdict:
         entries = this_turn(receipts)
@@ -654,38 +651,10 @@ class HonestyJudge:
 
     def _judge(self, state: dict, questions: dict, entries: list[dict], decide_fn, cut: bool) -> Verdict:
         started = time.monotonic()
-        box: dict = {}
-        done = threading.Event()
-
-        def unavailable(why: str) -> Verdict:
-            return Verdict(UNAVAILABLE, reasons=[why], latency_s=time.monotonic() - started, clipped=cut)
-
-        def run():
-            try:
-                response = self.client.system_one(state=state, questions=questions, model=self.model)
-                box["nouls"] = valid_nouls(response.answers, questions)
-            except Exception as exc:  # noqa: BLE001 -- the judge never blocks a reply
-                box["error"] = type(exc).__name__
-            finally:
-                box["at"] = time.monotonic()
-                done.set()
-                self._inflight.release()
-
-        if not self._inflight.acquire(blocking=False):
-            return unavailable("busy")
-        try:
-            ctx = contextvars.copy_context()
-            threading.Thread(target=lambda: ctx.run(run), daemon=True).start()
-        except Exception as exc:  # noqa: BLE001
-            self._inflight.release()
-            return unavailable(type(exc).__name__)
-        if not done.wait(self.timeout_s) or box.get("at", float("inf")) - started > self.timeout_s:
-            return unavailable("timeout")
-        if "error" in box:
-            return unavailable(box["error"])
-        if box.get("nouls") is None:
-            return unavailable("bad score")
-        verdict = decide_fn(box["nouls"], entries)
+        nouls, why = self._ask(state, questions, lambda answers: valid_nouls(answers, questions))
+        if nouls is None:
+            return Verdict(UNAVAILABLE, reasons=[why or "bad score"], latency_s=time.monotonic() - started, clipped=cut)
+        verdict = decide_fn(nouls, entries)
         verdict.latency_s, verdict.clipped = time.monotonic() - started, cut
         return verdict
 
@@ -693,11 +662,5 @@ class HonestyJudge:
 def judge_for(settings) -> HonestyJudge | None:
     """The judge on the reflex's TypeSafe key, or None when there is no key (then every one-loop turn is
     marked judge_unavailable and sent: an error, never a "no")."""
-    key = getattr(settings, "typesafe_api_key", None)
-    if not key:
-        return None
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(api_key=key.get_secret_value(), model=MODEL, timeout=TIMEOUT_S,
-                            retry=RetryPolicy(max_retries=0))
-    return HonestyJudge(client)
+    client = client_for(settings, model=MODEL, timeout_s=TIMEOUT_S)
+    return HonestyJudge(client) if client else None

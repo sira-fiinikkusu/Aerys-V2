@@ -345,3 +345,35 @@ def test_the_street_without_its_number_is_never_excused_by_a_date():
         assert not location_memory_blocked("Chris went to the fair")
     finally:
         LOCATION_TURN.reset(token)
+
+
+@pytest.mark.parametrize("op", ["get_state", "history"])
+def test_several_at_once_are_asked_side_by_side_and_a_place_among_them_is_still_marked(op):
+    """Stitch Loop 12/29: several readings were asked for one after another. The mark that a place was read lives in the
+    turn's context, which a worker thread doesn't have by itself: without it, this place would pass as any other word."""
+    import threading
+
+    names, together = ["sensor.office_temperature", ENTITY, "sensor.gone", "sensor.hall_temperature"], threading.Barrier(4)
+    rows = {"sensor.office_temperature": "71", ENTITY: "Example Harbor", "sensor.hall_temperature": "68"}
+    first = threading.local()
+
+    def handle(request):
+        history = "/history/" in request.url.path
+        entity = request.url.params["filter_entity_id"] if history else request.url.path.rsplit("/", 1)[-1]
+        if not getattr(first, "asked", False):                 # each one's first question waits for the others'
+            first.asked = True
+            together.wait(timeout=5)
+        if entity not in rows:
+            return httpx.Response(500 if history else 404)
+        row = {"state": rows[entity], "attributes": {}, "last_changed": "2026-01-10T12:00:00Z"}
+        return httpx.Response(200, json=[[row]] if history else row)
+
+    tool = build_home_control_tool(base_url="http://ha", token="example", canary_entities=frozenset(), owner_person_id=OWNER,
+                                   clock=lambda: NOW, his_places=frozenset({ENTITY}),
+                                   client=httpx.Client(transport=httpx.MockTransport(handle)))
+    said = json.loads(tool.func(operation=op, entity_id=", ".join(names), runtime=rt(HIS_DM, "person:owner")))
+    assert [s if isinstance(s, str) else s["entity_id"] for s in said][:2] == names[:2] and said[3]["entity_id"] == names[3]
+    assert isinstance(said[2], str) and "Home Assistant" in said[2]
+    assert "Example Harbor" in json.dumps(said[1])
+    assert "place:Example Harbor" in LOCATION_TURN.get()
+    assert location_memory_blocked("Sam likes Example Harbor") and OWNER in RECENT_LOCATION_TURNS

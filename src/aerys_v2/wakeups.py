@@ -48,6 +48,7 @@ from zoneinfo import ZoneInfo
 from langchain_core.runnables import RunnableConfig
 
 from aerys_v2.reach import ReachEvent
+from aerys_v2.ticker import tick_forever
 
 log = logging.getLogger(__name__)
 
@@ -1936,13 +1937,7 @@ class WakeUps:
 
     def run_forever(self) -> None:  # pragma: no cover - thin loop over tick()
         log.info("wake-ups armed | every %d s", TICK_S)
-        pause = threading.Event()
-        while True:
-            try:
-                self.tick()
-            except Exception:
-                log.warning("wake-ups tick failed", exc_info=True)
-            pause.wait(TICK_S)
+        tick_forever(self.tick, TICK_S, "wake-ups", log)
 
 
 def start_wakeups(runner: "WakeUps | None") -> threading.Thread | None:

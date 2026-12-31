@@ -244,10 +244,12 @@ def what_ran(tool_calls) -> str:
             tool_calls = json.loads(tool_calls)
         except ValueError:
             return ""
+    from aerys_v2.turns import unsure_how
+
     out = []
     for call in tool_calls if isinstance(tool_calls, list) else []:
         if isinstance(call, dict) and call.get("name"):
-            how = ("may have gone, it broke midway" if call.get("uncertain") else "worked" if call.get("ok")
+            how = (f"may have gone: {unsure_how(call)}" if call.get("uncertain") else "worked" if call.get("ok")
                    else f"FAILED: {call.get('error_class') or 'error'}")
             out.append(f"{call['name']} ({how})")
     return ", ".join(out)

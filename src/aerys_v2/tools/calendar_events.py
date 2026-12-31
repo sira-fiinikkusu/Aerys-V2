@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from urllib.parse import urlencode
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 
 DAYS_DEFAULT = 7
 EVENT_CAP = 40  # keep the tool message inside budget; what is left out is counted, with the day to go on from
+AT_ONCE = 8     # calendars asked at the same time: one that hangs no longer holds up the others (Stitch Loop, 12/29)
 
 
 def calendar_set(csv: str) -> tuple[str, ...]:
@@ -161,7 +163,9 @@ def build_calendar_tool(
         events: list[tuple[Any, str, str, date]] = []  # (sort_key, day_key, line, day)
         words = " ".join(str(find or "").split()).casefold()
         unreachable: list[str] = []
-        for entity in entities:
+
+        def read(entity: str) -> Any:
+            """The calendar's own answer; None when it gave none."""
             try:
                 r = _get_with_retry(
                     http,
@@ -169,11 +173,14 @@ def build_calendar_tool(
                     headers,
                 )
                 r.raise_for_status()
-                items = r.json()
+                return r.json()
             except (httpx.HTTPError, ValueError) as e:
                 log.warning("calendar read failed for %s: %s", entity, e)
-                unreachable.append(_label(entity))
-                continue
+                return None
+
+        with ThreadPoolExecutor(AT_ONCE, thread_name_prefix="calendars") as pool:
+            answers = list(pool.map(read, entities))
+        for entity, items in zip(entities, answers):
             if not isinstance(items, list):
                 unreachable.append(_label(entity))
                 continue
@@ -202,8 +209,8 @@ def build_calendar_tool(
                     sort_key = (day.isoformat(), 1, s_dt.isoformat())
                 elif s_day is not None:
                     # HA all-day ends are EXCLUSIVE — a one-day event ends tomorrow.
-                    last = e_day - timedelta(days=1) if e_day else s_day
-                    when = "all day" if last <= s_day else f"all day through {_fmt_day(last)}"
+                    its_last = e_day - timedelta(days=1) if e_day else s_day
+                    when = "all day" if its_last <= s_day else f"all day through {_fmt_day(its_last)}"
                     day = s_day
                     sort_key = (day.isoformat(), 0, summary)
                 else:

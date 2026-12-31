@@ -13,6 +13,7 @@ from typing import Callable
 from aerys_v2.config import Settings
 from aerys_v2.house_names import NAMES, HouseNames, wife_or
 from aerys_v2.images import carries_image
+from aerys_v2.jev import client_for
 from aerys_v2.router import (FALLBACK_ACK, RouteDecision, fallback_decision, normalize_tier,
                              plausibly_asks_for_action)
 
@@ -607,15 +608,7 @@ class ReflexClient:
 def reflex_for(settings: Settings) -> Callable[[str, dict], dict | None] | None:
     if settings.reflex_mode == 'off' or not settings.typesafe_api_key:
         return None
-    # Lazy import keeps the default-off dev/CI path free of provider setup.
-    from typesafe_sdk import RetryPolicy, TypeSafeClient
-
-    client = TypeSafeClient(
-        api_key=settings.typesafe_api_key.get_secret_value(),
-        model=settings.reflex_model,
-        timeout=settings.reflex_timeout_s,
-        retry=RetryPolicy(max_retries=0),
-    )
+    client = client_for(settings, model=settings.reflex_model, timeout_s=settings.reflex_timeout_s)
     return ReflexClient(client=client, timeout_s=settings.reflex_timeout_s)
 
 

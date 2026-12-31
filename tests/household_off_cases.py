@@ -20,6 +20,9 @@ And once more (12/24, the read-through): an undated fact gets no made-up date, s
 "(Jul 3)" and carry no event_date; and the remember tool's sentence about places names the household. Every other byte
 is unchanged.
 
+And 12/30 (#324, she agreed): the extractor's aerys.told line no longer keeps what is only so that day. One line, nothing else.
+The same day the profile's query got a last sort key (its lines came in a random order): that line, nothing else.
+
 Regenerate only on purpose:  PYTHONPATH=src:tests python -m household_off_cases > tests/fixtures/household_off_golden.json
 Placeholder ids, names and text only.
 """
