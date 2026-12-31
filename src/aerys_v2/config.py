@@ -439,7 +439,8 @@ class Settings(BaseSettings):
     # touch (e.g. "shopping=todo.shopping_list,tasks=todo.tasks"). Empty = the
     # tool doesn't exist. A closed map on purpose (owner requirement
     # 2026-08-08: she must be CONSISTENT about lists) — the tool refuses names
-    # outside it, so items can't scatter into invented lists.
+    # outside it, so items can't scatter into invented lists. A list called "fridge" or "freezer" also
+    # keeps the day each thing went in (tools/todo_lists.py, DATED).
     ha_todo_lists: str = ""
     # name=entity csv of the per-person chore lists the chores tool may touch (owner ask 11/29,
     # the hallway planner's lists: "robin=todo.robin_chores,chris=todo.chris_chores"). Empty = the

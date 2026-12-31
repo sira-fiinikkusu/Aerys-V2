@@ -8,6 +8,10 @@ native todo entities: the companion app ships a To-do panel (store visibility
 for free), and this tool only accepts the configured list names, so there is
 nowhere else for an item to go.
 
+A list named in DATED (owner 12/31: hold up a container, "remember this, I made it today", and
+later "what's in the fridge, how old is it?") keeps the day each thing went in, in the item's own
+description, so the age is counted from what was said and never from her memory.
+
 Rides the HOME half of the action stack (existing allowlist gates who can
 ask). All four verbs map to HA todo services; reads use return_response.
 
@@ -18,12 +22,62 @@ claim a list changed unless HA said so.
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Callable
+from datetime import date, timedelta
 
 import httpx
+
+from aerys_v2.tools.dinners import parse_day, say_day
 
 log = logging.getLogger(__name__)
 
 ITEM_MAX = 100  # sane cap; todo summaries are short lines, not documents
+DATED = frozenset({"fridge", "freezer"})  # lists whose things have an age
+_SINCE = re.compile(r"\bsince (\d{4}-\d\d-\d\d)\b")
+
+DATED_DOC = """
+        {names}: what is in it and since when. CALL THIS TOOL, not a memory, for "remember this, I made
+        it today", "this went in the fridge yesterday", "what leftovers do we have?", "how old is the
+        chili?", "we finished the soup" (complete: it comes off). When they mean a thing in their hand
+        and don't name it, look at it first. Say how old a thing is from "show", in days.
+        day: only for {names}: the day it was made or put in, as they said it ("today", "yesterday",
+        "monday", "3 days ago", "2026-12-28"). Empty = today.
+"""
+
+
+def past_day(text: str, today: date) -> date | None:
+    """The day a thing was made: never one to come ("monday" is the last one). None when the words are no day."""
+    t = " ".join((text or "").lower().split()).strip(".")
+    if t in ("", "just now", "this morning", "this afternoon"):
+        return today
+    if t in ("yesterday", "last night", "yesterday evening"):
+        return today - timedelta(days=1)
+    m = re.fullmatch(r"(\d{1,3}|a|one|two|three|four|five|six|seven) (day|week)s? ago", t)
+    if m:
+        n = int(m[1]) if m[1].isdigit() else {"a": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7}[m[1]]
+        return today - timedelta(days=n * (7 if m[2] == "week" else 1))
+    t = re.sub(r"^last ", "", t)
+    d = parse_day(t, today)
+    if d is None or d <= today:
+        return d
+    if re.fullmatch(r"\d{4}-\d\d-\d\d", t) or t.startswith(("tomorrow", "tmrw", "next ")):
+        return None
+    if (d - today).days < 7 and re.fullmatch(r"(?:on |this )?[a-z]+(?: night| evening)?", t):
+        return d - timedelta(days=7)
+    return d.replace(year=d.year - 1) if (d.month, d.day) != (2, 29) else None
+
+
+def _age(item: dict, today: date) -> tuple[date | None, str]:
+    m = _SINCE.search(str(item.get("description") or ""))
+    try:
+        d = date.fromisoformat(m[1]) if m else None
+    except ValueError:
+        d = None
+    if d is None or d > today:
+        return None, "no day noted"
+    n = (today - d).days
+    return d, "since today" if n == 0 else f"since {say_day(d, today)}, {n} day{'' if n == 1 else 's'} old"
 
 
 def lists_map(csv: str) -> dict[str, str]:
@@ -43,6 +97,7 @@ def build_todo_tool(
     token: str,
     lists: dict[str, str],
     client: httpx.Client | None = None,
+    today_fn: Callable[[], date] | None = None,
 ):
     """Close over config and return the manage_list tool (test seam: inject
     an httpx.Client on a MockTransport)."""
@@ -52,6 +107,9 @@ def build_todo_tool(
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     http = client or httpx.Client(timeout=10.0)
     known = ", ".join(sorted(lists))
+    dated = sorted(DATED & set(lists))
+    if today_fn is None:
+        from aerys_v2.tools.chores import house_today as today_fn
 
     def _call(service: str, entity: str, extra: dict, *, respond: bool = False):
         url = f"{base}/api/services/todo/{service}"
@@ -61,8 +119,36 @@ def build_todo_tool(
         r.raise_for_status()
         return r
 
-    @tool
-    def manage_list(action: str, list_name: str, item: str = "") -> str:
+    def _items(entity: str) -> list[dict]:
+        r = _call("get_items", entity, {}, respond=True)
+        return ((r.json().get("service_response") or {}).get(entity, {}).get("items", []))
+
+    def _dated(act: str, lname: str, entity: str, text: str, day: str) -> str:
+        """The same four verbs on a list whose things have an age."""
+        today = today_fn()
+        have = [i for i in _items(entity) if i.get("status") != "completed"]
+        if act == "show":
+            if not have:
+                return f"The {lname} list is empty."
+            aged = sorted(((*_age(i, today), i.get("summary", "")) for i in have), key=lambda x: (x[0] is None, x[0] or today))
+            return f"The {lname} list, oldest first:\n" + "\n".join(f"- {name} ({age})" for _, age, name in aged)
+        if act == "add":
+            when = past_day(day, today)
+            if when is None:
+                return f"Not added: '{day}' is no day it could have been made. Ask them which day, or leave it empty for today."
+            if any(str(i.get("summary", "")).casefold() == text.casefold() for i in have):
+                text = f"{text[:ITEM_MAX - 9]} ({when.strftime('%b')} {when.day})"     # a second pot of the same: told apart by its day
+            _call("add_item", entity, {"item": text, "description": f"since {when.isoformat()}"})
+            return f"Added to the {lname} list: {text} (since {say_day(when, today)})"
+        bare = re.sub(r"\s*\((?:since|no day noted)[^()]*(?:\([^()]*\)[^()]*)?\)$", "", text)
+        hit = next((i for i in have if str(i.get("summary", "")).casefold() in (text.casefold(), bare.casefold())), None)
+        if hit is None:
+            return (f"'{text}' is not on the {lname} list. Nothing was taken off. On it: "
+                    + (", ".join(str(i.get("summary", "")) for i in have) or "nothing") + ".")
+        _call("remove_item", entity, {"item": hit.get("uid") or hit["summary"]})
+        return f"Removed from the {lname} list: {hit['summary']}"
+
+    def manage_list(action: str, list_name: str, item: str = "", day: str = "") -> str:
         """Manage the household's to-do lists (shopping list, tasks).
 
         CALL THIS TOOL whenever the user asks to add something to the
@@ -91,13 +177,10 @@ def build_todo_tool(
             )
 
         try:
+            if lname in DATED and act in ("show", "add", "remove", "complete") and (text or act == "show"):
+                return _dated(act, lname, entity, text, day)
             if act == "show":
-                r = _call("get_items", entity, {}, respond=True)
-                items = (
-                    (r.json().get("service_response") or {})
-                    .get(entity, {})
-                    .get("items", [])
-                )
+                items = _items(entity)
                 if not items:
                     return f"The {lname} list is empty."
                 lines = []
@@ -132,4 +215,9 @@ def build_todo_tool(
 
         return f"Unknown action '{action}'. Valid actions: add, remove, complete, show."
 
-    return manage_list
+    doc = manage_list.__doc__ or ""
+    if dated:
+        doc = doc.replace("shopping list, tasks).", "shopping list, tasks, what is in the " + " and the ".join(dated) + ").", 1)
+        doc = doc.replace('"shopping" or "tasks".', "one of " + known + ".", 1).rstrip() + "\n" + DATED_DOC.format(names=" and ".join(f'"{n}"' for n in dated))
+    manage_list.__doc__ = doc
+    return tool(manage_list)
