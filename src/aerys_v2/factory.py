@@ -72,6 +72,28 @@ def cookbook_from(settings) -> bool:
                 and getattr(settings, "ha_token", None) is not None)
 
 
+#: Can she look through a screen's camera (tools/look.py)?
+_LOOK = False
+CHAT_LOOK = (" When someone speaking to you through a screen means a thing in their hand (\"what is this?\", \"add this to the list\"), you "
+             "can have a look at it, but not in this mode: hand it over with the same token, and never guess what it is.")
+
+
+def look_from(settings) -> bool:
+    from aerys_v2.tools.look import cameras
+
+    return bool(cameras(str(getattr(settings, "look_cameras", "") or "")) and getattr(settings, "ha_token", None) is not None
+                and getattr(settings, "embeddings_api_key", None) is not None)
+
+
+def set_look(on: bool) -> None:
+    from aerys_v2 import reflex, router
+
+    global _LOOK
+    _LOOK = bool(on)
+    reflex.set_look(on)
+    router.set_look(on)
+
+
 def set_cookbook(on: bool) -> None:
     from aerys_v2 import reflex, router
 
@@ -3120,6 +3142,15 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 tools.append(build_save_recipe_tool(book=book, api_key=settings.embeddings_api_key.get_secret_value(),
                                                     base_url=settings.embeddings_base_url))
 
+        if settings.look_cameras.strip():
+            # A LOOK (owner 12/31): one picture of what somebody holds up to a screen's camera, when they ask for it there.
+            from aerys_v2.tools.look import build_look_tool, cameras
+
+            screens = cameras(settings.look_cameras)
+            if screens and settings.embeddings_api_key is not None:      # the model that reads her photos, the media tools' own key
+                tools.append(build_look_tool(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(), screens=screens,
+                                             api_key=settings.embeddings_api_key.get_secret_value(), vision_url=settings.embeddings_base_url))
+
         if settings.ha_fridge_album.strip():
             # THE HALLWAY PLANNER'S PHOTOS (#292, owner 12/07 20:43; "fridge" until his 12/08 18:42): a photo sent to her goes up on the hallway planner's photo spot,
             # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
@@ -4180,6 +4211,7 @@ def presence_fn_for(settings: Settings):
     """
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
     set_cookbook(cookbook_from(settings))
+    set_look(look_from(settings))
     if getattr(settings, "household_shelf", False):
         from aerys_v2.services.household import configure as configure_household
 
@@ -4901,6 +4933,8 @@ def build_graph(
         )
         if _COOKBOOK and not guest_overlay:                 # a guest has no cookbook to be handed to
             capability += CHAT_COOKBOOK
+        if _LOOK and not guest_overlay:
+            capability += CHAT_LOOK
         # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
         if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
             capability += " " + CHECK_BEFORE_PLACING_CHAT

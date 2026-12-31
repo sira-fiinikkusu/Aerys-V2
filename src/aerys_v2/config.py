@@ -455,6 +455,9 @@ class Settings(BaseSettings):
     cookbook_url: str = ""
     cookbook_token: SecretStr | None = None
     cookbook_screen_action: str = ""
+    # The screens she can look through when somebody holds a thing up to one (owner 12/31, "camera yes"):
+    # "device_id=camera.entity:esphome.<device>_aerys_look,...". Empty = the look_at_this tool doesn't exist.
+    look_cameras: str = ""
     # The hallway planner's photo album as a Home Assistant media folder (#292, owner 12/07 20:43: "sending them to
     # Aerys to upload them is neat"): put_on_planner uploads a photo sent to her there, e.g.
     # "media-source://media_source/local/hallway_photos" (the env name keeps "fridge" from before his 12/08 rename). Empty = the tool doesn't exist. One folder, never a list.

@@ -269,6 +269,20 @@ _COOKBOOK_RULE = """\
 """
 
 
+_LOOK = False                         # can she look through a screen's camera? (the same way)
+_LOOK_RULE = """\
+  A LOOK is "action" too: the person is speaking to a screen with a camera and
+  means a thing in their hand. "What is this?", "add this to the list", "is
+  this still good?", "can you read this for me?" are ALL "action": only the
+  action path can look. "This is so good" is "chat".
+"""
+
+
+def set_look(on: bool) -> None:
+    global _LOOK
+    _LOOK = bool(on)
+
+
 def set_cookbook(on: bool) -> None:
     global _COOKBOOK
     _COOKBOOK = bool(on)
@@ -659,6 +673,8 @@ def _router_system(soul: str, extra_routes: dict[str, str] | None = None) -> Sys
     instructions = _ROUTER_INSTRUCTIONS
     if _COOKBOOK:
         instructions = instructions.replace('  REACHING KAEL is "action" too', _COOKBOOK_RULE + '  REACHING KAEL is "action" too', 1)
+    if _LOOK:
+        instructions = instructions.replace('  REACHING KAEL is "action" too', _LOOK_RULE + '  REACHING KAEL is "action" too', 1)
     if extra_routes:
         bullets = "\n".join(f'- "{name}": {description}' for name, description in extra_routes.items())
         instructions = instructions.replace('- "chat": pure conversation', bullets + '\n- "chat": pure conversation')
@@ -764,8 +780,9 @@ def router_for(settings, soul: str, *, extra_routes=None, extra_predicates=None)
     erases its own reason to exist.
     """
     from aerys_v2.anthropic_model import build_metered_model
-    from aerys_v2.factory import cookbook_from
+    from aerys_v2.factory import cookbook_from, look_from
 
+    set_look(look_from(settings))
     set_cookbook(cookbook_from(settings))                  # before the prompt is put together, whatever is built first
     model = build_metered_model(
         settings,

@@ -1012,6 +1012,7 @@ WAKE_FENCE: dict[str, tuple[str, tuple[str, ...]] | None] = {
     # the dinner plan: the same (owner 12/01 21:27: "Should be like chores for self wakes"); no action given = show
     "dinners": ("action", ("show", "list", "")),
     "cookbook": ("action", ("list", "read", "now", "")),   # never a page turned under somebody's hands on her own
+    "look_at_this": None,                            # never a look nobody asked for
     "save_recipe": None,                             # a recipe is kept when someone sends one
     "reach_prefs": ("action", ("show",)),            # his delivery settings: read, never change
     # adding to or changing his calendar (12/14): not on her own until he says (the tool refuses too, which

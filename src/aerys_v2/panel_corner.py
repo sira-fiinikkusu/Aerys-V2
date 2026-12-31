@@ -225,6 +225,7 @@ TOOL_PHRASES = {
     "chores": "on the chores",
     "dinners": "on the dinner plan",
     "cookbook": "in the cookbook",
+    "look_at_this": "looking at what you're holding",
     "save_recipe": "writing down a recipe",
     "show_card": "putting up a card",
     "get_weather": "checking the weather",

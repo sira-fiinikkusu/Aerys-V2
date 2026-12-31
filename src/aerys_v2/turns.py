@@ -215,6 +215,7 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     ("home assistant is unreachable", "unreachable"),     # home_control / search read
     ("saving the recipe failed", "recipe_not_saved"),     # save_recipe: the model or the cookbook
     ("couldn't reach the cookbook", "unreachable"),
+    ("couldn't look:", "look_failed"),
     ("reading the cookbook failed with http", "http_error"),
     ("vision service is unreachable", "unreachable"),     # media analyze_image
     ("his desktop is unreachable", "unreachable"),        # show_card: the desktop's listener didn't answer

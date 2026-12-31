@@ -77,12 +77,30 @@ _COOKBOOK_WORDS = (" open the household's cookbook or the recipe on the kitchen 
                    "'how long does the pork need?'),")
 ROUTE_WITH_COOKBOOK = {**QUESTIONS['route'], 'criteria': {**QUESTIONS['route']['criteria'], 'action': QUESTIONS['route'][
     'criteria']['action'].replace(", play or control music,", "," + _COOKBOOK_WORDS + " play or control music,")}}
-_COOKBOOK = False
+#: And where a screen has a camera she can look through (tools/look.py). Measured the same way 12/31, nineteen sentences:
+#: "what is this?" 0.24 -> 0.92, "is this cumin or paprika?" 0.25 -> 0.84; "this is so good", "I love this song" stay chat.
+_LOOK_WORDS = (" look at something the speaker is holding up in front of the screen ('what is this?', 'is this still good?', "
+               "'can you read this for me?'),")
+_COOKBOOK = _LOOK = False
 
 
 def set_cookbook(on: bool) -> None:
     global _COOKBOOK
     _COOKBOOK = bool(on)
+
+
+def set_look(on: bool) -> None:
+    global _LOOK
+    _LOOK = bool(on)
+
+
+def route_question() -> dict:
+    """The route question for what this house has."""
+    asked = ROUTE_WITH_COOKBOOK if _COOKBOOK else QUESTIONS['route']
+    if not _LOOK:
+        return asked
+    return {**asked, 'criteria': {**asked['criteria'], 'action': asked['criteria']['action'].replace(
+        " play or control music,", _LOOK_WORDS + " play or control music,")}}
 
 
 # Option B (shadow): the same unaddressed judgment, but with the assistant's previous
@@ -531,8 +549,7 @@ class ReflexClient:
         def run():
             try:
                 questions = dict(QUESTIONS)
-                if _COOKBOOK:
-                    questions['route'] = ROUTE_WITH_COOKBOOK
+                questions['route'] = route_question()
                 targets = context.get('device_targets')
                 if targets:
                     questions.update(device_questions(targets))
