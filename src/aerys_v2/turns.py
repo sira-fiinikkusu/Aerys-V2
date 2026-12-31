@@ -213,6 +213,9 @@ _TOOL_FAILURE_SIGNALS: tuple[tuple[str, str], ...] = (
     ("failed — music assistant", "music_failed"),    # music: its own connection said no
     ("home assistant has no entity named", "no_entity"),  # home_control write can't-fulfil
     ("home assistant is unreachable", "unreachable"),     # home_control / search read
+    ("saving the recipe failed", "recipe_not_saved"),     # save_recipe: the model or the cookbook
+    ("couldn't reach the cookbook", "unreachable"),
+    ("reading the cookbook failed with http", "http_error"),
     ("vision service is unreachable", "unreachable"),     # media analyze_image
     ("his desktop is unreachable", "unreachable"),        # show_card: the desktop's listener didn't answer
     ("summarization service is unreachable", "unreachable"),  # media youtube_summary

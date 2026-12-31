@@ -449,6 +449,12 @@ class Settings(BaseSettings):
     # the hallway planner's "calendar.dinner", one all-day event per day). Empty = the tool doesn't exist.
     # One entity, never a list: no other calendar can be written.
     ha_dinner_calendar: str = ""
+    # The household's cookbook (a Mealie server; owner 12/31): its address and an API token. Both set = the cookbook and
+    # save_recipe tools exist. cookbook_screen_action is the Home Assistant action that works the recipe pages of a kitchen
+    # screen ("esphome.<device>_aerys_cook"); empty = the cookbook without a screen.
+    cookbook_url: str = ""
+    cookbook_token: SecretStr | None = None
+    cookbook_screen_action: str = ""
     # The hallway planner's photo album as a Home Assistant media folder (#292, owner 12/07 20:43: "sending them to
     # Aerys to upload them is neat"): put_on_planner uploads a photo sent to her there, e.g.
     # "media-source://media_source/local/hallway_photos" (the env name keeps "fridge" from before his 12/08 rename). Empty = the tool doesn't exist. One folder, never a list.

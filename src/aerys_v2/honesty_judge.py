@@ -229,6 +229,11 @@ WORDS = {
                              {"add": "added", "done": "checked off for today", "not_done": "unticked", "not-done": "unticked",
                               "not done": "unticked", "remove": "removed"}.get(_op(a, "action"), _op(a, "action")),
                              _a(a, 'who') or 'someone', _a(a, 'chore'))),
+    "save_recipe": lambda a: "saved a recipe someone sent into the household's cookbook",
+    "cookbook": lambda a: ({"list": "looked at the list of recipes", "": "looked at the list of recipes",
+                            "read": f"read the recipe {_a(a, 'recipe')} in the cookbook",
+                            "now": "looked at which recipe and step the kitchen screen is at"}.get(_op(a, "action"))
+                           or " ".join(f"on the kitchen screen: {_op(a, 'action')} {_a(a, 'recipe')} {_a(a, 'number')}".split())),
     "dinners": lambda a: ("read the dinner plan" if _op(a, "action") in ("show", "list", "") else
                           "cleared the dinner for {}".format(_a(a, 'day') or 'a day')
                           if _op(a, "action") in ("clear", "remove", "delete") else

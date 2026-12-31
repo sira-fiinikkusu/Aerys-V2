@@ -995,7 +995,7 @@ ONE_LOOP_READ_ONLY = frozenset({
     "watch_video", "recall_video", "read_video_text", "find_in_video", "compare_videos", "relay_status",
 })
 #: Tools that keep a record (memory, a note, a list, a draft, a link) and no other kind of act.
-ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "put_on_planner", "save_contact_email", "draft_email",
+ONE_LOOP_RECORD = frozenset({"remember", "log_gap", "sticky_note", "put_on_planner", "save_recipe", "save_contact_email", "draft_email",
                              "draft_in_his_gmail", "add_to_cart_link", "write_file", "edit_file",
                              "grab_still"})   # #305: a still kept in her video library
 #: Reads that also keep a record of what was read (#305 step 2, Codex library r1 #6): watch_video keeps a whole look in
@@ -1022,6 +1022,7 @@ ONE_LOOP_BY_OPERATION = {
     "manage_list": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "chores": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "dinners": {"arg": "action", "reads": {"show", "list", ""}, "default": {"record"}},   # no action = show (the tool's default)
+    "cookbook": {"arg": "action", "reads": {"list", "read", "now", "find", "search", "get", "where", ""}, "default": {"device"}},
     "kael_checkins": {"arg": "action", "reads": {"list"}, "default": {"record"}},
     "reach_prefs": {"arg": "action", "reads": {"show"}, "default": {"record"}},
     "my_pending_requests": {"arg": "action", "reads": {"list"}, "default": {"record"}},
@@ -1067,6 +1068,7 @@ ONE_LOOP_ACT_WORDS = {
     "check_back": "the check-back", "log_gap": "the gap report", "save_contact_email": "the contact's email",
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
+    "save_recipe": "the recipe in the cookbook", "cookbook": "the page on the kitchen screen",
     "put_on_planner": "the photo on the hallway planner", "desktop": "the change on his desktop",
     "watch_video": "keeping the video in my library", "pass_to_chris": "the message for Chris",
 }
@@ -1095,6 +1097,8 @@ _ONE_LOOP_DONE_WORDS = {
     "log_gap": ((r"^Logged\b", {"record"}),),
     "sticky_note": ((r"^Note is up\b", {"record"}),),
     "put_on_planner": ((r"^ON THE PLANNER:", {"record"}),),
+    "save_recipe": ((r"^Saved to the cookbook:", {"record"}),),
+    "cookbook": ((r"^On the kitchen screen:", {"device"}),),
     "save_contact_email": ((r"^Saved:", {"record"}),),
     "draft_email": ((r"^DRAFT \(not sent\):", {"record"}),),
     "draft_in_his_gmail": ((r"^Drafted:", {"record"}),),

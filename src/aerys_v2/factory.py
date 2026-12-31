@@ -59,6 +59,28 @@ def set_owner_id(owner_person_id: str | None) -> None:
     _OWNER_ID = owner_person_id
 
 
+#: Is there a cookbook (tools/cookbook.py)? Only then is the chat side told to hand its questions over. Set with the owner.
+_COOKBOOK = False
+CHAT_COOKBOOK = (" The same goes for the recipes saved at home and the one on the kitchen screen: you can't see them in this mode, "
+                 "so when someone asks about one (\"how long does the pork need again?\" while cooking), don't answer an amount, a time or "
+                 "a temperature from general knowledge: hand it over with the same token.")
+
+
+def cookbook_from(settings) -> bool:
+    """Is a cookbook set up (its address, its key, and the house)?"""
+    return bool(str(getattr(settings, "cookbook_url", "") or "").strip() and getattr(settings, "cookbook_token", None) is not None
+                and getattr(settings, "ha_token", None) is not None)
+
+
+def set_cookbook(on: bool) -> None:
+    from aerys_v2 import reflex, router
+
+    global _COOKBOOK
+    _COOKBOOK = bool(on)
+    reflex.set_cookbook(on)                                # the quick judge and the router know its questions too
+    router.set_cookbook(on)
+
+
 #: Pooled connections for the checkpointer. Small on purpose — turns are
 #: serialized per thread and a roundtrip is ~1ms, so this is about having a
 #: SPARE to swap to when one dies, not about throughput.
@@ -3085,6 +3107,19 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 )
             )
 
+        if settings.cookbook_url.strip() and settings.cookbook_token is not None:
+            # THE COOKBOOK (owner 12/31): what is in it, and the recipe pages on the kitchen screen; and a recipe someone
+            # sends goes in (that half needs the reading model, the media tools' own credential). Main action stack, like
+            # the dinners: "what about if i or [someone at home] send her recipes".
+            from aerys_v2.tools.cookbook import Book, build_cookbook_tool, build_save_recipe_tool
+
+            book = Book(settings.cookbook_url.strip(), settings.cookbook_token.get_secret_value())
+            tools.append(build_cookbook_tool(book=book, ha_url=settings.ha_base_url, ha_token=settings.ha_token.get_secret_value(),
+                                             screen_action=settings.cookbook_screen_action.strip()))
+            if settings.embeddings_api_key is not None:
+                tools.append(build_save_recipe_tool(book=book, api_key=settings.embeddings_api_key.get_secret_value(),
+                                                    base_url=settings.embeddings_base_url))
+
         if settings.ha_fridge_album.strip():
             # THE HALLWAY PLANNER'S PHOTOS (#292, owner 12/07 20:43; "fridge" until his 12/08 18:42): a photo sent to her goes up on the hallway planner's photo spot,
             # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
@@ -3915,7 +3950,7 @@ def guest_action_graph_for(settings: Settings, soul: str, room_context_fn: RoomC
 #: the main graph later never reaches an unplaced voice unless it is named here.
 HOUSEHOLD_TOOLS = frozenset({
     "home_control", "search_entities", "timer", "get_weather", "music",
-    "calendar_events", "dinners",
+    "calendar_events", "dinners", "cookbook",
     "analyze_image", "read_document", "youtube_summary", "search_web", "read_web_page", "watch_video",
     "read_video_text", "find_in_video", "compare_videos",
     "no_action",
@@ -4144,6 +4179,7 @@ def presence_fn_for(settings: Settings):
     never something a turn may block on.
     """
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
+    set_cookbook(cookbook_from(settings))
     if getattr(settings, "household_shelf", False):
         from aerys_v2.services.household import configure as configure_household
 
@@ -4863,6 +4899,8 @@ def build_graph(
             # its own lead-in (review 12/01): it is about the message in front of her, not earlier talks
             + " About the message in front of you: " + ASK_DONT_FILL
         )
+        if _COOKBOOK and not guest_overlay:                 # a guest has no cookbook to be handed to
+            capability += CHAT_COOKBOOK
         # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
         if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
             capability += " " + CHECK_BEFORE_PLACING_CHAT

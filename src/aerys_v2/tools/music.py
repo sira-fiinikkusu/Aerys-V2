@@ -814,12 +814,28 @@ def build_music_tool(
         return entity.split(".", 1)[-1].replace("_", " ")
 
     def _friendly(entity: str) -> str:
-        """What to call a speaker aloud: 'kitchen speaker'; its entity's own name when the room isn't known or holds
-        two of them ('media_player.office_satellite' -> 'office satellite')."""
+        """What to call a speaker aloud: 'kitchen speaker'; its entity's own name when the room isn't known, or for the
+        second one of a room ('media_player.office_satellite' -> 'office satellite')."""
         room = _room(entity)
-        if not room or any(_room(e) == room for e in allowed if e != entity):
-            return _slug(entity)
-        return f"{room} speaker"
+        return f"{room} speaker" if room and _in_room(room)[0] == entity else _slug(entity)
+
+    def _in_room(room: str) -> list[str]:
+        """The speakers of a room, its own first: the one that stands first in the settings."""
+        return [e for e in dict.fromkeys(players.values()) if _room(e) == room]
+
+    def _rooms_speaker(words: list[str], config: RunnableConfig) -> str:
+        """The speaker for "the kitchen", '' when that names no room. A room can hold two (12/31, a speaker and a screen): the
+        one he is talking to when he is in that room, else the one that is playing, else the room's own. Never a question."""
+        named = " ".join(w for w in words if w not in _ROOM_FILLER)
+        there = _in_room(named) if named else []
+        if len(there) > 1:
+            here = players.get(identity_from_config(config).get("device_id") or "")
+            if here in there:
+                return here
+            playing = [e for e in there if (_speaker(e) or {}).get("state") == "playing"]
+            if len(playing) == 1:
+                return playing[0]
+        return there[0] if there else ""
 
     def _off_limits(entity: str) -> bool:
         """On his list of things she never changes on her own, under any of its names."""
@@ -906,6 +922,8 @@ def build_music_tool(
             # "living room" -> media_player.living_room_*). The map is the allowlist,
             # so an unknown name lists what exists instead of guessing.
             words = [w for w in want.replace(".", " ").split() if w]
+            if room := _rooms_speaker(words, config):
+                return room
             matches = [
                 e for e in allowed
                 if all(w in e.lower().replace("_", " ") for w in words)

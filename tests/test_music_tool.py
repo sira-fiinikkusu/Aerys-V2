@@ -46,6 +46,7 @@ class FakeHA:
         self.calls: list[tuple[str, dict]] = []
         self.search_results = SEARCH_RESULTS if search_results is None else search_results
         self.fail_play = fail_play
+        self.only = None                # the one speaker that plays, when a test has several
         self.state = "playing"          # what the speakers show; a pause or stop changes it, as the real one's does
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -57,7 +58,7 @@ class FakeHA:
         if path == "/api/services/music_assistant/play_media":
             if self.fail_play:
                 return httpx.Response(500, text="boom")
-            self.state = "playing"
+            self.state, self.only = "playing", self.only and body.get("entity_id")
             return httpx.Response(200, json=[])
         if path == "/api/services/music_assistant/get_library":      # an empty library, not a broken one
             return httpx.Response(200, json={"service_response": {"items": []}})
@@ -69,7 +70,7 @@ class FakeHA:
                 200,
                 json={
                     "entity_id": path.rsplit("/", 1)[-1],
-                    "state": self.state,
+                    "state": self.state if self.only in (None, path.rsplit("/", 1)[-1]) else "idle",
                     "attributes": {
                         "media_title": "One More Time",
                         "media_artist": "Daft Punk",
@@ -185,11 +186,23 @@ def test_a_room_that_cannot_be_read_costs_only_the_name():
     assert out.startswith(WRITE_OK_PREFIX) and "office satellite" in out
 
 
-def test_two_speakers_in_one_room_keep_their_own_names_and_she_asks():
+SCREEN_DEV = "dev-screen"
+TWO = {**BY_ROOM, SCREEN_DEV: "media_player.aerys_kitchen"}          # 12/31: the kitchen got a screen beside its speaker
+
+
+@pytest.mark.parametrize("target", ["kitchen", "the kitchen", "in the kitchen", "kitchen speaker"])
+@pytest.mark.parametrize("said_from, playing, goes_to", [
+    (OFFICE_DEV, None, KITCHEN_DEV), (SCREEN_DEV, None, SCREEN_DEV), (KITCHEN_DEV, None, KITCHEN_DEV), (OFFICE_DEV, "media_player.aerys_kitchen", SCREEN_DEV)])
+def test_a_room_with_two_speakers_never_makes_him_choose(target, said_from, playing, goes_to):
     ha = FakeHA()
-    out = make_tool(ha, players=BY_ROOM, room_of=lambda d: "den").invoke(
-        {"operation": "play", "query": "x", "target": "den"}, config=cfg(OFFICE_DEV))
-    assert "matches more than one speaker" in out and "office satellite" in out and ha.calls == []
+    tool = make_tool(ha, players=TWO, room_of=(ROOMS | {SCREEN_DEV: "kitchen"}).get)
+    ha.only = playing or "none of them"
+    out = tool.invoke({"operation": "now_playing" if playing else "play", "query": "one more time", "target": target}, config=cfg(said_from))
+    assert "more than one" not in out and "0925b6" not in out, out
+    if not playing:
+        assert next(b for p, b in ha.calls if p.endswith("/play_media"))["entity_id"] == TWO[goes_to]
+    else:
+        assert "aerys kitchen" in out
 
 
 def test_his_never_on_her_own_list_holds_under_the_room_name_too():

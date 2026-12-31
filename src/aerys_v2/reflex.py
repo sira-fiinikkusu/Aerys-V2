@@ -70,6 +70,21 @@ QUESTIONS = {
 }
 
 
+#: The same route question where there is a cookbook (tools/cookbook.py). Measured on the live judge 12/31, twenty sentences:
+#: "how much soy sauce goes in?" 0.14 -> 0.89 action, "next step" 0.13 -> 0.88, "what temperature should the pork be?" 0.18 -> 0.52;
+#: small talk and "how do you poach an egg?" stay chat. Without it those were answered from general knowledge.
+_COOKBOOK_WORDS = (" open the household's cookbook or the recipe on the kitchen screen or ask what that recipe says ('next step', "
+                   "'how long does the pork need?'),")
+ROUTE_WITH_COOKBOOK = {**QUESTIONS['route'], 'criteria': {**QUESTIONS['route']['criteria'], 'action': QUESTIONS['route'][
+    'criteria']['action'].replace(", play or control music,", "," + _COOKBOOK_WORDS + " play or control music,")}}
+_COOKBOOK = False
+
+
+def set_cookbook(on: bool) -> None:
+    global _COOKBOOK
+    _COOKBOOK = bool(on)
+
+
 # Option B (shadow): the same unaddressed judgment, but with the assistant's previous
 # reply in the state. A single fragment is ambiguous ("Is the question I asked." scored
 # 0.36 alone); against her last line it is not.
@@ -516,6 +531,8 @@ class ReflexClient:
         def run():
             try:
                 questions = dict(QUESTIONS)
+                if _COOKBOOK:
+                    questions['route'] = ROUTE_WITH_COOKBOOK
                 targets = context.get('device_targets')
                 if targets:
                     questions.update(device_questions(targets))

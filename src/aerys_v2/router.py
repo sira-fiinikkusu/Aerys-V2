@@ -257,6 +257,23 @@ _TIMER_MARKERS = (
     "timer", "alarm", "remind me", "reminder", "wake me", "set a countdown",
 )
 
+# The cookbook and the kitchen screen's recipe pages (12/31): "next step" alone is left out, it is said about any plan.
+_COOKBOOK_MARKERS = ("recipe", "cookbook", "start cooking", "back to cooking")
+_COOKBOOK = False                     # is there a cookbook? (factory.set_cookbook; without one, both are off)
+_COOKBOOK_RULE = """\
+  THE COOKBOOK is "action" too: the recipes saved at home and the one on the
+  kitchen screen. "Pull up that stir-fry recipe", "what recipes do we have",
+  "start cooking", "next step", "how long does the pork need again?", "make it
+  for four", "save this recipe" are ALL "action". A cooking question that has
+  nothing to do with a saved recipe ("how do I poach an egg?") is "chat".
+"""
+
+
+def set_cookbook(on: bool) -> None:
+    global _COOKBOOK
+    _COOKBOOK = bool(on)
+
+
 _ROUTER_INSTRUCTIONS = """\
 You are the routing layer in front of Aerys's brain. Read the user's message and
 decide which path handles it:
@@ -541,6 +558,12 @@ def plausibly_fills_a_cart(text: str) -> bool:
     return bool(_CART_ASK.search(text))
 
 
+def plausibly_wants_the_cookbook(text: str) -> bool:
+    """Degraded-path heuristic: a saved recipe, or the recipe pages on the kitchen screen."""
+    lowered = text.lower()
+    return _COOKBOOK and any(marker in lowered for marker in _COOKBOOK_MARKERS)
+
+
 def plausibly_sets_a_timer(text: str) -> bool:
     """Degraded-path heuristic: a timer/alarm/reminder ask."""
     lowered = text.lower()
@@ -567,6 +590,7 @@ def plausibly_asks_for_action(text: str, *, pass_on: bool = True) -> bool:
         or (pass_on and plausibly_passes_words_on(text))
         or plausibly_sets_a_timer(text)
         or plausibly_fills_a_cart(text)
+        or plausibly_wants_the_cookbook(text)
     )
 
 
@@ -633,6 +657,8 @@ def parse_route_reply(
 def _router_system(soul: str, extra_routes: dict[str, str] | None = None) -> SystemMessage:
     """The router's one prompt: her persona and the routing rules, with any extra routes written in."""
     instructions = _ROUTER_INSTRUCTIONS
+    if _COOKBOOK:
+        instructions = instructions.replace('  REACHING KAEL is "action" too', _COOKBOOK_RULE + '  REACHING KAEL is "action" too', 1)
     if extra_routes:
         bullets = "\n".join(f'- "{name}": {description}' for name, description in extra_routes.items())
         instructions = instructions.replace('- "chat": pure conversation', bullets + '\n- "chat": pure conversation')
@@ -738,7 +764,9 @@ def router_for(settings, soul: str, *, extra_routes=None, extra_predicates=None)
     erases its own reason to exist.
     """
     from aerys_v2.anthropic_model import build_metered_model
+    from aerys_v2.factory import cookbook_from
 
+    set_cookbook(cookbook_from(settings))                  # before the prompt is put together, whatever is built first
     model = build_metered_model(
         settings,
         model=ROUTER_MODEL,

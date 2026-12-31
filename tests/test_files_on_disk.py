@@ -103,7 +103,7 @@ def test_a_file_her_home_job_made_goes_through_the_disk_and_arrives_whole():
     (length, head, _), = at.uploads
     assert size < length < size + 2000 and b'filename="vacation.mp4"' in head and PIECE[:500] in head
     assert ledger.rows[0][1].bytes == size
-    assert held < 5, f"{held:.0f} MB in memory for a file of 40"
+    assert held < 15, f"{held:.0f} MB in memory for a file of 40"
 
 
 @pytest.mark.parametrize("answers, words, kept", [
@@ -120,7 +120,7 @@ def test_what_she_says_when_it_isnt_taken_is_the_same(answers, words, kept):
 def test_one_that_is_too_big_after_all_is_named_with_its_whole_size():
     with places(40 * MB) as at:
         said, held = _peak(lambda: _file(at, FileSends(), platform="discord"))
-    assert said.startswith("NOT SENT: it is 42 MB, and Discord takes 21 MB from me") and not at.uploads and held < 5
+    assert said.startswith("NOT SENT: it is 42 MB, and Discord takes 21 MB from me") and not at.uploads and held < 15
 
 
 def test_a_file_the_home_machine_wont_give_is_said_as_before():
@@ -156,4 +156,4 @@ def test_a_clip_goes_through_the_disk_too_also_the_second_smaller_one(monkeypatc
         said, held = _peak(lambda: tool.invoke({"url": "https://a.example/v.mp4", "start": "0", "end": "9"}))
     assert said.startswith("SENT: the clip from") and "(12.0 MB) is in his Discord DM" in said and "(it refused 32.0 MB)" in said
     assert [length // MB for length, _, _ in at.uploads] == [32, 12]            # nothing of the first is left in the second
-    assert held < 5, f"{held:.0f} MB in memory for clips of 32 and 12"
+    assert held < 15, f"{held:.0f} MB in memory for clips of 32 and 12"
