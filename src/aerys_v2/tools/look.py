@@ -80,6 +80,10 @@ def build_look_tool(*, base_url: str, token: str, screens: dict[str, tuple[str, 
         read this for me?", "which one is it?": they mean a thing in their hand, and you can look. The screen shows them what the
         camera sees, counts down and takes ONE picture, so before it say no more than something like "let me see it".
 
+        With a recipe step on that screen, "it" and "this" are about the step ("it's mostly white, is that okay?" is about the
+        onions they are cutting): answer from the step, and look only when they say they are holding something up, want a thing on
+        a list, or ask what a thing is.
+
         question: what they want to know, in full ("What is this, for the shopping list?", "What is the best-by date?").
 
         Returns what the thing is and what can be read on it. What can't be read, say so, and ask them to hold it closer. When it

@@ -501,6 +501,9 @@ class _WarmClient:
             # A private, empty working directory per PROCESS: no transcript or
             # auto-memory of an earlier turn can be found, let alone loaded.
             cwd=cwd,
+            # And nothing written down: without this the CLI keeps every session whole under ~/.claude/projects, his words and
+            # any photo he sent, long after the turn (found 12/31).
+            extra_args={"no-session-persistence": None},
         )
         if self.tool_schemas:
             from claude_agent_sdk import HookMatcher, create_sdk_mcp_server, tool as sdk_tool

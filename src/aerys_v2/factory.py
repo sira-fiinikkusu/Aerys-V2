@@ -4212,6 +4212,11 @@ def presence_fn_for(settings: Settings):
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
     set_cookbook(cookbook_from(settings))
     set_look(look_from(settings))
+    from aerys_v2 import screen_page
+
+    device, action = str(getattr(settings, "cookbook_screen_device", "") or ""), str(getattr(settings, "cookbook_screen_action", "") or "")
+    screen_page.configure(screen_page.reader(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(), action=action)
+                          if device.strip() and "." in action and settings.ha_token is not None else None, device)
     if getattr(settings, "household_shelf", False):
         from aerys_v2.services.household import configure as configure_household
 
@@ -4496,6 +4501,13 @@ def house_room_fn_for(settings: Settings, legacy=None):
 
 
 def voice_room_block(identity: dict, voice_room_fn) -> str:
+    """The room a voice turn comes from: what was said there lately, and what the screen there shows (screen_page.py)."""
+    from aerys_v2.screen_page import page_block
+
+    return _heard_lately_block(identity, voice_room_fn) + page_block(identity)
+
+
+def _heard_lately_block(identity: dict, voice_room_fn) -> str:
     """What this satellite has heard lately — the OWNER's voice turns only.
 
     Chris, 2026-09-22: a voice turn is filed under whoever spoke, so one the recognizer

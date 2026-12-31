@@ -455,6 +455,8 @@ class Settings(BaseSettings):
     cookbook_url: str = ""
     cookbook_token: SecretStr | None = None
     cookbook_screen_action: str = ""
+    # That screen's Home Assistant device id: a voice turn from it carries the page it shows. Empty = it doesn't.
+    cookbook_screen_device: str = ""
     # The screens she can look through when somebody holds a thing up to one (owner 12/31, "camera yes"):
     # "device_id=camera.entity:esphome.<device>_aerys_look,...". Empty = the look_at_this tool doesn't exist.
     look_cameras: str = ""

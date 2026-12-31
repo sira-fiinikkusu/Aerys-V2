@@ -525,6 +525,22 @@ def _unwrapped(content: str) -> str:
 QUOTED_FILE_READERS = frozenset({"search_vault", "read_vault_note", "read_file"})
 
 
+def _words_of(content) -> str:
+    """A tool result's words. A picture that came with them is named, never copied: its first three hundred signs went into the
+    record as if they were words (found 12/31)."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content or "")
+    out = []
+    for b in content:
+        if isinstance(b, str):
+            out.append(b)
+        elif isinstance(b, dict):
+            out.append(str(b.get("text") or "") if b.get("type") == "text" else f"[{b.get('type') or 'something'}]")
+    return "\n".join(x for x in out if x)
+
+
 def seen_record(messages: list, recalled: list | None) -> dict | None:
     """{"tools": [{"name", "said"}], "recalled": [memory ids]} for this turn, or None when there was nothing."""
     id_to_name = {}
@@ -539,7 +555,7 @@ def seen_record(messages: list, recalled: list | None) -> dict | None:
     for m in messages:
         if getattr(m, "type", "") != "tool" or is_repair_receipt(m, repairs):
             continue
-        content = m.content if isinstance(getattr(m, "content", None), str) else str(getattr(m, "content", ""))
+        content = _words_of(getattr(m, "content", ""))
         content = _unwrapped(content)        # Codex #291 r4 #1: the live fence comes off; the reflection fences again
         name = getattr(m, "name", None) or id_to_name.get(getattr(m, "tool_call_id", None)) or "unknown"
         if name in MEMORY_TEXT_TOOLS:
