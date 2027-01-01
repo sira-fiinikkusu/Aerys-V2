@@ -923,10 +923,12 @@ class WelcomeHome:
 
             tell_closed_promises(self.desk, brief_facts, getattr(self.brief, "promises_told", None),
                                  key=f"brief:{day.isoformat()}")
+        from aerys_v2.brief import built_from
+
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=None if by_text else room,
             brief=True, folds=folds, dedupe_key=key, expires_at=expires, text_only=by_text,
-            text_to=TEXT_SURFACE if by_text else None, basis=basis_of(welcome_facts_text, facts)))
+            text_to=TEXT_SURFACE if by_text else None, basis=built_from(welcome_facts_text, facts, compose)))
         for v in visits:
             if v.claim is None or outcome in ("queued", "duplicate"):   # queued: settled by _reconcile
                 continue

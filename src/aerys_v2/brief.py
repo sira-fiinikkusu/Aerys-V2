@@ -103,6 +103,11 @@ class Facts:
     closed: list = field(default_factory=list)    # D101: closes he hasn't been told about: {"id", "text", "how"}
 
 
+def built_from(text_of, facts, compose) -> str:
+    """basis_of, plus that she had their recent talk in front of her: her nightly look back then sees why something was left out."""
+    return basis_of(text_of, facts) + ("\n(You also had what he and you said since the day before in front of you.)" if getattr(compose, "talked", False) is True else "")
+
+
 def _at(day: date, hour: int) -> datetime:
     return datetime.combine(day, time(hour), tzinfo=EASTERN).astimezone(timezone.utc)
 
@@ -377,7 +382,7 @@ class MorningBrief:
         outcome = self.desk.reach_out(ReachEvent(
             source=SOURCE, topic=TOPIC, headline=text, detail=held_detail(held), room=self.room,
             brief=True, folds=tuple(r.id for r in held), dedupe_key=key, expires_at=cutoff,
-            basis=basis_of(facts_text, facts)))
+            basis=built_from(facts_text, facts, self.compose)))
         tell_closed_promises(self.desk, facts, self.promises_told, key=key)   # D101: never left to her words
         self.done = day        # whatever the desk said, once a day: never a model call a minute
         self.waiting = day if outcome == "queued" else None
@@ -509,7 +514,7 @@ class EveningHeadsUp:
                      key=key)
         outcome = self.desk.reach_out(ReachEvent(
             source=EVENING_SOURCE, topic=EVENING_TOPIC, headline=text, room=reading.room, brief=True,
-            dedupe_key=key, expires_at=cutoff, basis=basis_of(evening_facts_text, facts)))
+            dedupe_key=key, expires_at=cutoff, basis=built_from(evening_facts_text, facts, self.compose)))
         self.done = day
         log.info("evening %s: %s", day, outcome)
         return outcome
@@ -751,13 +756,23 @@ def gatherer_for(settings, *, get=None, post=None) -> Callable[[datetime, list, 
 def composer_for(settings, *, model=None, prompt: str | None = None,
                  text_of: Callable[[Facts], str] | None = None, turn=None, kind: str = "brief",
                  wall_s: float = TURN_WALL_S, outside_of: Callable[[Facts], bool] | None = None,
-                 ) -> Callable[[Facts], str]:
+                 talk: Callable[[], str] | None = None) -> Callable[[Facts], str]:
     """Her words for a brief-like moment. With `turn` (wakeups.her_turn_for, D56) they come from her own
     turn, tools in hand, on a thread of its own (<kind>:<time>); the house changes it made are left on
     compose.house for the caller to report (report_house), also when the turn failed or ran past wall_s,
     which closes it (its later house writes are refused) and gives way to the plain version. Without
     `turn`, one tool-free call over the facts. outside_of(facts) True: the facts carry outside text (D92:
-    a map's place names), so her turn runs as one that has read outside text (no house writes)."""
+    a map's place names), so her turn runs as one that has read outside text (no house writes). talk() is what he
+    and she said since yesterday (recent_talk.py, 1/1): she starts from a blank page here, and what they agreed has to count."""
+    from aerys_v2.recent_talk import LEAD, recent_talk
+
+    said = talk or (lambda: recent_talk(settings))
+
+    def laid_out(facts: Facts) -> str:
+        text, words = (text_of or facts_text)(facts), said()
+        compose.talked = bool(words)
+        return f"{LEAD}\n\n{text}\n\n{words}" if words else text
+
     from langchain_core.messages import HumanMessage, SystemMessage
 
     def compose(facts: Facts) -> str:
@@ -770,12 +785,12 @@ def composer_for(settings, *, model=None, prompt: str | None = None,
         soul = load_soul(settings.soul_file_path)
         reply = (model or build_model(settings)).invoke([
             SystemMessage(content=soul + (prompt or BRIEF_PROMPT)),
-            HumanMessage(content=(text_of or facts_text)(facts)),
+            HumanMessage(content=laid_out(facts)),
         ])
         return _reply_text(reply).strip()
 
     def _her_turn(facts: Facts) -> str:
-        seed = (prompt or BRIEF_PROMPT).strip() + TURN_TEACHING + "\n\n" + (text_of or facts_text)(facts)
+        seed = (prompt or BRIEF_PROMPT).strip() + TURN_TEACHING + "\n\n" + laid_out(facts)
         outside = bool(outside_of(facts)) if outside_of is not None else False
         thread = f"{kind}:{datetime.now(EASTERN):%Y-%m-%dT%H:%M:%S}"     # a clean thread each time
         box: dict = {}
@@ -805,7 +820,7 @@ def composer_for(settings, *, model=None, prompt: str | None = None,
         compose.house = recorded or list(out.house or [])
         return (out.text or "").strip()
 
-    compose.house = []
+    compose.house, compose.talked = [], False
     return compose
 
 
