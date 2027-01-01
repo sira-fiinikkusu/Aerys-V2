@@ -446,6 +446,11 @@ def main() -> None:
 
             if start_climate_watch(settings, desk=reach_desk, action_graph=action_graph) is not None:
                 log.info("room climate watch armed | every 10m, 07-22")
+            # Motion outside, said aloud where he is (owner 12/31). None unless OUTSIDE_MOTION_ENTITY and the desk are there.
+            from aerys_v2.outside_watch import start_outside_watch
+
+            if start_outside_watch(settings, desk=reach_desk) is not None:
+                log.info("outside watch armed | looks: %s", settings.outside_look)
             # Kael check-ins (owner ask 2026-10-12): the recurring jobs that tap Kael.
             # Same one-daemon, --serve-only doctrine: the transports must not each tap.
             from aerys_v2.checkins import start_checkins
