@@ -948,6 +948,10 @@ class Settings(BaseSettings):
     # the turn. Empty = nothing is called. Needs ha_token. A satellite whose one action shows any effect names it
     # after a "?" (12/29, the living room): "esphome.living_room_voice_effect?effect=Pulse".
     voice_heard_cue_map: str = ""
+    # #361 (1/1/2027): csv of device ids Home Assistant cannot announce on, but which keep their voice channel open and
+    # show her words (his watch). A late answer to a turn from one goes back down that channel (answer_here.py), and her
+    # words go there without emotion tags. Empty = nothing changes.
+    voice_answer_here_devices: str = ""
     # The assist satellite entity that speaks follow-ups (e.g.
     # "assist_satellite.home_assistant_voice_..._assist_satellite").
     # None = no spoken follow-ups (history-only) — same arming pattern as every

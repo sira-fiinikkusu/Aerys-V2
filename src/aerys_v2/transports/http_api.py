@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from aerys_v2.answer_here import BEAT_S, HERE, HOLD_S, Here, devices_from, plain
 from aerys_v2.state import (DESK_SURFACE, HOUSEHOLD_VOICE_ID, SPEAKER_LEANS_OWNER, SURFACE_KEY, Identity,
                             VOICE_OWNER_ASSUMED_KEY, PENDANT_DEVICE, PENDANT_HANGING, PENDANT_HELD, PENDANT_KEY,
                             PENDANT_OTHER, PENDANT_SURFACE, is_lens_surface, is_pendant_surface)
@@ -412,6 +413,7 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
 
         mic_room_fn = mic_room_fn_for(settings)
 
+    answer_here_devices = devices_from(settings)            # #361
     speaker_persons = speaker_person_map(settings) if settings is not None else {}
     # #330: whose named voice may use the no-wake-word room: the owner always, plus voice_ambient_people (Chris 12/19).
     ambient_people = {http_user_id} | {speaker_persons[n.strip().lower()] for n in
@@ -1179,6 +1181,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
             # Review 12/20: a guest's unnamed answer would be dropped at the wrapper anyway, so no open mic for it.
             keep_listening = (strip_emotion_tags(reply).strip().endswith("?") and toggle.enabled()
                               and not guest_strict)
+            if (here := HERE.get()) is not None:
+                here.may_listen = toggle.enabled() and not guest_strict     # her late answer may be the question
 
         # Speaker redirect (2026-09-26): a voice turn from a satellite whose speaker
         # is gone is also spoken on the redirect target (Leviathan's desk speakers).
@@ -1235,9 +1239,14 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         from aerys_v2.service import VOICE_STREAM_SINK
 
         events: queue.Queue = queue.Queue()
+        # #361: a device that shows her words and can't be announced on keeps this stream until the turn is really over.
+        here = (Here(body.device_id, events, mic=toggle.enabled)
+                if body.voice and body.device_id and body.device_id in answer_here_devices else None)
+        shown = plain if here is not None else (lambda words: words)
 
         def work() -> None:
-            VOICE_STREAM_SINK.set(lambda piece: events.put(("say", piece)))
+            VOICE_STREAM_SINK.set(lambda piece: events.put(("say", shown(piece))))
+            HERE.set(here)
             try:
                 events.put(("end", ask_route(body, None)))
             except BaseException as exc:  # noqa: BLE001 - carried to the caller's side below
@@ -1246,6 +1255,8 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
         threading.Thread(target=contextvars.copy_context().run, args=(work,), daemon=True, name="ask-stream").start()
         first = events.get()
         if first[0] == "error":
+            if here is not None:
+                here.close()                # no stream follows: what may still come goes the other way at once
             raise first[1]                  # nothing was said yet: the same error /ask would give
 
         def lines():
@@ -1267,7 +1278,61 @@ def build_app(ask_fn, api_token: str | None, owner_person_id: str | None = None,
                     return
                 item = events.get()
 
-        return StreamingResponse(lines(), media_type="application/x-ndjson")
+        def lines_here():
+            """lines(), for a device whose late answers come back here. Same lines, and {"wait": true} while she works."""
+            item, said, ended, whole = first, False, None, ""
+            until = time.monotonic() + HOLD_S
+            try:
+                while True:
+                    kind, value = item
+                    if kind == "say" and value:
+                        said, whole = True, whole + value
+                        yield json.dumps({"say": value}) + "\n"
+                    elif kind == "late" and here.take(value):
+                        words = (" " if whole and not whole[-1].isspace() else "") + shown(value.text)
+                        said, whole = True, whole + words
+                        yield json.dumps({"say": words}) + "\n"
+                        here.taken(value)                   # only now: the line above was really handed on
+                    elif kind == "end":
+                        ended = value
+                        if not said and (opening := shown(value.reply)).strip():
+                            said, whole = True, opening
+                            yield json.dumps({"say": opening}) + "\n"
+                        elif not said and here.waiting():
+                            # Until Home Assistant has a first piece it doesn't let go of this stream when he closes the
+                            # app, and her answer would be handed to nobody (review 1/1). A blank is that piece.
+                            whole = " "
+                            yield json.dumps({"say": " "}) + "\n"
+                    elif kind == "error":
+                        log.warning("ask/stream: the turn failed after words were out (%s)", type(value).__name__)
+                        yield json.dumps({"end": True, "error": type(value).__name__, "reply": "", "thread_id": "",
+                                          "keep_listening": False, "streamed": said}) + "\n"
+                        return
+                    # One late answer a turn: once it is taken the turn is over here. What its background part still
+                    # does (the thread write may wait minutes behind another talk of his) never keeps his microphone shut.
+                    if ended is not None and (here.last or not here.waiting() or time.monotonic() >= until):
+                        here.close()
+                        try:
+                            item = events.get_nowait()      # words that came in just before it closed still go out
+                            continue
+                        except queue.Empty:
+                            pass
+                        listen = ended.keep_listening if not here.last else (
+                            here.may_listen and shown(here.last).strip().endswith("?"))
+                        if listen and here.last:
+                            mark_opened(body.device_id)
+                        yield json.dumps({"end": True, "reply": whole.strip(), "thread_id": ended.thread_id,
+                                          "keep_listening": listen, "streamed": said}) + "\n"
+                        return
+                    try:
+                        item = events.get(timeout=BEAT_S)
+                    except queue.Empty:
+                        item = ("beat", None)
+                        yield json.dumps({"wait": True}) + "\n"
+            finally:
+                here.close()                                # he closed the app: what is still to come goes another way
+
+        return StreamingResponse(lines() if here is None else lines_here(), media_type="application/x-ndjson")
 
     @app.post("/voice/hush-or-listen")
     def hush_or_listen(body: HushRequest, _: None = Depends(require_token)) -> dict:

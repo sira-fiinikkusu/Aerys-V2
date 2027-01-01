@@ -46,6 +46,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from aerys_v2.factory import LOCAL_FALLBACK_FIRED, track_local_tool_fallback
 from aerys_v2.ambient import (AMBIENT_QUIET_MARKER, QUIET_ACTED, QUIET_ACTED_REPLY, QUIET_MARKER, chose_quiet,
                               only_tags, without_quiet)
+from aerys_v2.answer_here import HERE, watched
 from aerys_v2.history import window_messages
 from aerys_v2.services.location_guard import LOCATION_TURN
 from aerys_v2.services.presence import TRAVEL_ZONE
@@ -3503,7 +3504,8 @@ def _with_mic(config: dict, router: object, device_id: str | None) -> dict:
     Asked off the hot path, in the background run; a failure reads as no."""
     reopens = getattr(router, "reopens", None)
     try:
-        can = callable(reopens) and reopens(device_id) is True
+        here = HERE.get()
+        can = (callable(reopens) and reopens(device_id) is True) or (here is not None and here.mic() is True)
     except Exception:
         log.debug("mic check failed; treating the speaker as one-way", exc_info=True)
         can = False
@@ -3526,6 +3528,12 @@ def _deliver_followup(
     device, so it stayed unsaid), "failed" (the delivery raised), "unworn" (nobody has the pendant on), "unlistened"
     (no app was there to say it) or "nowhere" (nothing to say it on)."""
     try:
+        here = HERE.get()
+        if here is not None:
+            from aerys_v2.spoken import spoken
+
+            if here.say(spoken(text), device_id):       # #361: back down the channel he asked on
+                return FOLLOWUP_SENT
         if followup_router is not None:
             return FOLLOWUP_HUSHED if followup_router(text, device_id) == FOLLOWUP_HUSHED else FOLLOWUP_SENT
         if speak_fn is not None and satellite_for is not None:
@@ -4174,6 +4182,7 @@ def _voice_parallel_start(
                 error=why_failed,
             )
 
+        _complete_action = watched(_complete_action)        # #361: an open channel hears when this is over
         threading.Thread(target=_in_ctx(_complete_action), daemon=True).start()
         if hold is not None:
             hold.wait(AMBIENT_LEAD_S)
@@ -4342,7 +4351,12 @@ def _voice_parallel_start(
             box["out"], box["fallback"] = out, fallback
             late = box.get("handed_off", False) or box.get("self_handoff", False)
         if late:
-            _finish_handed_off(out, fallback)
+            here = HERE.get()
+            try:
+                _finish_handed_off(out, fallback)
+            finally:
+                if here is not None:
+                    here.finish()           # its expect() is the caller's, at the hand-off below
 
     def _finish_handed_off(out, fallback: bool) -> None:
         failed = isinstance(out, Exception)
@@ -4546,6 +4560,8 @@ def _voice_parallel_start(
             log.info("voice banter turn: she spoke, then reached for a tool; the rest follows as a follow-up")
         else:
             log.info("voice banter turn passed %.0fs: a short line now, the answer as a follow-up", VOICE_HANDOFF_S)
+        if (here := HERE.get()) is not None:
+            here.expect()
         # His words land now (so a newer turn can't come before them); her answer appends when it lands.
         try:
             graph.update_state(

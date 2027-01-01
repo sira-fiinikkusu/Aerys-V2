@@ -137,7 +137,10 @@ def unheard_for(settings, desk, *, tell_member=None, clock=None, lead: str = UNH
 
     def bring(identity: dict, words: str) -> bool:
         person = str((identity or {}).get("user_id") or "")
-        if not person or not (words or "").strip() or identity.get(VOICE_OWNER_ASSUMED_KEY):
+        from aerys_v2.service import strip_emotion_tags
+
+        words = strip_emotion_tags(words or "")          # written, so without the tags her voice reads (1/1)
+        if not person or not words.strip() or identity.get(VOICE_OWNER_ASSUMED_KEY):
             return False
         said = UNHEARD_ON_PENDANT if identity.get("device_id") == PENDANT_DEVICE else lead
         if person == owner and desk is not None:

@@ -336,6 +336,10 @@ class AerysStreamingAgent(AerysConversationAgent):
             else:
                 resp.raise_for_status()
                 first = await next_piece(STREAM_GAP_S)
+        except asyncio.CancelledError:
+            if resp is not None:
+                resp.release()      # he closed the app before her first word: the Brain must see that nobody listens
+            raise
         except Exception as err:  # never crash the pipeline: speak the failure (nothing was handed on yet)
             if resp is not None:
                 resp.release()
