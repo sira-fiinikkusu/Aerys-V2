@@ -61,8 +61,9 @@ def build_phone_directions_tool(*, ha_url: str, ha_token: str, service: str, cli
 
         place: "home", or what you would type into Google Maps: a name, a name with its town, or an address. Use his words; add a
         town only when he said it or it is plain from the talk. For his car, a charger is "EV fast charger".
-        let_him_pick: False starts the route right away. True shows the places on a map on his phone and he taps one: for "what
-        chargers are nearby", or when he wants to choose. While he drives, prefer False.
+        let_him_pick: False starts the route right away, also to the nearest of a kind: "find me a charger nearby", "take me to a
+        gas station". True starts nothing: it shows the places on a map on his phone and he has to tap one. Only when he asks
+        which there are ("what chargers are nearby?") or wants to choose; then say that he picks on his phone.
 
         Returns whether it was sent to his phone. You can't see the phone: say it's on its way to his phone, never that he is being
         navigated, and never make up the distance, the time or which place it found.
