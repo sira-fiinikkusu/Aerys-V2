@@ -4309,6 +4309,10 @@ def presence_fn_for(settings: Settings):
         template = template[:-len("} | to_json }}")] + (
             f", 'outside': [states({seen_e!r}), state_attr({found_e!r}, 'timestamp')]" + "} | to_json }}")
 
+    phone_e = str(getattr(settings, "phone_notes_entity", "") or "").strip()
+    if phone_e:
+        template = template[:-len("} | to_json }}")] + f", 'phone': state_attr({phone_e!r}, 'notes')" + "} | to_json }}"
+
     def occupied() -> PresenceSnapshot:
         try:
             with httpx.Client(timeout=2.0) as http:
@@ -4348,7 +4352,8 @@ def presence_fn_for(settings: Settings):
                     log.debug("room climate read failed — presence goes on without it", exc_info=True)
             return PresenceSnapshot(occupied, whereabouts=(home, room) if person else None,
                                     city=city, local_zone=local_zone, climate=climate,
-                                    outside=data.get("outside") if outside_on else None)
+                                    outside=data.get("outside") if outside_on else None,
+                                    phone=data.get("phone") if phone_e else None)
         except Exception:
             log.debug("presence read failed — no presence block this turn")
             return PresenceSnapshot([])
@@ -4364,13 +4369,14 @@ class PresenceSnapshot(list):
     """The occupied rooms (still a list, for every existing caller), plus Chris's
     whereabouts (person state, settled phone room) and filtered city when configured."""
 
-    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None, climate=None, outside=None):
+    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None, climate=None, outside=None, phone=None):
         super().__init__(rooms)
         self.whereabouts = whereabouts
         self.city = city or {}
         self.local_zone = local_zone
         self.climate = climate          # #296: (readings, usual ranges) or None
         self.outside = outside          # [what the outside camera found last, when (epoch)] or None
+        self.phone = phone              # Home Assistant's last notifications to him (phone_notes.py) or None
 
 
 def satellite_room_fn_for(settings: Settings):
@@ -4649,9 +4655,12 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None, 
         from aerys_v2.outside_watch import lately
 
         outside = lately(getattr(snapshot, "outside", None))
-        if outside and not block and not climate:
-            outside = "\n\n" + outside             # alone it would hang on the clock's last sentence
-        return "\n".join(part for part in (block, climate, outside) if part)
+        from aerys_v2 import phone_notes
+
+        more = "\n".join(part for part in (outside, phone_notes.lately(getattr(snapshot, "phone", None))) if part)
+        if more and not block and not climate:
+            more = "\n\n" + more                   # alone it would hang on the clock's last sentence
+        return "\n".join(part for part in (block, climate, more) if part)
     except Exception:
         log.debug("presence block failed — omitted", exc_info=True)
         return ""

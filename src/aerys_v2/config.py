@@ -422,6 +422,9 @@ class Settings(BaseSettings):
     outside_seen_entity: str = ""
     outside_quiet_entity: str = ""
     outside_people: str = ""
+    # WHAT THE HOUSE PUT ON HIS PHONE (phone_notes.py; owner 1/1): the sensor that keeps Home Assistant's last notifications to him
+    # (attribute `notes`). She has the recent ones in front of her on his private turns. Empty = off.
+    phone_notes_entity: str = ""
     # HER VOICE OUTSIDE (tools/say_outside.py; owner 12/31, step one: somebody at home asks her to tell them something).
     # The door beside the camera (garage-camera's say_door.py) and its key. One of them empty = the tool doesn't exist.
     say_outside_url: str = ""
