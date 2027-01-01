@@ -1007,7 +1007,7 @@ ONE_LOOP_READ_AND_KEEP = {
     "watch_video": r"\(Kept in your video library as clip ([0-9a-f]{16}): grab_still keeps a frame, recall_video "
                    r"brings it back later\.\)"}
 #: Tools that change something in the house, and nothing else.
-ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card"})
+ONE_LOOP_DEVICE = frozenset({"keep_listening", "show_card", "phone_directions"})
 #: Tools that read or act by their operation (the tool's own argument names, from its code): which
 #: operations read, and what every other operation is. An operation not named in `reads` is the default kind.
 ONE_LOOP_BY_OPERATION = {
@@ -1070,6 +1070,7 @@ ONE_LOOP_ACT_WORDS = {
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
     "save_recipe": "the recipe in the cookbook", "cookbook": "the page on the kitchen screen",
+    "phone_directions": "the directions on his phone",
     "say_outside": "the words outside", "put_on_planner": "the photo on the hallway planner", "desktop": "the change on his desktop",
     "watch_video": "keeping the video in my library", "pass_to_chris": "the message for Chris",
 }
@@ -1107,6 +1108,7 @@ _ONE_LOOP_DONE_WORDS = {
     "add_to_cart_link": ((r"^https://", {"record"}), (r"(?m)^Sent the link to his Discord DM\.", {"send"})),
     "keep_listening": ((r"^Keep listening is (?:on|off)\b", {"device"}),),
     "show_card": ((r"^(?:On his screen now|Waiting on his office screen)\b", {"device"}),),   # "... (2 cards): ..." too
+    "phone_directions": ((r"^Sent to his phone:", {"device"}),),     # all that is known: it was sent
     "timer": ((r"^Timer set for\b", {"device"}), (r"\bI started a background\b", {"device"}),
               (r"^Done:", {"device"}), (r"^Cancelled the background timer\b", {"device"})),
     # 12/24: only with the panel's own reading behind it (tools.alarm says "Sent, not confirmed:" without one)

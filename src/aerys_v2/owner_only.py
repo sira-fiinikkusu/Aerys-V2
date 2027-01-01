@@ -40,6 +40,7 @@ OWNER_ONLY = frozenset({
     "search_email", "read_email", "draft_email", "send_email",
     "show_card",          # her cards on HIS desktop: "mine and Aerys self starts" (owner 12/02)
     "desktop",            # her hands on his desktop (#270): "1. (a) only me" (owner 12/08 17:16)
+    "phone_directions",   # a route on HIS phone, mostly in his car (owner 1/1)
     "search_vault",       # his vault: "my voice only" (owner 12/05 18:31; vault_reach.py)
     "read_vault_note",    # a whole note of his vault: the same reach as search_vault (owner 12/06 21:45)
     "send_video_clip",    # part of a video, to HIS Discord DM (#305 Cut, owner 12/24)

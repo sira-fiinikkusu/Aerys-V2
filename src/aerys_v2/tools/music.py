@@ -72,7 +72,8 @@ _TRANSPORT_OPS = {
 
 # What his phone's media session accepts (the Home Assistant phone app's media command). It
 # controls whatever app is already playing there; it cannot start a chosen song.
-_PHONE_OPS = {"pause": "pause", "resume": "play", "stop": "stop", "next": "next", "previous": "previous"}
+_PHONE_OPS = {"pause": "pause", "resume": "play", "stop": "stop", "next": "next", "previous": "previous",
+              "jump_back": "rewind", "jump_ahead": "fast_forward"}        # 1/1: "go back a bit" in an audiobook
 _PHONE_STATE_KEY = "playback_state_"
 # What Spotify can start on his phone, and the media type Home Assistant's Spotify player wants for it.
 _PHONE_PLAY_TYPES = {"track": "music", "artist": "artist", "album": "album", "playlist": "playlist"}
@@ -348,7 +349,7 @@ def phone_session(attributes: dict, op: str) -> tuple[str, str] | str:
         if not pick:
             return ("It's already playing on the phone." if playing
                     else "Nothing is paused on the phone that I can resume.")
-    elif op in ("next", "previous"):
+    elif op in ("next", "previous", "jump_back", "jump_ahead"):
         pick = playing or paused
         if not pick:
             return "Nothing is playing on the phone right now."
@@ -1253,7 +1254,7 @@ def build_music_tool(
         can_start = bool(phone_spotify_player and phone_spotify_source)
         if op not in _PHONE_OPS and not (op == "play" and can_start):
             return ("On the phone I can " + ("start music, and " if can_start else "") +
-                    "pause, resume, stop and skip what's playing. Nothing else works on the phone"
+                    "pause, resume, stop and skip what's playing, and jump back or ahead a little. Nothing else works on the phone"
                     + ("." if can_start else ", and I can't start a song there."))
         ident = identity_from_config(config)
         if ident.get("unattended") or str(ident.get("platform") or "").strip().lower() == "wake":
@@ -1368,7 +1369,9 @@ def build_music_tool(
             'media session' for its id, then home_control get_state): the title, who it's by and which
             app. If nothing is playing anywhere, say that.
         His phone: target="phone" with pause, resume, stop, next or previous controls
-            whatever app is playing there (owner only); play with target="phone" starts a song,
+            whatever app is playing there, an audiobook in Audible too (owner only): a book goes
+            on with resume, never play, and jump_back or jump_ahead goes a little back or ahead in
+            it ("go back a bit in my book"); play with target="phone" starts a song,
             artist or album there through Spotify. Nothing else works on the phone.
 
         Call for music requests. query is the user's name/artist/song/playlist.

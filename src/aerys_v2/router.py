@@ -291,6 +291,23 @@ def set_say_outside(on: bool) -> None:
     _OUTSIDE = bool(on)
 
 
+#: A request for the way somewhere, at the start of what was said: these words also keep talk from being taken for not hers
+#: (plausibly_asks_for_action), and "that'll take me a while", "how do we navigate this" are said on his calls.
+_DIRECTIONS_ASK = re.compile(r"^\W*(?:(?:hey|ok|okay)\s+)?(?:aerys\W+)?(?:(?:please|can you|could you|will you)\s+)?(?:take me (?:home|to)|navigate (?:me )?(?:home|to)|"
+                             r"(?:start |get me |give me |pull up )?directions (?:home|to))\b", re.I)
+_DIRECTIONS = False                   # can she start directions on his phone? (the same way)
+_DIRECTIONS_RULE = """\
+  DIRECTIONS on his phone are "action" too: "take me home", "directions to
+  Publix", "navigate to the airport", "find me a charger nearby". Only the
+  action path reaches the phone.
+"""
+
+
+def set_directions(on: bool) -> None:
+    global _DIRECTIONS
+    _DIRECTIONS = bool(on)
+
+
 def set_look(on: bool) -> None:
     global _LOOK
     _LOOK = bool(on)
@@ -591,6 +608,11 @@ def plausibly_wants_the_cookbook(text: str) -> bool:
     return _COOKBOOK and any(marker in lowered for marker in _COOKBOOK_MARKERS)
 
 
+def plausibly_wants_directions(text: str) -> bool:
+    """Degraded-path heuristic: the way somewhere, on his phone."""
+    return _DIRECTIONS and bool(_DIRECTIONS_ASK.search(text))
+
+
 def plausibly_sets_a_timer(text: str) -> bool:
     """Degraded-path heuristic: a timer/alarm/reminder ask."""
     lowered = text.lower()
@@ -618,6 +640,7 @@ def plausibly_asks_for_action(text: str, *, pass_on: bool = True) -> bool:
         or plausibly_sets_a_timer(text)
         or plausibly_fills_a_cart(text)
         or plausibly_wants_the_cookbook(text)
+        or plausibly_wants_directions(text)
     )
 
 
@@ -690,6 +713,8 @@ def _router_system(soul: str, extra_routes: dict[str, str] | None = None) -> Sys
         instructions = instructions.replace('  REACHING KAEL is "action" too', _LOOK_RULE + '  REACHING KAEL is "action" too', 1)
     if _OUTSIDE:
         instructions = instructions.replace('  REACHING KAEL is "action" too', _OUTSIDE_RULE + '  REACHING KAEL is "action" too', 1)
+    if _DIRECTIONS:
+        instructions = instructions.replace('  REACHING KAEL is "action" too', _DIRECTIONS_RULE + '  REACHING KAEL is "action" too', 1)
     if extra_routes:
         bullets = "\n".join(f'- "{name}": {description}' for name, description in extra_routes.items())
         instructions = instructions.replace('- "chat": pure conversation', bullets + '\n- "chat": pure conversation')
@@ -795,10 +820,11 @@ def router_for(settings, soul: str, *, extra_routes=None, extra_predicates=None)
     erases its own reason to exist.
     """
     from aerys_v2.anthropic_model import build_metered_model
-    from aerys_v2.factory import cookbook_from, look_from, say_outside_from
+    from aerys_v2.factory import cookbook_from, directions_from, look_from, say_outside_from
 
     set_look(look_from(settings))
     set_say_outside(say_outside_from(settings))
+    set_directions(directions_from(settings))
     set_cookbook(cookbook_from(settings))                  # before the prompt is put together, whatever is built first
     model = build_metered_model(
         settings,

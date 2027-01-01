@@ -101,7 +101,7 @@ def test_pause_goes_to_the_app_that_is_playing():
 
 
 def test_each_operation_sends_its_own_command():
-    for op, command in (("next", "next"), ("previous", "previous"), ("stop", "stop")):
+    for op, command in (("next", "next"), ("previous", "previous"), ("stop", "stop"), ("jump_back", "rewind"), ("jump_ahead", "fast_forward")):
         ha = HA(attributes=SPOTIFY)
         assert call(ha, op).startswith(SENT_UNCONFIRMED_PREFIX if op == "stop" else WRITE_OK_PREFIX)
         assert ha.sent[0]["data"]["media_command"] == command

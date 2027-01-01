@@ -506,7 +506,7 @@ def test_nobody_with_an_account_is_the_same_tool():
 
     plain, empty, with_it = tool(House(), accounts=None), tool(House(), accounts={}), tool(House())
     assert "library" not in empty.args and "their own spotify" not in empty.description.lower()
-    # Byte for byte what the model was given at 331dfa3, before anyone could have an account.
+    # Byte for byte what the model was given at 331dfa3, before anyone could have an account (1/1: plus the audiobook lines).
     before = json.loads((Path(__file__).parent / "fixtures" / "music_tool_331dfa3.json").read_text(encoding="utf-8"))
     assert convert_to_openai_tool(empty) == convert_to_openai_tool(plain) == before
     assert with_it.name == "music" and set(with_it.args) == set(plain.args) | {"library"}

@@ -105,6 +105,28 @@ def say_outside_from(settings) -> bool:
                 and getattr(settings, "ha_token", None) is not None and getattr(settings, "ha_tts_voice", ""))
 
 
+#: Can she start directions on his phone (tools/phone_directions.py)?
+_DIRECTIONS = False
+CHAT_DIRECTIONS = (" You can start directions on Chris's phone (\"take me home\", \"find me a charger nearby\") when he asks, but not in this "
+                   "mode: hand it over with the same token, and never say you sent them.")
+
+
+def directions_from(settings) -> bool:
+    """The phone her music tool already reaches (HA_PHONE_NOTIFY): the same app carries both."""
+    from aerys_v2.tools.phone_directions import SERVICE
+
+    return bool(SERVICE.fullmatch(str(getattr(settings, "ha_phone_notify", "") or "").strip()) and getattr(settings, "ha_token", None) is not None)
+
+
+def set_directions(on: bool) -> None:
+    """The quick judge (reflex.py) needs no word of it: measured 1/1, fourteen asks scored 0.74 to 1.00 action as it is."""
+    from aerys_v2 import router
+
+    global _DIRECTIONS
+    _DIRECTIONS = bool(on)
+    router.set_directions(on)
+
+
 def set_say_outside(on: bool) -> None:
     from aerys_v2 import reflex, router
 
@@ -3180,6 +3202,13 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                                                 ha_url=settings.ha_base_url, ha_token=settings.ha_token.get_secret_value(), engine=settings.ha_tts_engine,
                                                 voice=settings.ha_tts_voice, language=settings.ha_tts_language, spoken=spoken))
 
+        if directions_from(settings):
+            # THE WAY THERE (owner 1/1, Jolteon step 0): directions in Maps on his phone. His alone (owner_only.OWNER_ONLY).
+            from aerys_v2.tools.phone_directions import build_phone_directions_tool
+
+            tools.append(build_phone_directions_tool(ha_url=settings.ha_base_url, ha_token=settings.ha_token.get_secret_value(),
+                                           service=settings.ha_phone_notify.strip()))
+
         if settings.ha_fridge_album.strip():
             # THE HALLWAY PLANNER'S PHOTOS (#292, owner 12/07 20:43; "fridge" until his 12/08 18:42): a photo sent to her goes up on the hallway planner's photo spot,
             # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
@@ -3627,7 +3656,7 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
 #: 12/15, from the replay of her real turns against the trimmed prompt: with the music paragraph gone, three of
 #: his "on my phone" asks opened with a device search instead of the music tool. One sentence, only where the
 #: music tool is armed and held; the rest of how to play music lives in the tool's own description.
-PHONE_MUSIC_LINE = ("To play or control music on his phone, call music with target=\"phone\" directly; there is "
+PHONE_MUSIC_LINE = ("To play or control music or an audiobook on his phone, call music with target=\"phone\" directly; there is "
                     "nothing to search for first.")
 
 def action_overlay_for(settings: Settings, *, guest: bool = False, held: frozenset | set | None = None) -> str:
@@ -4242,6 +4271,7 @@ def presence_fn_for(settings: Settings):
     set_cookbook(cookbook_from(settings))
     set_look(look_from(settings))
     set_say_outside(say_outside_from(settings))
+    set_directions(directions_from(settings))
     from aerys_v2 import screen_page
 
     device, action = str(getattr(settings, "cookbook_screen_device", "") or ""), str(getattr(settings, "cookbook_screen_action", "") or "")
@@ -5003,6 +5033,8 @@ def build_graph(
             capability += CHAT_LOOK
         if _OUTSIDE and not guest_overlay:
             capability += CHAT_OUTSIDE
+        if _DIRECTIONS and _OWNER_ID and identity.get("user_id") == _OWNER_ID:      # his alone
+            capability += CHAT_DIRECTIONS
         # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
         if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
             capability += " " + CHECK_BEFORE_PLACING_CHAT

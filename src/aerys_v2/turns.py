@@ -241,6 +241,8 @@ _TOOL_FAILURE_STARTS: tuple[tuple[str, str], ...] = (
     ("email search failed:", "mail_failed"),
     ("email read failed:", "mail_failed"),
     ("not sent: the mail server is unreachable", "unreachable"),
+    ("not sent: the house system", "phone_not_reached"),           # phone_directions
+    ("may have gone: the house system", "phone_unconfirmed"),
     ("not sent: i couldn't check the recipient", "people_records_unreadable"),
     ("not drafted: token refresh", "mail_failed"),
     ("not drafted: google rejected", "mail_failed"),

@@ -306,6 +306,8 @@ WORDS = {
     # #305: she watched it herself (frames she saw, what was said); a zoom says which part
     "look_at_this": lambda a: "looked at what they held up to the screen's camera",
     "say_outside": lambda a: f"said out loud to whoever is outside: '{_a(a, 'words')}'",
+    "phone_directions": lambda a: (f"sent to Chris's phone: {'places to pick from for' if _a(a, 'let_him_pick').lower() == 'true' else 'directions to'} "
+                                   f"'{_a(a, 'place')}' (whether they opened isn't known)"),
     "grab_still": lambda a: f"kept a still from {_a(a, 'at')} of a video in her library",
     "recall_video": lambda a: f"looked up '{_a(a, 'words')}' in her video library",
     "read_video_text": lambda a: "read the text shown on screen in a video he sent",

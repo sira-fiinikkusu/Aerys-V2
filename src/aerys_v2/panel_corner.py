@@ -227,6 +227,7 @@ TOOL_PHRASES = {
     "cookbook": "in the cookbook",
     "look_at_this": "looking at what you're holding",
     "say_outside": "talking to somebody outside",
+    "phone_directions": "sending the way to your phone",
     "save_recipe": "writing down a recipe",
     "show_card": "putting up a card",
     "get_weather": "checking the weather",
