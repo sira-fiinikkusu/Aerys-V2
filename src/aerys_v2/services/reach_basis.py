@@ -19,6 +19,7 @@ REACH_BASIS = {
     "follow-up": "what he'd asked you to check back on",
     "room_climate": "the sensors in that room, and its own last two weeks",
     "storm_watch": "the weather service's alerts and outlook",
+    "outside": "what the detector at the outside camera found at that moment",
     "overnight": "the notes held for him overnight",
     "kael_note": "Kael's note on your line",
     "ticket_notice": "the ticket itself",

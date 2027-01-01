@@ -184,7 +184,8 @@ def text_copy(headline: str, detail: str) -> str:
 
 
 def told_quietly(rows: Iterable, replied_since: Callable[[datetime], bool] | None = None) -> list:
-    """What went as quiet text that a spoken brief may mention: never a text_only message (email
+    """What went as quiet text that a spoken brief may mention (somebody outside at night too: written without a sound while he slept,
+    so the morning is when he hears of it): never a text_only message (email
     stays out of the room), except her overnight note (D74), which only says how many came in; and never
     an answer she had already told him herself (#341); and never a question of hers he has written back since (12/23,
     her own note to Kael: the brief said she'd asked him something he had answered two hours before)."""
@@ -213,9 +214,11 @@ def stamped(row) -> str:
 #: later, it says when it was so (review 12/24; nothing is given up any more, so it can come after a long outage).
 OF_ITS_MOMENT = frozenset({"room_climate", "storm_watch", "finding", "glance"})
 OLD_AFTER = timedelta(hours=2)
-#: Said aloud where he is, now, or not at all: motion outside is on the screens anyway, and a text for every passer-by
-#: during a meeting or at night would be noise (owner 12/31: she speaks up, "obviously not during sleep time").
-ALOUD_ONLY = frozenset({"outside"})
+#: Of this very minute: said aloud where he is, or, when that can't be (the night, a meeting, people over, no speaker where he
+#: is, he's out), written to him at once and without a sound; never later, never a second time. The sound is his phone's own
+#: notification with the picture, from Home Assistant. (Owner 1/1: "at night time she could inform me via discord perhaps?":
+#: written, it is in their conversation, and "tell them to wait" makes sense to her. Until then it was aloud or not at all.)
+THIS_MINUTE = frozenset({"outside"})
 
 
 def said_since(row, now: datetime) -> str:
@@ -364,8 +367,8 @@ def decide(event: ReachEvent, now: datetime, *, prefs: Prefs, sent_today: int, d
     d = _decide_checks(event, now, prefs=prefs, sent_today=sent_today, duplicate=duplicate, quiet=quiet,
                        meeting_until=meeting_until, morning_hour=morning_hour, hold=hold,
                        safety_voice_at_night=safety_voice_at_night, awake=awake)
-    if event.source in ALOUD_ONLY and d.action != "drop" and (d.action != "send" or d.voice != "ok" or company):
-        return Decision("drop", "only ever said aloud, and not now (" + (d.reason or ("company" if company else "held")) + ")")
+    if event.source in THIS_MINUTE and d.action != "drop" and (d.action != "send" or d.voice != "ok" or company):
+        return Decision("send", "written quietly, not aloud (" + (d.reason or ("company" if company else "held")) + ")", silent=True, voice="reroute")
     # People are over (he said so): whatever would be said aloud goes as text instead. Safety
     # still speaks; the record says why the rest didn't.
     if company and d.action == "send" and d.voice != "reroute" and not d.breaks_through:
@@ -881,8 +884,12 @@ class Deliverer:
 
     def __init__(self, *, locate: Callable[[], Where], speak: Callable[[str, str], None],
                  text: Callable[[str, str, bool], None], busy: Callable[[str], bool] | None = None,
-                 text_surface: str = "discord", notify: Callable[[str, str], None] | None = None):
+                 text_surface: str = "discord", notify: Callable[[str, str], None] | None = None,
+                 gone: Callable[[str], bool] | None = None):
         self.locate, self.speak = locate, speak
+        # Is that speaker off the network? Home Assistant takes words for one that is and answers as if all were well (12/31 22:43,
+        # both Echos). Other messages get their "missed" copy; what is of this very minute gets none, so it asks first.
+        self.gone = gone or (lambda device_id: False)
         self._text = text
         self._rest: tuple[str, str] | None = None        # (surface, what of a long text didn't go), for the desk to queue
         self.notify = notify          # (headline, body) -> an HA notification: phone, watch, glasses
@@ -1023,9 +1030,9 @@ class Deliverer:
             return Delivery("away")        # pinned to a room he isn't in: it waits for him there (not in a meeting: D66)
         if self.expired(row):              # a fresh look at the clock, the last thing before a send
             return Delivery("expired")
-        if getattr(row, "source", "") in ALOUD_ONLY and where.kind != "room":   # his last device may be a display or a phone: that is writing
-            return Delivery("unsaid")
         body = text_copy(row.headline, row.detail)
+        if getattr(row, "source", "") in THIS_MINUTE and where.kind != "room":   # his last device may be a display or a phone: that is writing
+            return self._quietly(body)
         # A notification on his phone, watch and glasses, AS WELL AS the text (the owner, 11/08: "and
         # not instead of, she can discord me too"): in company (never aloud) and when he's away ("if im
         # not home she can use that channel too"). Not for a quiet one: a notification buzzes.
@@ -1052,10 +1059,12 @@ class Deliverer:
             where, spoken = Where(self.text_surface), False
         try:
             if spoken:
+                if getattr(row, "source", "") in THIS_MINUTE and self.gone(where.device_id):
+                    return self._quietly(body)
                 if self.busy(where.device_id):
                     if decision.breaks_through:      # safety never waits on a room mid-conversation
                         return self._text_now(body, decision)
-                    return Delivery("unsaid" if getattr(row, "source", "") in ALOUD_ONLY else "busy")
+                    return self._quietly(body) if getattr(row, "source", "") in THIS_MINUTE else Delivery("busy")
                 if decision.breaks_through and not self.safety_voice(row):   # the night began just now
                     return self._text_now(body, decision)
                 if not decision.breaks_through and not self.may_speak(row):   # the night or a meeting began just now
@@ -1073,14 +1082,14 @@ class Deliverer:
                     # but didn't answer counts as said: never spoken twice. The text copy goes too
                     # (not instead of), in case the speaker took it and never played it.
                     log.warning("reach: the speaker didn't answer in time (%s); counted as said, never repeated", e)
-                    ambiguous = getattr(row, "source", "") not in ALOUD_ONLY
+                    ambiguous = getattr(row, "source", "") not in THIS_MINUTE
             else:
                 self.text(where.kind, body, decision.silent)
                 return Delivery("sent", where.kind, texted=True)
         except Exception as e:
             log.warning("reach: delivery via %s failed (%s)", where.kind, type(e).__name__)
-            if getattr(row, "source", "") in ALOUD_ONLY:
-                return Delivery("unsaid")
+            if getattr(row, "source", "") in THIS_MINUTE:
+                return self._quietly(body) if spoken else Delivery("unsaid")
             if spoken:      # the speaker failed: it goes as text, now (12/24: only safety did; the rest was tried on
                 return self._text_now(body, decision)       # the same dead speaker for hours, and then dropped)
             return Delivery("failed", where.kind)
@@ -1096,6 +1105,15 @@ class Deliverer:
             log.warning("reach: spoken, but the detail text failed (%s); the follow-through sends it", type(e).__name__)
             return Delivery("sent", surface, spoken=True)
 
+
+    def _quietly(self, body: str) -> Delivery:
+        """Written at once, without a sound (THIS_MINUTE). Not landing is the end of it: a minute later it isn't true any more."""
+        try:
+            self.text(self.text_surface, body, True)
+            return Delivery("sent", self.text_surface, texted=True)
+        except Exception as e:
+            log.warning("reach: the quiet text failed (%s)", type(e).__name__)
+            return Delivery("unsaid")
 
     def _text_now(self, body: str, decision: Decision) -> Delivery:
         """What couldn't be said aloud: one text attempt (a retry is the desk's, never a
@@ -1462,13 +1480,12 @@ class ReachDesk:
         log.info("reach %s (%s): held: %s", row.id, event.source, reason)
         return row
 
-    def could_say(self, event: ReachEvent) -> bool:
-        """Would this be said aloud if it came now (nothing is sent or written down)? Asked before the work of composing it."""
+    def would_take(self, event: ReachEvent) -> bool:
+        """Would this reach him if it came now, aloud or written (nothing is sent or written down)? Asked before the work of composing it."""
         try:
-            d = self._decide(event, self.clock(), fresh=True)
-            return d.action == "send" and d.voice == "ok" and self.deliverer.locate().kind == "room"
+            return self._decide(event, self.clock(), fresh=True).action == "send"
         except Exception as e:  # noqa: BLE001
-            log.warning("reach: couldn't tell whether it could be said (%s); taken as no", type(e).__name__)
+            log.warning("reach: couldn't tell whether it would go (%s); taken as no", type(e).__name__)
             return False
 
     def reach_out(self, event: ReachEvent) -> str:
@@ -1520,14 +1537,14 @@ class ReachDesk:
             log.info("reach %s (%s): expired before its window", row.id, row.source)
             return "dropped"
         if result.status == "unsaid":
-            self.store.mark(row.id, self.clock(), status="dropped", reason="only ever said aloud, and it couldn't be said there and then")
-            log.info("reach %s (%s): not said there and then, so not at all", row.id, row.source)
+            self.store.mark(row.id, self.clock(), status="dropped", reason="of that very minute, and it could be neither said nor written")
+            log.info("reach %s (%s): neither said nor written there and then, so not at all", row.id, row.source)
             return "dropped"
         if result.status == "recheck":
             # Speech was allowed when decided, not any more: decide again with the fresh clock.
             now = self.clock()
-            if rechecked and row.source in ALOUD_ONLY:
-                self.store.mark(row.id, now, status="dropped", reason="only ever said aloud, and the window changed")
+            if rechecked and row.source in THIS_MINUTE:
+                self.store.mark(row.id, now, status="dropped", reason="of that very minute, and the window changed twice")
                 return "dropped"
             if rechecked:
                 self.store.mark(row.id, now, not_before=now + BUSY_RETRY, reason="the window changed; retrying")
@@ -1590,8 +1607,8 @@ class ReachDesk:
                 if self._delivered(row.id):            # sent already (or carried): never delivered twice
                     continue
                 now = self.clock()                     # per row: a slow delivery can cross 21:00
-                if row.source in ALOUD_ONLY:           # left by a restart in mid-sentence: it may have been heard, and its moment is over
-                    self.store.mark(row.id, now, status="dropped", reason="only ever said aloud, and its moment is over")
+                if row.source in THIS_MINUTE:          # left by a restart in mid-sentence: it may have been heard, and its moment is over
+                    self.store.mark(row.id, now, status="dropped", reason="of that very minute, and its moment is over")
                     continue
                 if row.expires_at and _utc(row.expires_at) <= now and not row.owed:
                     self.store.mark(row.id, now, status="dropped", reason="expired before its window")
@@ -1629,7 +1646,7 @@ class ReachDesk:
                                                      detail_after=now - DETAIL_FOR):
                     if self._delivered(row.id):
                         continue
-                    if row.source in ALOUD_ONLY:      # never "in case you missed it"
+                    if row.source in THIS_MINUTE:     # never "in case you missed it"
                         self.store.mark(row.id, now, acked_at=now)
                         continue
                     try:

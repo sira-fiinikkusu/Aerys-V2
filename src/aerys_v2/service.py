@@ -982,7 +982,7 @@ ONE_LOOP_TIER_SOURCE = "one_loop"
 #: ran write_file and send_file_to_chris; tests/test_d79_text_one_loop.py builds that graph and checks each
 #: bound name is sorted here).
 ONE_LOOP_SEND = frozenset({"send_message", "send_email", "message_kael", "send_file_to_chris", "pass_to_chris",
-                           "send_video_clip"})
+                           "send_video_clip", "say_outside"})
 ONE_LOOP_START = frozenset({"start_async_task", "update_async_task", "continue_home_job"})
 #: Stopping a home job: an act, but not a start (it backs "I stopped it", never "I started it").
 ONE_LOOP_STOP = frozenset({"cancel_async_task"})
@@ -1069,14 +1069,14 @@ ONE_LOOP_ACT_WORDS = {
     "draft_email": "the draft", "draft_in_his_gmail": "the Gmail draft", "add_to_cart_link": "the cart link",
     "show_card": "the card on his screen", "grab_still": "the still kept in my video library",
     "save_recipe": "the recipe in the cookbook", "cookbook": "the page on the kitchen screen",
-    "put_on_planner": "the photo on the hallway planner", "desktop": "the change on his desktop",
+    "say_outside": "the words outside", "put_on_planner": "the photo on the hallway planner", "desktop": "the change on his desktop",
     "watch_video": "keeping the video in my library", "pass_to_chris": "the message for Chris",
 }
 #: Policy outcomes, by the first line of a tool's answer (hands_gate, outside_guard, the tools' own refusals).
 _ONE_LOOP_PENDING_RE = re.compile(
     r"^\s*(?:waiting for|still waiting|chris approved|that'?s already being done)", re.I)
 _ONE_LOOP_REFUSED_RE = re.compile(
-    r"^\s*(?:not (?:done|sent|passed on|saved|started|added|changed|set|played|scheduled|allowed|withdrawn|"
+    r"^\s*(?:not (?:done|sent|said|passed on|saved|started|added|changed|set|played|scheduled|allowed|withdrawn|"
     r"logged|kept|created)\b|not delivered\b(?! yet)|draft not created\b|nothing was kept\b|"
     r"couldn'?t change it\b|only (?:he|the owner|chris) can\b|i'?m not sure it'?s him\b|refused\b|"
     r"chris said no\b|nothing (?:was|has been) (?:done|sent)|that exact message already went)"
@@ -1089,6 +1089,7 @@ _ONE_LOOP_DONE_WORDS = {
     # #305: its result is text + the picture; the kept line is the record ("Kept still #12 from 0:05 ...")
     "grab_still": ((r"Kept still #\d+ from", {"record"}),),
     "send_email": ((r"^Sent: email\b", {"send"}),),
+    "say_outside": ((r"^Said outside, out loud\.", {"send"}),),
     "pass_to_chris": ((r"^(?:Queued for Chris\.|Those words are already queued for Chris\b)", {"send"}),),
     "message_kael": ((r"^Delivered\b", {"send"}),
                      (r"^NOT DELIVERED YET:.*\bsaved as ticket\b", {"record"})),   # kept, not delivered

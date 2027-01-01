@@ -1338,24 +1338,29 @@ def reach_desk_for(settings, graph, *, face_push=None):
             raise AmbiguousDelivery(type(e).__name__) from e       # it went out; the answer didn't come back
         r.raise_for_status()                                        # refused: it didn't land, text instead
 
-    def busy(device_id: str) -> bool:
-        # Never announce over a conversation in progress on that satellite.
+    def satellite_state(device_id: str) -> str:
         from aerys_v2.factory import satellite_map_from
 
         entity = satellite_map_from(getattr(settings, "ha_satellite_map", "")).get(device_id)
         if not entity or settings.ha_token is None:
-            return False
+            return ""
         import httpx
 
         try:
             r = httpx.get(f"{str(settings.ha_base_url).rstrip('/')}/api/states/{entity}",
                           headers={"Authorization": f"Bearer {settings.ha_token.get_secret_value()}"},
                           timeout=3.0)
-            # Busy means mid-conversation. "unavailable" is not busy: waiting on it would hold
-            # her forever; speaking to it fails, and the desk retries or the copy goes as text.
-            return r.status_code == 200 and r.json().get("state") in ("listening", "processing", "responding")
+            return str(r.json().get("state") or "") if r.status_code == 200 else ""
         except Exception:
-            return False
+            return ""
+
+    def busy(device_id: str) -> bool:
+        # Never announce over a conversation in progress on that satellite. "unavailable" is not busy: waiting on it
+        # would hold her forever; the desk's "missed" copy carries it, or `gone` is asked first (reach.THIS_MINUTE).
+        return satellite_state(device_id) in ("listening", "processing", "responding")
+
+    def gone(device_id: str) -> bool:
+        return satellite_state(device_id) == "unavailable"
 
     def replied_since(when: datetime) -> bool:
         return owner_replied_since(settings, when)
@@ -1369,7 +1374,7 @@ def reach_desk_for(settings, graph, *, face_push=None):
 
     from aerys_v2.already_told import already_told_for
 
-    deliverer = Deliverer(locate=locate, speak=speak, text=text, busy=busy, text_surface=text_surface,
+    deliverer = Deliverer(locate=locate, speak=speak, text=text, busy=busy, gone=gone, text_surface=text_surface,
                           notify=notify if notify_service and getattr(settings, "ha_token", None) is not None else None)
     if bool(getattr(settings, "reach_safety_house_wide", True)):
         # #325: a safety warning goes to every speaker she can speak through, and a silent one buzzes him. The

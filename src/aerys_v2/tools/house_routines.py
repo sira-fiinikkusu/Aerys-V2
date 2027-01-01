@@ -238,9 +238,18 @@ def build_house_routines_tool(*, base_url: str, token: str, client: httpx.Client
         return False
 
     def _read(kind: str, routine_id: str) -> str:
+        routine_id = routine_id.removeprefix(kind + ".")
         if not _READ_ID.match(routine_id):
             return BAD_ID
         r = http.get(_url(kind, routine_id), headers=headers)
+        if r.status_code == 404:
+            # Her search names a routine by its entity (automation.cookbook_by_voice), the editor by another id
+            # (aerys_cook_voice): she was told two routines didn't exist that she had just found (12/31, #364).
+            rows = _rows(kind)
+            other = next((x["id"] for x in rows if x["entity"] == f"{kind}.{routine_id}"), None) if isinstance(rows, list) else None
+            if other and other != routine_id and _READ_ID.match(other):
+                routine_id = other
+                r = http.get(_url(kind, routine_id), headers=headers)
         if r.status_code == 404:
             return f"Not found: there is no {kind} with the id \"{routine_id}\" in Home Assistant's editor."
         if r.status_code != 200:

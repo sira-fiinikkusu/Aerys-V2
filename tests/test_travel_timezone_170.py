@@ -134,12 +134,16 @@ def calendar(**kwargs):
         client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=EVENTS))), **kwargs).invoke({})
 
 
+#: A day of another year is shown with its year, so since 2027 these are.
+_YEAR = "" if datetime.now().year == 2026 else ", 2026"
+
+
 def test_calendar_conversion():
     text = calendar(local_zone_fn=lambda: (timedelta(hours=-7), "Synthetic Zone"))
     assert text.startswith("Times shown in his local time, Synthetic Zone, with Eastern in brackets.\n")
     assert "8:00 AM–8:30 AM his time (10:00 AM–10:30 AM Eastern) — Meeting" in text
-    assert "Sun Nov 1:\n  10:30 PM–11:00 PM his time (12:30 AM–1:00 AM Eastern) — Rollover" in text
-    assert "Mon Nov 2:\n  all day — Day [synthetic]" in text
+    assert f"Sun Nov 1{_YEAR}:\n  10:30 PM–11:00 PM his time (12:30 AM–1:00 AM Eastern) — Rollover" in text
+    assert f"Mon Nov 2{_YEAR}:\n  all day — Day [synthetic]" in text
     assert location_guard.LOCATION_TURN.get() == {"location"}
 
 
@@ -150,7 +154,7 @@ def raises():
 @pytest.mark.parametrize("fn", [None, raises, lambda: None, lambda: "garbage", lambda: (True, "zone"),
     lambda: (timedelta(hours=15), "zone"), lambda: (timedelta(seconds=1), "zone"), lambda: (timedelta(), "unknown")])
 def test_calendar_fallback_identical(fn):
-    expected = "Mon Nov 2:\n  all day — Day [synthetic]\n  5:30 AM–6:00 AM — Rollover [synthetic]\n  10:00 AM–10:30 AM — Meeting [synthetic]"
+    expected = f"Mon Nov 2{_YEAR}:\n  all day — Day [synthetic]\n  5:30 AM–6:00 AM — Rollover [synthetic]\n  10:00 AM–10:30 AM — Meeting [synthetic]"
     for text in (calendar(), calendar(local_zone_fn=fn)):
         assert text.rsplit("\n", 1)[0] == expected and text.rsplit("\n", 1)[1].startswith("[covers ")   # 12/24: the last day
     assert not location_guard.LOCATION_TURN.get()

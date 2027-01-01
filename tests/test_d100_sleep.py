@@ -660,6 +660,18 @@ def test_her_own_heads_up_sits_in_the_day_at_its_time():
     assert "(your heads-up about his mail, written, on Discord)" in text
 
 
+def test_the_night_includes_her_spoken_outside_alert_and_what_it_drew_on():
+    line = "There's someone outside."
+    conn = ReflectDb([turn()], reached=[_reach(17, 0, "outside", line)])
+    model = Model("ok")
+    sl.reflect(db(conn), ME, date(2026, 12, 1), model=model, soul="")
+    (params,) = [p for s, p in conn.calls if s == sl.REACHOUTS_SQL]
+    assert "outside" in params["sources"]
+    text = model.calls[0][1].content
+    assert f"(your outside alert, spoken) You told him, without being asked: {line}" in text
+    assert "the outside camera" in text
+
+
 def test_the_reflection_reads_what_went_out_on_his_eastern_day_and_hands_it_to_her():
     conn, model = ReflectDb([turn()], reached=[_reach(17, 0, "evening", "Tomorrow: counseling at six.")]), Model("ok")
     sl.reflect(db(conn), ME, date(2026, 12, 1), model=model, soul="")

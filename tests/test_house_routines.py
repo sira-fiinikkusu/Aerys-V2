@@ -99,6 +99,20 @@ def test_she_lists_and_reads_every_routine_in_the_house(house):
     assert t.invoke({"action": "read", "id": "nope"}).startswith("Not found")
 
 
+def test_a_routine_is_read_by_the_name_her_search_shows_too(house):
+    # 12/31 12:10 (#364): search_entities gave automation.cookbook_by_voice, the editor knows it as aerys_cook_voice.
+    house.store["automation"]["aerys_cook_voice"] = {"id": "aerys_cook_voice", "alias": "Cookbook by voice", "triggers": [], "actions": []}
+    t = routines(house)
+    for name in ("cookbook_by_voice", "automation.cookbook_by_voice", "aerys_cook_voice"):
+        read = json.loads(t.invoke({"action": "read", "id": name}))
+        assert read["id"] == "aerys_cook_voice" and read["yours"] is False and read["config"]["alias"] == "Cookbook by voice"
+    assert t.invoke({"action": "read", "id": "automation.nope"}).startswith("Not found")
+    before = json.dumps(house.store, sort_keys=True)
+    for call in ({"action": "remove", "id": "cookbook_by_voice"}, {"action": "off", "id": "cookbook_by_voice"}):
+        assert t.invoke(call).startswith("Not done:")          # reading is all that got easier
+    assert json.dumps(house.store, sort_keys=True) == before and house.services == []
+
+
 def test_she_makes_changes_switches_and_removes_her_own(house):
     t = routines(house)
     out = t.invoke({"action": "save", "name": "Morning hall light", "routine": MORNING})

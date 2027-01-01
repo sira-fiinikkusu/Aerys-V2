@@ -305,6 +305,7 @@ WORDS = {
     "read_vault_note": lambda a: f"read his note '{_a(a, 'path')}' in full (part {_a(a, 'part') or 1})",
     # #305: she watched it herself (frames she saw, what was said); a zoom says which part
     "look_at_this": lambda a: "looked at what they held up to the screen's camera",
+    "say_outside": lambda a: f"said out loud to whoever is outside: '{_a(a, 'words')}'",
     "grab_still": lambda a: f"kept a still from {_a(a, 'at')} of a video in her library",
     "recall_video": lambda a: f"looked up '{_a(a, 'words')}' in her video library",
     "read_video_text": lambda a: "read the text shown on screen in a video he sent",

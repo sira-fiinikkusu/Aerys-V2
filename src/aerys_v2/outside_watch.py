@@ -4,8 +4,9 @@ motion outside (obviously not during sleep time lol)").
 A small detector beside the camera looks through the pictures when it wakes (no picture leaves the house). When it has found a
 person, an animal or a vehicle that wasn't there before, Home Assistant writes what and where (OUTSIDE_SEEN_ENTITY) and then the time
 (OUTSIDE_MOTION_ENTITY). This asks for that time every few seconds; a new one becomes one short sentence in her own words, said
-where he is. The reach-out desk decides the rest: which room, his meetings, the night, "stop telling me about outside". It is only
-ever said aloud: no text for every passer-by (reach.ALOUD_ONLY), and it isn't counted against his number a day.
+where he is. The reach-out desk decides the rest: which room, his meetings, the night, "stop telling me about outside". When it can't
+be said aloud there and then, it is written to him at once, without a sound (reach.THIS_MINUTE; owner 1/1: "at night time she could
+inform me via discord perhaps?"), so it stands in their conversation. It isn't counted against his number a day.
 
 Nothing is said: when nothing was found; while the cameras are paused; around somebody of the household coming or going (it's them:
 their phone, or one of the doors named in OUTSIDE_PEOPLE, changed in the last minutes); within TALK_AGAIN of the last one (a visit is
@@ -20,6 +21,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -36,9 +38,26 @@ TALK_AGAIN = timedelta(minutes=10)
 STANDS_FOR = timedelta(minutes=2)        # said within this, or not at all
 SEEN = re.compile(r"(a person|an animal|a vehicle)\b[a-z ,']{0,80}")       # what Home Assistant writes, and nothing else, reaches her
 
-PROMPT = ("\n\nRIGHT NOW: the camera outside noticed motion, and you speak up about it in the room he is in. Say ONE short, "
+PROMPT = ("\n\nRIGHT NOW: the camera outside found somebody or something, and you tell him, aloud in his room or as a short message. ONE short, "
           "natural sentence, as you would call it over to someone at home. Only what the facts say: never who it might be, nothing "
           "you'd have to guess or what they're up to, no question, no advice, no camera talk. No emoji and no formatting. Just the sentence.")
+
+
+LATELY = timedelta(minutes=15)           # for so long a find is still what "them" can mean
+
+
+def lately(found, *, now: float | None = None) -> str:
+    """One line for a turn of his about the last thing the camera found, or "". FOUND = [what, when (epoch)] as Home Assistant gives it."""
+    try:
+        what, at = str(found[0]).strip(), float(found[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return ""
+    ago = (time.time() if now is None else now) - at
+    if not SEEN.fullmatch(what) or not 0 <= ago < LATELY.total_seconds():
+        return ""
+    when = "within the last minute" if ago < 60 else f"{int(ago // 60)} minute{'s' if ago >= 120 else ''} ago"
+    return (f"OUTSIDE: the camera at the garage found {what}, {when}. His phone may have shown him the picture, also when you said nothing "
+            "about it. It can be one of the household coming or going; who it is isn't known.")
 
 
 class OutsideWatch:
@@ -88,7 +107,7 @@ class OutsideWatch:
         if why:
             log.info("outside: motion, nothing said (%s)", why)
             return why
-        if not self._could():                    # the night, a meeting, no speaker where he is: no words
+        if not self._could():                    # he muted it, or it went already: no words
             log.info("outside: motion, nothing said (not now)")
             return "not now"
         facts = f"Outside there is {what}."
@@ -157,7 +176,7 @@ def start_outside_watch(settings, desk=None) -> threading.Thread | None:
         return desk.reach_out(ReachEvent(source="outside", topic="outside", headline=line, urgency="timely", dedupe_key=key, expires_at=until))
 
     def could() -> bool:
-        return desk.could_say(ReachEvent(source="outside", topic="outside", headline="motion outside", urgency="timely"))
+        return desk.would_take(ReachEvent(source="outside", topic="outside", headline="motion outside", urgency="timely"))
 
     people = tuple(p.strip() for p in settings.outside_people.split(",") if p.strip())
     watch = OutsideWatch(motion=motion, state=state, speak=speak, words=words_for(settings), seen=seen,

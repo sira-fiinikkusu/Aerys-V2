@@ -81,7 +81,11 @@ ROUTE_WITH_COOKBOOK = {**QUESTIONS['route'], 'criteria': {**QUESTIONS['route']['
 #: "what is this?" 0.24 -> 0.92, "is this cumin or paprika?" 0.25 -> 0.84; "this is so good", "I love this song" stay chat.
 _LOOK_WORDS = (" look at something the speaker is holding up in front of the screen ('what is this?', 'is this still good?', "
                "'can you read this for me?'),")
-_COOKBOOK = _LOOK = False
+#: And where she can speak through the camera outside (tools/say_outside.py). Measured 12/31, ten requests: 0.61 to 0.96 -> 0.95 and
+#: more. Who it is for (the addressee question) was right without a word added: with her "someone's outside" before it 0.00 to 0.21.
+_OUTSIDE_WORDS = (" say something out loud for the speaker to a person outside or at the door ('tell them to leave it at the door', 'say I'll "
+                  "be right there'; not telling what somebody already said),")
+_COOKBOOK = _LOOK = _OUTSIDE = False
 
 
 def set_cookbook(on: bool) -> None:
@@ -94,13 +98,19 @@ def set_look(on: bool) -> None:
     _LOOK = bool(on)
 
 
+def set_say_outside(on: bool) -> None:
+    global _OUTSIDE
+    _OUTSIDE = bool(on)
+
+
 def route_question() -> dict:
     """The route question for what this house has."""
     asked = ROUTE_WITH_COOKBOOK if _COOKBOOK else QUESTIONS['route']
-    if not _LOOK:
+    words = (_LOOK_WORDS if _LOOK else "") + (_OUTSIDE_WORDS if _OUTSIDE else "")
+    if not words:
         return asked
     return {**asked, 'criteria': {**asked['criteria'], 'action': asked['criteria']['action'].replace(
-        " play or control music,", _LOOK_WORDS + " play or control music,")}}
+        " play or control music,", words + " play or control music,")}}
 
 
 # Option B (shadow): the same unaddressed judgment, but with the assistant's previous

@@ -413,7 +413,7 @@ class Settings(BaseSettings):
     # a room stays clearly off for an hour, 07:00-22:00. Both ship dark; the go line turns them on.
     room_climate: bool = False
     room_climate_nudges: bool = False
-    # MOTION OUTSIDE, SAID ALOUD (outside_watch.py; owner 12/31). outside_motion_entity is an input_datetime Home Assistant
+    # SOMEBODY OUTSIDE, SAID OR WRITTEN (outside_watch.py; owner 12/31). outside_motion_entity is an input_datetime Home Assistant
     # sets when the detector beside the camera has found somebody, outside_seen_entity an input_text with what and where ("a
     # person, on the driveway side"), written just before it. One of them empty = off. outside_quiet_entity: one more time,
     # nothing is said until then ("pause the cameras"). outside_people: the household's person entities and the house's own
@@ -422,6 +422,10 @@ class Settings(BaseSettings):
     outside_seen_entity: str = ""
     outside_quiet_entity: str = ""
     outside_people: str = ""
+    # HER VOICE OUTSIDE (tools/say_outside.py; owner 12/31, step one: somebody at home asks her to tell them something).
+    # The door beside the camera (garage-camera's say_door.py) and its key. One of them empty = the tool doesn't exist.
+    say_outside_url: str = ""
+    say_outside_key: SecretStr | None = None
     room_climate_rooms: str = ""  # 'office=sensor.emotion_air_office,...' (entity PREFIXES); empty = the defaults
     # Chris's whereabouts (approved 2026-10-03 after the BLE soak): his HA person and his
     # phone's settled room. Empty = no whereabouts line; read in presence's one HA call.

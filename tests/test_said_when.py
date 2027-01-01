@@ -85,6 +85,14 @@ def hers(text, source, said=THIS_MORNING, **kw):
                                                       "reach_source": source, **kw})
 
 
+def test_a_follow_up_to_an_outside_alert_sees_the_source_and_time_of_the_report():
+    line = "There's someone outside."
+    history = [hers(line, "outside"), human("how do you know?")]
+    shown = with_said_dates(history, WEDNESDAY)[0].content
+    assert "9:05 AM; you wrote it from" in shown and "the outside camera" in shown
+    assert shown.endswith("]\n" + line)
+
+
 def test_a_line_she_started_says_what_it_was_built_from():
     # 12/26 12:28: "Did you make a garden centre run over in Fairview?" was built from where his phone had stopped. He said yes, and she
     # took Fairview back: nothing in front of her showed where it came from any more.

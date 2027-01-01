@@ -763,6 +763,7 @@ REACH_LABEL = {"brief": "morning brief", "evening": "evening heads-up", "welcome
                # 12/24: her own too, and skipped in silence, so he seemed to answer something she never said.
                "wakeup": "wake-up you'd set yourself", "follow-up": "check-back he'd asked for",
                "room_climate": "note about a room at home", "storm_watch": "storm heads-up",
+               "outside": "outside alert",
                "overnight": "note of what came in while he slept", "kael_note": "word to him after a note from Kael",
                "ticket_notice": "note about a ticket with Kael", "finding": "word to him about something you found"}
 #: Kael's notes to her on his thread that day (12/06: three details she called unbacked came from them).

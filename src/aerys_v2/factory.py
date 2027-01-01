@@ -94,6 +94,26 @@ def set_look(on: bool) -> None:
     router.set_look(on)
 
 
+#: Can she speak to somebody outside through the camera (tools/say_outside.py)?
+_OUTSIDE = False
+CHAT_OUTSIDE = (" You can speak out loud to a person outside, through the camera at the garage, when someone asks (\"tell them to leave it at "
+                "the door\"), but not in this mode: hand it over with the same token, and never say you told them.")
+
+
+def say_outside_from(settings) -> bool:
+    return bool(str(getattr(settings, "say_outside_url", "") or "").strip() and getattr(settings, "say_outside_key", None) is not None
+                and getattr(settings, "ha_token", None) is not None and getattr(settings, "ha_tts_voice", ""))
+
+
+def set_say_outside(on: bool) -> None:
+    from aerys_v2 import reflex, router
+
+    global _OUTSIDE
+    _OUTSIDE = bool(on)
+    reflex.set_say_outside(on)
+    router.set_say_outside(on)
+
+
 def set_cookbook(on: bool) -> None:
     from aerys_v2 import reflex, router
 
@@ -3151,6 +3171,15 @@ def _action_tools_armed(settings: Settings, *, guest: bool = False, reach_desk=N
                 tools.append(build_look_tool(base_url=settings.ha_base_url, token=settings.ha_token.get_secret_value(), screens=screens,
                                              api_key=settings.embeddings_api_key.get_secret_value(), vision_url=settings.embeddings_base_url))
 
+        if say_outside_from(settings):
+            # HER VOICE OUTSIDE (owner 12/31): somebody at home asks her to tell the person at the camera something.
+            from aerys_v2.spoken import spoken
+            from aerys_v2.tools.say_outside import build_say_outside_tool
+
+            tools.append(build_say_outside_tool(door_url=settings.say_outside_url.strip(), door_key=settings.say_outside_key.get_secret_value(),
+                                                ha_url=settings.ha_base_url, ha_token=settings.ha_token.get_secret_value(), engine=settings.ha_tts_engine,
+                                                voice=settings.ha_tts_voice, language=settings.ha_tts_language, spoken=spoken))
+
         if settings.ha_fridge_album.strip():
             # THE HALLWAY PLANNER'S PHOTOS (#292, owner 12/07 20:43; "fridge" until his 12/08 18:42): a photo sent to her goes up on the hallway planner's photo spot,
             # through Home Assistant's own media upload. Main action stack, like the dinners: open to the household as
@@ -4212,6 +4241,7 @@ def presence_fn_for(settings: Settings):
     set_owner_id(settings.owner_person_id)   # away lock also applies when presence is off
     set_cookbook(cookbook_from(settings))
     set_look(look_from(settings))
+    set_say_outside(say_outside_from(settings))
     from aerys_v2 import screen_page
 
     device, action = str(getattr(settings, "cookbook_screen_device", "") or ""), str(getattr(settings, "cookbook_screen_action", "") or "")
@@ -4271,6 +4301,14 @@ def presence_fn_for(settings: Settings):
         template = template[:-len("} | to_json }}")] + ", 'climate': " + room_climate.template_expr(
             climate_rooms) + "} | to_json }}"
 
+    # Somebody the outside camera found rides along too (owner 1/1, "she will occasionally be like ???"): his phone gets the picture from
+    # Home Assistant also when she says nothing (the night, a meeting, he's out), and then nothing in front of her told her of it.
+    seen_e, found_e = str(getattr(settings, "outside_seen_entity", "") or "").strip(), str(getattr(settings, "outside_motion_entity", "") or "").strip()
+    outside_on = bool(seen_e and found_e)
+    if outside_on:
+        template = template[:-len("} | to_json }}")] + (
+            f", 'outside': [states({seen_e!r}), state_attr({found_e!r}, 'timestamp')]" + "} | to_json }}")
+
     def occupied() -> PresenceSnapshot:
         try:
             with httpx.Client(timeout=2.0) as http:
@@ -4309,7 +4347,8 @@ def presence_fn_for(settings: Settings):
                 except Exception:
                     log.debug("room climate read failed — presence goes on without it", exc_info=True)
             return PresenceSnapshot(occupied, whereabouts=(home, room) if person else None,
-                                    city=city, local_zone=local_zone, climate=climate)
+                                    city=city, local_zone=local_zone, climate=climate,
+                                    outside=data.get("outside") if outside_on else None)
         except Exception:
             log.debug("presence read failed — no presence block this turn")
             return PresenceSnapshot([])
@@ -4325,12 +4364,13 @@ class PresenceSnapshot(list):
     """The occupied rooms (still a list, for every existing caller), plus Chris's
     whereabouts (person state, settled phone room) and filtered city when configured."""
 
-    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None, climate=None):
+    def __init__(self, rooms, whereabouts=None, city=None, local_zone=None, climate=None, outside=None):
         super().__init__(rooms)
         self.whereabouts = whereabouts
         self.city = city or {}
         self.local_zone = local_zone
         self.climate = climate          # #296: (readings, usual ranges) or None
+        self.outside = outside          # [what the outside camera found last, when (epoch)] or None
 
 
 def satellite_room_fn_for(settings: Settings):
@@ -4606,7 +4646,12 @@ def presence_block(identity: dict, presence_fn, spoken_from: str | None = None, 
                                 city=None if identity.get("voice") else getattr(snapshot, "city", None),
                                 local_zone=local_zone)
         climate = _climate_lines(getattr(snapshot, "climate", None), whereabouts)
-        return "\n".join(part for part in (block, climate) if part)
+        from aerys_v2.outside_watch import lately
+
+        outside = lately(getattr(snapshot, "outside", None))
+        if outside and not block and not climate:
+            outside = "\n\n" + outside             # alone it would hang on the clock's last sentence
+        return "\n".join(part for part in (block, climate, outside) if part)
     except Exception:
         log.debug("presence block failed — omitted", exc_info=True)
         return ""
@@ -4947,6 +4992,8 @@ def build_graph(
             capability += CHAT_COOKBOOK
         if _LOOK and not guest_overlay:
             capability += CHAT_LOOK
+        if _OUTSIDE and not guest_overlay:
+            capability += CHAT_OUTSIDE
         # Chris 12/12, his turns only (review 12/12: a guest's turn is not about "him" and has no presence lines).
         if _OWNER_ID and identity.get("user_id") == _OWNER_ID:
             capability += " " + CHECK_BEFORE_PLACING_CHAT
