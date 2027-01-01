@@ -450,7 +450,7 @@ def main() -> None:
             from aerys_v2.outside_watch import start_outside_watch
 
             if start_outside_watch(settings, desk=reach_desk) is not None:
-                log.info("outside watch armed | looks: %s", settings.outside_look)
+                log.info("outside watch armed")
             # Kael check-ins (owner ask 2026-10-12): the recurring jobs that tap Kael.
             # Same one-daemon, --serve-only doctrine: the transports must not each tap.
             from aerys_v2.checkins import start_checkins

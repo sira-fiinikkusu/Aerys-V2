@@ -17,7 +17,8 @@ def pools(monkeypatch):
         return (self, len(made)), "/nowhere"
 
     async def discard(self, entry, *, interrupt=False):
-        gone.append(self.model)
+        if self in made:            # not the pool another test file left running in this process (12/31)
+            gone.append(self.model)
 
     monkeypatch.setattr(om._WarmClient, "_connect", connect)
     monkeypatch.setattr(om._WarmClient, "_discard", discard)
