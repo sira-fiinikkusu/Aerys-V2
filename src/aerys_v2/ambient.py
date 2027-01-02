@@ -243,10 +243,12 @@ class AmbientGate:
 
     def __init__(self, check=None, *, clock=time.monotonic, follow_up_s: float = 30.0, answer_at: float = 0.6,
                  answer_named_at: float = 0.35, follow_up_at: float = 0.3, guest_answer_at: float = 0.6,
-                 shadow=None):
+                 shadow=None, newer=None):
         self.check, self.clock = check, clock
         # #330 item 4 (12/18): her local gate on Leviathan, asked BESIDE Jev and only logged (shadow), never acted on.
         self.shadow = shadow
+        # #330 (1/2): a newer Jev, asked beside the one that decides, with exactly the same words, and only logged.
+        self.newer = newer
         self.follow_up_s, self.answer_at, self.answer_named_at = follow_up_s, answer_at, answer_named_at
         self.follow_up_at, self.guest_answer_at = follow_up_at, guest_answer_at
         self._last: dict[str, tuple[float, str]] = {}
@@ -281,12 +283,13 @@ class AmbientGate:
         follow_up = recent and she_said.rstrip().rstrip('"\'').endswith("?")
         if strict:
             recent = follow_up = False
-        box = None
-        if self.shadow is not None:
-            try:                                    # the shadow can never cost a turn (review 12/18)
-                box = self._shadow_look(device_id, heard, she_said if recent else "", recent, follow_up)
-            except Exception:  # noqa: BLE001
-                box = None
+        boxes = []
+        for ask, name, said in ((self.shadow, "local", she_said if recent else ""), (self.newer, "newer", she_said)):
+            if ask is not None:
+                try:                                # the shadow can never cost a turn (review 12/18)
+                    boxes.append(self._shadow_look(device_id, ask, name, heard, said, recent, follow_up))
+                except Exception:  # noqa: BLE001
+                    pass
         p = None
         if self.check is not None:
             try:
@@ -299,7 +302,7 @@ class AmbientGate:
                                else "not said to her (a guest)", p))
         else:
             verdict = self._verdict(p, heard, recent, follow_up)
-        if box is not None:
+        for box in boxes:
             try:
                 box["jev"] = (p, verdict.answer)
                 self._shadow_log(device_id, box)
@@ -319,15 +322,15 @@ class AmbientGate:
     # ---- #330 item 4: the local gate in shadow --------------------------------------------------------------------
     # Asked on its own thread so it never delays her; when both answers are in, ONE line: both scores, both decisions,
     # agree or differ. Numbers only, never the words. Lost answers (a busy card, a timeout) are simply not logged.
-    def _shadow_look(self, device_id, heard: str, she_said: str, recent: bool, follow_up: bool) -> dict:
-        box = {"done": threading.Event()}
+    def _shadow_look(self, device_id, ask, name: str, heard: str, she_said: str, recent: bool, follow_up: bool) -> dict:
+        box = {"done": threading.Event(), "name": name}
 
         def run():
             try:
-                lp = self.shadow(heard, she_said)
+                lp = ask(heard, she_said)
                 box["local"] = (lp, self._verdict(lp, heard, recent, follow_up).answer) if lp is not None else None
                 if lp is None:
-                    box["lost"] = getattr(self.shadow, "last_error", "") or "no answer"
+                    box["lost"] = getattr(ask, "last_error", "") or "no answer"
             except Exception as e:  # noqa: BLE001 -- the shadow never touches a turn
                 box["local"], box["lost"] = None, type(e).__name__
             box["done"].set()
@@ -343,13 +346,13 @@ class AmbientGate:
         local, (jp, ja) = box.get("local"), box["jev"]
         if local is None:
             # A lost answer is counted by its cause, numbers only, so a cold card or a bad token can't hide.
-            logging.getLogger(__name__).info("voice: ambient shadow on %s: jev=%s local lost (%s)", device_id,
-                                             "none" if jp is None else f"{jp:.2f}", box.get("lost") or "no answer")
+            logging.getLogger(__name__).info("voice: ambient shadow on %s: jev=%s %s lost (%s)", device_id,
+                                             "none" if jp is None else f"{jp:.2f}", box["name"], box.get("lost") or "no answer")
             return
         lp, la = local
         logging.getLogger(__name__).info(
-            "voice: ambient shadow on %s: jev=%s (%s) local=%.2f (%s) -> %s", device_id,
-            "none" if jp is None else f"{jp:.2f}", "answer" if ja else "skip", lp, "answer" if la else "skip",
+            "voice: ambient shadow on %s: jev=%s (%s) %s=%.2f (%s) -> %s", device_id,
+            "none" if jp is None else f"{jp:.2f}", "answer" if ja else "skip", box["name"], lp, "answer" if la else "skip",
             "agree" if ja == la else "DIFFER")
 
 
@@ -403,4 +406,13 @@ def gate_for(settings) -> AmbientGate:
             kw["shadow"] = LocalGate(url, tok.get_secret_value())
         except Exception:  # noqa: BLE001 -- no shadow, never a brain that won't start
             logging.getLogger(__name__).warning("ambient: couldn't build the local gate's shadow", exc_info=True)
+    newer = str(getattr(settings, "voice_ambient_newer_model", "") or "") if settings is not None else ""
+    if newer and check is not None:
+        try:
+            # Its own client and its own thread: it can't slow or block the one that decides.
+            beside = AddressedCheck(client_for(settings, model=newer, timeout_s=3.0), model=newer, timeout_s=3.0,
+                                    questions=QUESTIONS, question_id=QUESTION_ID)
+            kw["newer"] = lambda heard, she_said: beside(heard, she_said, "")
+        except Exception:  # noqa: BLE001
+            logging.getLogger(__name__).warning("ambient: couldn't build the newer Jev's shadow", exc_info=True)
     return AmbientGate(check, **kw)

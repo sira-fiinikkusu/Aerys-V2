@@ -43,7 +43,9 @@ class Settings(BaseSettings):
     # The pinned observer earns evidence before any judgment can steer a turn.
     reflex_mode: Literal["off", "shadow", "live"] = "off"
     typesafe_api_key: SecretStr | None = None
-    reflex_model: str = "jev-1.13.0"
+    # 1/2/2027, the owner's yes: 1.16. On 882 of his own turns it told talking from doing right 85.0 % of the time (1.13: 81.7),
+    # by voice 86.8 (82.8), and the plain device commands came out the same. Same price.
+    reflex_model: str = "jev-1.16.0"
     reflex_timeout_s: float = Field(default=0.6, gt=0, allow_inf_nan=False)
     # Phase 2 (2026-09-19, Chris: "why are we hedging"): in live mode Jev decides
     # route/tier/unaddressed when its route confidence clears this bar; below it
@@ -929,6 +931,9 @@ class Settings(BaseSettings):
     # line per sentence with both scores and whether they agree. It never decides a turn yet.
     voice_ambient_local_gate_url: str = ""
     voice_ambient_local_gate_token: SecretStr | None = None
+    # #330 (1/2): a newer Jev beside the one that decides, scores in the log only, never the words. On 153 labelled lines
+    # 1.16 let half as many wrong ones through at the same hit rate; only 6 of them were real room lines. "" = off.
+    voice_ambient_newer_model: str = "jev-1.16.0"
     # The voice devices (HA device ids, csv) that can listen without a wake word. A turn from one of them that comes
     # without the ambient mark at all (an older HA component, or a switch it couldn't read) counts as ambient, so a
     # missing flag never means "answer everything". An explicit ambient=false (the switch is off) is honoured.

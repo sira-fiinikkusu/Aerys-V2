@@ -69,7 +69,7 @@ def test_unarmed(mode, key):
 
 def test_settings_defaults_and_invalid_mode():
     settings = Settings(_env_file=None, anthropic_api_key='test')
-    assert (settings.reflex_mode, settings.reflex_model, settings.reflex_timeout_s) == ('off', 'jev-1.13.0', .6)
+    assert (settings.reflex_mode, settings.reflex_model, settings.reflex_timeout_s) == ('off', 'jev-1.16.0', .6)
     with pytest.raises(ValueError):
         Settings(_env_file=None, anthropic_api_key='test', reflex_mode='typo')
 
@@ -93,7 +93,7 @@ def test_factory_pins_model_and_timeout(monkeypatch, caplog):
     second = reflex_for(settings)
     assert first('hello', {})['route'] == 'action'
     assert first.timeout_s == second.timeout_s == .12
-    assert constructed[0] == dict(api_key='fake-key', model='jev-1.13.0',
+    assert constructed[0] == dict(api_key='fake-key', model='jev-1.16.0',
                                   timeout=.12, retry={'max_retries': 0})
     # live is a real mode since Phase 2; the factory no longer warns about it.
     assert not any('reserved' in r.message for r in caplog.records)

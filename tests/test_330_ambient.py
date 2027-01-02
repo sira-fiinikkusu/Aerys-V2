@@ -473,6 +473,47 @@ def test_a_lost_shadow_answer_is_harmless_and_counted_by_cause(caplog, local, ca
     assert lines == [f"voice: ambient shadow on office: jev=0.90 local lost ({cause})"]
 
 
+def test_a_newer_jev_listens_beside_the_old_one_and_decides_nothing(caplog):
+    """1/2: 1.16 let half as many wrong lines through on the labelled set. Before it decides anything, its scores are kept
+    beside the real ones."""
+    import logging
+    from aerys_v2.ambient import AmbientGate
+    caplog.set_level(logging.INFO, logger="aerys_v2.ambient")
+    seen, t = [], {"now": 1000.0}
+    g = AmbientGate(lambda h, s, b: seen.append(("decides", h, s)) or 0.63, clock=lambda: t["now"], shadow=lambda h, s: 0.1,
+                    newer=lambda h, s: seen.append(("newer", h, s)) or 0.2)
+    g.replied("office", "It is 72 in here.")
+    t["now"] += 500                                                 # long after: both still get her last words
+    v = g.judge("office", "send me that spreadsheet when you can")
+    _wait_shadow()
+    assert v.answer is True and v.p == 0.63
+    assert sorted(seen) == [(who, "send me that spreadsheet when you can", "It is 72 in here.") for who in ("decides", "newer")]
+    lines = sorted(r.getMessage() for r in caplog.records if "shadow" in r.getMessage())
+    assert lines == ["voice: ambient shadow on office: jev=0.63 (answer) local=0.10 (skip) -> DIFFER",
+                     "voice: ambient shadow on office: jev=0.63 (answer) newer=0.20 (skip) -> DIFFER"]
+    g = AmbientGate(lambda h, s, b: 0.9, newer=lambda h, s: 1 / 0)
+    assert g.judge("office", "turn the lights off").answer is True
+
+
+def test_the_newer_jev_is_asked_by_its_own_name_and_can_be_switched_off(monkeypatch):
+    from types import SimpleNamespace
+    from aerys_v2 import ambient
+
+    asked = []
+
+    class Client:
+        def system_one(self, *, state, questions, model):
+            asked.append(model)
+            return SimpleNamespace(answers={ambient.QUESTION_ID: SimpleNamespace(noul=0.9)}, model=model)
+    monkeypatch.setattr(ambient, "client_for", lambda settings, **kw: Client())
+    base = dict(voice_ambient_follow_up_s=30.0, voice_ambient_answer_at=0.4, voice_ambient_answer_named_at=0.35,
+                voice_ambient_follow_up_at=0.3, voice_ambient_guest_answer_at=0.6)
+    assert ambient.gate_for(SimpleNamespace(**base, voice_ambient_newer_model="jev-1.16.0")).judge("office", "lights off").answer
+    _wait_shadow()
+    assert sorted(asked) == [ambient.MODEL, "jev-1.16.0"]
+    assert ambient.gate_for(SimpleNamespace(**base, voice_ambient_newer_model="")).newer is None
+
+
 def test_a_shadow_that_cannot_even_start_costs_nothing(monkeypatch):
     import threading
     g, _, _ = _shadow_gate(0.9, 0.9)
