@@ -104,8 +104,16 @@ class Facts:
 
 
 def built_from(text_of, facts, compose) -> str:
-    """basis_of, plus that she had their recent talk in front of her: her nightly look back then sees why something was left out."""
-    return basis_of(text_of, facts) + ("\n(You also had what he and you said since the day before in front of you.)" if getattr(compose, "talked", False) is True else "")
+    """basis_of, plus what her nightly look back can't see otherwise: that she had their recent talk in front of her, and
+    what she did in that turn before she spoke. Without the second she doubted "I put your day up on screen" two nights
+    in a row (12/31, 1/1), and it had been up both times."""
+    out = basis_of(text_of, facts)
+    if getattr(compose, "talked", False) is True:
+        out += "\n(You also had what he and you said since the day before in front of you.)"
+    did = getattr(compose, "did", None)
+    if isinstance(did, list) and did:
+        out += "\nWhat you did yourself in that turn, before you said it:\n" + "\n".join(f"- {line}" for line in did)
+    return out
 
 
 def _at(day: date, hour: int) -> datetime:
@@ -776,7 +784,7 @@ def composer_for(settings, *, model=None, prompt: str | None = None,
     from langchain_core.messages import HumanMessage, SystemMessage
 
     def compose(facts: Facts) -> str:
-        compose.house = []
+        compose.house, compose.did = [], []
         if turn is not None:
             return _her_turn(facts)
         from aerys_v2.factory import build_model, load_soul
@@ -818,9 +826,10 @@ def composer_for(settings, *, model=None, prompt: str | None = None,
             raise box["err"]
         out = box["out"]
         compose.house = recorded or list(out.house or [])
+        compose.did = list(getattr(out, "did", None) or [])
         return (out.text or "").strip()
 
-    compose.house, compose.talked = [], False
+    compose.house, compose.talked, compose.did = [], False, []
     return compose
 
 

@@ -222,6 +222,7 @@ class TurnResult:
     tools: list = field(default_factory=list)
     house: list = field(default_factory=list)      # D54: what it did in the house ("Done: ..." lines)
     fallback: bool = False                         # #328: the turn was answered by the local fallback model
+    did: list = field(default_factory=list)        # every finished call in plain words, each with how it came out
 
 
 def _clip(text, n: int) -> str:
@@ -1433,6 +1434,30 @@ def _house_line(did: list[str], lead: str = "From the wake-up, in the house: ", 
     return lead + "; ".join(shown) + (f"; and {more} more" if more > 0 else "") + "."
 
 
+def _did_lines(messages: list) -> list[str]:
+    """What the turn did, for her own record at night: code's words (honesty_judge), from the calls and how each came
+    out, never a tool's answer, with two exceptions. A card: which ones are up, waiting or missing stands only in
+    show_card's answer, and that is code's words too. Her memory's tools: their name alone, as in turns.seen_of_turn, so a
+    memory she forgets later stays forgotten. It must never cost the turn."""
+    try:
+        from aerys_v2.honesty_judge import this_turn
+        from aerys_v2.service import _one_loop_receipts
+        from aerys_v2.turns import MEMORY_TEXT_TOOLS
+
+        lines = []
+        for r in _one_loop_receipts(messages):
+            if r["name"] in MEMORY_TEXT_TOOLS:
+                lines.append(f"used {r['name']} ({r['outcome']})")
+            elif r["name"] == "show_card":
+                lines.append("put up a card, and the answer was: " + " ".join(str(r["result"]).split())[:600])
+            else:
+                lines += [f"{e['did']} ({e['outcome']})" for e in this_turn([r])]
+        return [line.replace("\x00", "") for line in lines]
+    except Exception:  # noqa: BLE001
+        log.warning("her own turn: what it did couldn't be put in words", exc_info=True)
+        return []
+
+
 def _one_turn(graph, config: dict, seed: str) -> TurnResult:
     """ONE action turn on the config's thread: the action graph's call and honesty gate from ask()'s
     action path (service._run_action_gated), without his thread's history and without a v2_turns record
@@ -1463,7 +1488,7 @@ def _one_turn(graph, config: dict, seed: str) -> TurnResult:
     # run's owner closes the record; this is what it held when the turn finished.
     did = house_snapshot(config["configurable"].get("house_sink"))
     return TurnResult(said, [c.get("name") for c in extract_tool_calls(messages) if c.get("name")], did,
-                      fallback=bool(LOCAL_FALLBACK_FIRED.get()))
+                      fallback=bool(LOCAL_FALLBACK_FIRED.get()), did=_did_lines(messages))
 
 
 def wake_turn_for(graph, owner: str, *, steps: int = 40) -> Callable[[Wakeup, str], TurnResult]:

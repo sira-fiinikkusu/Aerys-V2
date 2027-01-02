@@ -9,8 +9,8 @@ open and her tool to close them had never been used: nothing brought her back to
   - A promise for a day that hasn't come is left alone. One is looked at when its day comes (or when it was made) and
     for two nights after, and again the day he was asked about it and the day after; what is still open then comes up
     on Sundays, not every night.
-  - The record is that day (his turns, what she answered, what ran) and what became of the check-ins, wake-ups and
-    tickets set since the promise. Her earlier notes are not in it.
+  - The record is that day (his turns, what she answered, what ran) and what became of the check-ins, wake-ups,
+    tickets and home jobs since the promise. Her earlier notes are not in it.
   - Kept needs her own quote from that record, found in it word for word, and a second reader that agrees the words
     show it done and don't just make the promise again. Without both, or with no reader to ask, it stays open. Words
     from outside (a web page, a mail, a recalled memory: anything fenced) are never the proof.
@@ -41,7 +41,8 @@ PROMPT = """
 It's night, and this is the short pass over your promises that you asked to have with your nightly note.
 
 Below are the things you told Chris you'd do that are still open, then the record: his day with you, and what became
-of the check-ins, wake-ups and tickets set since. For each promise write exactly one line, starting with its handle:
+of the check-ins, wake-ups, tickets and jobs on your home machine since. For each promise write exactly one line,
+starting with its handle:
 
 [handle] KEPT | the promise in a few words of your own | "words copied exactly from the record that show it was done"
 [handle] OPEN | the promise in a few words of your own | why, in a few words
@@ -74,6 +75,12 @@ TICKETS_SQL = """\
 SELECT created_at, id, ask, status, answer, answered_at, relayed_at FROM v2_kael_tickets
 WHERE created_at >= %(since)s AND for_owner ORDER BY created_at DESC
 """
+#: A home job, by what he was told when it ended: the one place that says in words which job it was. Without it a promise
+#: about a job could only be shown kept on the day it ended (#362, #363: done on 12/26, still in the brief on 12/30).
+JOBS_SQL = """\
+SELECT created_at, dedupe_key, headline, status, COALESCE(spoken_at, dm_at, delivered_at) FROM v2_reachouts
+WHERE created_at >= %(since)s AND source = 'home-job' ORDER BY created_at DESC
+"""
 _LINE = re.compile(r"^\W*([0-9a-f]{%d})\b\]?\W*(KEPT|OPEN|LAPSED|ASK)\b\s*[|:-]*\s*(.*)$" % HANDLE_LEN, re.IGNORECASE)
 
 
@@ -83,6 +90,13 @@ def _at(when) -> str:
 
 def _one(text) -> str:
     return " ".join(str(text or "").split())[:LINE_MAX]
+
+
+def _whole(text) -> str:
+    """What he was told about a job, with its end: "the second half is still running" stands last, and without it a job
+    half done reads as done. A very long one loses its middle. The arrow is the record's own (BECAME)."""
+    said = " ".join(str(text or "").split()).replace("->", "\u2192")
+    return said if len(said) <= 1200 else f"{said[:600]} \u2026 {said[-550:]}"
 
 
 #: Between what was set and what became of it, in a line of the record. Only what follows it can show a promise kept.
@@ -99,6 +113,9 @@ WAKEUP_WAS = {"active": "still going, not finished", "paused": "paused, not fini
 TICKET_WAS = {"submitted": "no answer yet", "working": "he's working on it, no answer yet",
               "input-required": "waiting on an answer from you", "completed": "he finished it",
               "failed": "he couldn't do it", "canceled": "called off"}
+#: By the last part of a notice's key, home-job:<run>:<how it ended> (home_notices.py). "That run": a job may have several.
+JOB_WAS = {"success": "that run finished", "error": "that run didn't finish", "timeout": "that run ran out of time",
+           "cancelled": "that run was stopped", "check_in": "paused until he says to go on, not finished"}
 
 
 def records(v2_conn, since: datetime) -> list[str]:
@@ -110,7 +127,7 @@ def records(v2_conn, since: datetime) -> list[str]:
     def read(sql, line):
         try:
             with _fenced(v2_conn):
-                out.extend(line(*r) for r in v2_conn.execute(sql, {"since": since}).fetchall())
+                out.extend(filter(None, (line(*r) for r in v2_conn.execute(sql, {"since": since}).fetchall())))
         except Exception:  # noqa: BLE001
             log.warning("promises: part of the record couldn't be read; the pass goes without it", exc_info=True)
 
@@ -128,6 +145,13 @@ def records(v2_conn, since: datetime) -> list[str]:
         whose = "what you told him" if str(end.get("outcome") or "").startswith("told") else "your own note of it"
         return line + (f"; {whose}: {_one(end.get('summary'))}" if end.get("summary") else "")
 
+    def job(at, key, headline, status, told):
+        how = str(key or "").split(":", 2)[-1]
+        if how not in JOB_WAS:                         # "can't be read yet", "it goes on without the plan": not its end
+            return ""
+        return f"Job on your home machine, heard from {_at(at)}{BECAME}{JOB_WAS[how]}; " + (
+            f"he was told {_at(told)}: {_whole(headline)}" if status in ("sent", "folded") else "he hasn't been told")
+
     read(CHECKINS_SQL, lambda at, about, status, reason, message, moved:
          f"Check-in set {_at(at)} about: {_one(about)}{BECAME}{CHECKIN_WAS.get(status, status)} ({_at(moved)})"
          + (f"; {_one(reason)}" if reason and status in ("skipped", "canceled", "raised") else "")
@@ -137,6 +161,7 @@ def records(v2_conn, since: datetime) -> list[str]:
          f"Ticket T-{n} to Kael {_at(at)}: {_one(ask)}{BECAME}{TICKET_WAS.get(status, status)}"
          + (f"; he answered {_at(answered)}: {_one(answer)}" if answer else "")
          + (f"; passed on to Chris {_at(relayed)}" if relayed else ""))
+    read(JOBS_SQL, job)
     return out
 
 

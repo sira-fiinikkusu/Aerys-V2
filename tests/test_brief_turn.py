@@ -43,8 +43,17 @@ def her_graph(script, ran):
         ran.append(("remember", fact))
         return "Kept: it"
 
+    @tool("show_card")
+    def show_card(title: str, items: list) -> str:
+        """Card."""
+        ran.append(("show_card", title))
+        from aerys_v2.tools.show_card import UNREACHABLE
+        if title == "Two":
+            return 'On his screen now (1 card): "Right now".\nNot shown (1): "Your day" (his desktop didn\'t show it).'
+        return UNREACHABLE if title == "Nobody there" else f'On his screen now (1 card): "{title}".'
+
     graph = build_action_graph(GenericFakeChatModel(messages=iter(script)), "test",
-                               wake_tools([home_control, remember]), outside_gate=WakeGate(gate_box().gate),
+                               wake_tools([home_control, remember, show_card]), outside_gate=WakeGate(gate_box().gate),
                                guard_owner=OWNER, extra_middleware=wake_middleware([]))
     return SimpleNamespace(wake_graph=graph)
 
@@ -77,6 +86,61 @@ def test_a_house_change_she_makes_while_composing_reaches_his_text_copy():
     assert ran == [("turn_off", "light.example_lamp")]
     assert any("While I put that together, in the house: light.example_lamp turned off." in body
                for _, body, *_ in h.world.texts)
+
+
+def _night_line(event) -> str:
+    """The brief as she reads it back at night."""
+    from aerys_v2 import sleep as sl
+
+    return sl._reach_entry({"at": datetime.now(timezone.utc), "source": event.source, "headline": event.headline, "spoken": True,
+                            "dm": False, "surface": "", "facts": event.basis})
+
+
+def test_at_night_she_sees_what_she_did_before_she_said_it():
+    """12/31 and 1/1: "I said 'I put your day up on screen'. I can't point to a tool that did that." It had been up."""
+    def brief(title):
+        script = [call("show_card", {"title": title, "items": [{"t": "line", "text": "12:00 PM a demo"}]}, "c"),
+                  AIMessage(content="Morning! I put your day up on screen.")]
+        h = House()
+        h.brief.compose = composer_for(settings(), turn=her_turn_for(settings(), her_graph(script, [])))
+        events, real = [], h.desk.reach_out
+        h.desk.reach_out = lambda e, *a, **kw: events.append(e) or real(e, *a, **kw)
+        assert h.brief.tick() == "sent"
+        return _night_line(next(e for e in events if e.source == "brief" and e.basis))
+
+    up = brief("Today")
+    assert "What you did yourself in that turn, before you said it:" in up
+    assert 'put up a card, and the answer was: On his screen now (1 card): "Today".' in up
+    down = brief("Nobody there")                                     # a card that never went up is not one that did
+    assert "Not done: his desktop is unreachable" in down and "On his screen now" not in down
+    assert 'Not shown (1): "Your day"' in brief("Two")               # nor is the half of two
+
+
+def test_what_she_kept_or_looked_up_in_her_memory_is_not_kept_a_second_time():
+    """A memory she forgets later must be gone: the record behind a brief lives 14 days."""
+    script = [call("remember", {"fact": "the owner likes green\x00 tea"}, "m"), AIMessage(content="Morning!")]
+    compose = composer_for(settings(), turn=her_turn_for(settings(), her_graph(script, [])))
+    assert compose(Facts()) == "Morning!"
+    assert compose.did and all("remember" in line and "tea" not in line for line in compose.did)
+
+
+def test_what_she_did_never_costs_the_brief_and_never_outlives_it(monkeypatch):
+    from aerys_v2 import honesty_judge
+
+    script = lambda: [call("home_control", {"operation": "get_state", "entity_id": "light.example_lamp"}, "g"),
+                      AIMessage(content="Morning!")]
+    compose = composer_for(settings(), turn=her_turn_for(settings(), her_graph(script(), [])))
+    assert compose(Facts()) == "Morning!" and len(compose.did) == 1
+    monkeypatch.setattr(honesty_judge, "this_turn", lambda receipts: 1 / 0)
+    compose = composer_for(settings(), turn=her_turn_for(settings(), her_graph(script(), [])))
+    assert compose(Facts()) == "Morning!" and compose.did == []
+    compose = composer_for(settings(), turn=lambda thread, seed: (_ for _ in ()).throw(RuntimeError("model down")))
+    compose.did = ["something from yesterday"]
+    try:
+        compose(Facts())
+    except RuntimeError:
+        pass
+    assert compose.did == []                                          # the plain version says nothing she did
 
 
 def test_a_turn_that_fails_or_overstays_gives_way_to_the_plain_version():

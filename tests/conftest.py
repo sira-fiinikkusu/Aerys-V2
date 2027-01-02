@@ -7,6 +7,12 @@ GENERIC_HOUSE_NAMES = {"wife": "Robin", "friends": "Alex, Jordan, Casey, Riley",
                        "colleague": "Riley", "aside": "Morgan"}
 os.environ["AERYS_HOUSE_NAMES"] = json.dumps(GENERIC_HOUSE_NAMES)
 
+# No test reads the machine's own .env: on a box that has one, every Settings() in a test held its real logins (the forge's
+# nightly run was red for it from 12/23 on).
+from aerys_v2.config import Settings  # noqa: E402
+
+Settings.model_config["env_file"] = None
+
 
 import pytest  # noqa: E402
 

@@ -27,9 +27,10 @@ STANDING = [(PLAIN, "aerys.standing.plain: Aerys said she will tell him plainly 
 
 
 class Db:
-    def __init__(self, open_rows=OPEN, standing=STANDING, wakeups=(), tickets=(), checkins=(), broken=()):
+    def __init__(self, open_rows=OPEN, standing=STANDING, wakeups=(), tickets=(), checkins=(), jobs=(), broken=()):
         self.rows = {pm.OPEN_SQL: list(open_rows), pm.STANDING_SQL: list(standing), pp.WAKEUPS_SQL: list(wakeups),
-                     pp.TICKETS_SQL: list(tickets), pp.CHECKINS_SQL: list(checkins)}
+                     pp.TICKETS_SQL: list(tickets), pp.CHECKINS_SQL: list(checkins),
+                     getattr(pp, "JOBS_SQL", "jobs"): list(jobs)}
         self.broken, self.closed, self.sql = broken, [], []
 
     def execute(self, sql, params=None):
@@ -228,6 +229,69 @@ def test_the_record_says_what_became_of_each_thing_in_plain_words():
     assert banding.startswith("said to him inside another message") and banding.endswith("asked in the welcome-home hello")
     assert vet.startswith("still to come, not sent yet") and lawn.startswith("never went to him") and "you wrote" not in lawn
     assert radar.startswith("still going, not finished; ran 3 times") and ticket == "no answer yet"
+
+
+ENDED = datetime(2026, 12, 26, 18, 5, tzinfo=timezone.utc)             # 13:05 Eastern, a Saturday
+CODING = [(BAND, "aerys.promised.coding_job: Aerys promised to say when the coding job is done", "", ENDED - timedelta(hours=3))]
+SAID_DONE = "The code is written and its tests pass, it's on your branch."
+
+
+def ended(key="home-job:run-1:success", headline=SAID_DONE, status="sent", told=ENDED):
+    return (ENDED, key, headline, status, told)
+
+
+def test_a_home_job_that_ended_days_ago_still_shows_its_promise_kept():
+    """Her notes of 12/29 and 12/30: the brief kept naming the promise about a job that had finished on 12/26. Nothing
+    after that day told her it had."""
+    for day in (date(2026, 12, 27), date(2027, 1, 3)):                # the Sundays after it
+        note, conn, model = look(f'[bbbbbbbb] KEPT | say when the coding job is done | "{SAID_DONE}"', told="The day:\n(no turns)",
+                                 conn=Db(open_rows=CODING, jobs=[ended()]), day=day)
+        assert conn.closed == [(BAND, "promise:kept")] and note == "My promises:\n- Kept: say when the coding job is done."
+        assert ("Job on your home machine, heard from Dec 26 13:05 -> that run finished; he was told Dec 26 13:05: "
+                + SAID_DONE) in model.calls[0][1].content
+    assert "home machine" in pp.PROMPT
+
+
+def test_a_home_job_is_never_said_to_have_gone_better_than_it_did():
+    lines = pp.records(Db(jobs=[ended(f"home-job:run-1:{how}", "That job at home didn't finish.")
+                                for how in ("error", "timeout", "cancelled", "check_in")]), SAID)
+    assert len(lines) == 4 and not any("that run finished" in line for line in lines)
+    assert "paused" in lines[3] and "not finished" in lines[3]
+    waits, carried = pp.records(Db(jobs=[ended(status="queued", told=None), ended(status="folded")]), SAID)
+    assert waits.endswith("that run finished; he hasn't been told") and SAID_DONE not in waits
+    assert carried.endswith("he was told Dec 26 13:05: " + SAID_DONE)              # inside her brief or overnight note
+
+
+def test_the_end_of_what_he_was_told_about_a_job_is_never_cut_off():
+    """It is where she says that a part is still running (review of 1/2)."""
+    first = "The first half of the coding job is done. " + "More about it, one thing after the other. " * 11
+    (line,) = pp.records(Db(jobs=[ended(headline=first + "The second half is still running.")]), SAID)
+    assert line.endswith("The second half is still running.") and len(line) < 1500
+    (line,) = pp.records(Db(jobs=[ended(headline=first * 5 + "The second half is still running.")]), SAID)
+    assert line.endswith("The second half is still running.") and len(line) < 1500        # the reader gets 1,500 characters
+    headline = "Moved the files: old -> new, and the coding job is done now."
+    note, conn, _ = look('[bbbbbbbb] KEPT | say when the coding job is done | "and the coding job is done now"',
+                         told="The day:\n(no turns)", conn=Db(open_rows=CODING, jobs=[ended(headline=headline)]), day=date(2027, 1, 3))
+    assert conn.closed == [(BAND, "promise:kept")]
+    assert "source = 'home-job'" in pp.JOBS_SQL
+
+
+def test_what_the_notices_really_write_is_what_the_record_reads():
+    """The key is home_notices.py's own. Its other lines (the report can't be read yet, it goes on without the plan) are no
+    end of a job."""
+    from aerys_v2.home_notices import going_on_key
+    from test_home_notices import Home, note as notice
+    home = Home(fetch_fails=3)
+    home.notices.receive(notice())
+    for _ in range(3):
+        home.notices.tick()                                            # the third failed read: "can't be read yet"
+    home.clock["now"] += timedelta(minutes=20)
+    home.notices.tick()
+    rows = list(home.desk.store.rows.values())
+    assert [r.dedupe_key for r in rows] == ["home-job:run-1:success:unread", "home-job:run-1:success"]
+    (line,) = pp.records(Db(jobs=[(r.created_at, r.dedupe_key, r.headline, r.status, r.spoken_at or r.dm_at) for r in rows]
+                            + [ended(going_on_key("thread-1") + "run-1", "It goes on at home.")]), SAID)
+    assert line.endswith(": " + home.words) and "that run finished" in line
 
 
 def test_a_table_she_cant_read_costs_only_its_lines():
